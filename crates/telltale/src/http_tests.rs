@@ -255,6 +255,77 @@ fn obs_005_render_includes_core_families() {
     assert!(text.contains("telltale_local_records 0"));
 }
 
+/// REQ: DNS-020 (ADR-039) — connections whose PROXY header named no client address are one
+/// counter with a `kind` label, summed over the `tcp`, `dot` and `doh` listeners; with no such
+/// connection every kind is there, at 0.
+#[test]
+fn dns_020_proxy_headers_without_an_address_are_exported_by_kind() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let src = sources();
+    let text = render(&src);
+    assert!(
+        text.contains("# TYPE telltale_proxy_protocol_no_address_total counter\n"),
+        "{text}"
+    );
+    for kind in ["local", "unspec", "unix"] {
+        let series = format!("telltale_proxy_protocol_no_address_total{{kind=\"{kind}\"}}");
+        assert_eq!(sample_value(&text, &series), Some(0), "{series}");
+    }
+    let (tcp, dot, doh) = (
+        Arc::new(TcpStats::default()),
+        Arc::new(TcpStats::default()),
+        Arc::new(DohStats::default()),
+    );
+    tcp.proxy_no_address.local.fetch_add(2, Relaxed);
+    dot.proxy_no_address.unix.fetch_add(1, Relaxed);
+    doh.proxy_no_address.local.fetch_add(1, Relaxed);
+    doh.proxy_no_address.unspec.fetch_add(4, Relaxed);
+    src.tcp.store(Arc::new(vec![tcp, dot]));
+    src.doh.store(Arc::new(vec![doh]));
+    let text = render(&src);
+    for (kind, want) in [("local", 3), ("unspec", 4), ("unix", 1)] {
+        let series = format!("telltale_proxy_protocol_no_address_total{{kind=\"{kind}\"}}");
+        assert_eq!(sample_value(&text, &series), Some(want), "{series}");
+    }
+    assert_eq!(
+        sample_value(&text, "telltale_proxy_protocol_rejected_total"),
+        Some(0)
+    );
+}
+
+/// REQ: DNS-003, OBS-005 (ADR-194) — the refusals of `doh` listeners behind listed proxies are one
+/// counter with a `reason` label, summed over the DoH listeners; with none, both reasons are
+/// there, at 0. A refusal is never counted as a kept no-address connection.
+#[test]
+fn dns_003_forwarded_refusals_are_exported_by_reason() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let src = sources();
+    let text = render(&src);
+    assert!(
+        text.contains("# TYPE telltale_doh_forwarded_refused_total counter\n"),
+        "{text}"
+    );
+    for reason in ["unlisted_peer", "no_client_address"] {
+        let series = format!("telltale_doh_forwarded_refused_total{{reason=\"{reason}\"}}");
+        assert_eq!(sample_value(&text, &series), Some(0), "{series}");
+    }
+    let (a, b) = (Arc::new(DohStats::default()), Arc::new(DohStats::default()));
+    a.unlisted_peer.fetch_add(2, Relaxed);
+    a.no_client_address.fetch_add(1, Relaxed);
+    b.unlisted_peer.fetch_add(5, Relaxed);
+    b.no_client_address.fetch_add(3, Relaxed);
+    src.doh.store(Arc::new(vec![a, b]));
+    let text = render(&src);
+    for (reason, want) in [("unlisted_peer", 7), ("no_client_address", 4)] {
+        let series = format!("telltale_doh_forwarded_refused_total{{reason=\"{reason}\"}}");
+        assert_eq!(sample_value(&text, &series), Some(want), "{series}");
+    }
+    for kind in ["local", "unspec", "unix"] {
+        let series = format!("telltale_proxy_protocol_no_address_total{{kind=\"{kind}\"}}");
+        assert_eq!(sample_value(&text, &series), Some(0), "{series}");
+    }
+}
+
 /// REQ: FLT-003, OBS-011 (review 02-09) — the active filter's lookup mode is a gauge: none
 /// without a filter, `walk` for a matcher without the index (as before the index is built, or
 /// when the snapshot has too many list combinations for it).
@@ -299,6 +370,7 @@ fn ops_003_masked_client_ips_reach_metrics_and_api() {
         upstream: 1,
         attempts: 1,
         t_total_us: 100,
+        t_dnssec_us: 0,
         t_upstream_us: 90,
         resp_size: 60,
         answers: 1,
@@ -314,6 +386,45 @@ fn ops_003_masked_client_ips_reach_metrics_and_api() {
     let m = src.masked_clients().unwrap();
     assert_eq!((m.share_percent, m.queries), (100, 141));
     assert_eq!(m.sources, ["127.0.0.1", "127.0.0.2"]);
+}
+
+/// REQ: OBS-001, OBS-005 (ADR-202) — `/metrics` shows both stage series of
+/// `telltale_stage_duration_seconds`: the wait upstream, and within it the DNSSEC validation's own
+/// time, each counted from the query events that carry one.
+#[test]
+fn obs_001_metrics_show_both_stage_series() {
+    use telltale_telemetry::event::{Name, Record};
+    let src = sources();
+    let event = |t_dnssec_us| telltale_telemetry::QueryEvent {
+        ts_us: 1,
+        client_ip: [0; 16],
+        client_ref: 0,
+        group: 0,
+        qtype: 1,
+        qclass: 1,
+        rcode: Some(0),
+        status: Status::Forwarded,
+        proto: Proto::Udp,
+        flags: 0x8180,
+        rule: None,
+        upstream: 1,
+        attempts: 1,
+        t_total_us: 30_000,
+        t_dnssec_us,
+        t_upstream_us: 25_000,
+        resp_size: 60,
+        answers: 1,
+    };
+    {
+        let mut agg = src.pipeline.telemetry.aggregates();
+        agg.record(&Record::Query(event(12_000), Name::default()));
+        agg.record(&Record::Query(event(0), Name::default()));
+    }
+    let text = render(&src);
+    for (stage, count) in [("upstream", 2), ("dnssec", 1)] {
+        let line = format!("telltale_stage_duration_seconds_count{{stage=\"{stage}\"}} {count}");
+        assert!(text.contains(&line), "{line}: {text}");
+    }
 }
 
 /// REQ: OBS-002, OBS-005 — rings of threads that share a name (Tokio's workers) are one
@@ -337,6 +448,7 @@ fn obs_005_ring_series_are_unique_per_thread_name() {
         upstream: 0,
         attempts: 0,
         t_total_us: 10,
+        t_dnssec_us: 0,
         t_upstream_us: 0,
         resp_size: 60,
         answers: 1,
@@ -661,6 +773,7 @@ fn group_query(group: u16, status: Status) -> telltale_telemetry::QueryEvent {
         upstream: 0,
         attempts: 0,
         t_total_us: 100,
+        t_dnssec_us: 0,
         t_upstream_us: 0,
         resp_size: 60,
         answers: 0,
@@ -939,5 +1052,376 @@ fn obs_005_unchanged_groups_keep_every_counter() {
         series(&render(&src)),
         before,
         "the same groups, other settings"
+    );
+}
+
+/// `n` `[[group]]` entries named `g0`, `g1`, ...: with the implicit `default` (always last), a
+/// table of `n + 1` groups.
+fn many_groups(n: usize) -> String {
+    (0..n)
+        .map(|i| format!("[[group]]\nname = \"g{i}\"\n"))
+        .collect::<Vec<_>>()
+        .concat()
+}
+
+/// The `telltale_group_queries_total` samples of `text`, checked to be each written once (two
+/// samples with the same labels would be one series written twice).
+fn group_samples(text: &str) -> Vec<&str> {
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("telltale_group_queries_total{"))
+        .collect();
+    let mut keys: Vec<&str> = lines
+        .iter()
+        .filter_map(|l| l.rsplit_once(' ').map(|(k, _)| k))
+        .collect();
+    keys.sort_unstable();
+    let n = keys.len();
+    keys.dedup();
+    assert_eq!(keys.len(), n, "a series written twice: {lines:?}");
+    lines
+}
+
+/// REQ: OBS-005, FLT-005 (ADR-050) — a checked configuration holds at most 63 groups plus
+/// `default`, so the 64 rows the per-group counters keep give every group a series of its own:
+/// at the cap the 64th group (`default`) has its own count, nothing is `other`, and a reload
+/// that renumbers the groups moves no total to another name. A 64th `[[group]]` is refused (a
+/// guard: if the cap is ever raised, this fails first, and the 64-row rule needs a decision).
+#[test]
+fn obs_005_the_group_cap_gives_every_group_its_own_series() {
+    let q = |g: &str| format!("telltale_group_queries_total{{group=\"{g}\",status=\"forwarded\"}}");
+    let src = sources();
+    reload_groups(&src, &many_groups(63));
+    assert_eq!(src.pipeline.current().policy.clients.groups().len(), 64);
+    fold_group(&src, "g0", Status::Forwarded, 1);
+    fold_group(&src, "g62", Status::Forwarded, 2);
+    fold_group(&src, "default", Status::Forwarded, 3);
+    let text = render(&src);
+    assert_eq!(sample_value(&text, &q("g0")), Some(1), "{text}");
+    assert_eq!(sample_value(&text, &q("g62")), Some(2), "{text}");
+    assert_eq!(
+        sample_value(&text, &q("default")),
+        Some(3),
+        "the 64th: {text}"
+    );
+    assert!(
+        !text.contains("telltale_group_queries_total{group=\"other\""),
+        "{text}"
+    );
+    group_samples(&text);
+
+    let renumbered = format!(
+        "{}[[group]]\nname = \"zzz\"\n",
+        many_groups(63).replacen("[[group]]\nname = \"g0\"\n", "", 1)
+    );
+    reload_groups(&src, &renumbered);
+    assert_eq!(src.pipeline.current().policy.clients.groups().len(), 64);
+    let text = render(&src);
+    assert_eq!(sample_value(&text, &q("g62")), Some(2), "{text}");
+    assert_eq!(sample_value(&text, &q("default")), Some(3), "{text}");
+    for gone in ["g0", "zzz", "other"] {
+        assert!(
+            !text.contains(&format!("telltale_group_queries_total{{group=\"{gone}\"")),
+            "{gone}: {text}"
+        );
+    }
+    group_samples(&text);
+
+    let refused = telltale_config::Loader::new()
+        .toml_str("t.toml", many_groups(64))
+        .env(Vec::<(String, String)>::new())
+        .load();
+    let errors = refused.err().unwrap_or_default();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.to_string() == "group: at most 63 groups (plus `default`)"),
+        "a 64th group is refused: {errors:?}"
+    );
+}
+
+/// Reloads `src`'s pipeline with the groups `first` (if any), then `g0` to `g{n-1}`, then the
+/// implicit `default`, without the configuration check: past the 63 groups a checked
+/// configuration allows, for the table the shared row is for (ADR-050).
+fn reload_unchecked(src: &Sources, first: Option<&str>, n: usize) {
+    let mut cfg = telltale_config::Loader::new()
+        .toml_str("t.toml", "[[group]]\nname = \"g0\"\n")
+        .env(Vec::<(String, String)>::new())
+        .load()
+        .unwrap()
+        .config;
+    let template = cfg.group[0].clone();
+    cfg.group = first
+        .map(str::to_owned)
+        .into_iter()
+        .chain((0..n).map(|i| format!("g{i}")))
+        .map(|name| telltale_config::GroupConfig {
+            name: telltale_config::SafeString::new(name).unwrap(),
+            ..template.clone()
+        })
+        .collect();
+    src.pipeline.reload(
+        Arc::new(Router::default()),
+        crate::pipeline::Policy::from_config(&cfg, telltale_policy::LocalData::default()),
+    );
+}
+
+/// `telltale_group_queries_total{group="other",shared="true"}` for `status`: the row of the
+/// groups past the 64th, and of queries counted under a group number the table no longer has.
+fn shared_row(status: &str) -> String {
+    format!("telltale_group_queries_total{{group=\"other\",shared=\"true\",status=\"{status}\"}}")
+}
+
+/// REQ: OBS-005, FLT-005 (ADR-050) — with more than 64 groups (65 and 70 here, past the cap of
+/// a checked configuration) the 64th keeps a series of its own, and every group after it
+/// counts under `group="other"` (marked `shared="true"`): no group's series holds another
+/// group's queries. `telltale_blocked_total` keeps every group's own name.
+#[test]
+fn obs_005_the_64th_group_keeps_its_series_past_64_groups() {
+    let q = |g: &str| format!("telltale_group_queries_total{{group=\"{g}\",status=\"forwarded\"}}");
+    let src = sources();
+    reload_unchecked(&src, None, 64);
+    fold_group(&src, "g62", Status::Forwarded, 1);
+    fold_group(&src, "g63", Status::Forwarded, 2);
+    fold_group(&src, "default", Status::Forwarded, 3);
+    let text = render(&src);
+    assert_eq!(sample_value(&text, &q("g62")), Some(1), "{text}");
+    assert_eq!(sample_value(&text, &q("g63")), Some(2), "the 64th: {text}");
+    assert_eq!(
+        sample_value(&text, &shared_row("forwarded")),
+        Some(3),
+        "{text}"
+    );
+    assert_eq!(sample_value(&text, &q("default")), None, "{text}");
+    group_samples(&text);
+
+    let src = sources();
+    reload_unchecked(&src, None, 69);
+    fold_group(&src, "g63", Status::Forwarded, 2);
+    fold_group(&src, "g64", Status::Forwarded, 3);
+    fold_group(&src, "g68", Status::Forwarded, 4);
+    fold_group(&src, "g68", Status::Blocked, 1);
+    fold_group(&src, "default", Status::Forwarded, 5);
+    let text = render(&src);
+    assert_eq!(sample_value(&text, &q("g63")), Some(2), "{text}");
+    assert_eq!(
+        sample_value(&text, &shared_row("forwarded")),
+        Some(12),
+        "{text}"
+    );
+    assert_eq!(
+        sample_value(&text, &shared_row("blocked")),
+        Some(1),
+        "{text}"
+    );
+    for g in ["g64", "g68", "default"] {
+        assert!(
+            !text.contains(&format!("telltale_group_queries_total{{group=\"{g}\"")),
+            "{g}: {text}"
+        );
+    }
+    assert_eq!(
+        sample_value(
+            &text,
+            "telltale_blocked_total{group=\"g68\",list=\"quick\"}"
+        ),
+        Some(1),
+        "{text}"
+    );
+    group_samples(&text);
+}
+
+/// REQ: OBS-005 (ADR-050) — past 64 groups, a reload that adds a group moves no total to another
+/// name. Added after the 64th, every series stays as it was. Added in front, the 63rd group
+/// becomes the 64th with its own count, the old 64th has its series end and its count go on
+/// under `other`, and `other` keeps what it had.
+#[test]
+fn obs_005_a_group_added_past_64_moves_no_total() {
+    let q = |g: &str| format!("telltale_group_queries_total{{group=\"{g}\",status=\"forwarded\"}}");
+    let src = sources();
+    reload_unchecked(&src, None, 64);
+    fold_group(&src, "g62", Status::Forwarded, 1);
+    fold_group(&src, "g63", Status::Forwarded, 2);
+    fold_group(&src, "default", Status::Forwarded, 3);
+    reload_unchecked(&src, None, 65);
+    let text = render(&src);
+    assert_eq!(sample_value(&text, &q("g62")), Some(1), "{text}");
+    assert_eq!(sample_value(&text, &q("g63")), Some(2), "{text}");
+    assert_eq!(
+        sample_value(&text, &shared_row("forwarded")),
+        Some(3),
+        "{text}"
+    );
+    group_samples(&text);
+
+    reload_unchecked(&src, Some("aaa"), 65);
+    let text = render(&src);
+    assert_eq!(
+        sample_value(&text, &q("g62")),
+        Some(1),
+        "now the 64th: {text}"
+    );
+    assert_eq!(
+        sample_value(&text, &q("g63")),
+        None,
+        "past the 64th: {text}"
+    );
+    assert_eq!(
+        sample_value(&text, &shared_row("forwarded")),
+        Some(5),
+        "{text}"
+    );
+    assert!(
+        !text.contains("telltale_group_queries_total{group=\"aaa\""),
+        "{text}"
+    );
+    group_samples(&text);
+    fold_group(&src, "g62", Status::Forwarded, 1);
+    fold_group(&src, "g63", Status::Forwarded, 1);
+    let text = render(&src);
+    assert_eq!(sample_value(&text, &q("g62")), Some(2), "{text}");
+    assert_eq!(
+        sample_value(&text, &shared_row("forwarded")),
+        Some(6),
+        "{text}"
+    );
+}
+
+/// REQ: OBS-005 (ADR-050) — a group you named `other` is itself, as on the Flow page (the folded
+/// node is told apart by its mark, not by its name): past 64 groups it keeps its own series by
+/// its name, without the mark, and never takes the shared row's queries.
+#[test]
+fn obs_005_a_group_named_other_keeps_its_own_series() {
+    let src = sources();
+    reload_unchecked(&src, Some("other"), 64);
+    fold_group(&src, "other", Status::Forwarded, 2);
+    fold_group(&src, "g62", Status::Forwarded, 1);
+    fold_group(&src, "g63", Status::Forwarded, 3);
+    fold_group(&src, "default", Status::Forwarded, 4);
+    let text = render(&src);
+    assert_eq!(
+        sample_value(
+            &text,
+            "telltale_group_queries_total{group=\"other\",status=\"forwarded\"}"
+        ),
+        Some(2),
+        "{text}"
+    );
+    assert_eq!(
+        sample_value(&text, &shared_row("forwarded")),
+        Some(7),
+        "{text}"
+    );
+    group_samples(&text);
+}
+
+/// REQ: OBS-005 (ADR-050) — queries counted under a group number the new table doesn't have (a
+/// reload shrank it while they were on their way) are written once, as the shared row, with its
+/// mark: never as one `group="other"` sample per number (the same series written twice), and
+/// never as a group of yours named `other`. A configuration a check accepts reaches this.
+#[test]
+fn obs_005_rows_without_a_group_are_one_marked_series() {
+    use telltale_telemetry::event::{Name, Record};
+    let src = sources();
+    reload_groups(
+        &src,
+        "[[group]]\nname = \"other\"\n[[group]]\nname = \"a\"\n[[group]]\nname = \"b\"\n[[group]]\nname = \"c\"\n",
+    );
+    reload_groups(&src, "[[group]]\nname = \"other\"\n");
+    fold_group(&src, "other", Status::Forwarded, 2);
+    {
+        // Counted with the previous numbering: `b` (2) and `c` (3), past the new table's end.
+        let mut agg = src.pipeline.telemetry.aggregates();
+        for g in [2, 3, 3] {
+            agg.record(&Record::Query(
+                group_query(g, Status::Forwarded),
+                Name::default(),
+            ));
+        }
+    }
+    let text = render(&src);
+    group_samples(&text);
+    assert_eq!(
+        sample_value(
+            &text,
+            "telltale_group_queries_total{group=\"other\",status=\"forwarded\"}"
+        ),
+        Some(2),
+        "your group `other`: {text}"
+    );
+    assert_eq!(
+        sample_value(&text, &shared_row("forwarded")),
+        Some(3),
+        "{text}"
+    );
+}
+
+/// The series of a sample line (its name and labels, without the value or an exemplar).
+fn series_of(line: &str) -> &str {
+    match line.find("} ") {
+        Some(i) => &line[..=i],
+        None => line.split_once(' ').map_or(line, |(k, _)| k),
+    }
+}
+
+/// REQ: OBS-005 (ADR-050) — one render writes each series once, in every family, also after a
+/// reload that shrank the group table while blocks were on their way: blocks counted under group
+/// numbers the new table doesn't have (`group="unknown"`), and under list numbers no list has
+/// (`list="unknown"`), are summed into one sample per label set, as is the pair cap's
+/// `{group="other",list="other"}` with a group and a list of yours both named `other`.
+#[test]
+fn obs_005_no_series_is_written_twice_after_a_shrinking_reload() {
+    use telltale_telemetry::event::{Name, Record, Rule, RuleKind};
+    let src = sources();
+    reload_groups(
+        &src,
+        "[[group]]\nname = \"a\"\n[[group]]\nname = \"b\"\n[[group]]\nname = \"c\"\n",
+    );
+    reload_groups(&src, "[[group]]\nname = \"a\"\n");
+    {
+        let mut agg = src.pipeline.telemetry.aggregates();
+        // Quick-rule blocks counted with the previous numbering: `c` (2) and `default` (3), past
+        // the new table's end (`a`, `default`).
+        for g in [2, 3, 3] {
+            agg.record(&Record::Query(
+                group_query(g, Status::Blocked),
+                Name::default(),
+            ));
+        }
+        // Blocks of `a` by two list numbers this node has no list for (no snapshot here).
+        for list in [3, 5] {
+            let mut q = group_query(0, Status::Blocked);
+            q.rule = Some(Rule {
+                list,
+                kind: RuleKind::Domain,
+                allow: false,
+            });
+            agg.record(&Record::Query(q, Name::default()));
+        }
+    }
+    let text = render(&src);
+    let mut seen = std::collections::HashSet::new();
+    let twice: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(series_of)
+        .filter(|s| !seen.insert(*s))
+        .collect();
+    assert!(twice.is_empty(), "written twice: {twice:?}");
+    assert_eq!(
+        sample_value(
+            &text,
+            "telltale_blocked_total{group=\"unknown\",list=\"quick\"}"
+        ),
+        Some(3),
+        "{text}"
+    );
+    assert_eq!(
+        sample_value(
+            &text,
+            "telltale_blocked_total{group=\"a\",list=\"unknown\"}"
+        ),
+        Some(2),
+        "{text}"
     );
 }

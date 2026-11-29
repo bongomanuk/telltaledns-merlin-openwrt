@@ -53,7 +53,7 @@ docker run -d --name telltale --restart unless-stopped \
   echo 'net.ipv4.ip_unprivileged_port_start=53' | sudo tee /etc/sysctl.d/50-telltale.conf && sudo sysctl --system
   ```
   Alternatively, run the container as root with only that one capability: `--user 0:0 --cap-drop ALL --cap-add NET_BIND_SERVICE`. Adding `NET_BIND_SERVICE` while running as `65532` doesn't work, because Docker doesn't pass added capabilities to non-root users.
-- Reload with `docker kill -s HUP telltale`; stop with `docker stop` (a graceful drain, see [Stop](#stop)).
+- Reload with `sudo kill -HUP "$(docker inspect -f '{{with .State.Pid}}{{.}}{{end}}' telltale)"` (not `docker kill -s HUP`, see [Reload in Docker](#reload-in-docker)); stop with `docker stop` (a graceful drain, see [Stop](#stop)).
 
 Build it yourself with `docker buildx build -t telltale:dev .` (add `--platform linux/amd64,linux/arm64,linux/arm/v7` for all three). The build cross-compiles, so it doesn't need QEMU.
 
@@ -96,7 +96,7 @@ curl -fsSLO https://raw.githubusercontent.com/paimonsoror/telltaledns/main/deplo
 docker compose up -d
 docker compose exec telltale telltale auth setup-token     # then open http://<host>:8053/
 ```
-The container uses the host network, a read-only root filesystem, and only `NET_BIND_SERVICE`, as root inside the container by default. To run it as the image's unprivileged user, set `net.ipv4.ip_unprivileged_port_start=53` on the host (`echo net.ipv4.ip_unprivileged_port_start=53 | sudo tee /etc/sysctl.d/50-telltale.conf && sudo sysctl --system`) and switch `user:` in `compose.yaml`. Updates: `docker compose pull && docker compose up -d`. Reload the config without a restart: `docker compose kill -s HUP`.
+The container uses the host network, a read-only root filesystem, and only `NET_BIND_SERVICE`, as root inside the container by default. To run it as the image's unprivileged user, set `net.ipv4.ip_unprivileged_port_start=53` on the host (`echo net.ipv4.ip_unprivileged_port_start=53 | sudo tee /etc/sysctl.d/50-telltale.conf && sudo sysctl --system`) and switch `user:` in `compose.yaml`. Updates: `docker compose pull && docker compose up -d`. Reload the config without a restart: see [Reload in Docker](#reload-in-docker).
 
 **Port 53 already in use:** the default listeners are on `0.0.0.0` and `[::]`, and on Linux a program that listens on port 53 on any one address of the machine is enough to block them (always for TCP; for UDP, a program that also sets `SO_REUSEPORT` and runs as the same user doesn't block the bind, and then shares the port with TelltaleDNS). The start then stops with, for example, `telltale: Udp 0.0.0.0:53: Address already in use (os error 98)`, followed on the same line by what to do. To see which program holds the port (`sudo` shows the processes of every user):
 ```sh
@@ -113,7 +113,7 @@ addr = "192.168.1.2:53"   # this machine's LAN address
 proto = "tcp"
 addr = "192.168.1.2:53"
 ```
-With Docker Compose this goes into the bundle's `telltale.toml`, which `compose.yaml` mounts as `/etc/telltale/telltale.toml` and which has this example commented out. With `[[listen]]` set, only the listed addresses answer: the machine itself on `127.0.0.1` and a device that reaches the machine on another of its addresses (a second network, a VPN, a virtual machine network) get no answer, so list every address that should answer, IPv6 ones included. Each listed address must exist when TelltaleDNS starts (a static address, or a DHCP reservation in the router); if it isn't there yet, the start fails and systemd (`Restart=on-failure`) or Docker (`restart: unless-stopped`) tries again. With published ports (`docker run -p`, as in "Container image") the address doesn't exist inside the container, so leave `[[listen]]` as it is and publish on the one address instead: `-p 192.168.1.2:53:53/udp -p 192.168.1.2:53:53/tcp`. A reload applies listener changes, binding the new listeners before it closes the old ones; a listener other than plain UDP (tcp, dot, doh, doq, doh3) that moves between the wildcard address and one address on the same port therefore needs a restart, because the old listener still holds the port. After a failed start, a restart is the simplest way anyway (`sudo systemctl restart telltale`, `docker compose restart`).
+With Docker Compose this goes into the bundle's `telltale.toml`, which `compose.yaml` mounts as `/etc/telltale/telltale.toml` and which has this example commented out. With `[[listen]]` set, only the listed addresses answer: the machine itself on `127.0.0.1` and a device that reaches the machine on another of its addresses (a second network, a VPN, a virtual machine network) get no answer, so list every address that should answer, IPv6 ones included. Each listed address must exist when TelltaleDNS starts (a static address, or a DHCP reservation in the router); if it isn't there yet, the start fails and systemd (`Restart=on-failure`) or Docker (`restart: unless-stopped`) tries again. With published ports (`docker run -p`, as in "Container image") the address doesn't exist inside the container, so leave `[[listen]]` as it is and publish on the one address instead: `-p 192.168.1.2:53:53/udp -p 192.168.1.2:53:53/tcp`. A reload applies listener changes, binding the new listeners before it closes the old ones; a listener other than plain UDP (tcp, dot, doh, doq, doh3) that moves between the wildcard address and one address on the same port therefore needs a restart, because the old listener still holds the port. If a listed address can't be bound on a reload (a typo, or an address that isn't up yet), the reload keeps every listener of that protocol it would have closed, so the old addresses, IPv6 ones included, keep answering until a reload where everything binds (see "Reload without restarting"). After a failed start, a restart is the simplest way anyway (`sudo systemctl restart telltale`, `docker compose restart`).
 
 On Ubuntu and some Debian setups, systemd-resolved's stub listener holds `127.0.0.53:53`. `install.sh` turns it off with the recommended settings of a new install in a terminal, asks in the walk-through (step 5), and asks `[Y/n]` on a re-run or with `--yes` in a terminal; without a terminal it leaves it as it is, unless `--interactive` feeds the answers of a new install; `--disable-resolved-stub` turns it off without asking (the walk-through still asks, and its answer wins). The machine then resolves through TelltaleDNS. After turning it off the installer waits up to 15 seconds for port 53 to be free before it starts the service; if something still holds it, the installer prints what (the `ss` line, with the process) and the next step; for Compose, add `DNSStubListener=no` under `[Resolve]` in `/etc/systemd/resolved.conf.d/telltale.conf` and `sudo systemctl restart systemd-resolved`.
 
@@ -286,7 +286,7 @@ In every level **secrets are removed**: passwords and hashes, API and session to
 **Who can, and the record.** Admins only. Each package is recorded in the audit log as `support.package` (the level and counts, never the content) and each map download as `support.package.map`. One package at a time per node (a second request gets 409).
 
 ## When a node stops answering (the watchdog)
-Rarely, a process can hang with its service still `active`: DNS, the web UI, the metrics and the cluster port all go quiet and nothing exits, so nothing restarts it. A **watchdog** looks for that. A thread of its own, outside the runtime that serves everything, makes two checks every 5 seconds: the runtime can run a task, and this node's own first UDP listener answers a question (`probe.telltale.invalid`, the name the listener checks use; it is answered without asking an upstream and kept out of the query log and analytics). When a check hasn't passed for `stall_secs` (60 by default), the node is called stuck. The watchdog then writes a **dump** and, by default, ends the process with exit status 70 so its supervisor starts it again: systemd (`Restart=on-failure`, which the unit has), Docker or Podman Compose (`restart: unless-stopped`), or Kubernetes (a container restarts). A node started by hand in a terminal just exits.
+Rarely, a process can hang with its service still `active`: DNS, the web UI, the metrics and the cluster port all go quiet and nothing exits, so nothing restarts it. A **watchdog** looks for that. A thread of its own, outside the runtime that serves everything, makes two checks every 5 seconds: the runtime can run a task, and this node's own first UDP listener answers a question (`probe.telltale.invalid`, the name the listener checks use; it is answered without asking an upstream and kept out of the query log and analytics). When a check hasn't passed for `stall_secs` (60 by default), the node is called stuck. The watchdog then writes a **dump** and, by default, ends the process with exit status 70 so its supervisor starts it again: systemd (`Restart=on-failure`, which the unit has), Docker or Podman Compose (`restart: unless-stopped`), or Kubernetes (a container restarts). A node started by hand in a terminal just exits. With `unless-stopped`, Docker doesn't start a container again once it has marked it as manually stopped, and a reload signaled through Docker sets that mark: see [Reload in Docker](#reload-in-docker).
 
 ```toml
 [watchdog]                  # restart-only; each node has its own
@@ -584,6 +584,15 @@ telltale presets show nextdns --param profile=abc123    # templated presets need
 ```
 `show` prints explicit `[[upstream]]` entries plus a `fastest` group. Your config always lists exactly what's used and never depends on the catalog, which only helps you write it. The catalog covers every Pi-hole preset plus the common encrypted resolvers; a nightly job checks that every entry still answers. That includes the DoQ (`quic://`) endpoints.
 
+A group's `strategy` decides which members a query goes to:
+- `failover`: the first healthy member, in the order of `members`.
+- `round_robin`: each healthy member in turn.
+- `weighted`: in turn, in proportion to each upstream's `weight`.
+- `fastest`: the healthy member with the lowest recent response time, plus another one for 5% of queries so its time stays current.
+- `parallel`: the `parallel_fanout` healthy members with the lowest response time at once (2 by default; between 2 and the number of members), and the first good answer wins. The rest aren't part of the race: each starts like a hedge, after about 3 × the last started member's usual time + 10 ms (at least 20 ms), or as soon as an attempt fails. To ask every member at once, set `parallel_fanout` to the number of members.
+
+With every strategy, a member that is slow to answer is hedged: the next one is asked as well, and the first good answer wins (see [How a query is answered](#how-a-query-is-answered)).
+
 ## Encrypted DNS for your devices (DoT, DoH, and DoQ)
 Phones, laptops, and browsers can reach TelltaleDNS over DNS over TLS (Android's "Private DNS", RFC 7858), DNS over HTTPS (browsers, iOS and macOS profiles, RFC 8484), or DNS over QUIC (RFC 9250; AdGuard and other apps, some routers), so nobody on the network path can read or change their lookups:
 ```toml
@@ -611,7 +620,8 @@ tls = { cert = "/etc/telltale/tls.crt", key = "/etc/telltale/tls.key" }
 - **Certificate:** a PEM chain (leaf first) and key, valid for the name devices use, e.g. `dns.example.com` from Let's Encrypt (DNS-01 works for internal names). Both files are re-read within 10 seconds of changing, so renewals (certbot, cert-manager) need no restart; a broken renewal keeps the old certificate and logs a warning.
 - **DoH** speaks HTTP/2 and HTTP/1.1, `GET ?dns=` and `POST application/dns-message`, and answers with `Cache-Control: max-age` set to the answer's smallest TTL. DoT uses ALPN `dot` with RFC 7766 pipelining, like plain TCP. With a `doh3` listener, DoH also speaks HTTP/3 (ALPN `h3`, the same paths and client IDs), and HTTP/2 answers carry `Alt-Svc: h3=":443"` so browsers and apps that support it switch. DoQ uses ALPN `doq`: each query has its own QUIC stream, so a slow answer never holds up the others, and an idle connection closes after 30 s. 0-RTT is off (an early query could be replayed).
 - **Devices identify themselves:** with a wildcard certificate (`dns.example.com` and `*.dns.example.com`), a device configured with `kids-tablet.dns.example.com` (Android Private DNS, DoT, DoH, or DoQ) or the URL `https://dns.example.com/dns-query/kids-tablet` gets the client ID `kids-tablet`, which `[[client]] match = ["id:kids-tablet"]` recognizes wherever the device is, even on mobile data. The path wins over the name.
-- **Behind a load balancer:** `proxy_protocol = true` on a `tcp`, `dot`, or `doh` listener makes it read the client's address from a PROXY protocol v2 header (HAProxy, Traefik, AWS NLB, ...). Every connection must then start with one, so only enable it when the balancer sends it, and don't let clients reach the listener directly. `LOCAL` connections (the balancer's health checks) keep the socket address.
+- **Behind a load balancer:** `proxy_protocol = true` on a `tcp`, `dot`, or `doh` listener makes it read the client's address from a PROXY protocol v2 header (HAProxy, Traefik, AWS NLB, ...). Every connection must then start with one, so only enable it when the balancer sends it, and don't let clients reach the listener directly. `LOCAL` connections (the balancer's health checks) keep the socket address, and so do headers whose address family is `AF_UNSPEC` or `AF_UNIX` (no client address). Those connections are counted in `telltale_proxy_protocol_no_address_total{kind="local"|"unspec"|"unix"}`. When the socket address is loopback (a proxy on the same host), the log also says so, at most once a minute per listener (at info for `AF_UNSPEC` and `AF_UNIX`; for `LOCAL`, the health checks, at debug). Such a connection keeps the socket address, and the settings for that address apply. A `doh` listener with `trusted_proxies` refuses such headers instead (below).
+- **Behind a reverse proxy** (Caddy, nginx, Traefik, HAProxy) in front of a `doh` listener: list the proxies in `trusted_proxies`, and the listener takes each client's address from them, from the PROXY header or from `X-Forwarded-For`. See [Behind a reverse proxy](#behind-a-reverse-proxy).
 - **Slow and silent clients:** on `tcp` and `dot` listeners a connection that sends nothing for the idle timeout (10 s) is closed, and so is one whose client stops reading answers, so a stalled client can't hold one of the 1,024 connection slots. A query longer than 4,096 bytes (the UDP receive buffer's size; real queries are a few dozen bytes) closes the connection. Closures are counted in `telltale_tcp_idle_closed_total` and `telltale_tcp_stalled_closed_total`.
 - **Connection limits, per listener** (`tcp`, `dot`, `doh`, `doh3`, `doq`): `max_connections` (default 1,024) is how many connections it holds open at once, and `max_connections_per_address` (default 32, `0` = no limit) is how many one client address may hold, so a single host can't take every slot. An IPv6 client counts per /64, and with `proxy_protocol = true` the client's address is the one in the PROXY header. Connections over a limit are refused (counted in `telltale_tcp_rejected_per_address_total`, `telltale_doh_rejected_per_address_total`, `telltale_doq_rejected_per_address_total`, next to the `*_rejected_total` counters for the overall limit). **Behind a load balancer that hides client addresses** (no PROXY protocol, source NAT, or Kubernetes `externalTrafficPolicy: Cluster`), every client looks like the balancer, so raise `max_connections_per_address` or set it to `0`. Changing a limit restarts that listener (open connections finish first).
   ```toml
@@ -622,8 +632,46 @@ tls = { cert = "/etc/telltale/tls.crt", key = "/etc/telltale/tls.key" }
   max_connections = 2048
   max_connections_per_address = 64
   ```
-- Metrics: queries are counted per transport (`telltale_queries_total{proto="dot"|"doh"|"doq"}`), plus `telltale_doq_connections_total`, `telltale_doq_rejected_total` and `telltale_doh_rejected_total` (connections refused at the 1,024 cap, which `doq` and `doh3` enforce like `tcp`, `dot`, and `doh`), `telltale_doq_protocol_errors_total`, `telltale_doh_requests_total`, `telltale_doh_bad_requests_total`, `telltale_tls_handshake_failures_total`, and `telltale_proxy_protocol_rejected_total`.
+- Metrics: queries are counted per transport (`telltale_queries_total{proto="dot"|"doh"|"doq"}`), plus `telltale_doq_connections_total`, `telltale_doq_rejected_total` and `telltale_doh_rejected_total` (connections refused at the 1,024 cap, which `doq` and `doh3` enforce like `tcp`, `dot`, and `doh`), `telltale_doq_protocol_errors_total`, `telltale_doh_requests_total`, `telltale_doh_bad_requests_total`, `telltale_tls_handshake_failures_total`, `telltale_proxy_protocol_rejected_total`, `telltale_proxy_protocol_no_address_total{kind}`, and `telltale_doh_forwarded_refused_total` (behind a reverse proxy, below).
 - In Kubernetes, enable `encrypted.dot` / `encrypted.doh` (plus `encrypted.doh.http3`) / `encrypted.doq` in the chart with a certificate from an existing Secret or cert-manager (`encrypted.tls.certManager`); the ports join the DNS LoadBalancer, so client addresses survive (`externalTrafficPolicy: Local`).
+
+### Behind a reverse proxy
+A reverse proxy in front of a `doh` listener (to share port 443 with other sites, to handle certificates, or to rewrite the path) makes every query look like it comes from the proxy: one client for the access list, the rate limit, groups and device statistics. List the proxies on the listener, and it takes each client's address from them (ADR-194, GitHub issue #91). The listener keeps its TLS: the proxy re-encrypts to it, on this host or across your network.
+
+**A proxy that sends `X-Forwarded-For`** (nginx, Caddy, Traefik, HAProxy, on this host or on other machines):
+```toml
+[[listen]]
+proto = "doh"
+addr = "0.0.0.0:443"
+tls = { cert = "/etc/telltale/tls.crt", key = "/etc/telltale/tls.key" }
+x_forwarded_for = true
+trusted_proxies = ["10.0.5.20/32", "10.0.5.21/32"]   # the proxies' own addresses
+max_connections_per_address = 0                       # every connection is a proxy's
+```
+The client is the rightmost `X-Forwarded-For` entry that isn't one of the listed proxies, as for the web UI's `[api] trusted_proxies`; proxies in front of proxies work when each is listed. `X-Real-IP` and `Forwarded` are not read. The proxy must append the address it sees, not pass on what the client sent: in nginx, `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, never `$http_x_forwarded_for`.
+
+**A proxy or balancer that sends a PROXY protocol v2 header** (TLS passed through, or re-encrypted as Caddy's `reverse_proxy https://127.0.0.1:8443` with `transport http { proxy_protocol v2 }` does): keep `proxy_protocol = true` and add `trusted_proxies`, so that only that proxy connects:
+```toml
+[[listen]]
+proto = "doh"
+addr = "127.0.0.1:8443"
+tls = { cert = "/etc/telltale/tls.crt", key = "/etc/telltale/tls.key" }
+proxy_protocol = true
+trusted_proxies = ["127.0.0.1/32"]
+```
+A proxy that sends PROXY headers on pooled connections must keep a connection per client (Caddy does), since the header names the connection's client. `X-Forwarded-For` names each request, so pooling and HTTP/2 are fine there.
+
+What changes once `trusted_proxies` (or `x_forwarded_for`) is set:
+- **Only the listed proxies connect.** A connection from any other address is closed at once, before anything is read.
+- **Nothing is answered without a client's address.** A PROXY header that is `LOCAL` or carries no address, an `X-Forwarded-For` that is missing or unreadable where the client should be (a port, brackets or a word such as `unknown` in that entry, only listed proxies, more than 16 entries), and an unspecified or loopback client (`0.0.0.0`, `::`, `127.0.0.0/8`, `::1`) are refused: the connection is closed, or the request gets `403` (on HTTP/1.1 its connection is closed; an HTTP/2 connection, which carries the proxy's other clients, stays). So a device on the proxy's own host can't use DoH through the proxy (it can use the local listeners), and a health check that sends `LOCAL` or asks the DoH path fails: point the proxy's health check at a TCP connect, or at the web UI's `/livez`.
+- **The real client is the client everywhere:** `[access] allowed_networks`, the rate limit, groups and devices, the query log, analytics and dnstap. Clients outside your allowed networks are refused (EDE 18), where before they shared the proxy's address.
+- **List only your proxies, never a whole network:** each listed address can name any client, so it chooses whose policy and rate budget a request uses. `config check` refuses a prefix of 0 (`0.0.0.0/0`) and warns about a network wider than one address, about an address a loopback listener can never see, and about `max_connections_per_address` left at 32 with `x_forwarded_for` (every connection is a proxy's; raise it or set 0).
+- **Behind `x_forwarded_for`** the listener sends no `Alt-Svc` (clients reach the proxy, not this node), takes client IDs from the URL path only (the name in the TLS handshake is the proxy's), and isn't probed: add the proxy's public URL to `[probe] targets` instead, which tests the whole path. `https://dns.example.com/dns-query/kids-tablet` still identifies the device through a proxy that keeps the path.
+- **Refusals** are counted in `telltale_doh_forwarded_refused_total{reason="unlisted_peer"|"no_client_address"}` and logged at most once a minute per listener and reason, without the header's contents. The line carries the same `reason`, and a `no_client_address` line also its `kind`: `xff_missing`, `xff_unusable` (the entry that counts isn't a bare address: make the proxy write bare addresses), `xff_only_proxies`, `xff_too_many_entries`, `xff_not_a_client` (unspecified or loopback), or for a PROXY header `proxy_local`, `proxy_unspec`, `proxy_unix`, `proxy_not_a_client`. The line names the kind of the first refusal in that minute; the counter counts them all. A refused PROXY header is not counted in `telltale_proxy_protocol_no_address_total`, which counts only the connections that keep the socket address. The Grafana dashboard shows `telltale_doh_forwarded_refused_total` and `telltale_proxy_protocol_no_address_total` in its Transports row.
+- **In a cluster,** listener settings stay on each node and are never shared: set `trusted_proxies` on every node's `[[listen]]`. An older version refuses a configuration file that has these keys (at start it doesn't run; on a reload it keeps the running configuration), so remove them before going back to one, including through the cluster's upgrades.
+- **In Kubernetes,** passing TLS through with PROXY protocol v2 stays the recommended way. An HTTP ingress that re-encrypts needs the ingress controller's addresses in `trusted_proxies`; they change with its pods, so list them only with a NetworkPolicy that lets nothing but the ingress reach the listener.
+
+A listener without these keys behaves exactly as before. Plain HTTP for a proxy on the same host (no second TLS hop, or a Unix socket) is not available yet.
 
 ## Recursive resolution (no forwarder)
 TelltaleDNS can resolve names itself, from the root servers down, like `unbound` next to a Pi-hole, so no public resolver sees your lookups:
@@ -730,7 +778,7 @@ ecs = "client"                    # each client's /24 (IPv4) or /56 (IPv6)
 - The subnet comes from the client's address (after PROXY protocol, if enabled). ECS options your clients send are still never forwarded.
 
 ### Forwarding loops
-Every query TelltaleDNS forwards to an upstream carries an EDNS option (code 65429, from the range RFC 6891 keeps for local use) with a random tag the node picks when it starts. A query that arrives with the node's own tag has come back through an upstream that forwards to TelltaleDNS: it's dropped and an error is logged (`forwarding loop detected`), so it doesn't go round until it times out. If the log reports one, fix the upstream that sends queries back.
+Every query TelltaleDNS forwards to an upstream carries an EDNS option (code 65429, from the range RFC 6891 keeps for local use) with a random tag the node picks when it starts. A query that arrives with the node's own tag has come back through an upstream that forwards to TelltaleDNS: it's dropped and an error is logged (`forwarding loop detected`), so it doesn't go round until it times out. If the log reports one, fix the upstream that sends queries back. The tag doesn't catch two TelltaleDNS nodes that forward to each other (directly, or through forwarders in between): a node never passes a client's EDNS options on, so a query that one node forwards reaches the other and comes back carrying only the other node's tag, and neither node recognizes it as its own; don't make two nodes each other's upstream.
 
 A few resolvers drop every query that carries an EDNS option they don't know (RFC 6891 asks them to ignore it), so every query to them times out (over DoH, fails with an HTTP error) and their breaker stays open, while `dig` from the same host gets answers. Leave the option out for such an upstream:
 ```toml
@@ -809,6 +857,7 @@ args = ["--datacenter", "home"]
 ```
 - With `exec://`, TelltaleDNS starts the program and tells it where to listen in `TELLTALE_PLUGIN_SOCKET` (under `<data_dir>/plugins/`; `TELLTALE_UPSTREAM` has the upstream's name). If it exits, it's restarted after 1 s, then 2, 4, ... up to 60 s (back to 1 s once it has run for a minute). Its output goes to TelltaleDNS's log. It's stopped when the configuration changes or TelltaleDNS stops.
 - A plugin can't hurt the resolver: it's another process, every exchange has the upstream's timeout, and a dead plugin is a failing upstream like any other (health, breaker, the group's other members).
+- **The health check asks a plugin the root's NS records (`. NS`)** about once a minute while no query uses it, so a plugin passes it only by answering that question with NOERROR (no records needed) or NXDOMAIN: a REFUSED or SERVFAIL counts as a failure, and on a node that sends it few queries the plugin then stays benched for longer (a plain server that refuses `. NS`, such as an authoritative-only one, belongs in a [stub zone](#stub-zones-the-zones-own-servers) instead, `"stub": true` through the API).
 - **Plugin upstreams are defined in the config file** (`telltale.toml`, the Helm values, or Git), since they name a program the node starts or a socket it connects to. The UI and the API refuse an upstream with `exec://`, `unix://` or `args`, and a forwarded domain with such a server, for every role, an administrator included (422, saying which field), and **Test it** (`POST /api/v1/checks/upstream`) refuses such a draft before anything is started (ADR-180).
 - **After upgrading,** a plugin upstream made earlier in the UI or the API isn't used: nothing is started for it, and an upstream of the same name in the config files is the one in effect. A forwarded domain made there keeps its other servers, under the same names (`forward:<domain>#<n>` counts a server's place among the domain's servers); with none left it isn't used, and its names go to the `default` upstream group (or a route that matches them). What named such an upstream is adjusted, so everything else made in the UI or the API stays in effect: an upstream group made there loses it as a member (left with none, the group isn't used, and the config files' group of that name, if any, is back; a `parallel` group races the members it has left, or with one uses `failover`), and a client group made there that sent its queries to a group that isn't used now goes to the config files' choice or the default. The node logs one warning for each of these, naming it, and a new change that names one of them (an upstream group's member, a client group's upstream group) is refused (422). The entries stay until you remove them (`DELETE /api/v1/upstreams/{name}` or `/api/v1/forwards/{domain}`); define the plugin in the config file instead. In a cluster, **upgrade the primary first**: a replica can't tell an entry an older primary made through the API from one in that primary's config files. On a primary that was promoted from a replica, such an entry can come with the configuration it was promoted with; `DELETE` answers 404 there, and you replace the upstream with a plain one of the same name instead (`PUT /api/v1/upstreams/{name}` with, say, a `udp://` URL).
 
@@ -825,7 +874,8 @@ flowchart LR
   U -- all failed --> SF[SERVFAIL + EDE 22]
 ```
 - **Cache:** answers are cached for their TTL (clamped by `[cache] min_ttl`/`max_ttl`). Negative answers are cached when the upstream includes an SOA. SERVFAIL is cached for 5 seconds, and never served stale afterwards: an expired failure is asked again. Hot entries are refreshed in the background just before they expire.
-- **Upstreams:** if an upstream is slow, the next one is tried *in parallel* rather than after a timeout, and the first good answer wins. The last healthy upstream left to try (the only one, in a group of one) may wait for its answer for the rest of the query's 2 s (not just `timeout_ms`, 400 ms by default), so a name the upstream has to look up itself (often several hundred milliseconds) isn't cut short and answered SERVFAIL. With `strategy = "parallel"`, each healthy upstream asked at once may wait the same way, so the faster one's answer isn't thrown away. The price: one of them that stops answering is benched only after about 2 s (three timeouts) instead of almost at once, and until then a client whose other upstream answered SERVFAIL waits for it, up to the same 2 s (then up to its `timeout_ms`). An upstream that never answers costs each query up to those 2 s until three timeouts in a row bench it (in a group of one: the first three queries when they come one after another; every query started in the 2 s before those timeouts land waits the full 2 s), and then up to its `timeout_ms` for each query for as long as it still doesn't answer. Attempts still running when the client gets its answer finish in the background, each within its own timeout, so that their failures are counted: how many are in flight depends on the cache-miss rate and the 2 s budget. An upstream that fails 3 times in a row (or more than half the time) is benched for 10 seconds, doubling up to 5 minutes, then probed again. A SERVFAIL or REFUSED answer counts toward "more than half the time" but not toward "3 in a row", so a client retrying one broken domain can't bench a healthy upstream. A name an upstream takes longer than the 2 s to answer does count as a timeout, though: three of those in a row, with no other answer from it in between, bench even a healthy upstream for 10 seconds, and while it's benched, names it takes longer than its `timeout_ms` to look up get SERVFAIL until it's probed successfully. (Before 0.8.0 every attempt was cut at the shortest of `timeout_ms`, 3 × the upstream's usual time + 50 ms, and 1 s, often about 70 ms, so slower names counted the same way.) Identical concurrent questions share one upstream request.
+- **Upstreams:** if an upstream is slow, the next one is tried *in parallel* rather than after a timeout, and the first good answer wins. The last healthy upstream left to try (the only one, in a group of one) may wait for its answer for the rest of the query's 2 s (not just `timeout_ms`, 400 ms by default), so a name the upstream has to look up itself (often several hundred milliseconds) isn't cut short and answered SERVFAIL. With `strategy = "parallel"`, each healthy upstream in the race (`parallel_fanout`, 2 by default) may wait the same way, so the faster one's answer isn't thrown away. The price: one of them that stops answering is benched only after about 2 s (three timeouts) instead of almost at once, and until then a client whose other upstream answered SERVFAIL waits for it, up to the same 2 s (then up to its `timeout_ms`). An upstream that never answers costs each query up to those 2 s until three timeouts in a row bench it (in a group of one: the first three queries when they come one after another; every query started in the 2 s before those timeouts land waits the full 2 s), and then up to its `timeout_ms` for each query for as long as it still doesn't answer. Attempts still running when the client gets its answer finish in the background, each within its own timeout, so that their failures are counted: how many are in flight depends on the cache-miss rate and the 2 s budget. An upstream that fails 3 times in a row (or more than half the time) is benched for 10 seconds, doubling up to 5 minutes, then probed again (by the next query, or on a node without queries by the next health check). A SERVFAIL or REFUSED answer counts toward "more than half the time" but not toward "3 in a row", so a client retrying one broken domain can't bench a healthy upstream. A name an upstream takes longer than the 2 s to answer does count as a timeout, though: three of those in a row, with no other answer from it in between, bench even a healthy upstream for 10 seconds, and while it's benched, names it takes longer than its `timeout_ms` to look up get SERVFAIL until it's probed successfully. (Before 0.8.0 every attempt was cut at the shortest of `timeout_ms`, 3 × the upstream's usual time + 50 ms, and 1 s, often about 70 ms, so slower names counted the same way.) Identical concurrent questions share one upstream request.
+- **When a shared request gets no answer,** every question waiting on it gets what a failure gets (a stale answer where one may be served, otherwise SERVFAIL). If one of them still has at least 100 ms left (its 2 s plus the 100 ms a client waits beyond it, counted from when it arrived), the request is tried once more within that time, and a question that arrives meanwhile gets that try's outcome. A request is never tried a third time.
 - **Serve-stale:** if upstreams don't answer within 1.8 s (`[cache] stale_answer_client_timeout_ms`) and an expired answer is still in the cache (up to a day old by default), it's served with TTL 30 and Extended DNS Error 3 ("Stale Answer"), while the refresh continues in the background.
 - **Answering recently expired names at once:** devices keep answers themselves, so most repeat questions reach the resolver just after the answer expired, and a plain cache misses them. With `stale_answer_client_timeout_ms = 0` an expired answer is given at once (TTL 30, EDE 3) while it's refreshed in the background, the way Pi-hole's cache optimizer works by default. `stale_max_age` bounds how old it may be (an hour matches Pi-hole), and `min_ttl` keeps short-lived answers a little longer (Technitium's default is 10 s):
   ```toml
@@ -932,7 +982,7 @@ allow_link_local_urls = false           # true: allow list URLs on 169.254.0.0/1
 - List hostnames are looked up through the system resolvers (minus TelltaleDNS's own listeners). If the system resolver *is* TelltaleDNS, the lookup goes through it, which is safe because DNS is answering before downloads start.
 - Downloads run in the background. DNS starts and answers without waiting for them, and a failing download never affects answers.
 - Adding, removing, or editing lists applies on reload (`SIGHUP`). `[filter]` changes need a restart.
-- To refresh every list now instead of waiting for `refresh_secs` (like `pihole -g`), send `SIGUSR1` (`kill -USR1 <pid>`, or `docker kill -s USR1 telltale`). Unchanged lists cost one conditional request each, and the filter is recompiled only if something changed.
+- To refresh every list now instead of waiting for `refresh_secs` (like `pihole -g`), send `SIGUSR1` (`kill -USR1 <pid>`, in Docker the same way as a [reload](#reload-in-docker), with `-USR1`). Unchanged lists cost one conditional request each, and the filter is recompiled only if something changed.
 
 Fetch now, outside the server (same config and data directory):
 ```sh
@@ -1173,7 +1223,8 @@ networks = ["192.168.10.0/24"]
   - a group chip on every query-log row, and a **Group** filter;
   - `group=` on `/api/v1/stats/top` and `/api/v1/queries`, and `byGroup` / `blockedByGroup` in
     timeseries buckets;
-  - the metric `telltale_group_queries_total{group,status}`.
+  - the metric `telltale_group_queries_total{group,status}`, a series for each group.
+- **At most 63 `[[group]]` entries** (plus the implicit `default`): a configuration with more is refused.
 - **In a cluster**, groups and networks are shared configuration, so every node attributes devices
   the same way.
 
@@ -1210,10 +1261,19 @@ upstreams = "privacy"
   4. `default`.
 - **A device in several groups** (a network group plus a `[[client]]` group) goes where its
   highest-priority group with `upstreams` says.
+- **Reverse lookups of private addresses** (`20.1.168.192.in-addr.arpa`) from the group's
+  devices are answered here, not sent to its upstream servers: those are often a public family
+  or privacy resolver, and these names describe your network. Only a `[[route]]` sends them
+  somewhere. If the group's servers are your own resolver that knows these names, add a route
+  for the group: see [Special names](#special-names).
 - **Caching is per upstream group.** An answer one group got from its resolver is never served
   to a group that uses another, so a family resolver's answers stay with the family group.
 - **Removing an upstream group** that a group (or a route) still uses is refused; pick other
   upstream servers for that group first.
+- **Changes apply on reload** (`SIGHUP`, the UI, or the cluster's next version): a group's
+  `upstreams` or `priority`, a new group with its own `upstreams`, or a renamed one. The
+  upstream servers keep their health and open connections (unless the same change edits
+  upstreams, upstream groups, routes, or listeners).
 - No cost on cached answers: the choice is made only when a question goes upstream.
 
 ### Example: a home with VLANs
@@ -1291,6 +1351,49 @@ answer = "cdn.example.net"           # answered as a CNAME to that name, with it
 - An exact name wins over a wildcard; the most specific wildcard wins over others. A wildcard covers names under the domain, not the domain itself.
 - An address rewrite answers the other address family and other record types with no data.
 - Blocks still win: a blocked name isn't rewritten. For a name everyone should get, use [local records](#local-records) instead.
+
+### Different answers per network (split horizon)
+The same name can get a different answer depending on the network a device is on: the LAN gets a server's LAN address, the VPN its VPN address. Three settings join up: a group per network ([`[[group]] networks`](#groups-for-your-networks-vlans)), the group's [rewrites](#rewrites) for single names and wildcards, and a [zone](#local-zones) that only some groups see (`[[zone]] groups`) for a whole domain of their own:
+```toml
+# A group per network: every device on it belongs to the group.
+[[group]]
+name = "lan"
+networks = ["192.168.2.0/24"]
+
+[[group.rewrite]]                    # belongs to the group above
+domain = "*.internal.example.org"    # every name under internal.example.org...
+answer = "192.168.2.177"             # ...answered with the reverse proxy's LAN address
+
+[[group]]
+name = "vpn"
+networks = ["10.10.0.0/24"]
+
+[[group.rewrite]]
+domain = "*.internal.example.org"
+answer = "10.10.0.132"               # the same names, the proxy's VPN address
+
+# A whole domain only the LAN sees: its records, and "no such name" for the rest.
+[[zone]]
+name = "lab.example.org"
+groups = ["lan"]
+
+[[zone.record]]
+name = "printer.lab.example.org"
+type = "A"
+value = "192.168.2.20"
+
+[[zone.record]]
+name = "_ipp._tcp.lab.example.org"
+type = "SRV"
+value = "0 5 631 printer.lab.example.org"
+```
+- **Devices on other networks** get the public answer for `internal.example.org` names, and resolve `lab.example.org` normally.
+- **A rewrite or a zone?** A rewrite answers with an address (A, or AAAA for an IPv6 address) or a CNAME, and leaves every other name to the upstreams. A zone holds any type local records support (A, AAAA, CNAME, PTR, TXT, MX, SRV), and answers "no such name" for names it doesn't have, so the groups that see it never send that domain to a public resolver.
+- **One domain for several networks, as a zone:** one `[[zone]]` with the same `name` per group, each with its own records. A zone without `groups` for the same domain answers everyone else (the groups' own zones are used first); without one, devices outside those groups resolve the domain normally. The same zone twice for the same groups is a configuration error.
+- **What answers first,** for one question: [local records](#local-records) (`[[record]]`, and names added in **Names on my network**), for every device; then the zones the device's groups see; then quick rules and blocking; then the rewrites of the device's highest-priority group. So don't also give a per-network name a local record, which every network would get, and remember that a blocked name isn't rewritten while a name in a zone is answered before blocking. A device in several groups sees the zones of all of them.
+- **Devices must reach TelltaleDNS with their own addresses** for their network to count: a VPN that is routed, not hidden behind one address, and no forwarder that rewrites the sender (see [Seeing real client IPs](#seeing-real-client-ips)).
+- **Check it** with `telltale explain nas.internal.example.org --client 10.10.0.5 -c telltale.toml`, or **Explain** in the UI, from an address on each network.
+- **Where they are set:** zones in the configuration file (or Git); rewrites there too, or through `PUT /api/v1/groups/{name}` (its body is the whole group, with the same fields as `[[group]]`, `networks` and `rewrite` included, and it replaces a file's group of that name). The UI doesn't edit either yet: the Groups page shows each group's rewrites, and **Names on my network** lists the zones and the groups that see them. File changes apply on reload (`SIGHUP`).
 
 ### DNS64
 For IPv6-only devices behind a NAT64 gateway: names without an IPv6 address get one made from their IPv4 address (RFC 6147), so the gateway can reach them.
@@ -1449,7 +1552,7 @@ Click a device's address anywhere (the dashboard's top clients, the query log, t
 
 Devices named this way are stored in `state.db` (next to users and the audit log) and merged with `[[client]]` entries from the config files. The files win: a device defined in a file is read-only in the UI, and the UI can't reuse its name. If a stored device stops being valid (say its group was removed from the file), TelltaleDNS logs why and runs with the file config alone until it's fixed. Operators and admins can name devices; viewers see the names.
 
-A change is checked against the configuration this node applies: its config files (on a primary promoted after a failover, the cluster version it continues from: see [Clusters](#clusters)), everything stored in the UI, and the change. One that would stop the stored devices from applying, such as a rename that keeps an address another device still has, is refused with the reason, and nothing is stored. A stored device that isn't in effect (the files have a device of its name, or the stored devices don't apply until something is fixed) can still be deleted, with `DELETE /api/v1/clients/{name}`, and one that a device of the files hides can be renamed to a free name and address; while the stored devices don't apply, a delete is the one change accepted that doesn't fix them, and its answer says what still stops them.
+A change is checked against the configuration this node applies: its config files (on a primary promoted after a failover, the cluster version it continues from: see [Clusters](#clusters)), everything stored in the UI, and the change. One that would stop the stored devices from applying, such as a rename that keeps an address another device still has, is refused with the reason, and nothing is stored. A stored device that isn't in effect (the files have a device of its name, or the stored devices don't apply until something is fixed) can still be deleted, with `DELETE /api/v1/clients/{name}`, and one that a device of the files hides can be renamed to a free name and address; while the stored devices don't apply, a delete is the one change accepted that doesn't fix them, and its answer says what still stops them. The log says which rows those are: after the reasons (which give places in a list, such as `client[3]`), the line `ignoring config made in the UI until this is fixed` names the stored devices they point at, and a change refused meanwhile names them too, to whoever may read every device.
 
 **Recognize it by its MAC address, or by this address.** When the node knows the MAC address of the address you clicked (from your router, or from its own neighbor table), the dialog asks how to recognize the device:
 - **Its MAC address** follows the device when its address changes: its name, groups and rules stay with it, for as long as your router (or, for a MAC only this server sees, its neighbor table) keeps reporting that MAC at one address. A router's MAC is followed for IPv4 addresses only; a MAC that is shared by several addresses, or that changes, or a router that has gone silent, is not followed, and the device falls back to its address, network or `default`. The dialog offers a router's MAC only while that router has been read within the last 15 minutes: while a device is named by its MAC the router is read at least every 10 minutes, but before any device is named by a MAC, with `interval_secs` above 900, the first naming may have to wait for a fresh read (the dialog offers the address until then). The device is saved with the MAC address alone, not the address it has now: an address key would name whoever gets that address next. For a new device it is what the dialog starts with when the MAC comes from a router (every node that hears it can use it) and isn't shared.
@@ -1471,7 +1574,7 @@ curl -X PUT 'https://dns.example.com/api/v1/clients/Living%20room%20TV?dryRun=tr
   -H "authorization: Bearer $TOKEN" -H "content-type: application/json" \
   -d '{"match": ["192.168.1.42"], "groups": ["default"]}'   # what would change; nothing is saved
 ```
-Without `dryRun` the change is saved, applied, and audited. `GET /api/v1/clients` returns the config version as `ETag`; send it back as `If-Match` to refuse the write if someone changed the config meanwhile (412). An `Idempotency-Key` header makes retries safe: the same key replays the first answer for 24 hours, and a retry sent while the first request is still running gets 409 with `Retry-After` (retry after it for the first answer) instead of making the change twice. At most 32 changes run at once; one more gets 503 with `Retry-After`. To rename, send the new `name` in the body; `DELETE /api/v1/clients/{name}` forgets a device.
+Without `dryRun` the change is saved, applied, and audited. `GET /api/v1/clients` returns the config version as `ETag`; send it back as `If-Match` to refuse the write if someone changed the config meanwhile (412). An `Idempotency-Key` header makes retries safe: the same key replays the first answer for 24 hours, and a retry sent while the first request is still running gets 409 with `Retry-After` (retry after it for the first answer) instead of making the change twice. A key belongs to whoever sent it: a person's sessions and API tokens share theirs, and an agent token has its own. At most 32 changes run at once; one more gets 503 with `Retry-After`. To rename, send the new `name` in the body; `DELETE /api/v1/clients/{name}` forgets a device.
 
 ### What is this device?
 TelltaleDNS guesses what each address is, so a new one isn't just a number. It uses what it already sees:
@@ -1529,6 +1632,8 @@ The name the query log shows for a device nobody named here (for example `LGwebO
 A rule for an address stops matching when the address changes (a new lease, a phone's private Wi-Fi address). Two ways to keep it:
 - give the device a fixed address in your router (a DHCP reservation);
 - **name the device** (click its address, then **Name this device…**) and make the rule for the name. Naming recognizes the device by the address it has now, so the name alone doesn't survive an address change, unless you name it by its MAC address, which follows the device when your router or the neighbor table sees it (**Name this device…** offers it when it knows the MAC: see [Naming devices in the UI](#naming-devices-in-the-ui)). What the name saves otherwise is the rules: change the device's `match` list once (in the config file, or `PUT /api/v1/clients/{name}`) instead of every rule. A device recognized by its MAC address (`match = ["aa:bb:cc:dd:ee:ff"]`) keeps its rules when its address changes, where TelltaleDNS can see MAC addresses (see **How a query's device is recognized** under Groups and devices).
+
+In the **Why?** drawer, when the form holds an address and your router reports one MAC address for it (this node's router, or another full cluster member's), the form says so: name the device by its MAC address to make rules follow it. Its **Name this device…** opens the naming dialog with that MAC chosen, and once the device is named, the rule is for its name. There's no such hint for a MAC only this server's neighbor table holds (other servers, and a node in Docker or Kubernetes, don't see it), for a MAC reported at more than one address, or where the MAC isn't shown (query-log privacy level 2 and above).
 
 **Changing one:** press **Edit** on the rule. The form opens filled in, with the same preview as for a new rule, and **Save changes** replaces the rule under the same ID, so it applies on the next query. The rule keeps who made it and when (the audit log records who changed it, with the rule before and after). The end time stays as it was (**Keep the current end**) unless you pick a new duration, which counts from now. There is no Edit for rules in a config file (change the file), or for a rule made through the API for several devices or groups (use `PUT /api/v1/rules/{id}`).
 
@@ -1688,10 +1793,24 @@ Handled before anything else (each can be turned off under `[special]`):
 | `*.invalid` | NXDOMAIN | RFC 6761 |
 | `use-application-dns.net` | NXDOMAIN | stops Firefox from silently switching to its own DoH (`block_firefox_canary`) |
 | CHAOS class (`version.bind`, …) | REFUSED | no fingerprinting (`refuse_chaos`) |
-| reverse lookups for private IPs | NXDOMAIN | your LAN layout stays off public resolvers unless a local record, a `[[route]]` or the device's group's own `upstreams` covers it (`private_ptr_nxdomain`) |
+| reverse lookups for private IPs | NXDOMAIN | your LAN layout stays off public resolvers unless a local record or a `[[route]]` covers it; a group's own `upstreams` doesn't (`private_ptr_nxdomain`) |
 | `resolver.arpa`, `_dns.resolver.arpa`, … | NOERROR, no records | encrypted-DNS discovery (RFC 9462): answered here, never forwarded, unless a local record or a `[[route]]` for `resolver.arpa` or a name below it covers it (`resolver_arpa`) |
 
 `.local` names are passed through unchanged (many Active Directory domains use them; route them with `[[route]]`).
+
+Reverse lookups of private addresses (`20.1.168.192.in-addr.arpa`: the ranges `10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `169.254/16`, `127/8`, `0/8`, `fc00::/7`, `fe80::/10` and `::1`) describe your network, so they don't leave it unless you say where they go. Local records and zones answer first. Any `[[route]]` that matches one forwards it: a route for your reverse zone (see [Routing](#routing-conditional-forwarding)), for `arpa` or `.`, or a `match_group` or `match_qtype` route. A group's own `upstreams` ([Upstream servers per group](#upstream-servers-per-group)) doesn't: the group's devices get NXDOMAIN for them, as every other device does, while their other names go to the group's servers.
+- **If a group's upstream servers know these names** (your router, an office resolver), add a route for that group. This one sends every PTR question of the group's devices to its upstream group, as releases before 0.9.0 did, for a device in that group only: a device that is also in a higher-priority group with its own upstreams follows this route for its PTR questions too (before, they went to that group's servers).
+  ```toml
+  [[route]]
+  match_group = ["Office"]       # the group
+  match_qtype = ["PTR"]
+  upstream_group = "office"      # the group's `upstreams`
+  ```
+  To send only your reverse zone there, use `match_suffix = ["168.192.in-addr.arpa"]` with the same `match_group` instead of `match_qtype`; that also covers the zone's other record types. With `[dnssec] mode = "validate"`, use that reverse-zone route and add `dnssec_nta = true` (or list the zone under `[dnssec] negative_trust_anchors`): a route without `match_suffix` can't carry a trust anchor, so your resolver's answers for these names are validated, and can fail.
+- **In the web UI,** **Send a domain to another server** with your reverse zone (`168.192.in-addr.arpa`) and these servers does the same for every device, not only the group's (it sets the trust anchor too).
+- **`telltale config check`** warns about a group whose upstream servers are all at private addresses (given by address, not by name; loopback isn't counted) and that no route sends these lookups for. It names the route above and the web UI's way, and with `validate` the trust anchor.
+- **During a rolling upgrade** to 0.9.0, nodes on an earlier version still send these lookups to the group's upstream servers, and upgraded nodes answer them here, so a device can get different answers from different nodes until every node runs 0.9.0. A route like the one above gives the same answer on both.
+- **`[special] private_ptr_nxdomain = false`** turns the rule off: every reverse lookup goes where the routes send it, a group's own `upstreams` included.
 
 `_dns.resolver.arpa` is the name a device asks to find an encrypted resolver (DDR). RFC 9462 says a resolver answers it itself, so TelltaleDNS doesn't pass it to your upstreams: their own answer, about their own encrypted endpoints, can't be validated (`[dnssec] mode = "validate"` would answer SERVFAIL). The answer says there's no encrypted endpoint to discover, and the device keeps asking TelltaleDNS as before. TelltaleDNS doesn't advertise encrypted endpoints of its own there yet.
 - **To forward it anyway** (to your own DDR responder, say), add a `[[route]]` whose `match_suffix` is `resolver.arpa` (or `_dns.resolver.arpa`). Add `match_group` to forward it only for that group's devices. No other route forwards it: a route for `arpa` (every reverse lookup to your router, say) or for `.`, a group's own `upstreams`, and a `match_group` or `match_qtype` route without a suffix send their devices' other names to their upstream group, and `_dns.resolver.arpa` is still answered here, so your router's or its provider's discovery record doesn't reach your devices.
@@ -1764,8 +1883,14 @@ stops, and reloads it when it starts. Upgrades and restarts then start with a wa
 instead of a cold one.
 - Only answers that can still be served come back (fresh, or within the serve-stale
   window), and the time spent down counts against them.
-- A dump taken under different upstreams or routes isn't loaded, so an answer never reaches
-  a client through the wrong upstream group.
+- They come back under the `[cache]` settings in force now: a `max_ttl` lowered before the
+  restart bounds them, and their TTLs, as it bounds a new answer. A lowered `min_ttl` doesn't
+  shorten them: the dump keeps their TTLs as they were stored, so they keep the rest of their
+  life.
+- A dump taken under different upstreams or routes, or another DNSSEC `mode` or negative trust
+  anchors, isn't loaded, so an answer never reaches a client through the wrong upstream group
+  or under another validation setting. The first start after an upgrade that adds a setting to
+  this check doesn't load the dump of the version before it, and starts cold once.
 - The file is owner-only, since it shows what was looked up. It's removed once loaded, so a
   crash never reloads old data.
 
@@ -1843,6 +1968,10 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
 ```
 - **Signed and valid:** the answer carries AD, for clients that ask (DO or AD set).
 - **Unsigned:** it's answered as usual, without AD.
+- **The AD bit:** with validation on, only answers validated here carry AD; any other answer (a
+  name in a zone proven unsigned, one whose validation left nothing to serve, a client that
+  sets CD, a name under a negative trust anchor) never does, whatever the upstream set. With
+  validation off, the upstream's AD bit is kept for clients that ask.
 - **Signed but broken** (forged, expired, or tampered): SERVFAIL with Extended DNS Error 6
   (DNSSEC Bogus). In `permissive` mode it's answered anyway and only counted, which is
   useful for trying validation out.
@@ -1852,11 +1981,54 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
   - a client that sets CD (checking disabled) gets the unvalidated answer;
   - names under a negative trust anchor, or under a route with `dnssec_nta = true`, aren't
     validated. Domains forwarded from the UI's "Send a domain to another server" set that
-    automatically.
+    automatically. An entry in `negative_trust_anchors` that isn't a domain name is left out
+    (and logged); write internationalised names in their `xn--` form.
+- **Changing the setting:** a reload that changes `mode` empties the cache, and one that adds
+  or removes a negative trust anchor drops the cached names under it. An answer still being
+  fetched at that moment is served to its client but not cached.
 - **Speed:** it works on cache misses only, and a validated answer is cached with its AD bit.
   The first lookup in a new zone fetches its keys, and a cold start fetches the root's and
   the TLD's; after that they're cached.
-- **Counted** in `telltale_dnssec_validation_total{result="secure|insecure|bogus|indeterminate"}`.
+- **A slow first lookup:** a validated miss waits as any miss does, the query budget plus
+  100 ms (2.1 s by default). If its validation is still running then (a cold start with a
+  slow upstream, or full recursion to distant servers), the client gets SERVFAIL with EDE 22
+  and the text "validation still running" (or, where an expired answer may be served and one
+  is cached, that answer with EDE 3); the validation goes on, within twice the budget, and its
+  answer is cached for the next question. When no upstream answered, the text stays "no
+  upstream answered". The validation's own time, after the question's answer arrived (the
+  keys, the proofs, its own work), is in `telltale_stage_duration_seconds{stage="dnssec"}`,
+  beside the wait for upstreams in `stage="upstream"` (validations that finished within the
+  client's wait; one that asked nothing, for a zone already proven unsigned, isn't counted)
+  (ADR-202).
+- **A bogus answer from one upstream:** in a group with more than one upstream, an answer that
+  ends bogus is validated once more through the other members, before it is refused (or, in
+  `permissive`, served), within the same deadline, when another member's breaker is closed.
+  - The upstream left out is the one that answered the question. Every lookup of the second
+    validation (the question, the keys, and the unsigned-zone proof below) leaves it out, and
+    the second validation has a validation cache of its own. With `failover`, the default,
+    every lookup of a validation goes to that upstream; with `round_robin` (and partly
+    `fastest` and `parallel`) a key lookup may have gone to another one.
+  - Its answer is served only when it is secure or insecure; an indeterminate one is nothing to
+    serve, and the first verdict stands. When it proves the zone unsigned without an answer of
+    its own, the answer is then fetched without validation through the whole group, as every
+    name of a zone proven unsigned is.
+  - A question that is bogus without that upstream too isn't asked again without it for a
+    minute, so a name that is broken everywhere costs at most one validation more per upstream
+    a minute; one whose second validation always runs out of time is tried again on every
+    question, within the same deadline. At most 8 run at once, and a group of one upstream
+    asks nothing again.
+  - The second validation can make a refused answer arrive after the client's wait: SERVFAIL
+    with EDE 22, or an expired entry with EDE 3, in place of SERVFAIL with EDE 6; in
+    `permissive`, a bogus answer that was served at once now comes after it.
+  - Counted in `telltale_dnssec_retries_total{result="served|bogus|failed"}` (`failed`: nothing
+    to serve, which is no answer in time, an indeterminate verdict, or an upstream failure);
+    the per-upstream DNSSEC counts give the bogus verdict to the upstream that answered the
+    question, one verdict per question (ADR-201).
+  - An upstream that gives bogus answers still counts as healthy (it answered: a broken zone is
+    bogus at every upstream), so with `failover` it stays first; a group without it, or a
+    negative trust anchor, avoids the extra lookups.
+- **Counted** in `telltale_dnssec_validation_total{result="secure|insecure|bogus|indeterminate"}`,
+  once per question, with the verdict it ends with.
   In `permissive` mode each bogus answer is also logged at INFO with its name, type, and
   EDE code (`DNSSEC: bogus answer served (permissive mode)`), so a trial shows which names
   `validate` would refuse.
@@ -1875,7 +2047,17 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
   way; since hickory-net 0.26.4 the library judges them insecure itself. From v0.3.0 to
   v0.7.0 the proof didn't succeed under NSEC3 Opt-Out parents. Proven zones are remembered
   per upstream group, as long as the proof's records' TTL allows and at most 15 minutes
-  (ADR-098, ADR-184). A name queried while TelltaleDNS hasn't cached its parent zone's keys
+  (ADR-098, ADR-184), and names under them aren't validated again until then. A "no such
+  name" or "no such record" answer that the validation library itself judges insecure starts
+  the same proof for its zone, once (the answer's SOA only says where it ends; a top-level
+  domain is never proven, and a signed zone never remembered), so the next names in that
+  zone skip validation instead of each costing a walk of their own (ADR-203). That first
+  denial in a zone waits for the proof (usually an SOA and a DS question, within the
+  validation's deadline); the proof runs one at a time per zone, and only while more than
+  half of the proofs' slots are free, so the proofs above always find some. When the memory
+  of proven zones is full, zones whose proof expired make room first; if every zone in it
+  still holds, the half that expires soonest goes. A name queried
+  while TelltaleDNS hasn't cached its parent zone's keys
   yet (right after a start, say) can still fail for up to a minute, and works again after
   that minute; and
   a parent zone whose NSEC3 records use more than 100 iterations can't prove its unsigned
@@ -2968,7 +3150,7 @@ Main metrics:
 |---|---|
 | `telltale_queries_total{proto,status}` | queries by outcome: `cached`, `refreshed` (an expired answer given at once while it's refreshed), `forwarded`, `stale`, `local`, `special`, `blocked`, `refused`, `rate_limited`, `malformed`, `servfail`, `dropped` |
 | `telltale_query_duration_seconds{path}` | latency histogram per path (`cache`, `upstream`, `local`, `synthesized`) |
-| `telltale_stage_duration_seconds{stage}` | time spent waiting for upstreams, per query that waited (`stage="upstream"`) |
+| `telltale_stage_duration_seconds{stage}` | time spent waiting for upstreams, per query that waited (`stage="upstream"`); and, within it, the DNSSEC validation's own time for the query's own miss, after its answer arrived, per validated miss that finished before its answer (`stage="dnssec"`; one still running when its client's wait ends, and one that asked nothing, aren't counted here) |
 | `telltale_responses_total{rcode}`, `telltale_queries_by_qtype_total{qtype}` | answers by RCODE; queries by type |
 | `telltale_cache_*` | hits, misses, stale answers served, prefetches, entries, bytes, evictions |
 | `telltale_upstream_requests_total{upstream,outcome}` | attempts per upstream, `outcome` = `success` or `failure` (timeouts, errors, SERVFAIL/REFUSED) |
@@ -2979,11 +3161,14 @@ Main metrics:
 | `telltale_upstream_tls_handshakes_total{upstream,kind}` | TLS handshakes, `full` or `resumed` (from a stored session, a round trip shorter) |
 | `telltale_upstream_connections_closed_total{upstream,reason}`, `telltale_upstream_connections{upstream}` | pooled TCP and DoT connections ended: `idle` (unused for `idle_timeout_ms`), `server` (closed or reset by the upstream), `write_failed`, `unanswered` (queries waited 3 s with nothing at all coming back: a connection dropped silently along the way; its queries retry at once on a new one), `unused`; and how many are open |
 | `telltale_upstream_connection_retries_total{upstream}` | queries sent again on a new connection because the pooled one closed just before answering |
-| `telltale_blocked_total{group,list}` | blocks by the client's group and the deciding list (`list` is `quick`, `schedule`, or `answer_ip` when a quick rule, a schedule, or rebinding protection decided instead) |
+| `telltale_group_queries_total{group,status}` | queries by the client's primary group and outcome (the statuses of `telltale_queries_total`). Queries counted under a group number the configuration no longer has (just after a reload) are `group="other"` with `shared="true"`, so `sum by (group)` adds them to a group you named `other` unless the query filters on `shared!="true"` |
+| `telltale_blocked_total{group,list}` | blocks by the client's group and the deciding list (`list` is `quick`, `schedule`, or `answer_ip` when a quick rule, a schedule, or rebinding protection decided instead; `unknown` for a group or list number the configuration no longer has, and `other` past the cap of 4,096 pairs). A list or a group named like one of these labels (or `none`) shares its series with that row |
 | `telltale_client_queries_total{client}` | queries per client: off by default; turn on with `[telemetry.metrics] per_client = true` (at most `per_client_cap` clients, default 100; the rest are `client="other"`) |
 | `telltale_list_entries{list}`, `telltale_list_regex_skipped{list}`, `telltale_filter_*` | list sizes, regex rules a list ships that the snapshot leaves out (over `max_regexes`), snapshot version, rule count, compile time, and `telltale_filter_lookup_mode{mode="indexed"|"walk"}` (1 for the lookup in use; `walk` is the slower fallback when a snapshot has more distinct list combinations than the index holds, 65,536, which is also logged as a warning) |
 | `telltale_telemetry_dropped_total`, `telltale_qlog_*`, `telltale_ratelimited_total` | analytics that fell behind (answers never wait), query-log writes, rate limiting |
 | `telltale_udp_*`, `telltale_tcp_*` | listener counters |
+| `telltale_proxy_protocol_rejected_total`, `telltale_proxy_protocol_no_address_total{kind}` | `tcp`, `dot`, and `doh` listeners with `proxy_protocol = true`: connections closed for a missing or malformed PROXY header, and connections whose header named no client address (`kind` = `local`, `unspec`, `unix`), which keep the socket address; the dashboard's "PROXY headers without a client address" panel |
+| `telltale_doh_forwarded_refused_total{reason}` | `doh` listeners with `trusted_proxies` or `x_forwarded_for` ([Behind a reverse proxy](#behind-a-reverse-proxy)): connections from an address `trusted_proxies` doesn't list, closed at accept (`reason` = `unlisted_peer`), and PROXY headers or `X-Forwarded-For` headers that name no usable client, refused (`no_client_address`); the log line names the same `reason` and the `kind`; the dashboard's "DoH refusals behind proxies" panel |
 | `telltale_resident_memory_bytes`, `telltale_uptime_seconds`, `telltale_build_info` | process |
 | `telltale_config_seq`, `telltale_annotations_total{kind}`, `telltale_annotation_write_failures_total` | the configuration sequence this node applied; [change markers](#change-markers) written, and those that couldn't be |
 | `telltale_process_starts_total`, `telltale_process_unclean_starts_total` | starts on this data directory, and those after a run that didn't stop cleanly (a crash, an OOM kill, a power cut); kept in `<data_dir>/runs.json`, so they count across restarts (a new pod with an empty volume starts from 1). Settings → System shows them too. |
@@ -2991,7 +3176,7 @@ Main metrics:
 
 Counters are kept per thread and summed on scrape, so recording never slows a query or allocates memory. The per-upstream, per-list, and per-client series are built by the analytics thread from query events, off the query path.
 
-The per-group series, `telltale_group_queries_total` and `telltale_blocked_total`, follow the group's name across a reload: a group you add starts at zero, the others keep their counts wherever the new configuration puts them, and a group you remove has its series end (renaming a group removes one name and adds another). Two limits: a few queries answered at the moment of the reload can count under the previous numbering; and with more than 64 groups, the 64th and later share one row, shown under the 64th group's name, so a reload that moves groups across that line can move a whole total to another name. The built-in live views (the per-second and per-minute counts by group and upstream, the traffic flows, and each group's top lists for the hour) are still counted by position: after a reload that renumbers the groups or upstreams they can disagree with `/metrics` until those minutes and hours age out, and the stored minute that spans the reload is kept under the new names.
+The per-group series, `telltale_group_queries_total` and `telltale_blocked_total`, follow the group's name across a reload: a group you add starts at zero, the others keep their counts wherever the new configuration puts them, and a group you remove has its series end (renaming a group removes one name and adds another). Every group has series of its own, since a configuration holds at most 63 `[[group]]` entries (plus the implicit `default`). One limit: a few queries answered at the moment of the reload can count under the previous numbering (under `group="other"` with `shared="true"` when the new configuration has no group of that number, and blocks under `group="unknown"`, each label set written once; a group you name `other` keeps its own series, without that label). The built-in live views (the per-second and per-minute counts by group and upstream, the traffic flows, and each group's top lists for the hour) are still counted by position: after a reload that renumbers the groups or upstreams they can disagree with `/metrics` until those minutes and hours age out, and the stored minute that spans the reload is kept under the new names.
 
 `telltale_upstream_duration_seconds` follows the upstream's name the same way. The router's own per-upstream counters (`telltale_upstream_requests_total` and the others) start again from zero when a reload rebuilds the router, and an upstream that keeps its name but changes protocol carries its history into its new `protocol` series.
 
@@ -3426,6 +3611,7 @@ Rules watch:
 
 - **Nodes in maintenance** are left out of the per-node conditions, and an alert about one that was firing resolves with "(maintenance)". When the window ends, `for_secs` counts from zero. The Alerts page says whose alerts are paused, until when.
 - A condition must hold for `for_secs` (60 by default) before the alert goes out, so a short blip stays quiet; when it clears, a "Resolved" message follows. Anomalies, updates, new devices, pending plans, and failed rollouts go out once each.
+- **`upstream_down` follows the open state only:** while a benched upstream is probed again (by a query, or on a node without queries by a health check) it shows as half-open for that one attempt, so a check of the rules that lands then resolves the alert, and it fires again `for_secs` later if the upstream is still down.
 - In a cluster, the primary checks the rules against the whole cluster's data and sends the alerts, so you get one message, not one per node.
 - Formats: `webhook` posts JSON (`rule`, `status` = `firing` or `resolved`, `subject`, `summary`, `node`, `time`); `ntfy` posts the text with a title and priority (a token from `token_file` as a Bearer token); `gotify` posts to `<url>/message` with the application token from `token_file`; `slack` posts `{"text": ...}`. `webhook` and `slack` send no token, so they don't read a `token_file`.
 - Alerts never affect DNS: a destination that's down is logged (`alert not delivered`) and skipped.
@@ -3596,6 +3782,11 @@ The default is `analytics:read` and `config:read`: read-only, without the query 
 **What an agent can't do:**
 - Anything not listed above is refused. That covers users, tokens, passwords, backups, and the audit log.
 - With `group`, it sees and changes only that group's devices and queries, and other views are refused.
+- An agent limited to a group, or without `querylog:read`, doesn't get what it couldn't read otherwise:
+  - Deleting a copy stored in the UI that isn't in effect (a device of the config files, or of the cluster version a promoted primary builds on, has its name, or the devices made in the UI don't apply) answers that copy by its name only; the audit log keeps it whole.
+  - A refused device change whose reasons can name devices it can't read says, instead of them, that the change conflicts with another device, which the answer doesn't name (the hint says what to do), or that the devices made through the API don't apply now; an operator sees why when making the change in the UI.
+  - A delete it makes while the devices made through the API don't apply says that, without the reasons.
+  - On a pinned cluster, a change it sends is refused with the pin and the sections it holds back, without the diff.
 
 **Every change from an agent:**
 - needs an `X-Telltale-Reason` header (refused with 400 without one);
@@ -3836,7 +4027,7 @@ tls = { self_signed = true }                 # a certificate made on first start
 [api]
 trusted_proxies = ["10.42.0.5/32"]   # your ingress controller's address
 ```
-The same list decides whose `X-Forwarded-Proto: https` counts: it is what lets HTTP Basic work and marks the session cookie `Secure` behind a TLS-terminating proxy. From anyone else the header is ignored, so a client on plain HTTP can't claim HTTPS. A proxy on the same host (Caddy or nginx on `127.0.0.1`) counts for that header without being listed, but not for `X-Forwarded-For`: to have the client address from it, list `127.0.0.1/32`. List only the proxies themselves, never your LAN, or any machine on it can forge the header. How this matters for break-glass sign-in is under **Break-glass sign-in** above.
+The same list decides whose `X-Forwarded-Proto: https` counts: it is what lets HTTP Basic work and marks the session cookie `Secure` behind a TLS-terminating proxy. From anyone else the header is ignored, so a client on plain HTTP can't claim HTTPS. A proxy on the same host (Caddy or nginx on `127.0.0.1`) counts for that header without being listed, but not for `X-Forwarded-For`: to have the client address from it, list `127.0.0.1/32`. List only the proxies themselves, never your LAN, or any machine on it can forge the header. The client is the rightmost `X-Forwarded-For` entry that isn't a listed proxy. An entry that isn't a bare IPv4 or IPv6 address (one with a port, in brackets, a word such as `unknown`, an empty entry, or one that isn't text) stops the search there, and the client is then the address the request came from, the proxy's: make the proxy write bare addresses. The log says so at most once in ten minutes (info), naming the listed proxy that wrote the entry and never the entry itself. How this matters for break-glass sign-in is under **Break-glass sign-in** above.
 
 **Audit log.** Every change to users, passwords, two-factor sign-in, and API tokens, every sign-in, each account or address lockout, and every configuration reload that changed something is recorded: who (for API tokens, the token and its owner: `token:grafana (owner: ana)`), when, from which address, what changed (`role: viewer → operator`; reloads list the changed settings, never their values), and why, if the caller sent an `X-Telltale-Reason` header. Admins see it under **Settings → Audit log** or `GET /api/v1/audit`.
 
@@ -3851,11 +4042,27 @@ curl -s -H "Authorization: Bearer $TOKEN" http://dns.lan:8053/api/v1/audit/verif
 Keep the `head` hash somewhere else from time to time: a later `verify` with a different head and fewer entries means entries were removed from the end.
 
 ## Reload without restarting
-Edit the config file, then send `SIGHUP` (`kill -HUP <pid>`, or `docker kill -s HUP telltale`). A `SIGHUP` sent while the node is still starting is kept, and the reload runs once it is up:
+Edit the config file, then send `SIGHUP` (`kill -HUP <pid>`; with Docker see [Reload in Docker](#reload-in-docker)). A `SIGHUP` sent while the node is still starting is kept, and the reload runs once it is up:
 - The whole config is validated first. If anything is wrong, the errors are logged and the **previous configuration keeps serving**.
-- Applied immediately, with no dropped queries: upstreams, groups, routes, local records and hosts files, `[access]`, `[ratelimit]`, `[special]`, and `[[listen]]` (new listeners are bound before removed ones are closed, so a listener other than plain UDP (tcp, dot, doh, doq, doh3) that moves between the wildcard address and one address on the same port needs a restart; see "Port 53 already in use").
+- Applied immediately, with no dropped queries: upstreams, groups, routes, local records and hosts files, `[access]`, `[ratelimit]`, `[special]`, and `[[listen]]` (new listeners are bound before removed ones are closed, so a listener other than plain UDP (tcp, dot, doh, doq, doh3) that moves between the wildcard address and one address on the same port needs a restart, and so does a change of protocol on one port, such as `tcp` to `dot`; see "Port 53 already in use").
+- **A listener that can't bind** (a port another program holds, an address this machine doesn't have, a certificate file that isn't there yet) stops nothing else: every other `[[listen]]` entry is bound, and removed ones are closed. One error line names each listener that failed and why, then an info line, `DNS listeners after the reload`, lists every listener that serves.
+  - **A protocol with a listener that could not be bound in a reload keeps all of its listeners that the reload would have closed:** a failed move (of UDP, TCP, DoT, DoH, DoQ, or DoH3) keeps the old address answering, also when that protocol has other addresses, such as one per address family. A warning and the error name each one kept (`... is kept: ... (fix the cause and reload)`). The cost: when two listeners of one protocol move in one reload and only one move fails, the other's old address is kept too (its port stays held) until a reload where everything binds. A listener that holds the port a failed one needs is kept the same way; a restart applies that change when the port was in use, and for any other failure the error says to fix the cause first.
+  - **New certificate files are read first.** For a listener whose settings changed on the same address (dot, doh, doq, doh3), if its new certificate or key can't be read, the old listener keeps serving with its previous settings, untouched.
+  - **Otherwise the old listener is closed just before the new settings bind**, since two sockets can't share the address. While its open connections finish (up to the idle timeout, 10 s by default, or about 30 s for a client that stalls in a PROXY header, a TLS handshake, or a write), new connections to that address wait and are then reset; only between the close and the bind (well under a millisecond) are they refused. A drain longer than a second is logged. If the new settings can't bind, the previous ones are bound again at once (for doq and doh3, once the old endpoint lets its UDP port go: usually within a second, but a client still connected during the close can hold the port longer) and the address serves as before; if even that fails, the error says that nothing serves it.
+  - Fix the cause and reload again.
 - Applied at the next restart (a warning names them): `[cache]`, `[telemetry]`, `[node]`. The cache is kept across reloads, so warm answers aren't lost.
-- Upstream health starts fresh after a reload and is re-learned within a few queries.
+- Upstream health starts fresh after a reload that changes `[[upstream]]`, `[[upstream_group]]`, `[[route]]`, or `[[listen]]`, and is re-learned within a few queries. Any other reload, a change of groups (their own `upstreams` or `priority`) included, keeps the running upstreams, with their health and open connections, and routes over them as the new configuration says.
+
+### Reload in Docker
+Signal the process from the host (Linux):
+```sh
+sudo kill -HUP "$(docker inspect -f '{{with .State.Pid}}{{.}}{{end}}' telltale)"
+# with Compose, in the folder of compose.yaml:
+sudo kill -HUP "$(docker inspect -f '{{with .State.Pid}}{{.}}{{end}}' $(docker compose ps -q telltale))"
+```
+The template prints the process ID only when there is one. For a container that is stopped, not started yet, or restarting, it prints nothing, and `kill` fails without signaling anything: a container that is restarting has nothing to reload yet, and reads the file when it starts.
+
+**Not `docker kill -s HUP` or `docker compose kill -s HUP`:** Docker marks a container signaled that way as manually stopped, whatever the signal. It keeps running, but with `restart: unless-stopped` Docker then doesn't start it after a reboot, a Docker restart, or a crash. To see whether that has happened (as root): `grep -o '"HasBeenManuallyStopped":[a-z]*' /var/lib/docker/containers/$(docker inspect -f '{{.Id}}' telltale)/config.v2.json`. `docker restart telltale` (or stopping and starting it) clears the mark. Where the host can't signal the process (Docker Desktop), use `docker restart telltale`: that is a restart, not a reload, so the node stops answering while it restarts.
 
 ## Stop
 `SIGTERM` or `SIGINT` (Ctrl-C) shuts down gracefully, also when it arrives while the node is still starting (it is kept, and the shutdown below runs once the node is up). A stop during a cluster join ends the join and stops the node at once (exit 0): it isn't ready yet, so there is nothing to drain. Otherwise:
