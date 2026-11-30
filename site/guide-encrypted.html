@@ -45,7 +45,7 @@ telltale presets show nextdns --param profile=abc123    # templated presets need
     <li><code>round_robin</code>: each healthy member in turn.</li>
     <li><code>weighted</code>: in turn, in proportion to each upstream's <code>weight</code>.</li>
     <li><code>fastest</code>: the healthy member with the lowest recent response time, plus another one for 5% of queries so its time stays current.</li>
-    <li><code>parallel</code>: the <code>parallel_fanout</code> healthy members with the lowest response time at once (2 by default; between 2 and the number of members), and the first good answer wins. The rest start like hedges, after about 3× the last started member's usual time, or as soon as an attempt fails. To ask every member at once, set <code>parallel_fanout</code> to the number of members.</li>
+    <li><code>parallel</code>: the <code>parallel_fanout</code> healthy members with the lowest response time at once (2 by default; between 2 and the number of members), and the first good answer wins. The rest start later, like hedges, after about 3× the last started member's usual time (100 ms for a member that hasn't been measured yet, and never more than its attempt timeout), or as soon as an attempt fails. To ask every member at once, set <code>parallel_fanout</code> to the number of members.</li>
   </ul>
   <div class="tabs">
     <div role="tablist" aria-label="Ways to change upstreams">
@@ -309,6 +309,7 @@ upstream_group = "lan"</code></pre>
 <section id="stub">
   <h2>When the server only knows that domain (stub zones)</h2>
   <p>Sending a domain asks the server to look names up for you. A domain's own <b>authoritative</b> servers won't: they answer only for their domain, refuse other questions, and hand sub-domains to other servers instead of answering them. Forwarded to, they look broken (they're benched, and names in a handed-off sub-domain come back empty). Make the domain a <b>stub zone</b> instead, as BIND does: TelltaleDNS looks names under it up itself, starting at those servers and following their hand-offs.</p>
+  <p>The same goes for a server, such as a router, that answers only its own names. A forward's health check asks the root's NS records (<code>. NS</code>); answered with FORMERR or REFUSED, or not at all, the check fails, and with every member failing the upstream group shows as down and the health level as severe. A stub zone's check asks the zone's SOA instead.</p>
   <div class="tabs">
     <div role="tablist" aria-label="Ways to add a stub zone">
       <button role="tab" type="button">Web UI</button>
