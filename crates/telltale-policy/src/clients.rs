@@ -399,6 +399,22 @@ impl MacTable {
             .count()
     }
 
+    /// REQ: FLT-006, OBS-025, OBS-031 (ADR-211) — every address the table gives `mac`, from any
+    /// source (the kernel's entries, this node's routers', the members'), IPv4 addresses first and
+    /// each family in address order, so one table gives one order. One pass over the table: for an
+    /// API read (a device named only by its MAC, looked up by name), never the query path.
+    pub fn addresses_of(&self, mac: [u8; 6]) -> Vec<IpAddr> {
+        let mut out: Vec<IpAddr> = self
+            .map
+            .iter()
+            .filter(|(_, e)| e.mac == mac)
+            .map(|(ip, _)| *ip)
+            .collect();
+        // `IpAddr` orders every IPv4 address before every IPv6 one; the keys are distinct.
+        out.sort_unstable();
+        out
+    }
+
     /// Entries, from every source.
     pub fn len(&self) -> usize {
         self.map.len()
@@ -553,6 +569,9 @@ impl Lockdown {
 pub struct ClientTable {
     groups: Vec<Group>,
     clients: Vec<Client>,
+    /// REQ: OBS-001 (ADR-218) — by client index: the analytics count the device under a key of its
+    /// own (`telltale_config::client_id_keyed`). Never read on the query path.
+    keyed: Vec<bool>,
     by_id: HashMap<Box<str>, u16>,
     by_mac: HashMap<[u8; 6], u16>,
     by_ip: HashMap<IpAddr, u16>,
@@ -683,6 +702,7 @@ impl ClientTable {
         let any_answers = groups.iter().any(|g| g.answers.is_some());
         let any_dns64 = groups.iter().any(|g| g.dns64.is_some());
         let mut t = Self {
+            keyed: Vec::new(),
             by_id: HashMap::new(),
             by_mac: HashMap::new(),
             by_ip: HashMap::new(),
@@ -727,6 +747,7 @@ impl ClientTable {
                 groups: gs,
                 inherit,
             });
+            t.keyed.push(telltale_config::client_id_keyed(c));
             for key in &c.match_keys {
                 match MatchKey::parse(key) {
                     Ok(MatchKey::ClientId(id)) => {
@@ -791,6 +812,12 @@ impl ClientTable {
 
     pub fn clients(&self) -> &[Client] {
         &self.clients
+    }
+
+    /// REQ: OBS-001 (ADR-218) — whether the analytics count the device at `index` in
+    /// [`Self::clients`] under a key of its own (`telltale_config::client_id_keyed`).
+    pub fn client_id_keyed(&self, index: usize) -> bool {
+        self.keyed.get(index).copied().unwrap_or(false)
     }
 
     pub fn client(&self, id: Identity) -> Option<&Client> {
@@ -1340,6 +1367,39 @@ match = [\"192.168.1.30\"]
             ("phone".into(), IdSource::RouterMac),
             "a mapped member key is the IPv4 address"
         );
+    }
+
+    // REQ: FLT-006, OBS-025, OBS-031 (ADR-211) — the addresses a MAC has in the table come from every
+    // source (the kernel's, this node's routers', the members'), each once, IPv4 first and in
+    // address order whatever order the sources gave them; an address an earlier source holds with
+    // another MAC isn't the MAC's, and a MAC the table doesn't hold has none.
+    #[test]
+    fn flt_006_addresses_of_lists_every_source() {
+        let table = MacTable::from_sources(
+            [
+                (addr("2001:db8::9"), TABLET),
+                (addr("10.0.0.9"), TABLET),
+                (addr("10.0.0.2"), PHONE),
+            ],
+            [(addr("10.0.0.7"), TABLET), (addr("10.0.0.2"), TABLET)],
+            [
+                (addr("::ffff:10.0.0.3"), TABLET),
+                (addr("10.0.0.7"), TABLET),
+            ],
+            0,
+        );
+        assert_eq!(
+            table.addresses_of(TABLET),
+            vec![
+                addr("10.0.0.3"),
+                addr("10.0.0.7"),
+                addr("10.0.0.9"),
+                addr("2001:db8::9"),
+            ],
+            "the kernel's 10.0.0.2 is another device's"
+        );
+        assert_eq!(table.addresses_of(PHONE), vec![addr("10.0.0.2")]);
+        assert_eq!(table.addresses_of(STRANGER), Vec::<IpAddr>::new());
     }
 
     // REQ: FLT-006, OBS-005 (ADR-183) — what each source put in the table is counted (the

@@ -31,6 +31,17 @@
     car: m('car'),
     other: m('other'),
   };
+  /**
+   * REQ: FLT-006, API-010, OBS-005 (ADR-210) — why no MAC address is offered, by the identity's
+   * `recognition.macWithheld`. A value this build doesn't know shows nothing.
+   */
+  const WITHHELD: Record<string, Msg> = {
+    router_stale: m("Your router's list is more than 15 minutes old, so its MAC address for this device isn't offered until the next read."),
+    router_uncertain: m("Your router's list doesn't say for sure which device is at this address, so its MAC address isn't offered."),
+    unusable_mac: m('Your router lists this address without a MAC address that can recognize a device.'),
+    member_withheld: m("Another server's router list doesn't say for sure which device is at this address, or the servers' lists disagree."),
+    router_macs_off: m("Recognition by the routers' MAC addresses is off."),
+  };
 </script>
 
 <script lang="ts">
@@ -53,6 +64,7 @@
     onchanged,
     display,
     chip = true,
+    byClientId = false,
   }: {
     ip: string;
     name?: string | null;
@@ -61,6 +73,12 @@
     display?: string;
     /** False: no chip and no menu, only the dialogs, opened with `nameDevice()` (the quick rule form's MAC hint). */
     chip?: boolean;
+    /**
+     * REQ: OBS-001, API-010 (ADR-218) — a device recognized by client ID: `ip` is its name (a top list's
+     * `key` for it). It is named in the configuration already and has no address to name or to search
+     * the query log by, so the chip has no menu: the name and a "client ID" tag.
+     */
+    byClientId?: boolean;
   } = $props();
 
   let open = $state(false);
@@ -132,6 +150,11 @@
         ? t("Only this server sees this MAC address directly: other servers in your cluster, or one in Docker or Kubernetes, won't recognize the device by it.")
         : '',
   );
+  /** Why no MAC address is offered (ADR-210): the value comes from the server, read with `Object.hasOwn`. */
+  const withheld = $derived.by(() => {
+    const k = recognition?.macWithheld;
+    return !offerMac && k && Object.hasOwn(WITHHELD, k) ? tk(WITHHELD[k]) : '';
+  });
   /** Who the sentences below talk about. */
   const who = $derived(macChosen ? t('this device ({mac}, now at {ip})', { mac, ip }) : ip);
   /** An English article goes with the product's name: one message for each (REQ: API-012). */
@@ -338,7 +361,14 @@
 
 <svelte:window onclick={outside} onkeydown={key} />
 
-{#if chip}
+{#if chip && byClientId}
+<span
+  class="chip"
+  data-testid="client-id-chip"
+  title={t('{name} is recognized by its client ID (DoT or DoH), whatever address its queries come from.', { name: name ?? ip })}
+  ><span translate="no">{display ?? name ?? ip}</span> <span class="id-tag">{t('client ID')}</span></span
+>
+{:else if chip}
 <span class="chip" bind:this={root}>
   <button
     class="link chip-button"
@@ -502,10 +532,14 @@
             {/if}
             {#if macChosen && !matchFor().some((k) => !isMac(k) && !k.startsWith('id:'))}
               <p class="muted small" data-testid="mac-only-limits">
-                {t('With only a MAC address, this device isn\'t covered by its group\'s anomaly mutes, change previews and simulations, the Clients page\'s guess of what it is, or look-ups of its identity and rhythm by name.')}
+                <!-- REQ: FLT-006 (ADR-211) — the guess and the look-ups by name follow the MAC now; mutes and simulations don't. -->
+                {t('With only a MAC address, this device isn\'t covered by its group\'s anomaly mutes or by change previews and simulations.')}
               </p>
             {/if}
           </fieldset>
+        {:else if withheld}
+          <!-- REQ: FLT-006, API-010, OBS-005 (ADR-210) — a router lists the address, and its MAC isn't offered: why. -->
+          <p class="muted small" data-testid="mac-withheld">{withheld}</p>
         {/if}
         {#if newName.trim()}
           <ChangePreview
@@ -548,6 +582,14 @@
     vertical-align: -2px;
     margin-right: 3px;
     color: var(--accent, currentColor);
+  }
+  .id-tag {
+    font-size: 0.75em;
+    padding: 0 5px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--muted, currentColor);
+    white-space: nowrap;
   }
   .menu button:disabled {
     opacity: 0.6;

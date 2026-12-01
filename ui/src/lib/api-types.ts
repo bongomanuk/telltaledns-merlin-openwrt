@@ -16,7 +16,9 @@ export interface paths {
          * @description The alerts firing at this moment and the last delivery to each destination (with its
          *     error, if it failed). Rules are checked on the cluster's primary; on another node
          *     `evaluating` is false. The destinations and rules themselves are configuration:
-         *     `GET /api/v1/config/entries?kind=alert_destination` and `kind=alert_rule`.
+         *     `GET /api/v1/config/entries?kind=alert_destination` and `kind=alert_rule`. An agent reads a
+         *     failing list's alert without the text of a line it quotes (AGT-009); the messages sent to the
+         *     destinations are unchanged.
          */
         get: operations["alerts_status"];
         put?: never;
@@ -41,8 +43,10 @@ export interface paths {
          *     `{"type": "ntfy", "url": "https://ntfy.sh/my-topic"}`, or for email
          *     `{"type": "email", "url": "smtp://smtp.gmail.com:587", "from": "me@gmail.com", "to":
          *     ["me@gmail.com"], "username": "me@gmail.com", "password_file": "/run/secrets/smtp"}`.
-         *     Secrets stay in files on the node (`token_file`, `password_file`): only the path is sent.
-         *     A destination that names either file, before or after the change, is added or changed only
+         *     For Telegram: `{"type": "telegram", "chat_id": "-1001234567890", "bot_token_file":
+         *     "/run/secrets/telegram-bot-token"}`.
+         *     Secrets stay in files on the node (`token_file`, `password_file`, `bot_token_file`): only the
+         *     path is sent. A destination that names such a file, before or after the change, is added or changed only
          *     by an administrator (an admin's sign-in or API token; agent tokens can't); without one, or to
          *     delete one, the operator role is enough. The file is an absolute path under `/run/secrets/`,
          *     `/etc/telltale-secrets/` or the data directory's `secrets/` folder (not
@@ -1010,11 +1014,14 @@ export interface paths {
         };
         /**
          * What one device looks like, and why (OBS-025).
-         * @description `id` is the device's address, or a named device's name (its first address). The answer
-         *     carries the evidence: the signature's domains the device talked to and their weights, the
+         * @description `id` is the device's address, or a named device's name: its first address key (one seen in
+         *     the last day first), or, for a device named only by its MAC, an address where that MAC is
+         *     recognized as the device now (REQ: FLT-006, ADR-211; `client` says which; `not_seen` with the
+         *     name when there is none). The answer carries the evidence: the signature's domains the device talked to and their weights, the
          *     MAC prefix and vendor, the announced name that matched, every name and domain seen, and a
          *     runner-up within 0.1 ("could also be …"). `available: false` with `reason`: `disabled`,
-         *     `privacy_level`, or `not_seen` (no queries from it in the last day).
+         *     `privacy_level`, `not_seen` (no queries from it in the last day), or `client_id` (a device
+         *     recognized by client ID, given by its name: it isn't classified; REQ: API-010, ADR-218).
          */
         get: operations["identity"];
         put?: never;
@@ -1041,7 +1048,11 @@ export interface paths {
          *     is (a time-sync loop every 2.5 s puts nearly everything in bin 3, 2.2–3.3 s), `period` says it
          *     in words, `knownPeriodic` that it was periodic while the device was learning (usual), and
          *     `regularHours` how long the beacon detector has found it regular (4 reports a new beacon).
-         *     Every node's, summed by domain. `id` is an address, or a named device's name. Needs the
+         *     Every node's, summed by domain. `id` is an address, or a named device's name: its first address
+         *     key, or, for a device named only by its MAC, an address where that MAC is recognized as the
+         *     device now (REQ: FLT-006, ADR-211; `client` says which; 404 when there is none). A device
+         *     recognized by client ID is given by its name and read under its own key, whatever addresses its
+         *     queries came from (REQ: API-010, ADR-218; `client` is its name). Needs the
          *     anomaly engine (`available: false`, `reason: disabled` without it), which runs only at
          *     query-log privacy level 0. `bins=false` leaves the bins out. Example:
          *     `GET /api/v1/clients/192.168.2.14/rhythm`.
@@ -1156,10 +1167,13 @@ export interface paths {
          * @description Every node side by side over the same window: answered count, q/s, SERVFAIL share, slow
          *     share, from-cache share, upstream failure share (each with a Wilson 95 % interval), p50 and
          *     p99 (from the latency histograms), and per-node sparkline series. `findings` names a node
-         *     that deviates from the others (`odd`: robust z ≥ 3 against the others' median and MAD with
-         *     three or more nodes, non-overlapping intervals with two) with the time it started
-         *     (`oddSince`), and `note`s a node that only looks worse because it has the same bad count on a
-         *     much smaller base. Use it to answer "is something odd with that node?". Nodes that didn't
+         *     that deviates from the others (`odd`: robust z ≥ 3 against the others' median and MAD, with
+         *     three or more nodes) with the time it started (`oddSince`), and `note`s a node that only looks
+         *     worse because it has the same bad count on a much smaller base. With exactly two nodes that
+         *     have a base for a metric, a difference by more than chance (non-overlapping intervals and a
+         *     floored gap) is `differs`, with the same evidence and `oddSince`: clients pick their resolver,
+         *     so two nodes see different clients, and `differs` is not a fault. `slowMs` is the latency
+         *     objective's threshold. Use it to answer "is something odd with that node?". Nodes that didn't
          *     answer are in `missingNodes`. Example: `GET /api/v1/cluster/compare?from=-24h`.
          */
         get: operations["cluster_compare"];
@@ -1444,10 +1458,10 @@ export interface paths {
         };
         /**
          * Devices found on the network (API-010; T8.2, T8.3).
-         * @description The DHCP clients of the routers TelltaleDNS reads (`[[router]]`: UniFi, OPNsense), then the
-         *     names devices announce over mDNS (`[clients] mdns`), each with the name the device has in
-         *     TelltaleDNS. TelltaleDNS doesn't run a DHCP server itself (ADR-091); the path keeps its name
-         *     because these are the router's DHCP leases.
+         * @description The DHCP clients of the routers TelltaleDNS reads (`[[router]]`: UniFi, OPNsense, MikroTik,
+         *     FRITZ!Box), then the names devices announce over mDNS (`[clients] mdns`), each with the name
+         *     the device has in TelltaleDNS. TelltaleDNS doesn't run a DHCP server itself (ADR-091); the
+         *     path keeps its name because these are the router's DHCP leases.
          */
         get: operations["dhcp_leases"];
         put?: never;
@@ -1826,7 +1840,9 @@ export interface paths {
          * @description Every configured list with its kind (block/allow), source, download state (`ok`, `failed`,
          *     `pending`) and last error, size, and how many names it contributes to the active snapshot.
          *     `hits` adds up every node's in a cluster. For a list read from a local file, the error is
-         *     shown in full to an administrator; anyone else sees a generic reason (ADR-180).
+         *     shown in full to an administrator; anyone else sees a generic reason (ADR-180). An agent
+         *     reads any other list's error without the text of a line it quotes (AGT-009): why a body was
+         *     refused keeps only the reason, as the parser names it.
          */
         get: operations["lists"];
         put?: never;
@@ -1865,6 +1881,79 @@ export interface paths {
          *     deleted in turn. The configuration is checked first (say, a group still using a list).
          */
         delete: operations["delete_list"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/lists/{name}/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Check one configured list now, changing nothing (FLT-004, ADR-206).
+         * @description Downloads the saved list's source once, the way its refresh would (the same size limit,
+         *     timeout and refusal of link-local addresses, one attempt, without validators), or reads its
+         *     file or rules, then makes a refresh's checks and parses it as the compiler would. Answers with
+         *     `ok`, what a refresh would do now (`outcome`), the rules, the lines it couldn't use (up to 10,
+         *     with why), the size and the time, and the node that ran it. Nothing is stored and the list's
+         *     state is unchanged. Runs where lists are downloaded: in a cluster, the primary (a replica asks
+         *     it). A list that is off is checked too, and the answer says so (`enabled`). At most one check
+         *     of a list every 10 seconds, and two checks or refreshes at once, per node (429 with
+         *     `Retry-After`). Needs the operator role (agents: `config:write:lists`; an agent gets how many
+         *     lines couldn't be used and why, never text of the lines, nor why a download failed); audited
+         *     as `list.check`. For a list read from a local file, only an administrator sees its lines and
+         *     what went wrong reading it (ADR-180): anyone else is told only whether it worked.
+         */
+        post: operations["check_now"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/lists/{name}/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Refresh one configured list now (FLT-004, ADR-206).
+         * @description The list's own refresh, as the schedule makes it, at once and for this list only: a
+         *     conditional request (an unchanged list costs one small request), stored and compiled into the
+         *     filter only when the content changed. One attempt: no retries (the schedule's refreshes keep
+         *     them). A success is recorded as a scheduled one is: it clears the list's error, its failure
+         *     count and its retry backoff. A failure or a held download records only why (shown at once)
+         *     and counts no failure: the failure count and the retry ladder stay as they were, and the next
+         *     automatic refresh or retry is never later than it was. After a failure on a list that was
+         *     healthy and isn't held, the schedule refreshes it again 5 minutes after the press, which
+         *     clears the error if the source is back and counts as a failure if it isn't. A held download
+         *     schedules nothing and cancels a refresh an earlier failed press brought forward, and a failed
+         *     press on a held list schedules nothing either (the second look is the next scheduled refresh,
+         *     or another press). A list held for
+         *     shrinking (ADR-147) is taken while its source still serves the content that was held. A file
+         *     list is read again, inline rules are taken again. The other lists are left alone. Answers with
+         *     `outcome` (`updated`, `unchanged`, `held`, `failed`), the list's `state` afterwards, the stored
+         *     copy's size and lines, the time, and the node that ran it. Runs where lists are downloaded: in
+         *     a cluster, the primary (a replica asks it). A list that is off is refreshed too (its copy is
+         *     kept for when it's switched on). At most one refresh of a list every 10 seconds, and two
+         *     checks or refreshes at once, per node (429 with `Retry-After`). If a refresh of the list was
+         *     already under way, the answer waits for it, at most a download's time limit and a minute: then
+         *     503 with `Retry-After: 30` (it goes on). Needs the operator role; agent tokens are refused (it
+         *     is an operator's button). Audited as `list.refresh`. For a list read from a local file, only an
+         *     administrator sees what went wrong reading it (ADR-180).
+         */
+        post: operations["refresh_now"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -2218,8 +2307,10 @@ export interface paths {
          * Add or change a router integration (T8.2, API-002).
          * @description The body has the same fields as `[[router]]` (the name comes from the path), e.g. a UniFi
          *     console: `{"type": "unifi", "url": "https://192.168.1.1", "api_key": "…",
-         *     "tls_insecure_skip_verify": true}`. The UniFi API key, the OPNsense key and secret, or a
-         *     UniFi password are sent as `api_key`, `api_secret`, and `password`: TelltaleDNS writes
+         *     "tls_insecure_skip_verify": true}`. `type = "fritzbox"` is taken only with a `username` and its
+         *     `password` (one read without a sign-in is configuration file only). The UniFi API key, the
+         *     OPNsense key and secret, or a UniFi, MikroTik or FRITZ!Box password are sent as `api_key`,
+         *     `api_secret`, and `password`: TelltaleDNS writes
          *     each to a new file only it can read under `<data_dir>/secrets/` on this node and stores that
          *     file's path. The value itself is never stored, logged, or returned; with an `Idempotency-Key`,
          *     the record kept for a retry holds only a keyed hash of it, for a day (ADR-181). A pasted key goes only
@@ -2232,7 +2323,9 @@ export interface paths {
          *     only: an administrator's own sign-in or an admin API token; agent tokens can't. The routers
          *     are read again within 5 seconds after the reads in progress end; a router the config files
          *     define is overridden until this one is deleted. A key left out with none of its own is
-         *     refused (422) by the name to paste (`api_key`, `api_secret`, `password`).
+         *     refused (422) by the name to paste (`api_key`, `api_secret`, `password`). A FRITZ!Box
+         *     (`"type": "fritzbox"`, with `client_subnets`) signs in here: a `username` and its `password`;
+         *     one read without a sign-in is a `[[router]]` entry in the config file (422).
          */
         put: operations["put_router"];
         post?: never;
@@ -2666,7 +2759,9 @@ export interface paths {
          *     5-minute slots) rather than of the clock hour, with exact counts (`errorBound` 0); with
          *     `group`, the clients whose settings come from that group.
          *     With `from=-24h`, the hours the window overlaps, summed per key (stored hours and the
-         *     current one).
+         *     current one). A device recognized by client ID is one client row under its name
+         *     (`byClientId`), whatever addresses its queries came from, and is given by that name as
+         *     `client` (REQ: OBS-001, API-010; ADR-218).
          */
         get: operations["stats_top"];
         put?: never;
@@ -2694,6 +2789,7 @@ export interface paths {
          *     cluster every node is asked; one that doesn't answer is listed in `missingNodes`. Each
          *     condition is judged over its own window (the circuit breaker, the last 5 minutes, the
          *     cluster heartbeat), so a brief blip doesn't change the level. Device anomalies don't count.
+         *     An agent reads a failing list's reason without the text of a line it quotes (AGT-009).
          */
         get: operations["system_health"];
         put?: never;
@@ -4379,7 +4475,7 @@ export interface components {
          * @description Stable error codes.
          * @enum {string}
          */
-        Code: "invalid_parameter" | "not_found" | "unsupported_scope" | "unavailable" | "internal" | "unauthorized" | "totp_required" | "forbidden" | "csrf_rejected" | "conflict" | "version_conflict" | "invalid_config" | "rate_limited" | "gitops_managed" | "maintenance_too_long" | "maintenance_invalid" | "node_unreachable" | "node_unknown" | "simulation_busy" | "simulation_window" | "cluster_pinned" | "no_rollout" | "version_unknown" | "version_blobs_missing" | "annotation_text" | "annotation_time" | "method_not_allowed" | "heatmap_window" | "privacy_level" | "kubernetes_disabled" | "drill_refused" | "drill_active" | "drill_targets" | "node_is_primary" | "node_is_up" | "change_in_progress" | "update_unsupported" | "update_not_enabled" | "update_downgrade" | "update_invalid" | "update_channel" | "update_in_progress" | "update_failed_recently";
+        Code: "invalid_parameter" | "not_found" | "unsupported_scope" | "unavailable" | "internal" | "unauthorized" | "totp_required" | "forbidden" | "csrf_rejected" | "conflict" | "version_conflict" | "invalid_config" | "rate_limited" | "gitops_managed" | "maintenance_too_long" | "maintenance_invalid" | "node_unreachable" | "node_unknown" | "simulation_busy" | "simulation_window" | "cluster_pinned" | "no_rollout" | "version_unknown" | "version_blobs_missing" | "annotation_text" | "annotation_time" | "method_not_allowed" | "heatmap_window" | "privacy_level" | "kubernetes_disabled" | "drill_refused" | "drill_active" | "drill_targets" | "node_is_primary" | "node_is_up" | "change_in_progress" | "update_unsupported" | "update_not_enabled" | "update_downgrade" | "update_invalid" | "update_channel" | "update_in_progress" | "update_failed_recently" | "client_id_given" | "client_id_device_unsupported";
         /** @description What a change to local names or forwarded domains did (or would do, with `dryRun`). */
         ConfigChange: {
             /** @description The entry after (absent after a delete). */
@@ -4524,7 +4620,11 @@ export interface components {
             product?: string | null;
             /** @description The signature's ID (`roku-player`). */
             productId?: string | null;
-            /** @description `disabled`, `privacy_level`, or `not_seen` (no queries from it in the last day). */
+            /**
+             * @description `disabled`, `privacy_level`, `not_seen` (no queries from it in the last day), or
+             *     `client_id` (a device recognized by client ID, given by its name: it isn't classified;
+             *     ADR-218).
+             */
             reason?: string | null;
             recognition?: components["schemas"]["DeviceRecognition"] | null;
             /**
@@ -4546,11 +4646,11 @@ export interface components {
          * @description REQ: FLT-006, API-010 (ADR-183) — how an address is recognized on the node that answered, and
          *     the MAC a device at that address could be named by. A device named by that MAC (`[[client]]
          *     match = ["aa:bb:cc:dd:ee:ff"]`) is recognized wherever the MAC is seen, and so are the rules
-         *     that name it. `mac`, `macFrom` and `macShared` go only to a caller who may read the devices
-         *     (`/api/v1/clients`: a person signed in with a session or an API token of any role, or an agent
-         *     token with `config:read` that isn't restricted to a group; not a display session); anyone else
-         *     gets the rest. The MAC may also be missing because the node's query-log privacy level hides
-         *     clients (2 and above leave out `recognition` altogether).
+         *     that name it. `mac`, `macFrom`, `macShared` and `macWithheld` go only to a caller who may read
+         *     the devices (`/api/v1/clients`: a person signed in with a session or an API token of any role,
+         *     or an agent token with `config:read` that isn't restricted to a group; not a display session);
+         *     anyone else gets the rest. The MAC may also be missing because the node's query-log privacy
+         *     level hides clients (2 and above leave out `recognition` altogether).
          */
         DeviceRecognition: {
             /**
@@ -4578,8 +4678,8 @@ export interface components {
             macFrom?: string | null;
             /**
              * @description True when the MAC is locally administered (a "private" Wi-Fi address the device made up):
-             *     it stays the same on a network unless the device is set to change it. Unlike `mac`, `macFrom`
-             *     and `macShared` it is shown, with `device` and `identifiedBy`, to every caller who may read
+             *     it stays the same on a network unless the device is set to change it. Unlike `mac`, `macFrom`,
+             *     `macShared` and `macWithheld` it is shown, with `device` and `identifiedBy`, to every caller who may read
              *     identities, including one who may not read MACs: one bit, which names no device and no MAC.
              */
             macRandomized?: boolean;
@@ -4591,6 +4691,7 @@ export interface components {
              *     the naming dialog doesn't offer it as one device's.
              */
             macShared?: boolean;
+            macWithheld?: components["schemas"]["MacWithheld"] | null;
         };
         /** @description REQ: OBS-034 — one device's window as lanes and events. */
         DeviceTimeline: {
@@ -5676,7 +5777,11 @@ export interface components {
                 product?: string | null;
                 /** @description The signature's ID (`roku-player`). */
                 productId?: string | null;
-                /** @description `disabled`, `privacy_level`, or `not_seen` (no queries from it in the last day). */
+                /**
+                 * @description `disabled`, `privacy_level`, `not_seen` (no queries from it in the last day), or
+                 *     `client_id` (a device recognized by client ID, given by its name: it isn't classified;
+                 *     ADR-218).
+                 */
                 reason?: string | null;
                 recognition?: components["schemas"]["DeviceRecognition"] | null;
                 /**
@@ -6224,6 +6329,13 @@ export interface components {
         /** @description A list wrapper used by every collection endpoint. */
         Items_TopItem: {
             items: {
+                /**
+                 * @description For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted
+                 *     under its name whatever address its queries came from. `key` is then the device's name
+                 *     (give it as `client`); the query log, which keeps those addresses, can't be searched by it
+                 *     yet.
+                 */
+                byClientId?: boolean;
                 byStatus?: components["schemas"]["ClientStatusCounts"] | null;
                 /** Format: int64 */
                 count: number;
@@ -6475,6 +6587,109 @@ export interface components {
              */
             unique: number;
         };
+        /**
+         * @description REQ: FLT-004, API-002 (ADR-206) — what Check now or Refresh now did with one configured list,
+         *     on the node that downloads lists (this node, or in a cluster the primary).
+         * @example {
+         *       "bytes": 5049934,
+         *       "detail": "227434 rules from 227512 lines (12 invalid, 0 unsupported), 5049934 bytes: the same as the stored copy",
+         *       "elapsedMs": 840,
+         *       "enabled": true,
+         *       "invalidLines": 12,
+         *       "lines": 227512,
+         *       "list": "hagezi-pro",
+         *       "node": "home-dns",
+         *       "ok": true,
+         *       "op": "check",
+         *       "outcome": "unchanged",
+         *       "rules": 227434,
+         *       "unsupportedLines": 0,
+         *       "warnings": [
+         *         "line 17: example..com (not a domain)"
+         *       ]
+         *     }
+         */
+        ListNowResult: {
+            /**
+             * Format: int64
+             * @description Check: the size of what the source answered. Refresh: the stored copy's. Absent when there
+             *     is none.
+             */
+            bytes?: number | null;
+            /** @description What was seen, in words. */
+            detail: string;
+            /**
+             * Format: int64
+             * @description How long it took.
+             */
+            elapsedMs: number;
+            /**
+             * @description The list is switched on. A list that is off is checked and refreshed too (its copy is kept
+             *     for when it's switched on) but isn't used for blocking.
+             */
+            enabled: boolean;
+            /**
+             * @description Why not: the server's, the file's, or the parser's own message where there is one (for a
+             *     held list, why it was held). An agent is told only that a download didn't arrive, and why
+             *     a body was refused without the text of its lines; for a list read from a local file,
+             *     anyone but an administrator gets the Lists page's generic reason (AGT-009, ADR-180).
+             */
+            error?: string | null;
+            /**
+             * Format: int64
+             * @description Check: lines that are neither rules nor comments.
+             */
+            invalidLines?: number | null;
+            /**
+             * Format: int64
+             * @description Check: the lines of what the source answered. Refresh: the stored copy's.
+             */
+            lines?: number | null;
+            /** @description The list. */
+            list: string;
+            /**
+             * @description The node that downloaded (or read) it: this node, or in a cluster the primary, where lists
+             *     are downloaded.
+             */
+            node: string;
+            /**
+             * @description The list is current now: `outcome` is `updated` or `unchanged` (for a check: the source
+             *     answered with a list a refresh would take, with rules in it).
+             */
+            ok: boolean;
+            /** @description `check` (changes nothing) or `refresh`. */
+            op: string;
+            /**
+             * @description What the refresh did, or for a check what a refresh would do now: `updated` (new content
+             *     stored, and the filter compiled again; a check: new content a refresh would store),
+             *     `unchanged` (the stored copy is current: a 304, or the same content), `held` (it lost more
+             *     lines than `[filter] max_shrink_percent` allows: kept for a second look, the previous copy
+             *     stays in use; ADR-147), or `failed` (nothing stored; the previous copy stays in use).
+             */
+            outcome: string;
+            /**
+             * Format: int64
+             * @description Check: the rules the compiler would use.
+             */
+            rules?: number | null;
+            /**
+             * @description Refresh: the list's state afterwards, as `GET /api/v1/lists` shows it (`ok`, `failed`,
+             *     `pending`).
+             */
+            state?: string | null;
+            /**
+             * Format: int64
+             * @description Check: rules of a kind DNS filtering doesn't do (cosmetic rules, modifiers it ignores).
+             */
+            unsupportedLines?: number | null;
+            /**
+             * @description Check: up to 10 lines it couldn't use, with why. An agent gets how many and why instead,
+             *     never text of the lines. For a list read from a local file, anyone but an administrator
+             *     gets that when the file works, and nothing (nor `detail` or the counts) when it doesn't
+             *     (AGT-009, ADR-180).
+             */
+            warnings?: string[];
+        };
         /** @description Names a list shares with another (OBS-009). */
         ListShare: {
             list: string;
@@ -6552,6 +6767,12 @@ export interface components {
             /** @description Send the browser here to also sign out at the provider. */
             logoutUrl?: string | null;
         };
+        /**
+         * @description REQ: FLT-006, API-010, OBS-005 (ADR-210) — the values `DeviceRecognition::mac_withheld` takes,
+         *     listed for the schema (the field is read as text, so a value added later doesn't fail a read).
+         * @enum {string}
+         */
+        MacWithheld: "router_stale" | "router_uncertain" | "unusable_mac" | "member_withheld" | "router_macs_off";
         /** @description `POST /api/v1/nodes/{id}/maintenance`. */
         MaintenanceRequest: {
             /**
@@ -6683,7 +6904,7 @@ export interface components {
         };
         /** @description REQ: OBS-028 — every node side by side over one window. */
         NodeCompare: {
-            /** @description `odd` findings first, then notes. */
+            /** @description `odd` findings first, then `differs`, then notes. */
             findings: components["schemas"]["NodeFinding"][];
             from: string;
             /** @description Nodes that didn't answer; the findings cover the rest. */
@@ -6698,6 +6919,12 @@ export interface components {
              *     missing.
              */
             partial: boolean;
+            /**
+             * Format: int32
+             * @description The latency objective's threshold in ms (`[slo] latency_ms`): answers slower than this count
+             *     as slow. `GET /api/v1/queries?minLatencyMs=` lists the answers at least this slow.
+             */
+            slowMs: number;
             /** @description `minute` or `hour`. */
             step: string;
             to: string;
@@ -6707,8 +6934,10 @@ export interface components {
             detail: string;
             label: string;
             /**
-             * @description `odd` (it deviates from the others) or `note` (it looks worse only because its base is
-             *     smaller). Never an error: this is a lens, not a condition.
+             * @description `odd` (it deviates from the others), `differs` (two nodes, ADR-219: their shares or
+             *     latencies differ by more than chance, which with two nodes usually follows which clients
+             *     each node serves; not a fault), or `note` (it looks worse only because its base is smaller).
+             *     Never an error: this is a lens, not a condition.
              */
             level: string;
             /** @description `servfailPct`, `slowPct`, `fromCachePct`, `upstreamFailPct`, `p50Us`, or `p99Us`. */
@@ -8140,6 +8369,13 @@ export interface components {
          *     `[count - errorBound, count]`.
          */
         TopItem: {
+            /**
+             * @description For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted
+             *     under its name whatever address its queries came from. `key` is then the device's name
+             *     (give it as `client`); the query log, which keeps those addresses, can't be searched by it
+             *     yet.
+             */
+            byClientId?: boolean;
             byStatus?: components["schemas"]["ClientStatusCounts"] | null;
             /** Format: int64 */
             count: number;
@@ -8551,7 +8787,7 @@ export interface operations {
                     "application/json": components["schemas"]["ConfigChange"];
                 };
             };
-            /** @description The destination names a credential file (`token_file`, `password_file`), before or after the change, and the caller isn't an administrator. */
+            /** @description The destination names a credential file (`token_file`, `password_file`, `bot_token_file`), before or after the change, and the caller isn't an administrator. */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -8978,7 +9214,10 @@ export interface operations {
             query?: {
                 /** @description Only domains first seen after this (RFC 3339 or relative, default `-24h`). */
                 since?: string;
-                /** @description Only this device (its address). */
+                /**
+                 * @description Only this device: its address, or the name of a device recognized by client ID. A client
+                 *     ID itself is refused (`client_id_given`).
+                 */
                 client?: string;
                 /** @description At most this many (default 200, at most 2000). */
                 limit?: number;
@@ -9000,6 +9239,15 @@ export interface operations {
             };
             /** @description Invalid request: problem+json says which parameter and how to fix it. */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `client_id_given`: a client ID was given as `client` (a device recognized by client ID is given by its name). */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -9100,6 +9348,15 @@ export interface operations {
             };
             /** @description Invalid request: problem+json says what's wrong in the query and how to fix it. */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `client_id_device_unsupported`: a `client` condition names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given. */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -10216,7 +10473,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description An address, or a named device's name. */
+                /** @description An address, or a named device's name (its first address, or where its MAC is recognized now). */
                 id: string;
             };
             cookie?: never;
@@ -10241,6 +10498,15 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description `client_id_given`: a client ID was given (a device is given by its name). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     client_rhythm: {
@@ -10251,7 +10517,7 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description An address, or a named device's name. */
+                /** @description An address, or a named device's name (its first address, or where its MAC is recognized now). */
                 id: string;
             };
             cookie?: never;
@@ -10267,7 +10533,7 @@ export interface operations {
                     "application/json": components["schemas"]["ClientRhythm"];
                 };
             };
-            /** @description No named device by that name, and not an address. */
+            /** @description No named device by that name and not an address, or a named device at no address now. */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -10276,7 +10542,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `privacy_level`: the query log's privacy level hides devices and names. */
+            /** @description `privacy_level`: the query log's privacy level hides devices and names; `client_id_given`: a client ID was given (a device is given by its name). */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -10329,7 +10595,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `privacy_level`: the query log's privacy level hides devices. */
+            /** @description `privacy_level`: the query log's privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given (a device is given by its name). */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -11505,6 +11771,15 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description `client_id_device_unsupported`: `client` names a device recognized by client ID (an explanation is asked as if from an address); `client_id_given`: a client ID was given. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     forwards: {
@@ -12310,6 +12585,115 @@ export interface operations {
             };
         };
     };
+    check_now: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The configured list, as `GET /api/v1/lists` names it. */
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Checked: `ok`, or why not. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListNowResult"];
+                };
+            };
+            /** @description No configured list by that name. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description This list was checked less than 10 seconds ago, or two checks or refreshes are running on the node (`rate_limited`, with `Retry-After`). */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description This node doesn't download lists, or the primary runs an older version (`unavailable`); or it is a cluster replica and the primary can't be reached (`node_unreachable`). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    refresh_now: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The configured list, as `GET /api/v1/lists` names it. */
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Refreshed, or why not (`outcome`). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListNowResult"];
+                };
+            };
+            /** @description The caller isn't an operator, or is an agent token (Refresh now is an operator's button). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No configured list by that name. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description This list was refreshed less than 10 seconds ago, or two checks or refreshes are running on the node (`rate_limited`, with `Retry-After`). */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description This node doesn't download lists, the primary runs an older version, or a refresh of the list already under way hasn't ended (`unavailable`, the last with `Retry-After`); or it is a cluster replica and the primary can't be reached (`node_unreachable`). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     drill_active: {
         parameters: {
             query?: never;
@@ -12397,7 +12781,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Unusable targets, length, or reason (`drill_targets`). */
+            /** @description Unusable targets, length, or reason (`drill_targets`; a device recognized by client ID can't be a target yet), or a client ID given as a target (`client_id_given`). */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -12778,7 +13162,11 @@ export interface operations {
                  *     `name`. Default: false.
                  */
                 nameNot?: boolean;
-                /** @description Client IP address. */
+                /**
+                 * @description Client IP address. A device recognized by client ID, given by its name, is refused with
+                 *     the reason (`client_id_device_unsupported`: the query log keeps the addresses its queries
+                 *     came from); a client ID itself too (`client_id_given`).
+                 */
                 client?: string;
                 /** @description Keep the rows from every client except `client`. Needs `client`. Default: false. */
                 clientNot?: boolean;
@@ -12819,7 +13207,9 @@ export interface operations {
                 cursor?: string;
                 /**
                  * @description `cluster` (default, every node), `site:<name>`, `node:<name or ID>`, or `node:local`
-                 *     (this node). Federated reads list nodes that didn't answer in `missingNodes`.
+                 *     (this node). Federated reads list nodes that didn't answer in `missingNodes`. A node's
+                 *     scope is that node's rows wherever they are kept: what a node in ship mode delivered to
+                 *     another node is included, and what other nodes delivered to it is not (ADR-219).
                  */
                 scope?: string;
                 /**
@@ -12845,6 +13235,15 @@ export interface operations {
             };
             /** @description Invalid request: problem+json says which parameter and how to fix it. */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `client_id_device_unsupported`: `client` names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given. */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12921,6 +13320,15 @@ export interface operations {
             };
             /** @description Invalid request: problem+json says which parameter and how to fix it. */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `client_id_device_unsupported`: `client` names a device recognized by client ID (the stream shows the addresses its queries came from); `client_id_given`: a client ID was given. */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13315,7 +13723,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description A field is wrong (the URL, missing credentials, a key file named, a pasted key for an http:// address or, with an unchecked certificate, for a host name, the key not entered again for a new address, a node whose data_dir isn't a plain absolute path), or the configuration wouldn't be valid. */
+            /** @description A field is wrong (the URL, missing credentials, `type` `fritzbox`, a key file named, a pasted key for an http:// address or, with an unchecked certificate, for a host name, the key not entered again for a new address, a node whose data_dir isn't a plain absolute path), or the configuration wouldn't be valid. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -13971,7 +14379,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `privacy_level`: the privacy level hides devices. */
+            /** @description `privacy_level`: the privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (its flow is read from the query log, which keeps the addresses its queries came from); `client_id_given`: a client ID was given. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -14007,9 +14415,15 @@ export interface operations {
                  * @example 15m
                  */
                 grain?: string;
-                /** @description `network` (default), `client` (with `key` an address), or `name` (with `key` a name). */
+                /**
+                 * @description `network` (default), `client` (with `key` an address, or the name of a device recognized
+                 *     by client ID), or `name` (with `key` a name).
+                 */
                 kind?: string;
-                /** @description The device's address or the name. */
+                /**
+                 * @description The device's address (or, for a device recognized by client ID, its name: the answer's
+                 *     `key` is that name), or the name.
+                 */
                 key?: string;
                 /**
                  * @description `queries` (default) or `blocked` (the network and names; a device's blocked queries
@@ -14043,7 +14457,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `heatmap_window`: the window is too long for the grain, or a device or a name with a finer grain than hours; `privacy_level`: the privacy level hides names or devices. */
+            /** @description `heatmap_window`: the window is too long for the grain, or a device or a name with a finer grain than hours; `privacy_level`: the privacy level hides names or devices; `client_id_given`: a client ID was given (a device is given by its name). */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -14366,7 +14780,10 @@ export interface operations {
                  *     `kind=clients` only).
                  */
                 hour?: components["schemas"]["TopHour"];
-                /** @description Only this client's domains (an IP address; `kind=domains` only). */
+                /**
+                 * @description Only this client's domains (an IP address, or the name of a device recognized by client
+                 *     ID; `kind=domains` only). A client ID itself is refused (`client_id_given`).
+                 */
                 client?: string;
                 /** @description Only this group's queries (a group name; not with `client`, not for `nxdomain`). */
                 group?: string;
@@ -14401,6 +14818,15 @@ export interface operations {
             };
             /** @description Invalid request: problem+json says which parameter and how to fix it. */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `client_id_given`: a client ID was given as `client` (a device recognized by client ID is given by its name). */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

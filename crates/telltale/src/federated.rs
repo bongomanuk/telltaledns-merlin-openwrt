@@ -129,6 +129,16 @@ enum Read {
         to_us: u64,
         limit: usize,
     },
+    /// REQ: OBS-028, CLU-007 (ADR-219) — `Queries` over only what node `node` (its ID) shipped to
+    /// the answering node: a node's rows where they are kept (older peers don't know it, and are
+    /// listed as missing).
+    QueriesShipped {
+        node: String,
+        params: Box<QueryParams>,
+        from_us: u64,
+        to_us: u64,
+        limit: usize,
+    },
     /// The configuration version (a replica's `If-Match` and `ETag` use the primary's; T5.7).
     ConfigVersion,
     /// REQ: API-002, CLU-002 — the primary's configuration entries (what the settings
@@ -217,7 +227,46 @@ fn changes_state(r: &Read) -> bool {
     )
 }
 
+/// REQ: OBS-028, CLU-007 (ADR-219) — what `node_log` asks peer `peer` for `node`'s rows: the node
+/// itself its own log (`params` with `node:local`, as `Queries`, or `QueriesNegated` for a negated
+/// filter), every other peer what `node` shipped to it.
+fn node_read(
+    peer: &str,
+    node: &str,
+    params: &QueryParams,
+    from_us: u64,
+    to_us: u64,
+    limit: usize,
+) -> Read {
+    let boxed = Box::new(params.clone());
+    if peer != node {
+        return Read::QueriesShipped {
+            node: node.to_owned(),
+            params: boxed,
+            from_us,
+            to_us,
+            limit,
+        };
+    }
+    if params.negates() {
+        Read::QueriesNegated {
+            params: boxed,
+            from_us,
+            to_us,
+            limit,
+        }
+    } else {
+        Read::Queries {
+            params: boxed,
+            from_us,
+            to_us,
+            limit,
+        }
+    }
+}
+
 /// Answers a peer's read from this node's own data.
+#[allow(clippy::too_many_lines)] // one arm per kind of read
 fn answer(b: &dyn Backend, r: Read) -> Result<Vec<u8>, String> {
     let text = |p: Problem| p.detail;
     match r {
@@ -276,6 +325,19 @@ fn answer(b: &dyn Backend, r: Read) -> Result<Vec<u8>, String> {
             // REQ: OBS-003 — at most the API's own page (the asking node sends the API's `limit`).
             let limit = limit.min(telltale_api::MAX_QUERY_PAGE);
             serde_json::to_vec(&b.queries(&params, from_us, to_us, limit).map_err(text)?)
+        }
+        Read::QueriesShipped {
+            node,
+            params,
+            from_us,
+            to_us,
+            limit,
+        } => {
+            let limit = limit.min(telltale_api::MAX_QUERY_PAGE);
+            serde_json::to_vec(
+                &b.shipped_queries(&node, &params, from_us, to_us, limit)
+                    .map_err(text)?,
+            )
         }
         Read::ConfigVersion => serde_json::to_vec(&b.config_version()),
         Read::ConfigEntries { kind } => serde_json::to_vec(&b.config_entries(kind.as_deref())),
@@ -412,6 +474,15 @@ pub(crate) fn rpc_handler(
                     return Err("an ephemeral member can't remove cluster members".into());
                 }
                 return crate::node_removal::handle(src, cluster, peer, body).await;
+            }
+            if kind == crate::list_now::KIND {
+                // REQ: FLT-004 (ADR-206) — a replica's Check now or Refresh now of a list (a user
+                // or an agent acted there). An ephemeral member serves no UI: nothing comes
+                // through it.
+                if ephemeral {
+                    return Err("an ephemeral member can't check or refresh lists".into());
+                }
+                return crate::list_now::handle(src, cluster, peer, body).await;
             }
             if kind == crate::devices::KIND {
                 // REQ: CLU-002 (ADR-125) — the device names this node's routers and mDNS know.
@@ -886,6 +957,106 @@ impl Federated {
             .unwrap_or_else(|| node.to_owned())
     }
 
+    /// REQ: OBS-028, CLU-007 (ADR-219, GitHub issue #131) — one node's query log, wherever its rows
+    /// are kept: the node's own log (`node:local` to it: its own rows, not what others shipped to
+    /// it), and the parts it shipped in ship mode, on whichever node keeps them (any serving node is
+    /// asked: the target is the primary by default, and the primary can change). The rows that come
+    /// without a node are the node's and are labelled with it; a row that names its node keeps it
+    /// (an older build in scope answers with the logs shipped to it too). One cursor position per
+    /// node asked, as in `queries`. Run on an instance of its own (`node_queries`): the nodes it
+    /// didn't reach are its own list, and every member that isn't connected is on it (it may keep
+    /// part of the node's log).
+    fn node_log(
+        &self,
+        scope: &str,
+        q: &QueryParams,
+        from_us: u64,
+        to_us: u64,
+        limit: usize,
+    ) -> Result<QueryPage, Problem> {
+        let limit = limit.min(telltale_api::MAX_QUERY_PAGE);
+        let me = self.cluster.identity.meta.node_id.clone();
+        let node = if scope == "node:local" {
+            me.clone()
+        } else {
+            let only = self.narrow(scope)?;
+            match only.peers.into_iter().next() {
+                Some(peer) if !only.me => peer,
+                _ => me.clone(),
+            }
+        };
+        let prev: Bounds = match q.cursor.as_deref() {
+            None => Bounds::new(),
+            Some(c) => federation::decode_cursor(Some(c)).ok_or_else(|| {
+                Problem::invalid("`cursor`: not a cursor from this API")
+                    .hint("Pass the nextCursor value from the previous page unchanged.")
+            })?,
+        };
+        let until = |n: &str| federation::until(&prev, n, to_us);
+        let mut params = q.clone();
+        params.cursor = None;
+        // To the node itself: its own rows. An older node, which doesn't know the scope, answers
+        // as it always did (its own rows, and on a node others ship to, theirs too).
+        let mut own = params.clone();
+        own.scope = Some("node:local".to_owned());
+        let reads: Vec<(String, Read)> = self
+            .cluster
+            .serving_peers()
+            .into_iter()
+            .filter_map(|p| {
+                let to = until(&p)?;
+                let ask = if p == node { &own } else { &params };
+                let read = node_read(&p, &node, ask, from_us, to, limit);
+                Some((p, read))
+            })
+            .collect();
+        // REQ: OBS-028, CLU-007 (ADR-219) — the merge labels the rows that come without a node (the
+        // node's own, and what it shipped: `QueriesShipped` leaves them unlabelled) with the node;
+        // a row an older storing node labelled with another node keeps that label.
+        let label = if node == me {
+            self.own_label()
+        } else {
+            self.label_of(&node)
+        };
+        let mut pages = Vec::new();
+        for (peer, body) in self.gather(reads) {
+            if let Ok(page) = serde_json::from_slice::<QueryPage>(&body) {
+                pages.push(NodePage {
+                    node: peer,
+                    label: label.clone(),
+                    page,
+                    asked: limit,
+                });
+            }
+        }
+        let mut missing = self.missing_nodes();
+        if let Some(to) = until(&me) {
+            let local = if node == me {
+                self.local.queries(&own, from_us, to, limit)
+            } else {
+                self.local
+                    .shipped_queries(&node, &params, from_us, to, limit)
+            };
+            match local {
+                Ok(page) => pages.push(NodePage {
+                    node: me.clone(),
+                    label: label.clone(),
+                    page,
+                    asked: limit,
+                }),
+                // Only this node can say why its own log is unavailable; the others' rows still help.
+                Err(e) if pages.is_empty() => return Err(e),
+                Err(_) => missing.push(self.own_label()),
+            }
+        }
+        let mut page = federation::merge_queries(pages, limit, &prev);
+        name_rows(&mut page.items, |ip| self.local.client_name(ip));
+        missing.sort();
+        missing.dedup();
+        page.missing_nodes = missing;
+        Ok(page)
+    }
+
     /// Where this node's configuration writes go.
     fn write_route(&self) -> WriteRoute {
         if self.cluster.is_primary() && !self.cluster.may_publish() {
@@ -1252,6 +1423,28 @@ impl Backend for Federated {
     }
     fn local(&self) -> Option<Shared> {
         Some(Arc::clone(&self.local))
+    }
+    // REQ: OBS-028, CLU-007 (ADR-219) — a node's scope: its rows wherever they are kept. A read of
+    // its own, as `scoped` makes: the nodes it didn't reach are neither another read's list nor
+    // replace it. Since it calls `own.node_log(..)`, not a method of `self`, the CLU-004 guard
+    // (`federated_guard_tests.rs`) no longer counts it as federating and doesn't check its callers:
+    // its one caller, `telltale-api`'s `queries` handler, calls it inside `blocking(..)`.
+    fn node_queries(
+        &self,
+        scope: &str,
+        q: &QueryParams,
+        from_us: u64,
+        to_us: u64,
+        limit: usize,
+    ) -> Option<Result<QueryPage, Problem>> {
+        let own = Self {
+            local: Arc::clone(&self.local),
+            cluster: Arc::clone(&self.cluster),
+            missing: Mutex::new(Vec::new()),
+            only: None,
+            limiter: self.limiter,
+        };
+        Some(own.node_log(scope, q, from_us, to_us, limit))
     }
     fn missing_nodes(&self) -> Vec<String> {
         self.missing
@@ -1847,12 +2040,11 @@ impl Backend for Federated {
             .map(|i| (i.client.clone(), i))
             .collect();
         for r in &mut rows {
-            let better = r.matches.iter().find_map(|m| {
-                let m = m
-                    .strip_suffix("/32")
-                    .or_else(|| m.strip_suffix("/128"))
-                    .unwrap_or(m);
-                merged.get(m).cloned()
+            let better = merged_identity(r, &merged, || {
+                // REQ: FLT-006, OBS-025, CLU-002 (ADR-211) — where this node looks the device up by
+                // name (for a device named only by its MAC: where the MAC table recognizes it now).
+                // `self.local`: this node's own backend, never the federating `identity` (CLU-004).
+                self.local.identity(&r.name).ok().map(|i| i.client)
             });
             if better.is_some() {
                 r.identity = better;
@@ -1874,8 +2066,11 @@ impl Backend for Federated {
         for (label, v) in
             self.everyone_labelled::<Vec<telltale_api::model::DeviceIdentity>>(|| Read::Identities)
         {
+            // REQ: CLU-002, API-010 (ADR-183) — identities from other nodes carry no recognition,
+            // as the single identity read's don't (`merge_identity`).
             all.extend(v.into_iter().map(|mut i| {
                 i.node = Some(label.clone());
+                i.recognition = None;
                 i
             }));
         }
@@ -1884,6 +2079,11 @@ impl Backend for Federated {
     // REQ: FLT-017 — every node holds the watcher's table: names and keys are this node's.
     fn workload(&self, client: &str) -> Option<(String, String)> {
         self.local.workload(client)
+    }
+    // REQ: API-010, OBS-012 (ADR-218) — the device list is the cluster's shared configuration, so a
+    // device's key is the same on every node: this node's answer is everyone's.
+    fn client_id_device(&self, client: &str) -> Option<(IpAddr, String)> {
+        self.local.client_id_device(client)
     }
     fn kubernetes_status(&self) -> telltale_api::model::KubernetesStatus {
         self.local.kubernetes_status()
@@ -2339,6 +2539,39 @@ impl Backend for Federated {
         body: serde_json::Value,
     ) -> telltale_api::BoxFuture<Result<telltale_api::model::CheckResult, Problem>> {
         self.local.check_list(body)
+    }
+    // REQ: FLT-004, API-002 (ADR-206) — lists are downloaded on the primary (a synced replica
+    // takes its compiled lists and downloads none: `server.rs`, `replication::follows_primary`),
+    // so a replica sends Check now and Refresh now there, also in a cluster configured from Git
+    // (neither changes the configuration). The answer names the node that ran it.
+    fn list_now(
+        &self,
+        w: telltale_api::ListNowWrite,
+    ) -> telltale_api::BoxFuture<Result<telltale_api::model::ListNowResult, Problem>> {
+        if self.cluster.is_primary() {
+            let (here, label) = (self.local.list_now(w), self.own_label());
+            return Box::pin(async move {
+                here.await.map(|mut r| {
+                    r.node = label;
+                    r
+                })
+            });
+        }
+        let primary = self.cluster.reachable_primary().map(|p| {
+            let label = self.label_of(&p);
+            (p, label)
+        });
+        // The primary's own limit, and the time the answer takes to come back.
+        let deadline = self.local.list_now_deadline() + Duration::from_secs(15);
+        Box::pin(crate::list_now::send(
+            Arc::clone(&self.cluster),
+            primary,
+            w,
+            deadline,
+        ))
+    }
+    fn list_now_deadline(&self) -> Duration {
+        self.local.list_now_deadline()
     }
     // REQ: OBS-024 — the local backend asks the other nodes itself (`sim.run`).
     fn simulate(
@@ -2800,7 +3033,9 @@ impl Backend for Federated {
 /// any of them (`identify::merge`), with how the address is recognized taken from this node's
 /// answer alone. Recognition is the entry node's own view (its table, its routers, its
 /// `router_macs`): another node's differs, and merging them would give a MAC that this node
-/// doesn't hold.
+/// doesn't hold. REQ: FLT-006, CLU-002 (ADR-211) — only the other nodes' answers for `key`, the
+/// address (or name) the entry node asked by, are merged: a node that resolves a name the entry
+/// node couldn't answers for an address of its own, which is not the device this read is about.
 fn merge_identity(
     mut local: telltale_api::model::DeviceIdentity,
     others: Vec<telltale_api::model::DeviceIdentity>,
@@ -2808,7 +3043,7 @@ fn merge_identity(
 ) -> telltale_api::model::DeviceIdentity {
     let recognition = local.recognition.take();
     let mut all = vec![local];
-    all.extend(others.into_iter().map(|mut i| {
+    all.extend(others.into_iter().filter(|i| i.client == key).map(|mut i| {
         i.recognition = None;
         i
     }));
@@ -2818,6 +3053,43 @@ fn merge_identity(
         .unwrap_or_else(|| crate::identify::unavailable(key, "not_seen"));
     merged.recognition = recognition;
     merged
+}
+
+/// REQ: OBS-025, FLT-006, CLU-002 (ADR-211) — a configured device's identity on the Clients page,
+/// from every node's identities (`merged`, by address): at the first of its single-address keys that
+/// has one, as before. A device named by its MAC with no address key is looked up at the address the
+/// row's own identity names (where this node recognizes it and saw it), else at the one this node
+/// looks it up at by name (`resolved`: where the MAC table recognizes it now). `None` keeps the
+/// row's own identity.
+fn merged_identity(
+    row: &ClientInfo,
+    merged: &std::collections::HashMap<String, telltale_api::model::DeviceIdentity>,
+    resolved: impl FnOnce() -> Option<String>,
+) -> Option<telltale_api::model::DeviceIdentity> {
+    let (mut addressed, mut by_mac) = (false, false);
+    for m in &row.matches {
+        let m = m
+            .strip_suffix("/32")
+            .or_else(|| m.strip_suffix("/128"))
+            .unwrap_or(m);
+        if let Some(i) = merged.get(m) {
+            return Some(i.clone());
+        }
+        addressed |= m.trim().parse::<std::net::IpAddr>().is_ok();
+        by_mac |= matches!(
+            telltale_config::MatchKey::parse(m),
+            Ok(telltale_config::MatchKey::Mac(_))
+        );
+    }
+    if addressed || !by_mac {
+        return None;
+    }
+    let at = row
+        .identity
+        .as_ref()
+        .map(|i| i.client.clone())
+        .or_else(resolved)?;
+    merged.get(&at).cloned()
 }
 
 #[cfg(test)]
@@ -2958,6 +3230,28 @@ mod identity_tests {
         assert!(merged.recognition.is_none(), "{merged:?}");
     }
 
+    // REQ: FLT-006, CLU-002 (ADR-211) — a cluster identity read merges only the other nodes' answers
+    // for the key the entry node asked by. When the entry node resolves a named device to no address
+    // (its own `not_seen`, keyed by the name), an answer another node gives at an address of its own
+    // isn't merged in; answers for the entry node's address still are.
+    #[test]
+    fn clu_002_identity_by_name_keeps_the_entry_nodes_key() {
+        let mine = crate::identify::unavailable("tablet", "not_seen");
+        let theirs = DeviceIdentity {
+            client: "10.0.0.30".into(),
+            ..node("pod", Some("Roku player"), 0.9, None)
+        };
+        let merged = merge_identity(mine, vec![theirs], "tablet");
+        assert_eq!(merged.client, "tablet", "{merged:?}");
+        assert_eq!(merged.reason.as_deref(), Some("not_seen"), "{merged:?}");
+        assert_eq!(merged.product, None, "{merged:?}");
+        // At the entry node's own address, another node's better guess is merged as before.
+        let mine = node("entry", Some("Roku player"), 0.4, None);
+        let theirs = node("pod", Some("Roku Ultra"), 0.9, None);
+        let merged = merge_identity(mine, vec![theirs], "192.168.1.20");
+        assert_eq!(merged.product.as_deref(), Some("Roku Ultra"), "{merged:?}");
+    }
+
     // REQ: CLU-010, API-010 (ADR-183) — a mixed cluster: a node on an earlier build writes no
     // `recognition` (it reads the same), and one on this build writes it where an earlier one
     // ignores the key.
@@ -2978,6 +3272,178 @@ mod identity_tests {
         // with the key it doesn't know is what `from_value` does with an extra key here.
         json["futureField"] = serde_json::json!(1);
         assert!(serde_json::from_value::<DeviceIdentity>(json).is_ok());
+    }
+}
+
+// REQ: OBS-025, FLT-006, CLU-002 (ADR-211) — the Clients page in a cluster and a device named only by
+// its MAC: its identity is every node's at the address this node recognizes it at.
+#[cfg(test)]
+mod mac_only_clients_tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use telltale_api::model::DeviceIdentity;
+
+    fn guess(client: &str, product: &str, score: f32) -> DeviceIdentity {
+        DeviceIdentity {
+            client: client.into(),
+            available: true,
+            product: Some(product.into()),
+            class: "streaming".into(),
+            level: "likely".into(),
+            score,
+            source: "inferred".into(),
+            ..DeviceIdentity::default()
+        }
+    }
+
+    fn row(name: &str, matches: &[&str], identity: Option<DeviceIdentity>) -> ClientInfo {
+        ClientInfo {
+            name: name.into(),
+            matches: matches.iter().map(|m| (*m).to_owned()).collect(),
+            groups: Vec::new(),
+            source: "api".into(),
+            effective_groups: Vec::new(),
+            groups_from: "default".into(),
+            kind: None,
+            identity,
+        }
+    }
+
+    const MAC: &str = "02:00:00:00:00:41";
+
+    // A MAC-only device's row takes the cluster's identity at the address the row's own identity
+    // names, else at the address this node looks the device up at by name; a device with an address
+    // key, or with neither an address nor a MAC key, is looked up by its keys alone, as before.
+    #[test]
+    fn clu_002_the_federated_clients_page_keeps_a_mac_only_identity() {
+        let merged: HashMap<String, DeviceIdentity> = [
+            ("10.0.0.7".to_owned(), guess("10.0.0.7", "Roku Ultra", 0.9)),
+            ("10.0.0.9".to_owned(), guess("10.0.0.9", "Laptop", 0.8)),
+        ]
+        .into_iter()
+        .collect();
+        let product = |i: Option<DeviceIdentity>| i.and_then(|i| i.product);
+        // Seen here at 10.0.0.7 with a weaker guess: the cluster's better one at that address.
+        let seen_here = row("tv", &[MAC], Some(guess("10.0.0.7", "Roku player", 0.3)));
+        assert_eq!(
+            product(merged_identity(&seen_here, &merged, || None)),
+            Some("Roku Ultra".into())
+        );
+        // Not seen here: where this node recognizes it now, by name.
+        let elsewhere = row("laptop", &[MAC], None);
+        assert_eq!(
+            product(merged_identity(&elsewhere, &merged, || Some(
+                "10.0.0.9".into()
+            ))),
+            Some("Laptop".into())
+        );
+        // Recognized nowhere now: the row keeps what it has (nothing).
+        assert_eq!(merged_identity(&elsewhere, &merged, || None), None);
+        // An address key: looked up there alone, as before (never by name).
+        let addressed = row("phone", &["10.0.0.5", MAC], None);
+        assert_eq!(
+            merged_identity(&addressed, &merged, || unreachable!(
+                "a device with an address key isn't looked up by name"
+            )),
+            None
+        );
+        let at_its_key = row("box", &["10.0.0.7/32"], None);
+        assert_eq!(
+            product(merged_identity(&at_its_key, &merged, || unreachable!(
+                "found by its key"
+            ))),
+            Some("Roku Ultra".into())
+        );
+        // A network or a client ID only: nothing to look up by name either.
+        for keys in [&["10.0.0.0/24"][..], &["id:kids-tablet"][..]] {
+            let r = row("other", keys, None);
+            assert_eq!(
+                merged_identity(&r, &merged, || unreachable!("{keys:?}")),
+                None,
+                "{keys:?}"
+            );
+        }
+    }
+
+    /// This node's view: its named devices, the identities it worked out, and the address it looks
+    /// a device up at by name (what `ApiBackend::identity` answers for a name).
+    struct Local {
+        rows: Vec<ClientInfo>,
+        ids: Vec<DeviceIdentity>,
+        by_name: HashMap<String, String>,
+    }
+
+    impl Backend for Local {
+        fn system_info(&self) -> SystemInfo {
+            unreachable!("not read here")
+        }
+        fn timeseries(&self, _: Step, _: u64, _: u64) -> Vec<TimeBucket> {
+            Vec::new()
+        }
+        fn top(&self, _: TopKind, _: Hour, _: usize, _: Option<IpAddr>) -> Vec<TopItem> {
+            Vec::new()
+        }
+        fn latency(&self, _: LatencyBy, _: Hour) -> Vec<LatencyRow> {
+            Vec::new()
+        }
+        fn queries(&self, _: &QueryParams, _: u64, _: u64, _: usize) -> Result<QueryPage, Problem> {
+            Err(Problem::unavailable("stub"))
+        }
+        fn explain(&self, _: &ExplainParams) -> Result<Explanation, Problem> {
+            Err(Problem::unavailable("stub"))
+        }
+        fn lists(&self) -> Vec<ListInfo> {
+            Vec::new()
+        }
+        fn groups(&self) -> Vec<GroupInfo> {
+            Vec::new()
+        }
+        fn clients(&self) -> Vec<ClientInfo> {
+            self.rows.clone()
+        }
+        fn identities(&self) -> Vec<DeviceIdentity> {
+            self.ids.clone()
+        }
+        fn identity(&self, client: &str) -> Result<DeviceIdentity, Problem> {
+            let at = self.by_name.get(client).map_or(client, String::as_str);
+            Ok(crate::identify::unavailable(at, "not_seen"))
+        }
+        fn upstreams(&self) -> Vec<UpstreamInfo> {
+            Vec::new()
+        }
+        fn config_version(&self) -> u64 {
+            0
+        }
+    }
+
+    // Through the cluster's own read: a device named only by its MAC that this node hasn't seen
+    // asking gets the identity worked out at the address this node recognizes it at by name.
+    #[test]
+    fn clu_002_the_federated_clients_page_looks_a_mac_only_device_up_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = telltale_cluster::node::Identity::init(
+            dir.path(),
+            "home",
+            vec!["https://127.0.0.1:1".into()],
+            "k8s",
+        )
+        .unwrap();
+        let local = Local {
+            rows: vec![row("laptop", &[MAC], None), row("printer", &[MAC], None)],
+            ids: vec![guess("10.0.0.9", "Laptop", 0.8)],
+            by_name: HashMap::from([("laptop".to_owned(), "10.0.0.9".to_owned())]),
+        };
+        let fed = Federated::new(Arc::new(local), Cluster::new(id, "0.1.0"));
+        let rows = fed.clients();
+        let of = |name: &str| {
+            rows.iter()
+                .find(|r| r.name == name)
+                .and_then(|r| r.identity.as_ref())
+                .and_then(|i| i.product.clone())
+        };
+        assert_eq!(of("laptop"), Some("Laptop".into()));
+        assert_eq!(of("printer"), None, "recognized nowhere now");
     }
 }
 
@@ -3834,7 +4300,8 @@ mod ephemeral_tests {
             "impl Backend for ApiBackend",
         );
         let fed = methods(include_str!("federated.rs"), "impl Backend for Federated");
-        let peer_only = ["latency_hists", "shipped_timeseries"];
+        // REQ: OBS-028 (ADR-219) — `shipped_queries` too: `node_log` asks each node's own backend.
+        let peer_only = ["latency_hists", "shipped_timeseries", "shipped_queries"];
         let missing: Vec<&String> = api
             .iter()
             .filter(|m| !fed.contains(*m) && !peer_only.contains(&m.as_str()))
@@ -4073,6 +4540,80 @@ mod bridge_tests {
             _stop: stop_tx,
             _dirs: (a, b),
         }
+    }
+
+    /// REQ: FLT-004, CLU-002 (ADR-206) — a replica sends Check now and Refresh now to the primary,
+    /// which downloads the lists, and the answer names the primary as the replica knows it; a
+    /// refusal keeps its code and its Retry-After across the channel; without a reachable primary
+    /// it is 503 `node_unreachable`.
+    #[test]
+    fn flt_004_a_replica_sends_check_now_to_the_primary_and_names_it() {
+        use telltale_api::problem::Code;
+        let handler: RpcHandler = Arc::new(|_peer, kind, body| {
+            Box::pin(async move {
+                if kind != crate::list_now::KIND {
+                    return Err(format!("not a list request: {kind}"));
+                }
+                let w: telltale_api::ListNowWrite =
+                    serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+                // What a primary that doesn't know the call answers (`rpc_handler`).
+                if w.name == "older" {
+                    return Err(format!("unknown call `{}`", crate::list_now::KIND));
+                }
+                if w.name == "busy" {
+                    return crate::forward::encode_answer::<()>(Err(Problem::new(
+                        Code::RateLimited,
+                        "`busy` was checked or refreshed 2 s ago",
+                    )
+                    .retry_after(8)));
+                }
+                crate::forward::encode_answer(Ok(telltale_api::model::ListNowResult {
+                    op: if w.refresh { "refresh" } else { "check" }.into(),
+                    list: w.name,
+                    node: "the primary's own name for itself".into(),
+                    ok: true,
+                    outcome: "unchanged".into(),
+                    ..telltale_api::model::ListNowResult::default()
+                }))
+            })
+        });
+        let n = two_nodes_answering(handler);
+        let w = |name: &str, refresh: bool| telltale_api::ListNowWrite {
+            name: name.into(),
+            refresh,
+            by: "admin".into(),
+            by_admin: false,
+        };
+        let r = n.rt.block_on(n.fed.list_now(w("ads", false))).unwrap();
+        assert_eq!(
+            (r.list.as_str(), r.op.as_str(), r.outcome.as_str()),
+            ("ads", "check", "unchanged")
+        );
+        assert_eq!(r.node, n.fed.label_of(&n.primary), "{r:?}");
+        let r = n.rt.block_on(n.fed.list_now(w("ads", true))).unwrap();
+        assert_eq!(r.op, "refresh");
+        let e = n.rt.block_on(n.fed.list_now(w("busy", true))).unwrap_err();
+        assert_eq!(
+            (e.code, e.retry_after),
+            (Code::RateLimited, Some(8)),
+            "{e:?}"
+        );
+        // A primary that answers but doesn't know the call runs an older version.
+        let e =
+            n.rt.block_on(n.fed.list_now(w("older", false)))
+                .unwrap_err();
+        assert_eq!(e.code, Code::Unavailable, "{e:?}");
+        assert!(e.detail.contains("older version"), "{e:?}");
+        let e =
+            n.rt.block_on(crate::list_now::send(
+                Arc::clone(&n.fed.cluster),
+                None,
+                w("ads", true),
+                Duration::from_secs(1),
+            ))
+            .unwrap_err();
+        assert_eq!(e.code, Code::NodeUnreachable, "{e:?}");
+        assert_eq!(e.code_status().as_u16(), 503);
     }
 
     /// Parks the runtime's only worker on a gate (a send on the returned sender opens it), and
@@ -4410,6 +4951,307 @@ mod bridge_tests {
                 assert_eq!(seen.len(), rows, "{what}: every row once");
             }
         }
+    }
+
+    /// A query log in `dir` (a `qlog` directory, or one under `qlog-nodes`): `n` queries named
+    /// `<prefix><i>.example.com`, one every 3 s from midnight UTC two days ago plus `offset_s` (so
+    /// no two logs share a microsecond).
+    fn write_log(dir: &std::path::Path, prefix: &str, n: u64, offset_s: u64) {
+        use telltale_store::qlog::{Builder, Settings};
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let start = (now_s / 86_400 - 2) * 86_400 + offset_s;
+        let mut w = Builder::spawn(Settings {
+            dir: dir.to_owned(),
+            node: 0,
+            privacy: 0,
+            flush_interval: Duration::from_secs(3600),
+            fsync: false,
+            retention_days: 30,
+            retention_bytes: u64::MAX,
+            rotate_after: None,
+        })
+        .unwrap();
+        for i in 0..n {
+            let name = format!("{prefix}{i}.example.com");
+            let mut wire = Vec::new();
+            for l in name.split('.') {
+                wire.push(u8::try_from(l.len()).unwrap());
+                wire.extend_from_slice(l.as_bytes());
+            }
+            wire.push(0);
+            let event = telltale_telemetry::QueryEvent {
+                ts_us: (start + 3 * i) * 1_000_000,
+                client_ip: std::net::Ipv4Addr::new(10, 0, 0, 7)
+                    .to_ipv6_mapped()
+                    .octets(),
+                client_ref: 0,
+                group: 0,
+                qtype: 1,
+                qclass: 1,
+                rcode: Some(2),
+                status: telltale_telemetry::Status::ServFail,
+                proto: telltale_telemetry::Proto::Udp,
+                flags: 0x8182,
+                rule: None,
+                upstream: 0,
+                attempts: 1,
+                t_total_us: 100,
+                t_dnssec_us: 0,
+                t_upstream_us: 50,
+                resp_size: 64,
+                answers: 0,
+            };
+            w.push(&event, &wire);
+        }
+        drop(w);
+    }
+
+    /// A node's own backend over its data directory `dir`, with the query log on.
+    fn backend_in(dir: &std::path::Path) -> crate::api_backend::ApiBackend {
+        let mut src = crate::http::tests::sources_in(dir);
+        src.qlog = Some(Arc::new(telltale_store::qlog::Stats::default()));
+        crate::api_backend::ApiBackend { src: Arc::new(src) }
+    }
+
+    // REQ: OBS-028, CLU-007 (ADR-219, GitHub issue #131) — a Compare finding opens the query log
+    // with `scope=node:<id>`: that node's rows over the whole window, wherever they are kept, and
+    // nobody else's. A node in ship mode keeps only the part it hasn't delivered yet (about five
+    // minutes); what it delivered is on the node it ships to, filed under its node ID. Two real
+    // nodes: this one (a pod in ship mode, the node the browser reached) and the primary, which
+    // keeps its own log and what this node shipped to it.
+    #[test]
+    fn obs_028_a_finding_link_for_a_ship_mode_node_lists_its_shipped_rows() {
+        let (mine, theirs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write_log(&mine.path().join("qlog"), "buffer", 20, 0);
+        write_log(&theirs.path().join("qlog"), "primary", 30, 1);
+        let primary = Arc::new(backend_in(theirs.path()));
+        let b = Arc::clone(&primary);
+        let handler: RpcHandler = Arc::new(move |_peer, _kind, body| {
+            let b = Arc::clone(&b);
+            Box::pin(async move {
+                let r = serde_json::from_slice::<Read>(&body).map_err(|e| e.to_string())?;
+                tokio::task::spawn_blocking(move || answer(b.as_ref(), r))
+                    .await
+                    .map_err(|e| e.to_string())?
+            })
+        });
+        let n = two_nodes_answering(handler);
+        let me = n.fed.cluster.identity.meta.node_id.clone();
+        // What this node shipped earlier is on the primary, under this node's ID.
+        write_log(
+            &theirs.path().join("qlog-nodes").join(&me),
+            "shipped",
+            25,
+            2,
+        );
+        let dd = theirs.path().to_str().unwrap();
+        assert_eq!(
+            crate::ship::shipped_dirs(dd),
+            [(me.clone(), crate::ship::shipped_root(dd).join(&me))],
+            "the primary holds this node's shipped log"
+        );
+        let fed = Federated::new(
+            Arc::new(backend_in(mine.path())),
+            Arc::clone(&n.fed.cluster),
+        );
+        let _in = n.rt.enter();
+        let read = |scope: &str, limit: usize, cursor: Option<String>| -> QueryPage {
+            let p = QueryParams {
+                scope: Some(scope.to_owned()),
+                cursor,
+                ..QueryParams::default()
+            };
+            fed.node_queries(scope, &p, 0, 0, limit)
+                .expect("a cluster reads a node's scope itself")
+                .unwrap()
+        };
+        let count = |page: &QueryPage, prefix: &str| {
+            page.items
+                .iter()
+                .filter(|r| r.name.starts_with(prefix))
+                .count()
+        };
+        // This node: its buffer and what it shipped, none of the primary's own rows, each row
+        // labelled with this node.
+        let label = fed.own_label();
+        for scope in ["node:local".to_owned(), format!("node:{me}")] {
+            let page = read(&scope, 1000, None);
+            assert_eq!(
+                (
+                    count(&page, "buffer"),
+                    count(&page, "shipped"),
+                    count(&page, "primary")
+                ),
+                (20, 25, 0),
+                "{scope}"
+            );
+            assert!(page.missing_nodes.is_empty(), "{:?}", page.missing_nodes);
+            assert!(
+                page.items
+                    .iter()
+                    .all(|r| r.node.as_deref() == Some(label.as_str())),
+                "{scope}: {:?}",
+                page.items.iter().map(|r| &r.node).collect::<Vec<_>>()
+            );
+        }
+        // The primary: its own log, not what this node shipped to it.
+        let page = read(&format!("node:{}", n.primary), 1000, None);
+        assert_eq!(
+            (
+                count(&page, "buffer"),
+                count(&page, "shipped"),
+                count(&page, "primary")
+            ),
+            (0, 0, 30)
+        );
+        // A few rows a page: every row of the node once, newest first.
+        let (mut seen, mut cursor, mut pages) = (Vec::new(), None, 0);
+        loop {
+            let page = read("node:local", 7, cursor);
+            seen.extend(page.items.iter().map(|r| r.ts_unix_micros));
+            pages += 1;
+            assert!(pages < 20, "the walk ends");
+            match page.next_cursor {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        assert!(seen.windows(2).all(|w| w[0] > w[1]), "newest first");
+        assert_eq!(seen.len(), 45, "every row once");
+    }
+
+    /// This node (a pod in ship mode, its buffer `buffer…`) and the primary, which keeps its own log
+    /// (`primary…`) and what this node shipped to it (`shipped…`). The primary answers peers as
+    /// `answer` does (but fails `CacheStats`) or, when `older`, as a build before ADR-219: it ignores
+    /// the scope of a query-log read (its own log and every log shipped to it) and doesn't know
+    /// `QueriesShipped`.
+    struct ShipPair {
+        n: Nodes,
+        fed: Arc<Federated>,
+        me: String,
+        _dirs: (tempfile::TempDir, tempfile::TempDir),
+    }
+
+    fn ship_pair(older: bool) -> ShipPair {
+        let (mine, theirs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write_log(&mine.path().join("qlog"), "buffer", 5, 0);
+        write_log(&theirs.path().join("qlog"), "primary", 6, 1);
+        let b = Arc::new(backend_in(theirs.path()));
+        let handler: RpcHandler = Arc::new(move |_peer, _kind, body| {
+            let b = Arc::clone(&b);
+            Box::pin(async move {
+                let r = match serde_json::from_slice::<Read>(&body).map_err(|e| e.to_string())? {
+                    Read::CacheStats => return Err("a read these tests make fail".to_owned()),
+                    Read::QueriesShipped { .. } if older => {
+                        return Err("bad read: unknown variant `QueriesShipped`".to_owned());
+                    }
+                    Read::Queries {
+                        mut params,
+                        from_us,
+                        to_us,
+                        limit,
+                    } if older => {
+                        params.scope = None;
+                        Read::Queries {
+                            params,
+                            from_us,
+                            to_us,
+                            limit,
+                        }
+                    }
+                    r => r,
+                };
+                tokio::task::spawn_blocking(move || answer(b.as_ref(), r))
+                    .await
+                    .map_err(|e| e.to_string())?
+            })
+        });
+        let n = two_nodes_answering(handler);
+        let me = n.fed.cluster.identity.meta.node_id.clone();
+        write_log(&theirs.path().join("qlog-nodes").join(&me), "shipped", 7, 2);
+        let fed = Arc::new(Federated::new(
+            Arc::new(backend_in(mine.path())),
+            Arc::clone(&n.fed.cluster),
+        ));
+        ShipPair {
+            n,
+            fed,
+            me,
+            _dirs: (mine, theirs),
+        }
+    }
+
+    // REQ: OBS-028, CLU-007 (ADR-219) — during a rolling upgrade the node in scope may still run a
+    // build that answers a node's read with its own rows and every log shipped to it, each already
+    // labelled (its own rows with its site, which this test's backend leaves empty). Those rows are
+    // still listed, and the ones of other nodes keep the node they came from: they are never shown
+    // as the scoped node's.
+    #[test]
+    fn obs_028_an_older_storing_node_keeps_other_nodes_rows_labelled_as_theirs() {
+        let p = ship_pair(true);
+        let _in = p.n.rt.enter();
+        let scope = format!("node:{}", p.n.primary);
+        let q = QueryParams {
+            scope: Some(scope.clone()),
+            ..QueryParams::default()
+        };
+        let page = p
+            .fed
+            .node_queries(&scope, &q, 0, 0, 1000)
+            .expect("a cluster reads a node's scope itself")
+            .unwrap();
+        let labels = |prefix: &str| {
+            let mut v: Vec<Option<String>> = page
+                .items
+                .iter()
+                .filter(|r| r.name.starts_with(prefix))
+                .map(|r| r.node.clone())
+                .collect();
+            v.dedup();
+            v
+        };
+        assert_eq!(page.items.len(), 13, "every row the node answered");
+        // The older node's own rows keep the label it gave them (one label, not this node's).
+        let own = labels("primary");
+        assert_eq!(own.len(), 1, "{own:?}");
+        assert_ne!(own[0].as_deref(), Some(p.me.as_str()));
+        assert_eq!(
+            labels("shipped"),
+            [Some(p.me.clone())],
+            "the rows this node shipped keep the label the storing node gave them"
+        );
+    }
+
+    // REQ: OBS-028 (ADR-219) — a node-scoped read keeps its own list of the nodes it didn't reach: it
+    // neither reads nor replaces the list another read of the same backend left.
+    #[test]
+    fn obs_028_a_node_scoped_read_keeps_its_own_missing_nodes() {
+        let p = ship_pair(false);
+        let _in = p.n.rt.enter();
+        // Another read of the same backend didn't get its answer from the primary.
+        let answered = p.fed.gather(vec![(p.n.primary.clone(), Read::CacheStats)]);
+        assert_eq!(answered, Vec::<(String, Vec<u8>)>::new());
+        let other = vec![p.fed.label_of(&p.n.primary)];
+        assert_eq!(p.fed.missing_nodes(), other);
+        let q = QueryParams {
+            scope: Some("node:local".to_owned()),
+            ..QueryParams::default()
+        };
+        let page = p
+            .fed
+            .node_queries("node:local", &q, 0, 0, 1000)
+            .expect("a cluster reads a node's scope itself")
+            .unwrap();
+        assert_eq!(page.items.len(), 12, "the buffer and what it shipped");
+        assert!(page.missing_nodes.is_empty(), "{:?}", page.missing_nodes);
+        assert_eq!(
+            p.fed.missing_nodes(),
+            other,
+            "the other read's list is left as it was"
+        );
     }
 
     /// A primary that answers the time-bucket reads (with no buckets) and the configuration
@@ -4859,6 +5701,7 @@ mod bridge_tests {
                         error_bound: 0,
                         groups: Vec::new(),
                         by_status: None,
+                        by_client_id: false,
                     }]),
                     Read::BlockingState
                     | Read::BlockingPause { .. }
@@ -5169,5 +6012,44 @@ mod bridge_tests {
         n.witness_gone();
         assert_eq!(rows(&fed), both, "with the witness gone");
         assert_eq!(n.witness_asked(), 0, "the witness was asked");
+    }
+
+    // REQ: CLU-002, API-010 (ADR-183) — identities from other nodes carry no recognition: the list of
+    // every node's identities keeps how each node guessed what a device is, as the single identity
+    // read does.
+    #[test]
+    fn clu_002_identities_from_other_nodes_carry_no_recognition() {
+        let handler: RpcHandler = Arc::new(|_peer, _kind, body| {
+            Box::pin(async move {
+                match serde_json::from_slice::<Read>(&body) {
+                    Ok(Read::Identities) => {
+                        let i = telltale_api::model::DeviceIdentity {
+                            client: "192.168.1.20".into(),
+                            available: true,
+                            class: "streaming".into(),
+                            level: "likely".into(),
+                            score: 0.6,
+                            source: "inferred".into(),
+                            recognition: Some(telltale_api::model::DeviceRecognition {
+                                identified_by: "router_mac".into(),
+                                mac: Some("02:00:00:00:00:20".into()),
+                                mac_from: Some("router".into()),
+                                ..telltale_api::model::DeviceRecognition::default()
+                            }),
+                            ..telltale_api::model::DeviceIdentity::default()
+                        };
+                        serde_json::to_vec(&vec![i]).map_err(|e| e.to_string())
+                    }
+                    _ => Err("a read these tests don't ask".to_owned()),
+                }
+            })
+        });
+        let n = two_nodes_answering(handler);
+        let _in = n.rt.enter();
+        let all = n.fed.identities();
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert_eq!(all[0].client, "192.168.1.20", "{all:?}");
+        assert_eq!(all[0].class, "streaming", "the rest is kept: {all:?}");
+        assert!(all[0].recognition.is_none(), "{all:?}");
     }
 }

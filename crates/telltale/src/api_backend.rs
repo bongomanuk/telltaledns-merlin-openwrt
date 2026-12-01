@@ -88,14 +88,23 @@ fn local_node(src: &Sources, node: &str) -> Result<(), Problem> {
 }
 
 pub(crate) fn device_name(src: &Sources, ip: [u8; 16]) -> Option<String> {
-    // REQ: FLT-017 — a workload's analytics key, or a pod address, is named by the workload.
-    if telltale_telemetry::workload::is_key(&ip) {
-        return src
-            .pipeline
-            .workloads
-            .load()
-            .key_name(&ip)
-            .map(str::to_owned);
+    use telltale_telemetry::client_id::{Synthetic, synthetic};
+    match synthetic(&ip) {
+        // REQ: FLT-017 — a workload's analytics key, or a pod address, is named by the workload.
+        Some(Synthetic::Workload) => {
+            return src
+                .pipeline
+                .workloads
+                .load()
+                .key_name(&ip)
+                .map(str::to_owned);
+        }
+        // REQ: OBS-001 (ADR-218, conditions 4 and 8) — an address in a client-ID device's prefix,
+        // or the forged value, names nothing and is looked up nowhere: a query-log row from such a
+        // transport address (a forged source) is never named as a device. The analytics name a
+        // device's key with `shown_client`.
+        Some(Synthetic::Device | Synthetic::Forged) => return None,
+        None => {}
     }
     let v6 = std::net::Ipv6Addr::from(ip);
     let ip = v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4);
@@ -151,13 +160,53 @@ pub(crate) fn device_name(src: &Sources, ip: [u8; 16]) -> Option<String> {
         })
 }
 
+/// REQ: OBS-001, API-010 (ADR-218) — an analytics client as the API shows it: a client-ID device's
+/// key as the device's name (and `true`), any other address as its text. `None` for a client-ID key
+/// no device has now (renamed or removed): such a row is left out, so a key is never shown.
+pub(crate) fn shown_client(
+    names: &crate::client_ids::Names,
+    ip: [u8; 16],
+) -> Option<(String, bool)> {
+    if telltale_telemetry::client_id::is_key(&ip) {
+        names.name(&ip).map(|n| (n.to_owned(), true))
+    } else {
+        Some((telltale_telemetry::agg::client_text(ip), false))
+    }
+}
+
+/// REQ: OBS-001, API-010 (ADR-218) — a top list's key as the API shows it: for clients, a
+/// client-ID device's key becomes its name (and `true`); `None` leaves out a key no device has now
+/// (renamed or removed), so a key is never shown.
+fn client_row(
+    ids: &crate::client_ids::Names,
+    kind: TopKind,
+    key: String,
+) -> Option<(String, bool)> {
+    if kind == TopKind::Clients {
+        shown_client_text(ids, &key)
+    } else {
+        Some((key, false))
+    }
+}
+
+/// [`shown_client`] for a client already in text (a top list's key).
+pub(crate) fn shown_client_text(
+    names: &crate::client_ids::Names,
+    key: &str,
+) -> Option<(String, bool)> {
+    match key.parse::<IpAddr>() {
+        Ok(ip) => shown_client(names, mapped(ip)),
+        Err(_) => Some((key.to_owned(), false)),
+    }
+}
+
 /// REQ: FLT-006, API-010 (ADR-183) — how the address `ip` is recognized on this node now, and the
 /// MAC a device there could be named by. The device is a configured `[[client]]` only, never a
 /// Kubernetes workload's text. The MAC is the kernel's entry for the address, else (while
 /// `router_macs` is on) what [`crate::devices::router_bindings`], the function the MAC table is
 /// built with, says: this node's router's sure binding, else a member's; a MAC at two or more
-/// addresses is given with `mac_shared`, and an address this node withholds has none. No kernel
-/// read happens here: the table is the task's.
+/// addresses is given with `mac_shared`, and an address this node withholds has none, and says why
+/// (`mac_withheld`, ADR-210). No kernel read happens here: the table is the task's.
 pub(crate) fn recognize(src: &Sources, ip: IpAddr) -> DeviceRecognition {
     let ip = ip.to_canonical();
     let state = src.pipeline.current();
@@ -178,13 +227,17 @@ pub(crate) fn recognize(src: &Sources, ip: IpAddr) -> DeviceRecognition {
     // kernel MAC at two or more addresses (a MAC-translating extender) is shared: the kernel table
     // has no such rule for identification, and the dialog must not offer it as one device's.
     let table = src.pipeline.neighbors.table();
+    // REQ: OBS-005 (ADR-210) — the routers' views are loaded once, so the MAC and the reason come
+    // from the same view.
+    let own = src.pipeline.router_leases.load();
+    let peers = src.pipeline.peer_router_macs.load();
     let (mac, from, shared) = match table.get(ip) {
         Some(e) if e.from == telltale_policy::MacFrom::Kernel => (
             Some(e.mac),
             "neighbor",
             table.kernel_addresses_of(e.mac) >= 2,
         ),
-        _ => match router_mac_of(src, &state.policy.clients, ip) {
+        _ => match router_mac_of(&own, &peers, clients, ip) {
             Some((mac, from, shared)) => (Some(mac), from, shared),
             None => (None, "", false),
         },
@@ -194,8 +247,25 @@ pub(crate) fn recognize(src: &Sources, ip: IpAddr) -> DeviceRecognition {
         r.mac_from = Some(from.to_owned());
         r.mac_shared = shared;
         r.mac_randomized = mac[0] & 0x02 != 0;
+    } else {
+        // REQ: FLT-006, API-010, OBS-005 (ADR-210) — no MAC (no kernel entry, nothing the routers
+        // vouch for): why, when a router's row for the address reaches this node.
+        r.mac_withheld = withheld_reason(&own, &peers, clients, ip).map(str::to_owned);
     }
     r
+}
+
+/// REQ: FLT-006, API-010, OBS-005 (ADR-210) — why no router's MAC is offered for `ip`, from the
+/// views [`router_mac_of`] read (see [`crate::devices::withheld_reason`]); none for an IPv6 address
+/// (the routers' rows are IPv4 only).
+fn withheld_reason(
+    own: &crate::devices::Leases,
+    peers: &crate::devices::PeerMacs,
+    clients: &telltale_policy::ClientTable,
+    ip: IpAddr,
+) -> Option<&'static str> {
+    let IpAddr::V4(v4) = ip else { return None };
+    crate::devices::withheld_reason(own, peers, clients.router_macs(), v4)
 }
 
 /// REQ: FLT-006 (ADR-183) — what this node's routers, then other full members', say about `ip`, as
@@ -205,7 +275,8 @@ pub(crate) fn recognize(src: &Sources, ip: IpAddr) -> DeviceRecognition {
 /// this node withholds (an `unsure` lease, a MAC that can't identify, a member's tombstone) and
 /// every address with `router_macs` off or an IPv6 one have none.
 fn router_mac_of(
-    src: &Sources,
+    own: &crate::devices::Leases,
+    peers: &crate::devices::PeerMacs,
     clients: &telltale_policy::ClientTable,
     ip: IpAddr,
 ) -> Option<([u8; 6], &'static str, bool)> {
@@ -213,9 +284,7 @@ fn router_mac_of(
     if !clients.router_macs() {
         return None;
     }
-    let own = src.pipeline.router_leases.load();
-    let peers = src.pipeline.peer_router_macs.load();
-    let b = crate::devices::router_bindings(&own, &peers);
+    let b = crate::devices::router_bindings(own, peers);
     if let Some(mac) = b.own.get(&v4) {
         return Some((*mac, "router", false));
     }
@@ -478,22 +547,34 @@ impl ApiBackend {
         }
         hours += u64::from(in_window(current)) + u64::from(prev_live.is_some_and(in_window));
         let [clients, names] = out;
+        let ids = self.id_names();
         let items = |m: std::collections::BTreeMap<String, (u64, u64)>, named: bool| {
             let mut v: Vec<TopItem> = m
                 .into_iter()
-                .map(|(key, (count, error_bound))| TopItem {
-                    name: if named {
-                        key.parse::<IpAddr>()
-                            .ok()
-                            .and_then(|ip| self.client_name(ip))
+                .filter_map(|(key, (count, error_bound))| {
+                    // REQ: OBS-001 (ADR-218) — a client-ID device by its name, never its key.
+                    let (key, by_client_id) = if named {
+                        shown_client_text(&ids, &key)?
                     } else {
-                        None
-                    },
-                    key,
-                    count,
-                    error_bound,
-                    groups: Vec::new(),
-                    by_status: None,
+                        (key, false)
+                    };
+                    Some(TopItem {
+                        name: if by_client_id {
+                            Some(key.clone())
+                        } else if named {
+                            key.parse::<IpAddr>()
+                                .ok()
+                                .and_then(|ip| self.client_name(ip))
+                        } else {
+                            None
+                        },
+                        key,
+                        count,
+                        error_bound,
+                        groups: Vec::new(),
+                        by_status: None,
+                        by_client_id,
+                    })
                 })
                 .collect();
             v.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.key.cmp(&b.key)));
@@ -670,6 +751,12 @@ fn qlog_filter(q: &QueryParams, from_us: u64, to_us: u64) -> Result<qlog::Filter
 }
 
 impl ApiBackend {
+    /// REQ: API-010, OBS-001 (ADR-218) — the devices recognized by client ID in the device list in
+    /// force (what the aggregator keys by).
+    pub(crate) fn id_names(&self) -> crate::client_ids::Names {
+        crate::client_ids::Names::of(&self.src.pipeline.current().policy.clients)
+    }
+
     /// One device's identity (by address, or a named device's name), with the evidence, and, for an
     /// address and when `with_recognition`, how it is recognized here (REQ: FLT-006, API-010,
     /// ADR-183): the entry node's own read has it, what a node answers a peer doesn't.
@@ -678,6 +765,15 @@ impl ApiBackend {
         client: &str,
         with_recognition: bool,
     ) -> Result<telltale_api::model::DeviceIdentity, Problem> {
+        // REQ: API-010, OBS-025 (ADR-218, conditions 2 and 8) — an ID never names a device; a
+        // device recognized by client ID is never classified (its key isn't an address anything
+        // can be learnt from), and its key is never shown.
+        if crate::client_ids::is_id_value(client) {
+            return Err(crate::client_ids::id_value_refused());
+        }
+        if let Some((_, name)) = self.id_names().device(client) {
+            return Ok(crate::identify::unavailable(name, "client_id"));
+        }
         // REQ: FLT-017 — a workload's identity is under its analytics key.
         if let Some((_, key)) = self.workload(client) {
             return Ok(self.src.identify.get(&key));
@@ -703,7 +799,9 @@ impl ApiBackend {
                 .hint("Give a device's IP address, or the name it has on the Clients page.")
             })?;
         let snap = self.src.identify.snapshot();
-        let addrs = device_addresses(c);
+        // REQ: FLT-006, OBS-025 (ADR-211) — its address keys, else (a device named only by its
+        // MAC) where the MAC table recognizes it now; one the identifier has seen first, as before.
+        let addrs = device_lookup_addresses(&self.src, c);
         let addr = addrs
             .iter()
             .find(|a| snap.by_client.contains_key(*a))
@@ -711,6 +809,114 @@ impl ApiBackend {
             .cloned()
             .unwrap_or_else(|| client.to_owned());
         Ok(self.src.identify.get(&addr))
+    }
+
+    /// A page of this node's query logs: `logs` says which (REQ: CLU-007, ADR-055; OBS-028,
+    /// ADR-219).
+    fn search_logs(
+        &self,
+        q: &QueryParams,
+        from_us: u64,
+        to_us: u64,
+        limit: usize,
+        logs: Logs<'_>,
+    ) -> Result<QueryPage, Problem> {
+        let data_dir = self.src.config.load().node.data_dir.to_string();
+        // REQ: CLU-007 — query logs other nodes shipped here are searched too (ADR-055): all of
+        // them, none (this node's own rows), or one node's (that node's rows kept here).
+        let shipped = match logs {
+            Logs::All => crate::ship::shipped_dirs(&data_dir),
+            Logs::Own => Vec::new(),
+            Logs::ShippedFrom(node) => crate::ship::shipped_dirs(&data_dir)
+                .into_iter()
+                .filter(|(id, _)| id == node)
+                .collect(),
+        };
+        if matches!(logs, Logs::ShippedFrom(_)) && shipped.is_empty() {
+            // It shipped nothing here: nothing to read, and nothing missing.
+            return Ok(QueryPage::default());
+        }
+        if self.src.qlog.is_none() {
+            return Err(
+                Problem::unavailable("the query log is off on this node").hint(
+                    "Enable it with [telemetry.qlog] enabled = true (and privacy_level below 3).",
+                ),
+            );
+        }
+        // REQ: FLT-017 — `client` may name a Kubernetes workload (its text form or analytics
+        // key): the search covers the addresses it held in the window.
+        let workload = q
+            .client
+            .as_deref()
+            .and_then(|c| crate::kubernetes::workload_ref(c, &self.src.pipeline.workloads.load()));
+        let mut filter = match &workload {
+            Some(_) => {
+                let mut plain = q.clone();
+                plain.client = None;
+                qlog_filter(&plain, from_us, to_us)?
+            }
+            None => qlog_filter(q, from_us, to_us)?,
+        };
+        let mut client_truncated = false;
+        if let Some(text) = &workload {
+            let until_s = if to_us == 0 {
+                u64::MAX
+            } else {
+                to_us / 1_000_000 + 1
+            };
+            let mut ips =
+                self.src
+                    .pipeline
+                    .workloads
+                    .load()
+                    .addresses_of(text, from_us / 1_000_000, until_s);
+            client_truncated = ips.len() > MAX_WORKLOAD_ADDRESSES;
+            ips.truncate(MAX_WORKLOAD_ADDRESSES);
+            filter.client_any = ips.into_iter().map(mapped).collect();
+            if filter.client_any.is_empty() {
+                // Nothing held by it in the window: match no row (no address is a key).
+                filter.client_ip = Some(telltale_telemetry::workload::key(text));
+            }
+        }
+        if let Some(g) = &q.group {
+            filter.group = Some(self.group_index(g)?);
+        }
+        let plain_cursor = || match &q.cursor {
+            None => Ok(None),
+            Some(c) => qlog::Cursor::decode(c).map(Some).ok_or_else(bad_cursor),
+        };
+        let dir = Path::new(&data_dir).join("qlog");
+        let mut page = match logs {
+            // REQ: OBS-028 (ADR-219) — one node's log kept here, its rows unlabelled: the node
+            // that asked for that node's rows labels them with the node, as it names it.
+            Logs::ShippedFrom(_) => {
+                let mut one = shipped;
+                let Some((_, d)) = one.pop() else {
+                    return Ok(QueryPage::default());
+                };
+                self.search_dir(&d, &filter, limit, plain_cursor()?, None)?
+            }
+            _ if shipped.is_empty() => {
+                self.search_dir(&dir, &filter, limit, plain_cursor()?, None)?
+            }
+            _ => self.search_with_shipped(&filter, limit, q.cursor.as_deref(), dir, shipped)?,
+        };
+        page.client_truncated = client_truncated;
+        // REQ: FLT-017 — an address another workload held at the row's time isn't this one's.
+        if let Some(text) = &workload
+            && let Some(spans) = workload_spans(&self.src, text)
+        {
+            page.items.retain(|r| {
+                let Ok(ip) = r.client.parse::<IpAddr>() else {
+                    return false;
+                };
+                let (ip, ts) = (mapped(ip), r.ts_unix_micros / 1_000_000);
+                spans
+                    .iter()
+                    .any(|(a, f, t)| *a == ip && *f <= ts && ts < *t)
+            });
+        }
+        Ok(page)
     }
 
     /// One query-log directory, as an API page. `node` labels its rows (shipped logs).
@@ -845,6 +1051,17 @@ impl ApiBackend {
             }
         })
     }
+}
+
+/// Which of this node's query logs a search reads (REQ: CLU-007, ADR-055; OBS-028, ADR-219).
+#[derive(Debug, Clone, Copy)]
+enum Logs<'a> {
+    /// Its own, and every log another node shipped here: a read of the cluster or of a site.
+    All,
+    /// Its own only (`scope=node:local`).
+    Own,
+    /// Only the log node `.0` (its ID) shipped here.
+    ShippedFrom(&'a str),
 }
 
 fn bad_cursor() -> Problem {
@@ -1653,9 +1870,10 @@ impl Backend for ApiBackend {
         let mut v: Vec<(String, (u64, u64))> = by.into_iter().collect();
         v.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
         v.truncate(limit);
+        let ids = self.id_names();
         v.into_iter()
-            .map(|(key, (count, error_bound))| {
-                let (name, groups) = self.client_labels(kind, &key);
+            .filter_map(|(key, (count, error_bound))| {
+                let (name, groups) = self.client_labels_with(&ids, kind, &key);
                 let by_status = split
                     .get(&key)
                     .map(|s| telltale_api::model::ClientStatusCounts {
@@ -1663,14 +1881,18 @@ impl Backend for ApiBackend {
                         cached: s[1],
                         forwarded: s[2],
                     });
-                TopItem {
+                // REQ: OBS-001, API-010 (ADR-218) — a client-ID device by its name, never its
+                // key (the rollups keep the key).
+                let (key, by_client_id) = client_row(&ids, kind, key)?;
+                Some(TopItem {
                     key,
                     name,
                     groups,
                     count,
                     error_bound,
                     by_status,
-                }
+                    by_client_id,
+                })
             })
             .collect()
     }
@@ -1690,10 +1912,13 @@ impl Backend for ApiBackend {
             .telemetry
             .aggregates()
             .last_hour_counts(now);
+        let ids = self.id_names();
         let item = |(ip, count): ([u8; 16], u64)| {
             let key = telltale_telemetry::agg::client_text(ip);
-            let (name, groups) = self.client_labels(TopKind::Clients, &key);
-            TopItem {
+            let (name, groups) = self.client_labels_with(&ids, TopKind::Clients, &key);
+            // REQ: OBS-001, API-010 (ADR-218) — a client-ID device by its name, never its key.
+            let (key, by_client_id) = shown_client(&ids, ip)?;
+            Some(TopItem {
                 key,
                 name,
                 groups,
@@ -1701,19 +1926,20 @@ impl Backend for ApiBackend {
                 error_bound: 0,
                 // The rolling hour keeps one count per client, no split by status.
                 by_status: None,
-            }
+                by_client_id,
+            })
         };
         Ok(match group {
             // Ranked first, so only the kept ones are labelled.
             None => telltale_telemetry::last_hour::rank(counts, limit)
                 .into_iter()
-                .map(item)
+                .filter_map(item)
                 .collect(),
             // A client's group needs its labels, so every client is labelled, then ranked.
             Some(g) => {
                 let mut v: Vec<TopItem> = counts
                     .into_iter()
-                    .map(item)
+                    .filter_map(item)
                     .filter(|t| t.groups.first().is_some_and(|f| f == g))
                     .collect();
                 v.sort_unstable_by(|a, b| b.count.cmp(&a.count).then(a.key.cmp(&b.key)));
@@ -1813,80 +2039,26 @@ impl Backend for ApiBackend {
         to_us: u64,
         limit: usize,
     ) -> Result<QueryPage, Problem> {
-        if self.src.qlog.is_none() {
-            return Err(
-                Problem::unavailable("the query log is off on this node").hint(
-                    "Enable it with [telemetry.qlog] enabled = true (and privacy_level below 3).",
-                ),
-            );
-        }
-        // REQ: FLT-017 — `client` may name a Kubernetes workload (its text form or analytics
-        // key): the search covers the addresses it held in the window.
-        let workload = q
-            .client
-            .as_deref()
-            .and_then(|c| crate::kubernetes::workload_ref(c, &self.src.pipeline.workloads.load()));
-        let mut filter = match &workload {
-            Some(_) => {
-                let mut plain = q.clone();
-                plain.client = None;
-                qlog_filter(&plain, from_us, to_us)?
-            }
-            None => qlog_filter(q, from_us, to_us)?,
-        };
-        let mut client_truncated = false;
-        if let Some(text) = &workload {
-            let until_s = if to_us == 0 {
-                u64::MAX
-            } else {
-                to_us / 1_000_000 + 1
-            };
-            let mut ips =
-                self.src
-                    .pipeline
-                    .workloads
-                    .load()
-                    .addresses_of(text, from_us / 1_000_000, until_s);
-            client_truncated = ips.len() > MAX_WORKLOAD_ADDRESSES;
-            ips.truncate(MAX_WORKLOAD_ADDRESSES);
-            filter.client_any = ips.into_iter().map(mapped).collect();
-            if filter.client_any.is_empty() {
-                // Nothing held by it in the window: match no row (no address is a key).
-                filter.client_ip = Some(telltale_telemetry::workload::key(text));
-            }
-        }
-        if let Some(g) = &q.group {
-            filter.group = Some(self.group_index(g)?);
-        }
-        let data_dir = self.src.config.load().node.data_dir.to_string();
-        let dir = Path::new(&data_dir).join("qlog");
-        // REQ: CLU-007 — query logs other nodes shipped here are searched too (ADR-055).
-        let shipped = crate::ship::shipped_dirs(&data_dir);
-        let mut page = if shipped.is_empty() {
-            let cursor = match &q.cursor {
-                None => None,
-                Some(c) => Some(qlog::Cursor::decode(c).ok_or_else(bad_cursor)?),
-            };
-            self.search_dir(&dir, &filter, limit, cursor, None)?
+        // REQ: OBS-028, CLU-007 (ADR-219) — `node:local` is this node's own rows, not what other
+        // nodes shipped here (the node asking for a node's rows reads those where they are kept).
+        let logs = if q.scope.as_deref() == Some("node:local") {
+            Logs::Own
         } else {
-            self.search_with_shipped(&filter, limit, q.cursor.as_deref(), dir, shipped)?
+            Logs::All
         };
-        page.client_truncated = client_truncated;
-        // REQ: FLT-017 — an address another workload held at the row's time isn't this one's.
-        if let Some(text) = &workload
-            && let Some(spans) = workload_spans(&self.src, text)
-        {
-            page.items.retain(|r| {
-                let Ok(ip) = r.client.parse::<IpAddr>() else {
-                    return false;
-                };
-                let (ip, ts) = (mapped(ip), r.ts_unix_micros / 1_000_000);
-                spans
-                    .iter()
-                    .any(|(a, f, t)| *a == ip && *f <= ts && ts < *t)
-            });
-        }
-        Ok(page)
+        self.search_logs(q, from_us, to_us, limit, logs)
+    }
+
+    // REQ: OBS-028, CLU-007 (ADR-219) — only what `node` shipped here.
+    fn shipped_queries(
+        &self,
+        node: &str,
+        q: &QueryParams,
+        from_us: u64,
+        to_us: u64,
+        limit: usize,
+    ) -> Result<QueryPage, Problem> {
+        self.search_logs(q, from_us, to_us, limit, Logs::ShippedFrom(node))
     }
 
     #[allow(clippy::too_many_lines)] // the explanation's fields, one by one
@@ -1895,6 +2067,24 @@ impl Backend for ApiBackend {
         let qtype = telltale_proto::rtype::from_name(&qtype_text)
             .ok_or_else(|| Problem::invalid(format!("`qtype`: unknown type `{qtype_text}`")))?;
         let given = p.client.as_deref().unwrap_or("127.0.0.1");
+        // REQ: API-010 (ADR-218, conditions 2 and 9) — an ID names nothing; a device recognized by
+        // client ID is refused with the reason: an explanation is asked as if from an address.
+        if crate::client_ids::is_id_value(given) {
+            return Err(crate::client_ids::id_value_refused());
+        }
+        if let Some((_, name)) = self.id_names().device(given) {
+            return Err(Problem::new(
+                Code::ClientIdDeviceUnsupported,
+                format!(
+                    "`{name}` is recognized by client ID: an explanation is asked as if from an \
+                     address"
+                ),
+            )
+            .hint(
+                "Not available yet for a device recognized by client ID. An explanation asked for \
+                 an address describes the device and groups that address is recognized as.",
+            ));
+        }
         // REQ: FLT-017 — a Kubernetes workload: as if from one of its pods.
         let pod_ip = {
             let t = self.src.pipeline.workloads.load();
@@ -2069,11 +2259,7 @@ impl Backend for ApiBackend {
                     .as_ref()
                     .or(l.path.as_ref())
                     .map_or_else(|| "inline".to_owned(), ToString::to_string);
-                let state = match meta {
-                    Some(m) if m.last_error.is_some() && !m.has_content() => "failed",
-                    Some(m) if m.has_content() => "ok",
-                    _ => "pending",
-                };
+                let state = crate::lists::state_of(meta);
                 ListInfo {
                     name: l.name.to_string(),
                     kind: label(&l.kind),
@@ -2215,7 +2401,9 @@ impl Backend for ApiBackend {
                 let (effective, from) = effective_groups(clients, c);
                 info.effective_groups = effective;
                 from.clone_into(&mut info.groups_from);
-                info.identity = device_addresses(c)
+                // REQ: OBS-025, FLT-006 (ADR-211) — at its address keys, else (a device named only
+                // by its MAC) where the MAC table recognizes it now.
+                info.identity = device_lookup_addresses(&self.src, c)
                     .into_iter()
                     .find_map(|a| identities.get(&a).cloned());
                 info
@@ -2268,7 +2456,18 @@ impl Backend for ApiBackend {
         &self,
         client: &str,
     ) -> Result<telltale_api::rhythm_api::ClientRhythm, Problem> {
-        let addr = if let Some(ip) = self
+        // REQ: API-010, OBS-031 (ADR-218) — a device recognized by client ID by its name: its
+        // rhythm is under its key, and it is named, never shown by its key; an ID names nothing.
+        if crate::client_ids::is_id_value(client) {
+            return Err(crate::client_ids::id_value_refused());
+        }
+        let device = self
+            .id_names()
+            .device(client)
+            .map(|(k, n)| (k, n.to_owned()));
+        let addr = if let Some((k, _)) = &device {
+            IpAddr::V6(std::net::Ipv6Addr::from(*k))
+        } else if let Some(ip) = self
             .workload(client)
             .and_then(|(_, key)| key.parse::<IpAddr>().ok())
         {
@@ -2288,15 +2487,29 @@ impl Backend for ApiBackend {
                     ))
                     .hint("Give a device's IP address, or the name it has on the Clients page.")
                 })?;
-            device_addresses(c)
+            // REQ: OBS-031, FLT-006 (ADR-211) — its first address key, else (a device named only
+            // by its MAC) where the MAC table recognizes it now.
+            device_lookup_addresses(&self.src, c)
                 .iter()
                 .find_map(|a| a.parse::<IpAddr>().ok())
                 .ok_or_else(|| {
-                    Problem::not_found(format!("`{client}` has no single address"))
-                        .hint("Give one of the device's IP addresses.")
+                    let by_mac = c.match_keys.iter().any(|k| {
+                        matches!(
+                            telltale_config::MatchKey::parse(k),
+                            Ok(telltale_config::MatchKey::Mac(_))
+                        )
+                    });
+                    Problem::not_found(format!("`{client}` has no single address")).hint(
+                        if by_mac {
+                            "It isn't recognized at any address now (its MAC address isn't seen \
+                             there, or isn't vouched for): give one of the device's IP addresses."
+                        } else {
+                            "Give one of the device's IP addresses."
+                        },
+                    )
                 })?
         };
-        let text = addr.to_string();
+        let text = device.map_or_else(|| addr.to_string(), |(_, n)| n);
         let Some(a) = &self.src.anomalies else {
             return Ok(telltale_api::rhythm_api::ClientRhythm {
                 client: text,
@@ -2337,6 +2550,13 @@ impl Backend for ApiBackend {
         let text = crate::kubernetes::workload_ref(client, &t)?;
         let key = telltale_telemetry::workload::key(&text);
         Some((text, std::net::Ipv6Addr::from(key).to_string()))
+    }
+
+    // REQ: API-010, OBS-001 (ADR-218) — a device recognized by client ID, by its name.
+    fn client_id_device(&self, client: &str) -> Option<(IpAddr, String)> {
+        self.id_names()
+            .device(client)
+            .map(|(k, n)| (IpAddr::V6(std::net::Ipv6Addr::from(k)), n.to_owned()))
     }
 
     fn kubernetes_workloads(&self) -> Result<Vec<telltale_api::model::WorkloadInfo>, Problem> {
@@ -2501,12 +2721,15 @@ impl Backend for ApiBackend {
         };
         // REQ: OBS-025 — findings say what the device looks like, when that's known.
         let snap = self.src.identify.snapshot();
+        // REQ: OBS-001, API-010 (ADR-218) — a client-ID device by its name, never its key (its
+        // findings' IDs follow the name, the same on every node).
+        let ids = self.id_names();
         let mut items: Vec<telltale_api::model::AnomalyFinding> = a
             .findings_with_rhythm()
             .into_iter()
             .filter(|(f, _)| f.window_start_s >= since_s)
-            .map(|(f, rhythm)| {
-                let client = telltale_telemetry::agg::client_text(f.client);
+            .filter_map(|(f, rhythm)| {
+                let (client, by_id) = shown_client(&ids, f.client)?;
                 let kind = f.kind.label();
                 let detail = match snap
                     .by_client
@@ -2516,7 +2739,7 @@ impl Backend for ApiBackend {
                     Some(l) => format!("{} The device {l}.", f.detail),
                     None => f.detail,
                 };
-                telltale_api::model::AnomalyFinding {
+                Some(telltale_api::model::AnomalyFinding {
                     // REQ: OBS-014 — the same ID on every node that finds it.
                     id: telltale_api::model::anomaly_id(
                         kind,
@@ -2526,8 +2749,12 @@ impl Backend for ApiBackend {
                         f.window_s,
                     ),
                     kind: kind.to_owned(),
+                    client_name: if by_id {
+                        Some(client.clone())
+                    } else {
+                        device_name(&self.src, f.client)
+                    },
                     client,
-                    client_name: device_name(&self.src, f.client),
                     domain: f.domain,
                     window_start: format_us(f.window_start_s.saturating_mul(1_000_000)),
                     window_seconds: f.window_s,
@@ -2544,7 +2771,7 @@ impl Backend for ApiBackend {
                     muted_by: f.muted_by,
                     // REQ: OBS-038 (ADR-186) — a storm-only mute a counted sweep names.
                     storm_mute: f.storm_mute,
-                }
+                })
             })
             .collect();
         self.annotate_acks(&mut items);
@@ -2926,6 +3153,18 @@ impl Backend for ApiBackend {
         Box::pin(async move { crate::checks::list(&cfg, body).await })
     }
 
+    // REQ: FLT-004, API-002 (ADR-206) — Check now and Refresh now, with this node's fetcher.
+    fn list_now(
+        &self,
+        w: telltale_api::ListNowWrite,
+    ) -> telltale_api::BoxFuture<Result<telltale_api::model::ListNowResult, Problem>> {
+        Box::pin(crate::list_now::run(Arc::clone(&self.src), w))
+    }
+
+    fn list_now_deadline(&self) -> std::time::Duration {
+        crate::list_now::deadline(&self.src.config.load())
+    }
+
     // REQ: OBS-024 (T13.1) — a candidate shared configuration against the one in effect, over
     // the cluster's logs (this node fans out itself: `simulate::simulate`).
     fn simulate(
@@ -2981,12 +3220,21 @@ impl Backend for ApiBackend {
         let Some(a) = &self.src.anomalies else {
             return Vec::new();
         };
+        // REQ: OBS-001, API-010 (ADR-218) — a client-ID device by its name, never its key.
+        let ids = self.id_names();
         a.new_clients(since_s)
             .into_iter()
-            .map(|(ip, first)| telltale_api::model::NewDevice {
-                client: telltale_telemetry::agg::client_text(ip),
-                client_name: device_name(&self.src, ip),
-                first_seen_unix_seconds: first,
+            .filter_map(|(ip, first)| {
+                let (client, by_id) = shown_client(&ids, ip)?;
+                Some(telltale_api::model::NewDevice {
+                    client_name: if by_id {
+                        Some(client.clone())
+                    } else {
+                        device_name(&self.src, ip)
+                    },
+                    client,
+                    first_seen_unix_seconds: first,
+                })
             })
             .collect()
     }
@@ -3109,15 +3357,30 @@ impl Backend for ApiBackend {
             return Vec::new();
         };
         let want = client.map(str::trim).filter(|c| !c.is_empty());
+        // REQ: OBS-001, API-010 (ADR-218) — a client-ID device by its name, never its key; it is
+        // asked for by that name.
+        let ids = self.id_names();
         a.new_domains(since_s, usize::MAX)
             .into_iter()
-            .map(|d| (telltale_telemetry::agg::client_text(d.client), d))
-            .filter(|(c, _)| want.is_none_or(|w| w == c))
+            .filter_map(|d| Some((shown_client(&ids, d.client)?, d)))
+            .filter(|((c, by_id), _)| {
+                want.is_none_or(|w| {
+                    if *by_id {
+                        w.eq_ignore_ascii_case(c)
+                    } else {
+                        w == c
+                    }
+                })
+            })
             .take(limit)
-            .map(|(c, d)| telltale_api::model::NewDomain {
+            .map(|((c, by_id), d)| telltale_api::model::NewDomain {
                 time: format_us(d.ts_s.saturating_mul(1_000_000)),
+                client_name: if by_id {
+                    Some(c.clone())
+                } else {
+                    device_name(&self.src, d.client)
+                },
                 client: c,
-                client_name: device_name(&self.src, d.client),
                 domain: d.domain,
                 dga_score: (d.dga_score * 100.0).round() / 100.0,
             })
@@ -3888,6 +4151,60 @@ fn device_addresses(c: &telltale_config::ClientConfig) -> Vec<String> {
             telltale_telemetry::agg::client_text(o)
         })
         .collect()
+}
+
+/// REQ: FLT-006, OBS-025, OBS-031, CLU-002 (ADR-211) — the addresses a named device is looked up at
+/// for its identity and rhythm by name and the Clients page's guess. A device with single-address
+/// keys is looked up there alone, as [`device_addresses`] gives them (exactly as before). A device
+/// with none is looked up where the MAC table holds one of its MAC keys now (the kernel's entries,
+/// then the router bindings this node and the members vouch for), and only where the
+/// identification chain gives this very device: a withheld, shared or absent MAC, or a router's MAC
+/// with `router_macs` off, gives no address, and an address another key or source claims is never
+/// this device's. In the table's order (IPv4 first, then by address), as the query log shows them.
+/// No MAC is in the result. At query-log privacy level 2 and above, which hide clients, a device is
+/// never looked up by its MAC (as `recognition` is left out there): it keeps its address keys alone.
+/// For API reads, never the query path.
+fn device_lookup_addresses(src: &Sources, c: &telltale_config::ClientConfig) -> Vec<String> {
+    let addrs = device_addresses(c);
+    // REQ: FLT-006 (ADR-211, ADR-102) — the address a device has now is what level 2 hides.
+    if !addrs.is_empty() || src.config.load().telemetry.qlog.privacy_level >= 2 {
+        return addrs;
+    }
+    let macs: Vec<[u8; 6]> = c
+        .match_keys
+        .iter()
+        .filter_map(|k| match telltale_config::MatchKey::parse(k) {
+            // A MAC that can identify a device: not all zero, and unicast.
+            Ok(telltale_config::MatchKey::Mac(m)) if m != [0; 6] && m[0] & 1 == 0 => Some(m),
+            _ => None,
+        })
+        .collect();
+    if macs.is_empty() {
+        return Vec::new();
+    }
+    let state = src.pipeline.current();
+    let clients = &state.policy.clients;
+    let table = src.pipeline.neighbors.table();
+    let mut out: Vec<String> = Vec::new();
+    for mac in macs {
+        for ip in table.addresses_of(mac) {
+            let id = clients.identify(
+                ip,
+                None,
+                None,
+                &src.pipeline.neighbors,
+                &src.pipeline.workloads,
+            );
+            let this_one = clients
+                .client(id)
+                .is_some_and(|d| &*d.name == c.name.as_str());
+            let text = telltale_telemetry::agg::client_text(mapped(ip));
+            if this_one && !out.contains(&text) {
+                out.push(text);
+            }
+        }
+    }
+    out
 }
 
 /// The groups that apply to a configured device and where they come from (ADR-050): its
@@ -5747,16 +6064,16 @@ fn local_file_guard(w: &ManagedWrite, current: Option<&str>) -> Result<(), Probl
 }
 
 /// REQ: OBS-010, API-002 (ADR-179) — the credential-file fields an alert destination (as JSON)
-/// names.
-fn credential_fields(d: &serde_json::Value) -> Vec<&'static str> {
-    ["token_file", "password_file"]
+/// names. (`pub(crate)` for `alerts`' test that every such field is guarded everywhere.)
+pub(crate) fn credential_fields(d: &serde_json::Value) -> Vec<&'static str> {
+    ["token_file", "password_file", "bot_token_file"]
         .into_iter()
         .filter(|f| d.get(*f).is_some_and(|v| !v.is_null()))
         .collect()
 }
 
 /// REQ: OBS-010, API-002 (ADR-179) — only an administrator adds or changes an alert destination
-/// that names a credential file (`token_file`, `password_file`) before or after the change. The
+/// that names a credential file ([`credential_fields`]) before or after the change. The
 /// server reads that file when it sends and puts what it holds in the request to the
 /// destination's address (or the mail server's login), so choosing the file, or where its content
 /// goes, is for someone trusted with the node's secrets. A delete only takes away: the operator
@@ -5804,8 +6121,12 @@ fn router_guard(w: &ManagedWrite) -> Result<(), Problem> {
 /// names is in a folder meant for secrets ([`crate::secret_path`]): otherwise a 422 that names the
 /// field and the folders. The message is the same whatever is, or isn't, at that path. Blocking
 /// (the check may look at the filesystem; writes are planned on a blocking thread).
-fn credential_place(d: &telltale_config::AlertDestination, data_dir: &str) -> Result<(), Problem> {
+pub(crate) fn credential_place(
+    d: &telltale_config::AlertDestination,
+    data_dir: &str,
+) -> Result<(), Problem> {
     for (field, path) in [
+        ("bot_token_file", &d.bot_token_file),
         ("token_file", &d.token_file),
         ("password_file", &d.password_file),
     ] {
@@ -5899,6 +6220,23 @@ fn plan_override(
     // REQ: API-002, T8.2 (ADR-181) — routers are an administrator's (checked again here, where
     // every write is planned; `do_write_managed` checks before a body's keys are looked at).
     router_guard(w)?;
+    // REQ: T8.2, API-002 (ADR-208) — a FRITZ!Box from the UI or the API signs in, so its
+    // password is pasted, sent only over https:// and kept like any router key; one read
+    // without a sign-in (a box's open TR-064) stays the configuration file's (ADR-207).
+    if w.kind == ManagedKind::Router
+        && let Some(body) = w.body.as_ref()
+        && body.get("type").and_then(serde_json::Value::as_str) == Some("fritzbox")
+        && body
+            .get("username")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|u| u.trim().is_empty())
+    {
+        return Err(Problem::new(
+            Code::InvalidConfig,
+            "`username`: a FRITZ!Box router set through the UI or the API signs in with a username and its password",
+        )
+        .hint("Give a FRITZ!Box user and paste its password, over the box's https:// address (port 49443). A box read without a sign-in is a `[[router]]` entry in the configuration file."));
+    }
     // REQ: OBS-010, API-002 (ADR-179) — before anything else about the body is checked, so
     // whoever is refused learns nothing more.
     if w.kind == ManagedKind::AlertDestination {
@@ -6079,6 +6417,7 @@ impl ApiBackend {
             Option<telltale_telemetry::agg::ClientStatus>,
         )>,
     ) -> Vec<TopItem> {
+        let ids = self.id_names();
         tops.into_iter()
             // The router's own lookups come from loopback and are not a device. Keep
             // them out of "top clients"; the query log still shows them as the router.
@@ -6099,13 +6438,27 @@ impl ApiBackend {
                         cached: s.cached,
                         forwarded: s.forwarded,
                     }),
-                }
+                    by_client_id,
+                })
             })
             .collect()
     }
 
-    /// For a client row of a top list: its device name and the groups that apply to it now.
+    /// For a client row of a top list: its device name and the groups that apply to it now (the
+    /// lists look the client-ID devices up once, with [`Self::client_labels_with`]).
+    #[cfg(test)]
     fn client_labels(&self, kind: TopKind, key: &str) -> (Option<String>, Vec<String>) {
+        self.client_labels_with(&self.id_names(), kind, key)
+    }
+
+    /// [`Self::client_labels`] with the client-ID devices already looked up.
+    fn client_labels_with(
+        &self,
+        ids: &crate::client_ids::Names,
+        kind: TopKind,
+        key: &str,
+    ) -> (Option<String>, Vec<String>) {
+        use telltale_telemetry::client_id::{Synthetic, synthetic};
         let Some(ip) = (kind == TopKind::Clients)
             .then(|| key.parse::<IpAddr>().ok())
             .flatten()
@@ -6114,15 +6467,45 @@ impl ApiBackend {
         };
         let state = self.src.pipeline.current();
         let clients = &state.policy.clients;
-        // REQ: FLT-017 — a workload's key: its name, and its group (else the default's).
-        if telltale_telemetry::workload::is_key(&mapped(ip)) {
-            let t = self.src.pipeline.workloads.load();
-            let name = t.key_name(&mapped(ip)).map(str::to_owned);
-            let group = t
-                .by_key(&mapped(ip))
-                .and_then(|w| w.group.as_deref().map(str::to_owned))
-                .unwrap_or_else(|| "default".to_owned());
-            return (name, vec![group]);
+        match synthetic(&mapped(ip)) {
+            // REQ: FLT-017 — a workload's key: its name, and its group (else the default's).
+            Some(Synthetic::Workload) => {
+                let t = self.src.pipeline.workloads.load();
+                let name = t.key_name(&mapped(ip)).map(str::to_owned);
+                let group = t
+                    .by_key(&mapped(ip))
+                    .and_then(|w| w.group.as_deref().map(str::to_owned))
+                    .unwrap_or_else(|| "default".to_owned());
+                return (name, vec![group]);
+            }
+            // REQ: OBS-001 (ADR-218, condition 8) — a client-ID device's key: its name and its own
+            // groups, from the device list; nothing is looked up by the key.
+            Some(Synthetic::Device) => {
+                let Some(name) = ids.name(&mapped(ip)) else {
+                    return (None, Vec::new());
+                };
+                let groups = clients
+                    .clients()
+                    .iter()
+                    .position(|c| &*c.name == name)
+                    .and_then(|i| u16::try_from(i).ok())
+                    .map(|i| {
+                        clients
+                            .group_names(telltale_policy::Identity {
+                                client: Some(i),
+                                source: telltale_policy::IdSource::ClientId,
+                                net: None,
+                            })
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return (Some(name.to_owned()), groups);
+            }
+            // The forged-source value names nothing and is looked up nowhere.
+            Some(Synthetic::Forged) => return (None, Vec::new()),
+            None => {}
         }
         let id = clients.identify(
             ip,
@@ -7617,6 +8000,11 @@ mod local_access_tests;
 #[path = "api_backend_local_file_tests.rs"]
 mod local_file_tests;
 
+// REQ: FLT-004, API-002 (ADR-206) — Check now and Refresh now through the real routes.
+#[cfg(test)]
+#[path = "api_backend_list_now_tests.rs"]
+mod list_now_tests;
+
 // REQ: API-002, T8.2 (ADR-181) — routers made through the API, and their pasted keys.
 #[cfg(test)]
 #[path = "api_backend_router_tests.rs"]
@@ -7643,3 +8031,9 @@ mod recognition_tests;
 #[cfg(test)]
 #[path = "api_backend_managed_base_tests.rs"]
 mod managed_base_tests;
+
+// REQ: OBS-001, OBS-003, API-010 (ADR-218) — devices recognized by client ID in the per-device
+// analytics, by their names.
+#[cfg(test)]
+#[path = "api_backend_client_id_tests.rs"]
+mod client_id_tests;

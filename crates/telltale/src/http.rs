@@ -538,6 +538,53 @@ fn peer_maintenance_metrics(
     }
 }
 
+/// REQ: CLU-004 (ADR-174), CLU-009, CLU-001, OBS-005 — what this node refused, by reason: the
+/// federated reads (`telltale_federated_refused_total`) and the joins
+/// (`telltale_cluster_join_refused_total`); and the cluster port's connections, open and ended.
+fn refusal_metrics(c: &telltale_cluster::net::Cluster, w: &mut PromWriter) {
+    crate::federated::render_metrics(w);
+    join_refusal_metrics(&c.join_refusals(), w);
+    port_metrics(c, w);
+}
+
+/// REQ: CLU-001, OBS-005 — `telltale_cluster_port_connections{kind}` (open now) and
+/// `telltale_cluster_port_ended_total{reason}` (ended by the port since this node started), every
+/// kind and reason (zeros included).
+fn port_metrics(c: &telltale_cluster::net::Cluster, w: &mut PromWriter) {
+    let name = "telltale_cluster_port_connections";
+    w.family(
+        name,
+        "gauge",
+        "Connections open on the cluster port, by kind: handshake (its TLS handshake isn't done), unauthenticated (without a member certificate: a node joining or asking for the CA, a removed node, anything else), member (a cluster member's).",
+    );
+    for (kind, n) in c.port_connections() {
+        w.sample(name, &[("kind", kind)], n);
+    }
+    let name = "telltale_cluster_port_ended_total";
+    w.family(
+        name,
+        "counter",
+        "Connections the cluster port ended since this node started, by reason: handshake (its TLS handshake didn't finish in time), unauthenticated_lifetime (a connection without a member certificate reached its time limit: no request within 5 s of its TLS handshake, or 10 s since it), request_budget (such a connection made its 2 requests), unauthenticated_limit (a connection without a member certificate, or one whose TLS handshake isn't done, was closed for lack of room: to make room for a newer one, or a new one when no room could be made).",
+    );
+    for (reason, n) in c.port_ended() {
+        w.sample(name, &[("reason", reason)], n);
+    }
+}
+
+/// REQ: CLU-009, OBS-005 — `telltale_cluster_join_refused_total{reason}`: the joins this node
+/// refused since it started, every reason (zeros included).
+fn join_refusal_metrics(counts: &[(&str, u64)], w: &mut PromWriter) {
+    let name = "telltale_cluster_join_refused_total";
+    w.family(
+        name,
+        "counter",
+        "Joins this node refused since it started, by reason: secret (the secret is no join token still valid and isn't the bootstrap secret; these don't count toward the joins accepted per minute), limit (the minute's accepted joins were all taken), request (too large, unreadable, asking for more than its join token allows, or a certificate request that can't be signed).",
+    );
+    for &(reason, n) in counts {
+        w.sample(name, &[("reason", reason)], n);
+    }
+}
+
 fn cluster_metrics(src: &Sources, w: &mut PromWriter) {
     if let Some(c) = &src.cluster {
         let now = std::time::SystemTime::now()
@@ -608,8 +655,8 @@ fn cluster_metrics(src: &Sources, w: &mut PromWriter) {
         election_metrics(c, w);
         rollout_metrics(src, w);
         git_metrics(src, w);
-        // REQ: CLU-004 (ADR-174) — the federated reads this node refused, by reason.
-        crate::federated::render_metrics(w);
+        // REQ: CLU-004 (ADR-174), CLU-009 — the federated reads and the joins this node refused.
+        refusal_metrics(c, w);
         w.family(
             "telltale_cluster_behind_seconds",
             "gauge",
@@ -667,6 +714,8 @@ pub(crate) fn render(src: &Sources) -> String {
         render_lists(&mut w, &l.fetcher, &src.config.load());
         render_filter(&mut w, &l);
     }
+    // REQ: FLT-004, OBS-005 (ADR-206) — Check now and Refresh now run on this node.
+    crate::list_now::render_metrics(&mut w);
     render_shadow(&mut w, &src.shadow);
     render_traces(&mut w, src);
     render_lookup_mode(&mut w, src);
@@ -1173,6 +1222,7 @@ fn render_mac_table(w: &mut PromWriter, neighbors: &telltale_policy::Neighbors) 
 /// REQ: DNS-011 — DNSSEC verdicts on forwarded answers (`spec/06` §5).
 fn render_dnssec(w: &mut PromWriter, s: &telltale_upstream::dnssec::Stats) {
     use std::sync::atomic::Ordering::Relaxed;
+    use telltale_upstream::dnssec::QuestionKind;
     let name = "telltale_dnssec_validation_total";
     let f = w.family(
         name,
@@ -1208,6 +1258,73 @@ fn render_dnssec(w: &mut PromWriter, s: &telltale_upstream::dnssec::Stats) {
     ] {
         f.sample(name, &[("result", result)], v.load(Relaxed));
     }
+    // REQ: OBS-001, DNS-011 (ADR-216) — the validator's own questions, by what they are for.
+    let name = "telltale_dnssec_questions_total";
+    let f = w.family(
+        name,
+        "counter",
+        "Questions the DNSSEC validator sent to the upstream group, by type: question (the query's own), ns, ds, dnskey and soa (lookups the proof of its answer needs, and link-by-link questions of those types), other (any other type: link-by-link validation's CNAME and end questions). Each counts once however many attempts the group makes, also when its validation ends after the client's wait.",
+    );
+    for k in QuestionKind::ALL {
+        f.sample(name, &[("type", k.label())], s.questions_of(k));
+    }
+    let name = "telltale_dnssec_question_seconds_total";
+    let f = w.family(
+        name,
+        "counter",
+        "Time the DNSSEC validator's questions waited on the upstream group, by type (as telltale_dnssec_questions_total). Rate over that family's rate: the average wait per question.",
+    );
+    for k in QuestionKind::ALL {
+        f.sample(name, &[("type", k.label())], s.question_seconds_of(k));
+    }
+    render_question_cache(w, s);
+}
+
+/// REQ: DNS-011, NFR-001 (ADR-217) — the DNSSEC validator's question cache: its answers and misses
+/// by type, and what it keeps.
+fn render_question_cache(w: &mut PromWriter, s: &telltale_upstream::dnssec::Stats) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use telltale_upstream::dnssec::QuestionKind;
+    let name = "telltale_dnssec_question_cache_total";
+    let f = w.family(
+        name,
+        "counter",
+        "The DNSSEC validator's own NS, DS, DNSKEY and SOA questions, by type and by whether the validator's question cache answered them (hit: a kept answer, or the outcome of the same question another validation was asking) or they went to the upstream group (miss).",
+    );
+    for k in [
+        QuestionKind::Ns,
+        QuestionKind::Ds,
+        QuestionKind::Dnskey,
+        QuestionKind::Soa,
+    ] {
+        for (result, hit) in [("hit", true), ("miss", false)] {
+            f.sample(
+                name,
+                &[("type", k.label()), ("result", result)],
+                s.question_cache_of(k, hit),
+            );
+        }
+    }
+    w.family(
+        "telltale_dnssec_question_cache_entries",
+        "gauge",
+        "Answers kept in the DNSSEC validator's question caches (one per upstream group, and one per group and upstream a bogus answer's second validation leaves out).",
+    )
+    .sample(
+        "telltale_dnssec_question_cache_entries",
+        &[],
+        s.question_cache_entries.load(Relaxed),
+    );
+    w.family(
+        "telltale_dnssec_question_cache_bytes",
+        "gauge",
+        "Bytes of the answers kept in the DNSSEC validator's question caches.",
+    )
+    .sample(
+        "telltale_dnssec_question_cache_bytes",
+        &[],
+        s.question_cache_bytes.load(Relaxed),
+    );
 }
 
 /// REQ: CLU-007 — query-log ship mode, sending and receiving.
@@ -1623,8 +1740,9 @@ fn render_upstreams(w: &mut PromWriter, router: &Router) {
 }
 
 /// REQ: UPS-008, OBS-011 — connections to stream upstreams (TCP, DoT, DoH, UDP's TCP
-/// fallback): how often they open, how long that takes, TLS resumption, and why they end.
-/// Upstreams that never opened one (UDP-only so far, DoQ, plugins) are left out.
+/// fallback) and (ADR-213) DoQ upstreams: how often they open, how long that takes, TLS
+/// resumption, and why they end. Upstreams that never opened one (UDP-only so far, plugins)
+/// are left out.
 fn render_upstream_connections(w: &mut PromWriter, router: &Router) {
     let snaps: Vec<_> = router
         .upstreams()
@@ -1649,7 +1767,7 @@ fn render_upstream_connections(w: &mut PromWriter, router: &Router) {
     w.family(
         "telltale_upstream_connect_seconds_total",
         "counter",
-        "Time spent opening connections (TCP and TLS): divide by the ok opens for the mean.",
+        "Time spent opening connections (TCP and TLS, or the QUIC handshake for DoQ): divide by the ok opens for the mean.",
     );
     for (name, c) in &snaps {
         #[allow(clippy::cast_precision_loss)] // microseconds, far below 2^52
@@ -1676,7 +1794,7 @@ fn render_upstream_connections(w: &mut PromWriter, router: &Router) {
     w.family(
         "telltale_upstream_connections_closed_total",
         "counter",
-        "Pooled connections ended, by reason: idle, server (closed or reset by it), write_failed, unanswered (queries waited 3 s with nothing coming back), unused.",
+        "Pooled connections and DoQ connections ended, by reason: idle (for DoQ, QUIC's idle timeout), server (closed or reset by it), write_failed, unanswered (queries waited 3 s with nothing coming back), unused.",
     );
     for (name, c) in &snaps {
         for (why, n) in telltale_upstream::Close::ALL.iter().zip(c.closed) {
@@ -1690,7 +1808,7 @@ fn render_upstream_connections(w: &mut PromWriter, router: &Router) {
     w.family(
         "telltale_upstream_connection_retries_total",
         "counter",
-        "Queries sent again on a fresh connection because the pooled one closed first.",
+        "Queries sent again on a fresh connection because the pooled one closed first, or the reused DoQ connection was gone.",
     );
     for (name, c) in &snaps {
         w.sample(
@@ -1702,7 +1820,7 @@ fn render_upstream_connections(w: &mut PromWriter, router: &Router) {
     w.family(
         "telltale_upstream_connections",
         "gauge",
-        "Open pooled connections (TCP and DoT; DoH keeps one HTTP/2 connection outside the pool).",
+        "Open pooled connections (TCP and DoT) and DoQ connections (at most one in use per upstream); DoH keeps one HTTP/2 connection outside the pool.",
     );
     for (name, c) in &snaps {
         w.sample(
@@ -1867,18 +1985,25 @@ fn render_exported(w: &mut PromWriter, src: &Sources) {
         );
         let mut clients: Vec<_> = ex.clients.iter().collect();
         clients.sort();
+        // REQ: OBS-005, OBS-001 (ADR-218) — a client-ID device by its name, never its key; a key
+        // no device has now (renamed, removed) counts in `other`.
+        let ids = crate::client_ids::Names::of(&src.pipeline.current().policy.clients);
+        let mut other = ex.clients_other;
         for (ip, n) in clients {
-            let ip = telltale_telemetry::agg::client_text(*ip);
+            let Some((client, _)) = crate::api_backend::shown_client(&ids, *ip) else {
+                other = other.saturating_add(*n);
+                continue;
+            };
             w.sample(
                 "telltale_client_queries_total",
-                &[("client", ip.as_str())],
+                &[("client", client.as_str())],
                 *n,
             );
         }
         w.sample(
             "telltale_client_queries_total",
             &[("client", "other")],
-            ex.clients_other,
+            other,
         );
     }
 
@@ -2079,8 +2204,19 @@ fn write_doh_metrics(w: &mut PromWriter, src: &Sources) {
         ),
         (
             "telltale_doh_bad_requests_total",
-            "DoH requests refused with a 4xx status (path, method, media type, message).",
+            "DoH requests refused with a 4xx status (path, method, media type, message, a POST body over the deadline).",
             dsum(|s| s.bad_requests.load(Relaxed)),
+        ),
+        // REQ: DNS-003, OBS-005 (ADR-215) — slow and silent DoH clients, like the TCP counters.
+        (
+            "telltale_doh_stalled_closed_total",
+            "DoH connections closed because an answer waited past the deadline for room for its next part.",
+            dsum(|s| s.stalled_closed.load(Relaxed)),
+        ),
+        (
+            "telltale_doh_idle_closed_total",
+            "DoH connections closed after the idle limit with no open request on them.",
+            dsum(|s| s.idle_closed.load(Relaxed)),
         ),
     ] {
         w.family(name, "counter", help).sample(name, &[], v);

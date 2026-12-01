@@ -245,6 +245,8 @@ fn obs_005_render_includes_core_families() {
         "telltale_udp_received_total",
         "telltale_tcp_connections_total",
         "telltale_tcp_stalled_closed_total",
+        "telltale_doh_stalled_closed_total",
+        "telltale_doh_idle_closed_total",
     ] {
         assert!(
             text.contains(&format!("# TYPE {family} ")),
@@ -253,6 +255,23 @@ fn obs_005_render_includes_core_families() {
     }
     assert!(text.contains("telltale_queries_total{proto=\"udp\",status=\"cached\"} 1"));
     assert!(text.contains("telltale_local_records 0"));
+}
+
+/// REQ: FLT-004, OBS-005 (ADR-206) — Check now and Refresh now are one counter by op and result,
+/// every series there from the start, on a node with lists or without.
+#[test]
+fn flt_004_the_manual_list_counter_is_exported() {
+    let text = render(&sources());
+    assert!(
+        text.contains("# TYPE telltale_list_manual_total counter\n"),
+        "{text}"
+    );
+    for op in ["check", "refresh"] {
+        for result in ["updated", "unchanged", "held", "failed", "refused"] {
+            let series = format!("telltale_list_manual_total{{op=\"{op}\",result=\"{result}\"}}");
+            assert!(sample_value(&text, &series).is_some(), "{series}");
+        }
+    }
 }
 
 /// REQ: DNS-020 (ADR-039) — connections whose PROXY header named no client address are one
@@ -323,6 +342,161 @@ fn dns_003_forwarded_refusals_are_exported_by_reason() {
     for kind in ["local", "unspec", "unix"] {
         let series = format!("telltale_proxy_protocol_no_address_total{{kind=\"{kind}\"}}");
         assert_eq!(sample_value(&text, &series), Some(0), "{series}");
+    }
+}
+
+/// REQ: CLU-009, OBS-005 — the joins a node refused, by reason, in `/metrics`: every reason is there
+/// from the start, at 0. Through the cluster listener, a join with a wrong secret counts as
+/// `secret`, and one whose join token doesn't allow what it asks for (an eligible node) as
+/// `request`; neither as `limit`.
+#[tokio::test(flavor = "multi_thread")]
+async fn clu_009_join_refusals_are_exported_by_reason() {
+    use telltale_cluster::node::{Identity, JoinRequest};
+    let dir = tempfile::tempdir().unwrap();
+    let addr = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let url = format!("https://{addr}");
+    let id = Identity::init(dir.path(), "home", vec![url], "home").unwrap();
+    let token = id.create_token(600, None).unwrap();
+    let cluster = telltale_cluster::net::Cluster::new(id, "0.1.0");
+    let mut src = sources();
+    src.cluster = Some(Arc::clone(&cluster));
+    let text = render(&src);
+    assert!(
+        text.contains("# TYPE telltale_cluster_join_refused_total counter\n"),
+        "{text}"
+    );
+    for reason in ["secret", "limit", "request"] {
+        let series = format!("telltale_cluster_join_refused_total{{reason=\"{reason}\"}}");
+        assert_eq!(sample_value(&text, &series), Some(0), "{series}");
+    }
+
+    let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+    tokio::spawn(telltale_cluster::net::serve(
+        Arc::clone(&cluster),
+        addr,
+        stop,
+    ));
+    let mut up = false;
+    for _ in 0..200 {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(up, "the cluster listener came up");
+    let req = |secret: &str, eligible: bool| JoinRequest {
+        witness: false,
+        ephemeral: false,
+        secret: secret.into(),
+        csr_pem: telltale_cluster::pki::new_node_key().unwrap().csr_pem,
+        advertise: vec![],
+        site: "pi".into(),
+        eligible,
+        version: "0.1.0".into(),
+    };
+    for _ in 0..2 {
+        let e = telltale_cluster::net::join(&token, &req("tt_wrong", false))
+            .await
+            .unwrap_err();
+        assert!(e.contains("unknown or expired"), "{e}");
+    }
+    let e = telltale_cluster::net::join(&token, &req(&token.secret, true))
+        .await
+        .unwrap_err();
+    assert!(e.contains("can't bring an eligible node"), "{e}");
+    let text = render(&src);
+    for (reason, want) in [("secret", 2), ("limit", 0), ("request", 1)] {
+        let series = format!("telltale_cluster_join_refused_total{{reason=\"{reason}\"}}");
+        assert_eq!(sample_value(&text, &series), Some(want), "{series}");
+    }
+}
+
+/// REQ: CLU-001, OBS-005 — the cluster port's connections in `/metrics`: open now by kind, and
+/// ended by the port by reason, every label from the start at 0. Through a listener with its
+/// limits scaled down, a connection that never sends a TLS `ClientHello` is open as `handshake`,
+/// then ended by the port as `handshake`.
+#[tokio::test(flavor = "multi_thread")]
+async fn clu_001_cluster_port_connections_and_endings_are_exported() {
+    use telltale_cluster::node::Identity;
+    let dir = tempfile::tempdir().unwrap();
+    let addr = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let id = Identity::init(dir.path(), "home", vec![format!("https://{addr}")], "home").unwrap();
+    let cluster = telltale_cluster::net::Cluster::new(id, "0.1.0");
+    let mut src = sources();
+    src.cluster = Some(Arc::clone(&cluster));
+    let text = render(&src);
+    assert!(
+        text.contains("# TYPE telltale_cluster_port_connections gauge\n")
+            && text.contains("# TYPE telltale_cluster_port_ended_total counter\n"),
+        "{text}"
+    );
+    let open = |text: &str, kind: &str| {
+        sample_value(
+            text,
+            &format!("telltale_cluster_port_connections{{kind=\"{kind}\"}}"),
+        )
+    };
+    let ended = |text: &str, reason: &str| {
+        sample_value(
+            text,
+            &format!("telltale_cluster_port_ended_total{{reason=\"{reason}\"}}"),
+        )
+    };
+    for kind in ["handshake", "unauthenticated", "member"] {
+        assert_eq!(open(&text, kind), Some(0), "{kind}");
+    }
+    let reasons = [
+        "handshake",
+        "unauthenticated_lifetime",
+        "request_budget",
+        "unauthenticated_limit",
+    ];
+    for reason in reasons {
+        assert_eq!(ended(&text, reason), Some(0), "{reason}");
+    }
+
+    // 100 ms a second: 0.5 s to the `ClientHello`.
+    let limits = telltale_cluster::net::Limits::scaled(Duration::from_millis(100));
+    let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+    tokio::spawn(telltale_cluster::net::serve_with_limits(
+        Arc::clone(&cluster),
+        addr,
+        stop,
+        limits,
+    ));
+    let mut silent = None;
+    for _ in 0..200 {
+        if let Ok(s) = tokio::net::TcpStream::connect(addr).await {
+            silent = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let _silent = silent.expect("the cluster listener came up");
+    let mut seen_open = false;
+    for _ in 0..400 {
+        let text = render(&src);
+        seen_open |= open(&text, "handshake") == Some(1);
+        if ended(&text, "handshake") == Some(1) && open(&text, "handshake") == Some(0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let text = render(&src);
+    assert!(seen_open, "open as handshake while it sends nothing");
+    assert_eq!(ended(&text, "handshake"), Some(1), "{text}");
+    assert_eq!(open(&text, "handshake"), Some(0));
+    for reason in &reasons[1..] {
+        assert_eq!(ended(&text, reason), Some(0), "{reason}");
     }
 }
 
@@ -425,6 +599,79 @@ fn obs_001_metrics_show_both_stage_series() {
         let line = format!("telltale_stage_duration_seconds_count{{stage=\"{stage}\"}} {count}");
         assert!(text.contains(&line), "{line}: {text}");
     }
+}
+
+/// REQ: OBS-001, OBS-005 (ADR-216) — `/metrics` shows the DNSSEC validator's questions by type, and
+/// the time they waited: one series per type in each family, all six types, the counts as counted.
+#[test]
+fn obs_001_metrics_show_dnssec_question_families() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use telltale_upstream::dnssec::QuestionKind;
+    let src = sources();
+    let s = &src.pipeline.dnssec_stats;
+    s.questions[QuestionKind::Ns.index()].fetch_add(3, Relaxed);
+    s.question_us[QuestionKind::Ns.index()].fetch_add(1_500_000, Relaxed);
+    s.questions[QuestionKind::Question.index()].fetch_add(1, Relaxed);
+    let text = render(&src);
+    for family in [
+        "telltale_dnssec_questions_total",
+        "telltale_dnssec_question_seconds_total",
+    ] {
+        assert!(
+            text.contains(&format!("# TYPE {family} counter")),
+            "{family}: {text}"
+        );
+        let series = text
+            .lines()
+            .filter(|l| l.starts_with(&format!("{family}{{")))
+            .count();
+        assert_eq!(series, 6, "{family}: one series per type");
+        for k in QuestionKind::ALL {
+            let label = format!("{family}{{type=\"{}\"}} ", k.label());
+            assert!(text.contains(&label), "{label}: {text}");
+        }
+    }
+    for line in [
+        "telltale_dnssec_questions_total{type=\"ns\"} 3",
+        "telltale_dnssec_questions_total{type=\"question\"} 1",
+        "telltale_dnssec_questions_total{type=\"ds\"} 0",
+        "telltale_dnssec_question_seconds_total{type=\"ns\"} 1.5",
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line}: {text}");
+    }
+}
+
+/// REQ: DNS-011, NFR-001, OBS-005 (ADR-217) — `/metrics` shows the DNSSEC validator's question
+/// cache: its answers (`hit`) and the questions it could have answered that went upstream (`miss`),
+/// for NS, DS, DNSKEY and SOA, and the answers it keeps and their bytes.
+#[test]
+fn dns_011_metrics_show_the_question_cache() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use telltale_upstream::dnssec::QuestionKind;
+    let src = sources();
+    let s = &src.pipeline.dnssec_stats;
+    s.question_cache_hits[QuestionKind::Ds.index()].fetch_add(3, Relaxed);
+    s.question_cache_misses[QuestionKind::Ns.index()].fetch_add(2, Relaxed);
+    s.question_cache_entries.fetch_add(7, Relaxed);
+    s.question_cache_bytes.fetch_add(4096, Relaxed);
+    let text = render(&src);
+    let family = "telltale_dnssec_question_cache_total";
+    assert!(text.contains(&format!("# TYPE {family} counter")), "{text}");
+    let series = text
+        .lines()
+        .filter(|l| l.starts_with(&format!("{family}{{")))
+        .count();
+    assert_eq!(series, 8, "four types, hit and miss");
+    for line in [
+        "telltale_dnssec_question_cache_total{type=\"ds\",result=\"hit\"} 3",
+        "telltale_dnssec_question_cache_total{type=\"ns\",result=\"miss\"} 2",
+        "telltale_dnssec_question_cache_total{type=\"dnskey\",result=\"hit\"} 0",
+        "telltale_dnssec_question_cache_entries 7",
+        "telltale_dnssec_question_cache_bytes 4096",
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line}: {text}");
+    }
+    assert!(text.contains("# TYPE telltale_dnssec_question_cache_entries gauge"));
 }
 
 /// REQ: OBS-002, OBS-005 — rings of threads that share a name (Tokio's workers) are one
@@ -580,10 +827,8 @@ fn flt_004_disabled_lists_are_left_out_of_the_list_metrics() {
     });
     let _ = fetcher.due(&specs, 1_000_000);
     let src = sources();
-    src.lists.store(Some(Arc::new(ListsShared {
-        fetcher,
-        compiled: std::sync::Mutex::new(None),
-    })));
+    src.lists
+        .store(Some(Arc::new(ListsShared::detached(fetcher))));
     let list_lines = |src: &Sources, name: &str| -> Vec<String> {
         render(src)
             .lines()

@@ -7,10 +7,19 @@
 //!   An API key (`X-API-KEY`), or a local username and password.
 //! - **OPNsense**: the DHCP leases (Dnsmasq, Kea, or ISC, whichever the box runs), with an
 //!   API key and secret.
+//! - **MikroTik** (RouterOS v7, ADR-224): the DHCP server's leases over the REST API
+//!   (`/rest/ip/dhcp-server/lease`), with a (read-only) RouterOS user. The bound leases are the
+//!   connected devices; a static lease that isn't bound now is an offline one, named by its
+//!   comment, else the host name the device last sent.
+//! - **FRITZ!Box**: the TR-064 Hosts entries in `client_subnets`. Signed in (a user and its
+//!   password, HTTP Digest; ADR-208), the whole host list at once; without a sign-in (config
+//!   file only), one request a host. Read by full cluster members, not resolver pods.
 //!
 //! Polled every `interval_secs`; the result replaces that router's part of the lease view
 //! the naming falls back to (after configured device names and TelltaleDNS's own DHCP).
 //! Never on the DNS path; a router that's down keeps its last answer and is logged.
+
+mod fritzbox;
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -24,6 +33,7 @@ use telltale_config::{RouterConfig, RouterKind};
 use tracing::{debug, info, warn};
 
 use crate::devices::{Lease, Leases};
+use fritzbox::Failed;
 
 /// How often the routers in effect are compared with the ones last read (ADR-181).
 const CHANGE_CHECK: Duration = Duration::from_secs(5);
@@ -42,14 +52,17 @@ pub(crate) type Device = (String, Ipv4Addr, Option<String>);
 /// 130 bytes each, against the cluster channel's 1 MiB frame) and sit in memory on every node.
 pub(crate) const OFFLINE_MAX: usize = 1024;
 
-/// What one poll of a router found: the devices it reports now, and (UniFi) the offline clients
+/// What one poll of a router found: the devices it reports now, and (UniFi, MikroTik) the offline clients
 /// it remembers, kept apart because only the first are "seen" (ADR-166).
+#[derive(Debug)]
 pub(crate) struct Polled {
     pub(crate) now: Seen,
     pub(crate) offline: Seen,
     /// REQ: FLT-006 (ADR-183) — UniFi: the MACs of connected clients whose address isn't
     /// `ip` (UniFi gave `last_ip` or `fixed_ip`): the client is connected, but where it is now
-    /// isn't known, so that address can't identify a device. Empty for other routers.
+    /// isn't known, so that address can't identify a device. MikroTik (ADR-224): the MACs of bound
+    /// leases reported without their `active-address` or `active-mac-address`. Empty for other
+    /// routers.
     pub(crate) not_current: HashSet<String>,
 }
 
@@ -72,7 +85,8 @@ pub(crate) const STALE_AFTER_S: u64 = 900;
 /// REQ: FLT-006 (ADR-183) — the longest a router that feeds identification waits between reads,
 /// in seconds: 10 minutes, so what an answer says is never more than about that old when the next
 /// one replaces it (silence alone doesn't bound the age of an answer from a router read once an
-/// hour), and a read that fails (asked again every 15 s) has the rest of the 15 minutes of
+/// hour), and a read that fails (asked again every 15 s, or after the backoff of a FRITZ!Box or a
+/// MikroTik router: [`read_in_round`]) has the rest of the 15 minutes of
 /// [`STALE_AFTER_S`] to succeed before the router counts as silent and every address it gave is
 /// withheld on this node and on the members.
 pub(crate) const IDENTIFY_POLL_MAX_S: u32 = 600;
@@ -88,6 +102,96 @@ pub(crate) fn next_poll_secs(failing: bool, interval: u32, identifies: bool) -> 
     } else {
         base
     }
+}
+
+/// REQ: T8.2, FLT-006 (ADR-207, ADR-224) — the kinds that keep their own `interval_secs` and come
+/// last in a round ([`read_in_round`], [`round_order`]): a FRITZ!Box (one request per host) and a
+/// MikroTik router (every read sends the password, and RouterOS logs each one it refuses). UniFi
+/// and OPNsense are read in every round.
+fn own_schedule(kind: RouterKind) -> bool {
+    matches!(kind, RouterKind::Fritzbox | RouterKind::Mikrotik)
+}
+
+/// REQ: T8.2, FLT-006 (ADR-207) — whether a router is read in this round. The rounds come every
+/// `interval` (the shortest `interval_secs`), or every 15 s while a router is failing, and a UniFi
+/// console or an OPNsense box is read in every round, as before. A FRITZ!Box answers one request
+/// per host (signed in, ADR-208, the whole list at once, on the same schedule), and every read of a
+/// MikroTik router sends the password (ADR-224), so they keep their
+/// own `interval_secs` (at most [`IDENTIFY_POLL_MAX_S`] while the routers feed identification, as
+/// [`next_poll_secs`] has it): one is read when it hasn't been read
+/// on this node yet (`last_read`: the monotonic second its last read started), or when the next
+/// round, `pace` seconds away, would come after it is due. So another router's failure or shorter
+/// interval doesn't make it read more often, and it is never read later than its own interval
+/// allows (plus the time a round takes). A box whose last read failed is due again: in every round
+/// (every 15 s) while no read since its last answer failed in the host entries (its reads failed
+/// before them, at the description or the count); after [`entry_backoff_secs`] (at most its own
+/// interval, except after a failed sign-in: ADR-208) once `backoff.failures` reads since its last
+/// answer failed in them, each of which was a full read. A MikroTik router whose reads fail backs
+/// off the same way (ADR-224): every read sends the password, so one the router answered with
+/// anything but its leases counts as a failed sign-in.
+pub(crate) fn read_in_round(
+    r: &RouterConfig,
+    failing: bool,
+    backoff: Backoff,
+    last_read: Option<u64>,
+    now: u64,
+    pace: u32,
+    identifies: bool,
+) -> bool {
+    if !own_schedule(r.kind) || (failing && backoff.failures == 0) {
+        return true;
+    }
+    let Some(last) = last_read else {
+        return true;
+    };
+    let own = u64::from(next_poll_secs(false, r.interval_secs.max(30), identifies));
+    let due = if failing {
+        let wait = entry_backoff_secs(backoff.failures);
+        // REQ: T8.2, FLT-006 (ADR-208) — after a failed sign-in, the whole wait whatever the box's
+        // own interval: a wrong password is retried after 15, 30, 60 and 120 s, then every 240 s.
+        if backoff.sign_in { wait } else { wait.min(own) }
+    } else {
+        own
+    };
+    now.saturating_add(u64::from(pace)) > last.saturating_add(due)
+}
+
+/// REQ: T8.2, FLT-006 (ADR-207, ADR-208) — a FRITZ!Box's backoff: how many reads since its last
+/// answer failed in its host entries (each a full read; signed in, the host list, or anything after
+/// the box was sent the credentials), and whether the last of them failed at the sign-in (then the
+/// wait isn't cut to the box's own interval: [`read_in_round`]). A MikroTik router's, alike
+/// (ADR-224: every read of it fails "in the entries", and at the sign-in once the router answered).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Backoff {
+    pub(crate) failures: u32,
+    pub(crate) sign_in: bool,
+}
+
+/// REQ: T8.2, FLT-006 (ADR-183, ADR-207, ADR-224) — how long a FRITZ!Box (or a MikroTik router)
+/// waits before it is asked again
+/// once `failures` reads since its last answer have failed in its host entries: 15, 30, 60, 120,
+/// then 240 seconds, until a read succeeds. A box read every 600 s while it identifies devices gets five tries (the read that
+/// failed, then four) before its last answer is 900 s old ([`STALE_AFTER_S`]).
+pub(crate) fn entry_backoff_secs(failures: u32) -> u64 {
+    15 << failures.saturating_sub(1).min(4)
+}
+
+/// REQ: T8.2, FLT-006 (ADR-207, ADR-224) — the order of a round: the other routers, in the file's
+/// order; then the FRITZ!Boxes and MikroTik routers ([`own_schedule`]) whose last read failed; then
+/// the other ones. When one of them that
+/// isn't failing decides whether to wait ([`read_in_round`]), every router whose read could still
+/// lengthen the next wait (one that recovers) has been read in this round: a router after it can
+/// only start failing, which shortens the wait. So it is never read later than its interval allows.
+pub(crate) fn round_order<'a>(
+    routers: &'a [RouterConfig],
+    failing: &HashMap<String, bool>,
+) -> Vec<&'a RouterConfig> {
+    let failed = |r: &RouterConfig| failing.get(r.name.as_str()).copied().unwrap_or(false);
+    let mut order: Vec<&RouterConfig> = routers.iter().filter(|r| !own_schedule(r.kind)).collect();
+    let own = || routers.iter().filter(|r| own_schedule(r.kind));
+    order.extend(own().filter(|r| failed(r)));
+    order.extend(own().filter(|r| !failed(r)));
+    order
 }
 
 /// REQ: FLT-006 (ADR-183) — whether this node's routers feed identification now: a device is
@@ -252,12 +356,13 @@ pub(crate) fn unifi_known(v: &Value, not_before: u64) -> Seen {
     rows.into_iter().map(|(_, c)| c).collect()
 }
 
-/// REQ: T8.2 — the connected clients, then the known ones UniFi has names for, so an offline
+/// REQ: T8.2 — the connected clients, then the known ones the router has names for (UniFi,
+/// MikroTik), so an offline
 /// device's queries still show its name. A connected client keeps its address; a known one
 /// only names it when it has none, and adds a device only for an address no one else holds
 /// (an offline device's last address may since have gone to another one), and for at most
 /// [`OFFLINE_MAX`] devices.
-pub(crate) fn unifi_merge(mut active: Seen, known: Seen) -> Seen {
+pub(crate) fn merge_known(mut active: Seen, known: Seen) -> Seen {
     let mut macs: HashMap<String, usize> = active
         .iter()
         .enumerate()
@@ -284,11 +389,11 @@ pub(crate) fn unifi_merge(mut active: Seen, known: Seen) -> Seen {
     active
 }
 
-/// REQ: T8.2 (ADR-166) — [`unifi_merge`], with the offline devices it appended (after the
+/// REQ: T8.2 (ADR-166) — [`merge_known`], with the offline devices it appended (after the
 /// connected ones, which keep their order) set apart.
-pub(crate) fn unifi_split(active: Seen, known: Seen) -> Polled {
+pub(crate) fn split_known(active: Seen, known: Seen) -> Polled {
     let connected = active.len();
-    let mut now = unifi_merge(active, known);
+    let mut now = merge_known(active, known);
     let offline = now.split_off(connected);
     Polled {
         now,
@@ -477,7 +582,7 @@ impl UnifiSession<'_> {
         }
         Ok(Polled {
             not_current,
-            ..unifi_split(active, known)
+            ..split_known(active, known)
         })
     }
 }
@@ -607,7 +712,8 @@ fn poll_dnsmasq(c: &RouterConfig) -> Result<Seen, String> {
 /// - an address that more than one MAC is reported at (by two routers, or two rows of one);
 /// - every address of a MAC that is reported at two or more addresses (a range extender or a
 ///   bridge that shares its MAC);
-/// - an address UniFi gave a connected client from its last-known address (`not_current`).
+/// - an address UniFi gave a connected client from its last-known address, or MikroTik a bound
+///   lease from the lease's own address (`not_current`).
 ///
 /// A stale router's data marks nothing (it is no longer trusted at all: see `rebuild`).
 fn unsure_addresses(
@@ -727,6 +833,89 @@ fn rebuild(parts: &HashMap<String, Polled>, view: &ArcSwap<Leases>, stale: &Hash
     view.store(Arc::new(m));
 }
 
+/// REQ: T8.2 (ADR-181), FLT-006 (ADR-207) — whether a router still points at the device it was
+/// last read from: the same name, type, address and site, and the same client networks (a
+/// FRITZ!Box's rows of a network it no longer lists don't wait for its next answer). When not, its
+/// answer is dropped; other changes (credentials, TLS, timing) keep it until the next answer
+/// replaces it.
+fn same_device(a: &RouterConfig, b: &RouterConfig) -> bool {
+    a.name == b.name
+        && a.kind == b.kind
+        && a.url == b.url
+        && a.site == b.site
+        && a.client_subnets == b.client_subnets
+}
+
+/// REQ: T8.2, CLU-009 (ADR-207, ADR-224) — whether this node reads a router of `kind`: a Helm
+/// resolver pod doesn't read a FRITZ!Box (one box isn't polled by every resolver pod) or a MikroTik
+/// router (every read sends the password, which would have to be in every pod); the
+/// names they give come from a full member over `devices.names`. Every node reads UniFi and
+/// OPNsense, as before.
+pub(crate) fn read_here(resolver_pod: bool, kind: RouterKind) -> bool {
+    !(resolver_pod && matches!(kind, RouterKind::Fritzbox | RouterKind::Mikrotik))
+}
+
+/// REQ: T8.2, FLT-006 (ADR-208) — a router whose `username` or `password_file` changed since the
+/// routers were last read (a password pasted again is saved as a new file) forgets its backoff and
+/// its last read, so a corrected password is tried in the next round rather than after the wait.
+/// A password file edited in place keeps the wait (at most 240 s).
+fn new_sign_in(
+    read_with: &[RouterConfig],
+    routers: &[RouterConfig],
+    backoff: &mut HashMap<String, Backoff>,
+    read_at: &mut HashMap<String, u64>,
+) {
+    for r in routers {
+        let changed = read_with.iter().any(|w| {
+            w.name == r.name && (w.username != r.username || w.password_file != r.password_file)
+        });
+        if changed {
+            backoff.remove(r.name.as_str());
+            read_at.remove(r.name.as_str());
+        }
+    }
+}
+
+/// Why this router's answers aren't authenticated, and the fix; `None` when they are.
+fn unauthenticated(r: &RouterConfig) -> Option<(&'static str, &'static str)> {
+    if r.url.starts_with("http://") {
+        Some((
+            "this router is read over plain http://",
+            "use an https:// url with tls_ca, keep the route to it private",
+        ))
+    } else if r.tls_insecure_skip_verify {
+        Some((
+            "this router's certificate isn't checked (tls_insecure_skip_verify)",
+            "set tls_ca (and tls_server_name)",
+        ))
+    } else {
+        None
+    }
+}
+
+/// REQ: T8.2 — the client a router is read with: its certificate unchecked
+/// (`tls_insecure_skip_verify`), or checked against the built-in roots and `tls_ca`, where an
+/// exact copy of a certificate in `tls_ca` is the console's own (ADR-208: a FRITZ!Box's is marked
+/// as a CA); and against `tls_server_name` when the console's certificate names something other
+/// than `url`'s host.
+fn client_for(
+    r: &RouterConfig,
+    resolver: Arc<dyn telltale_filter::fetch::Resolve>,
+) -> Result<telltale_filter::fetch::Client, String> {
+    let client = if r.tls_insecure_skip_verify {
+        telltale_filter::fetch::Client::insecure(resolver)
+    } else if let Some(p) = &r.tls_ca {
+        telltale_filter::fetch::Client::with_pinned_ca_file(resolver, p.as_str())
+    } else {
+        telltale_filter::fetch::Client::new(resolver, &[])
+    }?;
+    Ok(client.with_server_name(
+        r.tls_server_name
+            .as_ref()
+            .map(telltale_config::SafeString::as_str),
+    ))
+}
+
 /// Polls every `[[router]]` until `stop`. `resolver_pod`: a Helm resolver pod, which has the
 /// routers' settings but not their key files (ADR-120), logs its failures as info; the
 /// controller, which serves the names in the UI, warns.
@@ -747,13 +936,23 @@ pub(crate) async fn run(
     let mono = || started.elapsed().as_secs();
     let mut last_ok: HashMap<String, u64> = HashMap::new();
     let mut failing: HashMap<String, bool> = HashMap::new();
+    // REQ: T8.2, FLT-006 (ADR-207, ADR-224) — when each router's last read started (monotonic
+    // seconds), for a FRITZ!Box's or a MikroTik router's own interval (`read_in_round`).
+    let mut read_at: HashMap<String, u64> = HashMap::new();
+    // REQ: T8.2, FLT-006 (ADR-207, ADR-208, ADR-224) — how many of a FRITZ!Box's (or a MikroTik
+    // router's) reads since its last answer
+    // failed in its host entries, and whether the last failed at the sign-in, for its backoff
+    // (`entry_backoff_secs`); only an answer clears it.
+    let mut entry_failures: HashMap<String, Backoff> = HashMap::new();
     let mut held: HashMap<String, String> = HashMap::new();
     let mut warned_tls: HashSet<String> = HashSet::new();
     let mut warned_junk: HashSet<String> = HashSet::new();
+    let mut warned_left_out: HashSet<String> = HashSet::new();
     // REQ: API-002, T8.2 (ADR-181) — F5: the routers the last sweep of key files saw.
     let mut swept_for: Option<Vec<RouterConfig>> = None;
     // The routers last read: one removed, or now pointing at another device (type, address,
-    // site), drops its answer, so no names linger from a router that's gone (ADR-181). Other
+    // site, client networks: `same_device`), drops its answer, so no names linger from a router
+    // that's gone (ADR-181). Other
     // changes (credentials, TLS, timing) keep it until the next answer replaces it.
     let mut read_with: Vec<RouterConfig> = Vec::new();
     loop {
@@ -765,9 +964,6 @@ pub(crate) async fn run(
         if swept_for.as_ref() != Some(&routers) && crate::router_secrets::sweep(&sources).await {
             swept_for = Some(routers.clone());
         }
-        let same_device = |a: &RouterConfig, b: &RouterConfig| {
-            a.name == b.name && a.kind == b.kind && a.url == b.url && a.site == b.site
-        };
         let kept = |n: &str| {
             routers
                 .iter()
@@ -776,6 +972,10 @@ pub(crate) async fn run(
         parts.retain(|n, _| kept(n));
         last_ok.retain(|n, _| kept(n));
         failing.retain(|n, _| kept(n));
+        read_at.retain(|n, _| kept(n));
+        entry_failures.retain(|n, _| kept(n));
+        // REQ: T8.2, FLT-006 (ADR-208) — a new username or password file ends the wait.
+        new_sign_in(&read_with, &routers, &mut entry_failures, &mut read_at);
         read_with.clone_from(&routers);
         let interval = routers
             .iter()
@@ -805,23 +1005,42 @@ pub(crate) async fn run(
                 warn!(router = %name, reason = %why, "router integration: not read on this node");
             }
         }
-        for r in &routers {
+        // REQ: T8.2, FLT-006 (ADR-207, ADR-224) — the FRITZ!Boxes and MikroTik routers come after
+        // the other routers, the failing ones first (`round_order`).
+        for r in round_order(&routers, &failing) {
             if held.contains_key(r.name.as_str()) {
                 parts.remove(r.name.as_str());
                 last_ok.remove(r.name.as_str());
                 failing.remove(r.name.as_str());
                 continue;
             }
-            let client = if r.tls_insecure_skip_verify {
-                telltale_filter::fetch::Client::insecure(Arc::clone(&resolver))
-            } else if let Some(p) = &r.tls_ca {
-                telltale_filter::fetch::Client::with_ca_file(Arc::clone(&resolver), p.as_str())
-            } else {
-                telltale_filter::fetch::Client::new(Arc::clone(&resolver), &[])
-            };
+            // REQ: T8.2, CLU-009 (ADR-207, ADR-224) — a FRITZ!Box or a MikroTik router isn't polled
+            // by every resolver pod; the names it gives come from a full member (`devices.names`).
+            if !read_here(resolver_pod, r.kind) {
+                continue;
+            }
+            // REQ: T8.2, FLT-006 (ADR-207, ADR-224) — a FRITZ!Box or a MikroTik router keeps its own
+            // `interval_secs`.
+            let identifies = feeds_identification(&sources);
+            let pace = next_poll_secs(failing.values().any(|f| *f), interval, identifies);
+            if !read_in_round(
+                r,
+                failing.get(r.name.as_str()).copied().unwrap_or(false),
+                entry_failures
+                    .get(r.name.as_str())
+                    .copied()
+                    .unwrap_or_default(),
+                read_at.get(r.name.as_str()).copied(),
+                mono(),
+                pace,
+                identifies,
+            ) {
+                continue;
+            }
+            read_at.insert(r.name.to_string(), mono());
             // Like a failed poll, a TLS setting that can't load (a node without the CA file, ADR-120)
             // is logged once until it works.
-            let client = match client {
+            let client = match client_for(r, Arc::clone(&resolver)) {
                 Ok(c) => c,
                 Err(e) => {
                     if !failing.get(r.name.as_str()).copied().unwrap_or(false) {
@@ -835,34 +1054,43 @@ pub(crate) async fn run(
                     continue;
                 }
             };
-            // REQ: T8.2 — a console whose certificate names something other than `url`'s host.
-            let client = client.with_server_name(
-                r.tls_server_name
-                    .as_ref()
-                    .map(telltale_config::SafeString::as_str),
-            );
+            // REQ: T8.2, FLT-006 (ADR-207, ADR-224) — a FRITZ!Box read that failed in its host
+            // entries (a MikroTik read: any request that failed), and how many host entries a read
+            // left out (over the size limits).
+            let mut in_entries = false;
+            let mut sign_in = false;
+            let mut left_out = 0;
             let result = match r.kind {
                 RouterKind::Unifi => poll_unifi(&client, r).await,
                 RouterKind::Opnsense => poll_opnsense(&client, r).await,
                 RouterKind::Dnsmasq => poll_dnsmasq(r).map(Polled::now),
             };
+            // REQ: T8.2, FLT-006 (ADR-207, ADR-208) — only an answer ends the backoff.
+            if result.is_ok() {
+                entry_failures.remove(r.name.as_str());
+            } else if in_entries {
+                let b = entry_failures.entry(r.name.to_string()).or_default();
+                b.failures = b.failures.saturating_add(1);
+                b.sign_in = sign_in;
+            }
             let was_failing = failing.get(r.name.as_str()).copied().unwrap_or(false);
             match result {
                 Ok(seen) => {
                     if was_failing || !parts.contains_key(r.name.as_str()) {
                         info!(router = %r.name, devices = seen.now.len(), offline = seen.offline.len(), "router integration: devices read");
                     }
-                    // REQ: FLT-006 (ADR-183) — a router whose certificate isn't checked now
-                    // decides which named device an address is: said once per router.
-                    if r.tls_insecure_skip_verify {
-                        let current = sources.pipeline.current();
-                        let clients = &current.policy.clients;
-                        if clients.router_macs()
-                            && clients.uses_macs()
-                            && warned_tls.insert(r.name.to_string())
-                        {
-                            warn!(router = %r.name, "router integration: this router's certificate isn't checked (tls_insecure_skip_verify), and its client list now decides which named device an address is, so anything posing as it could give a device another's rules; set tls_ca (and tls_server_name), or `[clients] router_macs = false`");
-                        }
+                    // REQ: T8.2, FLT-006 (ADR-207) — said once per router.
+                    if left_out > 0 && warned_left_out.insert(r.name.to_string()) {
+                        info!(router = %r.name, entries = left_out, "router integration: some host entries were left out: over the size limits, or their answer can't be read");
+                    }
+                    // REQ: FLT-006 (ADR-183, ADR-207) — a router whose answer can't be trusted
+                    // (plain HTTP, or a certificate that isn't checked) now decides which
+                    // named device an address is: said once per router.
+                    if let Some((why, fix)) = unauthenticated(r)
+                        && feeds_identification(&sources)
+                        && warned_tls.insert(r.name.to_string())
+                    {
+                        warn!(router = %r.name, "router integration: {why}, and its client list now decides which named device an address is, so anything posing as it could give a device another's rules; {fix}, or `[clients] router_macs = false`");
                     }
                     // REQ: FLT-006 (ADR-183) — rows whose MAC can't identify a device withhold
                     // their address: said once per router, so the fallback can be explained.
@@ -924,6 +1152,10 @@ pub(crate) async fn run(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "routers/mikrotik_tests.rs"]
+mod mikrotik_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1043,7 +1275,7 @@ mod tests {
         let mut known = unifi_known(&history, 0);
         known.extend(unifi_known(&users, 0));
         assert_eq!(
-            unifi_merge(active, known),
+            merge_known(active, known),
             vec![
                 (
                     "aa:bb:cc:00:00:01".into(),
@@ -1113,7 +1345,7 @@ mod tests {
     /// REQ: T8.2 (ADR-166) — a poll's connected clients (named from the history when they lack a
     /// name) stay apart from the offline ones, and the offline ones are capped.
     #[test]
-    fn unifi_split_keeps_offline_apart_and_capped() {
+    fn split_known_keeps_offline_apart_and_capped() {
         let ip = |n: u32| Ipv4Addr::from(0x0a00_0000 + n);
         let active: Seen = vec![("aa:aa:aa:00:00:01".into(), ip(1), None)];
         let mut known: Seen = vec![("aa:aa:aa:00:00:01".into(), ip(1), Some("TV".into()))];
@@ -1124,7 +1356,7 @@ mod tests {
                 Some(format!("off{n}")),
             )
         }));
-        let polled = unifi_split(active, known);
+        let polled = split_known(active, known);
         assert_eq!(
             polled.now,
             vec![("aa:aa:aa:00:00:01".to_owned(), ip(1), Some("TV".to_owned()))]
@@ -1200,6 +1432,89 @@ mod tests {
         );
     }
 
+    /// REQ: T8.2 (ADR-224) — RouterOS durations, both spellings; `never`, and anything else that
+    /// isn't a time, is no date.
+    #[test]
+    fn t8_2_routeros_durations() {
+        assert_eq!(
+            routeros_secs("1w2d3h4m5s"),
+            Some(604_800 + 2 * 86_400 + 3 * 3_600 + 245)
+        );
+        assert_eq!(routeros_secs("5m33s"), Some(333));
+        assert_eq!(routeros_secs("2s340ms"), Some(2));
+        assert_eq!(routeros_secs("01:02:03"), Some(3_723));
+        assert_eq!(routeros_secs("never"), None);
+        assert_eq!(routeros_secs(""), None);
+        assert_eq!(routeros_secs("5"), None);
+        // A documented value that isn't a time, an overflow, a sign, a mixed spelling: no date.
+        assert_eq!(routeros_secs("sometime"), None);
+        assert_eq!(routeros_secs("99999999999999999999w"), None);
+        assert_eq!(routeros_secs("40000000000000w"), None);
+        assert_eq!(routeros_secs("-1s"), None);
+        assert_eq!(routeros_secs("1d02:03:04"), None);
+    }
+
+    /// REQ: T8.2 (ADR-224) — MikroTik leases: bound ones are connected (their active address and
+    /// MAC), named by the comment over the host name; a static lease not bound now is offline,
+    /// kept when named and seen within the window (or never seen), never over a connected
+    /// device's address; dynamic leases that aren't bound, and disabled ones, are skipped.
+    #[test]
+    fn t8_2_mikrotik_leases_bound_and_static() {
+        let v = serde_json::json!([
+            {".id": "*1", "address": "192.168.88.10", "active-address": "192.168.88.10",
+             "mac-address": "AA:BB:CC:00:00:01", "active-mac-address": "AA:BB:CC:00:00:01",
+             "host-name": "android-1", "comment": "Kitchen tablet\nsecond line", "status": "bound",
+             "dynamic": "false", "disabled": "false", "last-seen": "12s"},
+            {".id": "*2", "address": "pool1", "active-address": "192.168.88.200",
+             "mac-address": "aa:bb:cc:00:00:02", "active-mac-address": "aa:bb:cc:00:00:02",
+             "host-name": "roku", "status": "bound", "dynamic": "true", "disabled": "false"},
+            {".id": "*3", "address": "192.168.88.20", "mac-address": "aa:bb:cc:00:00:03",
+             "comment": "Printer", "status": "waiting", "dynamic": "false", "disabled": "false",
+             "last-seen": "2d4h"},
+            {".id": "*4", "address": "192.168.88.21", "mac-address": "aa:bb:cc:00:00:04",
+             "host-name": "old-laptop", "status": "waiting", "dynamic": "false",
+             "disabled": "false", "last-seen": "9w"},
+            {".id": "*5", "address": "192.168.88.22", "mac-address": "aa:bb:cc:00:00:05",
+             "status": "waiting", "dynamic": "false", "disabled": "false", "last-seen": "1h"},
+            {".id": "*6", "address": "192.168.88.23", "mac-address": "aa:bb:cc:00:00:06",
+             "comment": "Spare phone", "status": "waiting", "dynamic": "false",
+             "disabled": "false", "last-seen": "never"},
+            {".id": "*7", "address": "192.168.88.10", "mac-address": "aa:bb:cc:00:00:07",
+             "comment": "Moved away", "status": "waiting", "dynamic": "false",
+             "disabled": "false", "last-seen": "1d"},
+            {".id": "*8", "address": "192.168.88.24", "mac-address": "aa:bb:cc:00:00:08",
+             "comment": "Turned off", "status": "waiting", "dynamic": "false",
+             "disabled": "true", "last-seen": "1h"},
+            {".id": "*9", "address": "192.168.88.25", "mac-address": "aa:bb:cc:00:00:09",
+             "host-name": "expired", "status": "waiting", "dynamic": "true",
+             "disabled": "false", "last-seen": "1h"}
+        ]);
+        let dev = |m: &str, ip: [u8; 4], n: &str| -> Device {
+            (m.to_owned(), Ipv4Addr::from(ip), Some(n.to_owned()))
+        };
+        let rows = mikrotik_rows(&serde_json::to_vec(&v).unwrap()).unwrap();
+        let p = mikrotik_leases(&rows, Some(30 * 86_400)).unwrap();
+        assert_eq!(
+            p.now,
+            vec![
+                dev("aa:bb:cc:00:00:01", [192, 168, 88, 10], "Kitchen tablet"),
+                dev("aa:bb:cc:00:00:02", [192, 168, 88, 200], "roku"),
+            ]
+        );
+        assert_eq!(
+            p.offline,
+            vec![
+                dev("aa:bb:cc:00:00:03", [192, 168, 88, 20], "Printer"),
+                dev("aa:bb:cc:00:00:06", [192, 168, 88, 23], "Spare phone"),
+            ]
+        );
+        // `offline_days = 0`: only the connected devices.
+        let p = mikrotik_leases(&rows, None).unwrap();
+        assert_eq!((p.now.len(), p.offline.len()), (2, 0));
+        // Not a lease list (an error object): the read fails (ADR-224), and keeps the last list.
+        assert!(mikrotik_rows(br#"{"error": 401}"#).is_err());
+    }
+
     /// REQ: T8.2 — OPNsense leases, whichever DHCP server answered.
     #[test]
     fn opnsense_leases_any_backend() {
@@ -1232,7 +1547,8 @@ mod tests {
         }
     }
 
-    fn parts(routers: Vec<(&str, Polled)>) -> HashMap<String, Polled> {
+    /// (Also used by the MikroTik tests.)
+    pub(super) fn parts(routers: Vec<(&str, Polled)>) -> HashMap<String, Polled> {
         routers
             .into_iter()
             .map(|(name, p)| (name.to_owned(), p))
@@ -1240,7 +1556,7 @@ mod tests {
     }
 
     /// The view `rebuild` makes of `parts`, with `stale` routers.
-    fn view_of(parts: &HashMap<String, Polled>, stale: &[&str]) -> Leases {
+    pub(super) fn view_of(parts: &HashMap<String, Polled>, stale: &[&str]) -> Leases {
         let view = ArcSwap::from_pointee(Leases::new());
         let stale: HashSet<String> = stale.iter().map(|s| (*s).to_owned()).collect();
         rebuild(parts, &view, &stale);
@@ -1248,7 +1564,7 @@ mod tests {
     }
 
     /// The lease at `ip` and whether it can identify a device.
-    fn at(v: &Leases, ip: [u8; 4]) -> (Option<String>, bool, bool) {
+    pub(super) fn at(v: &Leases, ip: [u8; 4]) -> (Option<String>, bool, bool) {
         let l = &v[&Ipv4Addr::from(ip)];
         (
             l.hostname.clone(),
@@ -1632,5 +1948,520 @@ mod tests {
         assert_eq!(unusable_macs(&rows), 4);
         assert_eq!(unusable_macs(&rows[..2]), 0);
         assert_eq!(unusable_macs(&Seen::new()), 0);
+    }
+
+    /// A router of `kind` at `url`, as the config file gives it (only what the tests read).
+    fn router(kind: &str, url: &str) -> RouterConfig {
+        let mut v = serde_json::json!({"name": "r", "type": kind, "url": url});
+        if kind == "fritzbox" {
+            v["client_subnets"] = serde_json::json!(["192.168.40.0/24"]);
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// REQ: T8.2, FLT-006 (ADR-207) — a FRITZ!Box keeps its own `interval_secs` while the rounds
+    /// come faster (another router failing: every 15 s; another router's shorter interval), is
+    /// never read later than that interval allows, is asked again in every round while its own read
+    /// fails, and is read at least every 600 s while the routers feed identification. A UniFi
+    /// console is read in every round, as before.
+    #[test]
+    fn t8_2_fritzbox_keeps_its_interval_while_another_router_fails() {
+        // The seconds within an hour at which `r` is read, with a round every `pace` seconds.
+        let reads = |r: &RouterConfig, pace: u32, failing: bool, identifies: bool| -> Vec<u64> {
+            let mut last = None;
+            let mut at = Vec::new();
+            for now in (0..=3_600_u64).step_by(usize::try_from(pace).unwrap()) {
+                if read_in_round(r, failing, Backoff::default(), last, now, pace, identifies) {
+                    last = Some(now);
+                    at.push(now);
+                }
+            }
+            at
+        };
+        let gaps = |at: &[u64]| at.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>();
+        let mut fritz = router("fritzbox", "http://192.168.40.1:49000");
+        fritz.interval_secs = 300;
+        // Another router failing: a round every 15 s; the box is read every 300 s.
+        let at = reads(&fritz, 15, false, false);
+        assert_eq!(at.first(), Some(&0), "read when it hasn't been yet");
+        assert_eq!(gaps(&at), vec![300; 12], "{at:?}");
+        // Another router at `interval_secs = 30`: the same.
+        assert_eq!(gaps(&reads(&fritz, 30, false, false)), vec![300; 12]);
+        // Rounds every 200 s: read in each one, so never later than its interval.
+        assert!(
+            gaps(&reads(&fritz, 200, false, false))
+                .iter()
+                .all(|g| *g <= 300)
+        );
+        // Its own read failing: asked again in every round, as before.
+        assert_eq!(reads(&fritz, 15, true, false).len(), 241);
+        // Feeding identification: at least every 600 s, whatever its interval says.
+        fritz.interval_secs = 3_600;
+        assert_eq!(gaps(&reads(&fritz, 15, false, true)), vec![600; 6]);
+        assert_eq!(gaps(&reads(&fritz, 15, false, false)), vec![3_600]);
+        // Every other kind: every round.
+        let unifi = router("unifi", "https://192.168.1.1");
+        assert_eq!(reads(&unifi, 15, false, false).len(), 241);
+        assert_eq!(reads(&unifi, 15, false, true).len(), 241);
+    }
+
+    /// How a simulated read ends: it succeeds, fails before the host entries, fails in them, or
+    /// fails after the box was sent the credentials (ADR-208).
+    /// (Also used by the FRITZ!Box tests, to put a real read's outcome on this schedule.)
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Read {
+        Ok,
+        FailsBefore,
+        FailsInEntries,
+        FailsSignIn,
+    }
+
+    /// The rounds of `run` for `secs` seconds, as its decisions go (`round_order`,
+    /// `read_in_round`, `next_poll_secs`, the entry failures), with no time spent reading: the
+    /// seconds each router is read at. `read(name, now)` says how that read ends.
+    pub(super) fn simulate(
+        routers: &[RouterConfig],
+        identifies: bool,
+        secs: u64,
+        read: &dyn Fn(&str, u64) -> Read,
+    ) -> HashMap<String, Vec<u64>> {
+        let interval = routers
+            .iter()
+            .map(|r| r.interval_secs.max(30))
+            .min()
+            .unwrap_or(300);
+        let mut failing: HashMap<String, bool> = HashMap::new();
+        let mut entry_failures: HashMap<String, Backoff> = HashMap::new();
+        let mut read_at: HashMap<String, u64> = HashMap::new();
+        let mut reads: HashMap<String, Vec<u64>> = HashMap::new();
+        let mut now = 0;
+        while now <= secs {
+            for r in round_order(routers, &failing) {
+                let name = r.name.to_string();
+                let pace = next_poll_secs(failing.values().any(|f| *f), interval, identifies);
+                if !read_in_round(
+                    r,
+                    failing.get(&name).copied().unwrap_or(false),
+                    entry_failures.get(&name).copied().unwrap_or_default(),
+                    read_at.get(&name).copied(),
+                    now,
+                    pace,
+                    identifies,
+                ) {
+                    continue;
+                }
+                read_at.insert(name.clone(), now);
+                reads.entry(name.clone()).or_default().push(now);
+                let ended = read(&name, now);
+                failing.insert(name.clone(), ended != Read::Ok);
+                if ended == Read::Ok {
+                    entry_failures.remove(&name);
+                } else if matches!(ended, Read::FailsInEntries | Read::FailsSignIn) {
+                    let b = entry_failures.entry(name).or_default();
+                    b.failures += 1;
+                    b.sign_in = ended == Read::FailsSignIn;
+                }
+            }
+            now += u64::from(next_poll_secs(
+                failing.values().any(|f| *f),
+                interval,
+                identifies,
+            ));
+        }
+        reads
+    }
+
+    /// A FRITZ!Box named `name`, read every `interval_secs`.
+    pub(super) fn fritz(name: &'static str, interval_secs: u32) -> RouterConfig {
+        let mut r = router("fritzbox", "http://192.168.40.1:49000");
+        r.name = name.into();
+        r.interval_secs = interval_secs;
+        r
+    }
+
+    /// REQ: T8.2, FLT-006 (ADR-183, ADR-207) — with two FRITZ!Boxes, one that recovers doesn't make
+    /// the other late: a round reads the other routers, then the failing boxes, then the rest, so a
+    /// box decides to wait knowing the next round's pace, and is read at least every 600 s while
+    /// the routers feed identification.
+    #[test]
+    fn t8_2_a_fritzbox_is_not_read_late_when_another_recovers() {
+        let mut udm = router("unifi", "https://192.168.1.1");
+        udm.name = "udm".into();
+        let names = |order: Vec<&RouterConfig>| {
+            order.iter().map(|r| r.name.to_string()).collect::<Vec<_>>()
+        };
+        let file = vec![fritz("a", 600), udm, fritz("b", 600), fritz("c", 600)];
+        let failing: HashMap<String, bool> =
+            [("c".to_owned(), true), ("a".to_owned(), false)].into();
+        assert_eq!(names(round_order(&file, &failing)), ["udm", "c", "a", "b"]);
+        assert_eq!(
+            names(round_order(&file, &HashMap::new())),
+            ["udm", "a", "b", "c"]
+        );
+        // `a` then `b` in the file; `b` fails until 570 s, then reads fine.
+        let reads = simulate(
+            &[fritz("a", 600), fritz("b", 600)],
+            true,
+            3_600,
+            &|name, now| {
+                if name != "b" || now >= 570 {
+                    Read::Ok
+                } else {
+                    Read::FailsBefore
+                }
+            },
+        );
+        let a = &reads["a"];
+        assert!(
+            a.contains(&570),
+            "read in the round where b recovers: {a:?}"
+        );
+        assert!(a.windows(2).all(|w| w[1] - w[0] <= 600), "{a:?}");
+        let b = &reads["b"];
+        assert_eq!(b.iter().filter(|t| **t <= 570).count(), 39, "{b:?}");
+    }
+
+    /// REQ: T8.2, FLT-006 (ADR-183, ADR-207) — a FRITZ!Box whose read fails in its host entries (a
+    /// full read each time) is asked again after 15, 30, 60, 120, then every 240 s, never later
+    /// than its own interval: five tries before its last answer is 900 s old. One whose reads fail
+    /// only before them (the description or the count) is asked again every 15 s, as before; only
+    /// an answer ends the backoff. Other router kinds are read in every round, failing or not.
+    #[test]
+    fn t8_2_fritzbox_backs_off_after_a_failure_in_its_entries() {
+        assert_eq!(
+            (1..=7).map(entry_backoff_secs).collect::<Vec<_>>(),
+            [15, 30, 60, 120, 240, 240, 240]
+        );
+        assert_eq!(entry_backoff_secs(u32::MAX), 240);
+        let gaps = |at: &[u64]| at.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>();
+        let from_600 =
+            |fails: Read| move |_: &str, now: u64| if now < 600 { Read::Ok } else { fails };
+        // Read at 0; from 600 s on, every read fails in the entries.
+        let entries = simulate(
+            &[fritz("box", 600)],
+            true,
+            1_800,
+            &from_600(Read::FailsInEntries),
+        );
+        let at = &entries["box"];
+        assert_eq!(
+            gaps(at),
+            [600, 15, 30, 60, 120, 240, 240, 240, 240],
+            "{at:?}"
+        );
+        assert_eq!(
+            at.iter().filter(|t| (600..900).contains(*t)).count(),
+            5,
+            "five tries before the answer read at 0 is 900 s old: {at:?}"
+        );
+        // Failing before the entries: every round, 15 s apart.
+        let before = simulate(
+            &[fritz("box", 600)],
+            true,
+            1_800,
+            &from_600(Read::FailsBefore),
+        );
+        assert!(gaps(&before["box"])[1..].iter().all(|g| *g == 15));
+        assert_eq!(before["box"].len(), 82);
+        // An answer ends the backoff: back to its own interval.
+        let recovers = simulate(&[fritz("box", 600)], true, 1_800, &|_, now| {
+            if (600..630).contains(&now) {
+                Read::FailsInEntries
+            } else {
+                Read::Ok
+            }
+        });
+        assert_eq!(gaps(&recovers["box"]), [600, 15, 30, 600]);
+        // A read that fails in the entries, then one that fails before them, and so on: only an
+        // answer ends the backoff, so a failure before the entries leaves the wait where it is.
+        let nth = std::cell::Cell::new(0_u32);
+        let alternating = simulate(&[fritz("box", 600)], true, 1_800, &|_, now| {
+            if now < 600 {
+                return Read::Ok;
+            }
+            let i = nth.get();
+            nth.set(i + 1);
+            if i.is_multiple_of(2) {
+                Read::FailsInEntries
+            } else {
+                Read::FailsBefore
+            }
+        });
+        assert_eq!(
+            gaps(&alternating["box"]),
+            [600, 15, 15, 30, 30, 60, 60, 120, 120, 240, 240, 240]
+        );
+        // Never longer than its own interval.
+        let short = simulate(&[fritz("box", 60)], false, 1_200, &|_, now| {
+            if now < 60 {
+                Read::Ok
+            } else {
+                Read::FailsInEntries
+            }
+        });
+        assert!(gaps(&short["box"]).iter().all(|g| *g <= 60), "{short:?}");
+        // Other kinds, failing: every round.
+        let mut udm = router("unifi", "https://192.168.1.1");
+        udm.name = "udm".into();
+        let three = Backoff {
+            failures: 3,
+            sign_in: false,
+        };
+        assert!(read_in_round(&udm, true, three, Some(0), 15, 15, true));
+    }
+
+    /// REQ: T8.2, FLT-006 (ADR-208) — a FRITZ!Box whose reads fail after it was sent the
+    /// credentials (a wrong password, a user without the right, a box that stops answering) is
+    /// asked again after 15, 30, 60, 120, then every 240 s whatever its own interval, even the
+    /// shortest (30 s): a wrong password is never sent every 30 s. A failure in the host list
+    /// itself still waits no longer than the box's interval, as before (ADR-207).
+    #[test]
+    fn t8_2_fritzbox_a_failed_sign_in_waits_up_to_240_s_whatever_its_interval() {
+        let gaps = |at: &[u64]| at.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>();
+        // Read every 30 s; from 60 s on, every read fails.
+        let from_60 =
+            |fails: Read| move |_: &str, now: u64| if now < 60 { Read::Ok } else { fails };
+        for identifies in [false, true] {
+            let signed = simulate(
+                &[fritz("box", 30)],
+                identifies,
+                1_200,
+                &from_60(Read::FailsSignIn),
+            );
+            assert_eq!(
+                gaps(&signed["box"]),
+                [30, 30, 15, 30, 60, 120, 240, 240, 240],
+                "identifies {identifies}: {signed:?}"
+            );
+            let list = simulate(
+                &[fritz("box", 30)],
+                identifies,
+                1_200,
+                &from_60(Read::FailsInEntries),
+            );
+            assert!(
+                gaps(&list["box"]).iter().all(|g| *g <= 30),
+                "identifies {identifies}: {list:?}"
+            );
+        }
+    }
+
+    /// REQ: FLT-006 (ADR-207) — a FRITZ!Box whose `client_subnets` change no longer points at the
+    /// device it was read from, so its answer is dropped at once (the rows of a network it no
+    /// longer lists don't wait for its next read); a change of its timing keeps the answer.
+    #[test]
+    fn flt_006_fritzbox_subnet_change_drops_its_answer() {
+        let mut both = router("fritzbox", "http://192.168.40.1:49000");
+        both.client_subnets = vec!["192.168.40.0/24".into(), "192.168.41.0/24".into()];
+        let mut narrowed = both.clone();
+        narrowed.client_subnets.truncate(1);
+        assert!(!same_device(&both, &narrowed));
+        let mut slower = both.clone();
+        slower.interval_secs = 900;
+        assert!(same_device(&both, &slower));
+        assert!(same_device(&both, &both.clone()));
+    }
+
+    /// REQ: T8.2, CLU-009 (ADR-207) — a Helm resolver pod doesn't read a FRITZ!Box (a full member
+    /// does, and the pods get its names over `devices.names`); it reads UniFi and OPNsense as
+    /// before, and a full member reads every kind.
+    #[test]
+    fn clu_009_resolver_pod_does_not_read_a_fritzbox() {
+        assert!(!read_here(true, RouterKind::Fritzbox));
+        assert!(read_here(false, RouterKind::Fritzbox));
+        for kind in [RouterKind::Unifi, RouterKind::Opnsense] {
+            assert!(read_here(true, kind), "{kind:?} on a resolver pod");
+            assert!(read_here(false, kind), "{kind:?} on a full member");
+        }
+    }
+
+    /// REQ: T8.2, CLU-009 (ADR-224) — a Helm resolver pod doesn't read a MikroTik router, as it
+    /// doesn't read a FRITZ!Box: every read sends the password, which would have to be in every pod.
+    /// A full member reads it, and the pods get its names over `devices.names`.
+    #[test]
+    fn clu_009_resolver_pod_does_not_read_a_mikrotik() {
+        assert!(!read_here(true, RouterKind::Mikrotik));
+        assert!(read_here(false, RouterKind::Mikrotik));
+    }
+
+    /// REQ: FLT-006 (ADR-183, ADR-207) — a router read over plain `http://`, of any kind, counts as
+    /// unauthenticated (for the run-time warning while its list identifies devices), as one whose
+    /// certificate isn't checked does; `https://` with a checked certificate doesn't.
+    #[test]
+    fn flt_006_plain_http_router_counts_as_unauthenticated() {
+        for kind in ["unifi", "opnsense", "fritzbox"] {
+            let plain = unauthenticated(&router(kind, "http://192.168.1.1")).unwrap();
+            assert!(plain.0.contains("plain http://"), "{kind}: {plain:?}");
+            assert!(plain.1.contains("https://"), "{kind}: {plain:?}");
+            let mut unchecked = router(kind, "https://192.168.1.1");
+            unchecked.tls_insecure_skip_verify = true;
+            let why = unauthenticated(&unchecked).unwrap();
+            assert!(
+                why.0.contains("tls_insecure_skip_verify"),
+                "{kind}: {why:?}"
+            );
+            assert_eq!(
+                unauthenticated(&router(kind, "https://192.168.1.1")),
+                None,
+                "{kind}"
+            );
+        }
+    }
+
+    /// A self-signed certificate marked as a CA, naming `fritz.box` (a FRITZ!Box's kind), as PEM,
+    /// and a TLS acceptor that presents it.
+    fn ca_marked_certificate() -> (String, tokio_rustls::TlsAcceptor) {
+        let mut params = rcgen::CertificateParams::new(vec!["fritz.box".to_owned()]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            )
+            .unwrap();
+        (cert.pem(), tokio_rustls::TlsAcceptor::from(Arc::new(tls)))
+    }
+
+    /// REQ: T8.2 (ADR-208) — a router's client accepts a server certificate that is an exact
+    /// copy of the one in its `tls_ca` file even where the chain check refuses it (a CA as the
+    /// server's own, as a FRITZ!Box sends), and refuses another certificate; every other client
+    /// built from a CA file (`Client::with_ca_file`: the Kubernetes API, `telltale ctl`) keeps the
+    /// chain check alone and refuses it. Loopback only.
+    #[tokio::test]
+    async fn t8_2_only_router_clients_accept_a_pinned_copy() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (pem, acceptor) = ca_marked_certificate();
+        let (other_pem, _) = ca_marked_certificate();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    // A handshake the client refuses ends here.
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut request = [0u8; 1024];
+                    let _ = tls.read(&mut request).await;
+                    let _ = tls
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+                        .await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (ca, other) = (dir.path().join("box.pem"), dir.path().join("other.pem"));
+        std::fs::write(&ca, &pem).unwrap();
+        std::fs::write(&other, &other_pem).unwrap();
+        let with_ca = |file: &std::path::Path| -> RouterConfig {
+            serde_json::from_value(serde_json::json!({
+                "name": "box",
+                "type": "fritzbox",
+                "url": format!("https://{addr}"),
+                "client_subnets": ["192.168.40.0/24"],
+                "tls_ca": file.to_str().unwrap(),
+                "tls_server_name": "fritz.box",
+            }))
+            .unwrap()
+        };
+        let resolver: Arc<dyn telltale_filter::fetch::Resolve> =
+            Arc::new(telltale_filter::fetch::SystemResolver);
+        let get = || {
+            http::Request::get(format!("https://{addr}/"))
+                .body(Vec::new())
+                .unwrap()
+        };
+        let router_client = client_for(&with_ca(&ca), Arc::clone(&resolver)).unwrap();
+        let answer = router_client.request(get(), 1024).await.unwrap();
+        assert_eq!(answer.body(), b"hello");
+        let elsewhere = client_for(&with_ca(&other), Arc::clone(&resolver)).unwrap();
+        let e = elsewhere.request(get(), 1024).await.unwrap_err();
+        assert!(e.message.contains("TLS"), "{}", e.message);
+        let chain_only = telltale_filter::fetch::Client::with_ca_file(
+            Arc::clone(&resolver),
+            ca.to_str().unwrap(),
+        )
+        .unwrap()
+        .with_server_name(Some("fritz.box"));
+        let e = chain_only.request(get(), 1024).await.unwrap_err();
+        assert!(e.message.contains("TLS"), "{}", e.message);
+        server.abort();
+    }
+
+    /// REQ: T8.2, FLT-006 (ADR-208) — a FRITZ!Box whose `username` or `password_file` changed (a
+    /// password pasted again is a new file) forgets its backoff and its last read, so it is read
+    /// in the next round, not after the wait; another change, or none, keeps the wait.
+    #[test]
+    fn t8_2_a_new_fritzbox_password_is_tried_at_once() {
+        let signed = |user: &str, file: &str, interval: u32| -> RouterConfig {
+            serde_json::from_value(serde_json::json!({
+                "name": "box",
+                "type": "fritzbox",
+                "url": "https://192.168.40.1:49443",
+                "client_subnets": ["192.168.40.0/24"],
+                "username": user,
+                "password_file": file,
+                "interval_secs": interval,
+            }))
+            .unwrap()
+        };
+        let before = [signed(
+            "telltale",
+            "/data/secrets/router-box.password.0a",
+            300,
+        )];
+        for (now, forgets) in [
+            (
+                signed("telltale", "/data/secrets/router-box.password.1b", 300),
+                true,
+            ),
+            (
+                signed("admin", "/data/secrets/router-box.password.0a", 300),
+                true,
+            ),
+            (
+                signed("telltale", "/data/secrets/router-box.password.0a", 600),
+                false,
+            ),
+            (before[0].clone(), false),
+        ] {
+            // Five failed sign-ins: the next read was due 240 s after the last, at 600 s.
+            let mut backoff = HashMap::from([(
+                "box".to_owned(),
+                Backoff {
+                    failures: 5,
+                    sign_in: true,
+                },
+            )]);
+            let mut read_at = HashMap::from([("box".to_owned(), 600_u64)]);
+            new_sign_in(
+                &before,
+                std::slice::from_ref(&now),
+                &mut backoff,
+                &mut read_at,
+            );
+            assert_eq!(
+                (backoff.is_empty(), read_at.is_empty()),
+                (forgets, forgets),
+                "{now:?}"
+            );
+            // The round at 615 s reads it only when it forgot the wait.
+            let b = backoff.get("box").copied().unwrap_or_default();
+            let last = read_at.get("box").copied();
+            assert_eq!(
+                read_in_round(&now, true, b, last, 615, 15, false),
+                forgets,
+                "{now:?}"
+            );
+        }
     }
 }

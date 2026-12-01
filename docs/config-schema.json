@@ -569,6 +569,22 @@
       "description": "One place alerts go.",
       "type": "object",
       "properties": {
+        "bot_token_file": {
+          "description": "REQ: OBS-010 (ADR-209) — `telegram`: a file holding the bot's token, so it stays out of the\nconfig and Git.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
+        "chat_id": {
+          "description": "`telegram`: the chat's ID (`-1001234567890`), or a public channel's `@name`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
         "from": {
           "description": "REQ: OBS-010 (T9.4) — `email`: the sender address.",
           "type": [
@@ -614,12 +630,13 @@
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         },
         "type": {
-          "description": "`webhook` (JSON POST), `ntfy`, `gotify`, `slack` (Slack-compatible webhooks:\nSlack, Mattermost, Discord's `/slack` endpoint), or `email`.",
+          "description": "`webhook` (JSON POST), `ntfy`, `gotify`, `telegram`, `slack` (Slack-compatible webhooks:\nSlack, Mattermost, Discord's `/slack` endpoint), or `email`.",
           "$ref": "#/$defs/AlertKind"
         },
         "url": {
-          "description": "The webhook URL, the ntfy topic URL (`https://ntfy.sh/my-topic`), the Gotify server,\nor the mail server: `smtp://smtp.gmail.com:587` (STARTTLS), `smtps://host:465` (TLS),\nor `smtp+insecure://127.0.0.1:1025` (no encryption: a local mail catcher only).",
+          "description": "The webhook URL, the ntfy topic URL (`https://ntfy.sh/my-topic`), the Gotify server,\nor the mail server: `smtp://smtp.gmail.com:587` (STARTTLS), `smtps://host:465` (TLS),\nor `smtp+insecure://127.0.0.1:1025` (no encryption: a local mail catcher only).\nLeft out for `telegram`.",
           "type": "string",
+          "default": "",
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         },
         "username": {
@@ -634,8 +651,7 @@
       "additionalProperties": false,
       "required": [
         "name",
-        "type",
-        "url"
+        "type"
       ]
     },
     "AlertKind": {
@@ -647,6 +663,7 @@
             "webhook",
             "ntfy",
             "gotify",
+            "telegram",
             "slack"
           ]
         },
@@ -938,7 +955,7 @@
       "type": "object",
       "properties": {
         "devices": {
-          "description": "Devices it applies to: device names (`[[client]] name`), IPs, or CIDRs. A name stands for\nthe IPs and networks its `match` lists (a MAC address or client ID can't be muted by:\nthe address changes with the lease, and the engine sees addresses).",
+          "description": "Devices it applies to: device names (`[[client]] name`), IPs, or CIDRs. A name stands for\nthe IPs and networks its `match` lists, and for a device recognized by client ID its own\nrow in the analytics (so such a device can be muted by name without an address). A MAC\naddress can't be muted by: the address changes with the lease, and the engine sees\naddresses.",
           "type": "array",
           "items": {
             "type": "string",
@@ -1590,7 +1607,7 @@
       "description": "How DNSSEC is checked (DNS-011, `spec/03` §5).",
       "oneOf": [
         {
-          "description": "Answers pass through as the upstream sent them (its AD bit is kept for clients that\nask).",
+          "description": "Answers pass through as the upstream sent them (every query asks the upstream for the\nAD bit, which is kept for clients that set DO or AD). That AD bit is the upstream's own\nclaim, not checked here; an upstream or a device on the path that copies a query's header\nbits into its answers makes every answer carry it. Use `validate` where this matters.",
           "type": "string",
           "const": "off"
         },
@@ -3239,6 +3256,14 @@
           ],
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         },
+        "client_subnets": {
+          "description": "FRITZ!Box: IPv4 client networks whose Hosts entries this router may supply.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+          }
+        },
         "interval_secs": {
           "description": "Seconds between reads. While a device is named by its MAC address and `[clients]\nrouter_macs` is on, the MACs a router lists identify devices, so it is read at least\nevery 600 seconds whatever this says (a list older than 900 seconds doesn't say who\nholds an address, and a read that fails is asked again within that time).",
           "type": "integer",
@@ -3252,7 +3277,7 @@
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         },
         "offline_days": {
-          "description": "UniFi: also name the clients that are offline now, if UniFi saw them within this many\ndays (their queries then show a name, not a bare address); at most 1,024 of them, most\nrecently seen first. 0: only the connected clients.",
+          "description": "UniFi and MikroTik: also name the clients that are offline now, if the router saw them\nwithin this many days (their queries then show a name, not a bare address); at most\n1,024 of them, most recently seen first. 0: only the connected clients.",
           "type": "integer",
           "format": "uint32",
           "minimum": 0
@@ -3293,16 +3318,16 @@
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         },
         "type": {
-          "description": "`unifi` (UniFi OS consoles and the Network application) or `opnsense`.",
+          "description": "`unifi` (UniFi OS consoles and the Network application), `opnsense`, `mikrotik`\n(RouterOS v7, through its REST API), or `fritzbox` (TR-064; one read without a sign-in is\nin the configuration file only).",
           "$ref": "#/$defs/RouterKind"
         },
         "url": {
-          "description": "The console or controller: `https://192.168.1.1` (UniFi OS), `https://controller:8443`\n(Network application), `https://opnsense.lan`.",
+          "description": "The console or controller: `https://192.168.1.1` (UniFi OS), `https://controller:8443`\n(Network application), `https://opnsense.lan`, `https://192.168.88.1` (MikroTik, the\n`www-ssl` service), `https://192.168.178.1:49443` (a FRITZ!Box signed in;\n`http://192.168.178.1:49000` without a sign-in).",
           "type": "string",
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         },
         "username": {
-          "description": "UniFi without an API key: a local (read-only is enough) user and a file holding its\npassword.",
+          "description": "UniFi without an API key, or MikroTik: a local (read-only is enough) user and a file\nholding its password. FRITZ!Box: a FRITZ!Box user and its password, to read the whole host\nlist at once (HTTP Digest); without them, one request a host.",
           "type": [
             "string",
             "null"

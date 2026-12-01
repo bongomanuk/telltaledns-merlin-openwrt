@@ -288,7 +288,7 @@ export const api = {
   flow: (q: { from?: string; client?: string; scope?: string }) => get<S['QueryFlow']>('/stats/flow', q),
   compare: (q: { from?: string; to?: string; step?: string }) => get<S['NodeCompare']>('/cluster/compare', q),
   // REQ: OBS-027 — who and what spent an objective's error budget.
-  sloAttribution: (q: { objective?: string; from?: string; scope?: string; limit?: number; step?: string }) =>
+  sloAttribution: (q: { objective?: string; from?: string; to?: string; scope?: string; limit?: number; step?: string }) =>
     get<S['SloAttribution']>('/stats/slo/attribution', q),
   queries: (q: Query) => get<S['QueryPage']>('/queries', q),
   explain: (q: { name: string; client?: string; qtype?: string }) => get<S['Explanation']>('/explain', q),
@@ -331,6 +331,9 @@ export const api = {
   // REQ: API-002 (T9.12) — pre-save checks of a draft.
   checkUpstream: (body: Record<string, unknown>) => post<S['CheckResult']>('/checks/upstream', body),
   checkList: (body: Record<string, unknown>) => post<S['CheckResult']>('/checks/list', body),
+  // REQ: FLT-004 (ADR-206) — Check now (changes nothing) and Refresh now of one configured list.
+  listCheckNow: (name: string) => post<S['ListNowResult']>(`/lists/${encodeURIComponent(name)}/check`),
+  listRefreshNow: (name: string) => post<S['ListNowResult']>(`/lists/${encodeURIComponent(name)}/refresh`),
   // REQ: OBS-025 (T13.3) — what each device looks like.
   identities: () => get<S['Items_DeviceIdentity']>('/clients/identities'),
   identity: (id: string) => get<S['DeviceIdentity']>(`/clients/${encodeURIComponent(id)}/identity`),

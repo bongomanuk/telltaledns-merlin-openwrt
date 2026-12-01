@@ -16,6 +16,7 @@ pub mod attribution;
 pub mod auth;
 pub mod blocking_api;
 pub mod cache_api;
+pub mod client_ids;
 pub mod cluster_nodes_api;
 pub mod compare;
 pub mod config_api;
@@ -26,6 +27,7 @@ pub mod heatmap;
 pub mod identify_api;
 pub mod kubernetes_api;
 pub mod latency_heatmap;
+pub mod lists_api;
 pub mod maintenance_api;
 pub mod mcp;
 pub mod model;
@@ -245,6 +247,20 @@ pub trait Backend: Send + Sync + 'static {
         let _ = body;
         Box::pin(async { Err(Problem::unavailable("checks aren't available on this node")) })
     }
+    /// REQ: FLT-004, API-002 (ADR-206) — Check now (`w.refresh` false: download the configured
+    /// list's saved source once and say what a refresh would do, changing nothing) or Refresh now
+    /// (the refresh of that one list), where lists are downloaded: this node, or in a cluster the
+    /// primary (a replica sends it there). The answer names the node that ran it.
+    fn list_now(&self, w: ListNowWrite) -> BoxFuture<Result<model::ListNowResult, Problem>> {
+        let _ = w;
+        Box::pin(async { Err(Problem::unavailable("lists aren't downloaded on this node")) })
+    }
+    /// REQ: FLT-004 (ADR-206) — the longest a Check now or Refresh now takes: one download's time
+    /// limit and a margin. A replica waits this long for the primary's answer (`[filter]` is
+    /// shared, so a replica's limit is the primary's).
+    fn list_now_deadline(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(180)
+    }
     /// REQ: CLU-002 (ADR-125) — what this node calls the device at `ip` (its configured name,
     /// else what a router or mDNS knows), for rows a peer sent without one.
     fn client_name(&self, ip: std::net::IpAddr) -> Option<String> {
@@ -280,6 +296,33 @@ pub trait Backend: Send + Sync + 'static {
         to_us: u64,
         limit: usize,
     ) -> Result<QueryPage, Problem>;
+    /// REQ: OBS-028, CLU-007 (ADR-219) — `GET /queries?scope=node:<…>`: one node's rows, wherever
+    /// they are kept, with `missingNodes` filled in. `None` where reads aren't federated: the scoped
+    /// read answers then.
+    fn node_queries(
+        &self,
+        scope: &str,
+        q: &QueryParams,
+        from_us: u64,
+        to_us: u64,
+        limit: usize,
+    ) -> Option<Result<QueryPage, Problem>> {
+        let _ = (scope, q, from_us, to_us, limit);
+        None
+    }
+    /// REQ: OBS-028, CLU-007 (ADR-219) — the query-log rows `node` (a node ID) shipped to this node
+    /// in ship mode, and no others: an empty page when it shipped nothing here.
+    fn shipped_queries(
+        &self,
+        node: &str,
+        q: &QueryParams,
+        from_us: u64,
+        to_us: u64,
+        limit: usize,
+    ) -> Result<QueryPage, Problem> {
+        let _ = (node, q, from_us, to_us, limit);
+        Ok(QueryPage::default())
+    }
     fn explain(&self, p: &ExplainParams) -> Result<Explanation, Problem>;
     /// Configured lists; `GET /api/v1/lists` fills each one's `hits` from
     /// [`Backend::list_hits`].
@@ -519,6 +562,14 @@ pub trait Backend: Send + Sync + 'static {
     /// REQ: FLT-017 — the Kubernetes workload `client` names (its text form
     /// `media/deploy/jellyfin` or its analytics key `100::…`): (text form, analytics key).
     fn workload(&self, client: &str) -> Option<(String, String)> {
+        let _ = client;
+        None
+    }
+    /// REQ: API-010, OBS-001 (ADR-218) — the device recognized by client ID that `client` names
+    /// (its configured name, in any case): (its analytics key, as an address; its configured
+    /// name). `None` for anything else. Never matches an ID: `client_ids::analytics` refuses an
+    /// `id:` value before it asks.
+    fn client_id_device(&self, client: &str) -> Option<(IpAddr, String)> {
         let _ = client;
         None
     }
@@ -766,6 +817,22 @@ pub trait Backend: Send + Sync + 'static {
     }
 }
 
+/// REQ: FLT-004, API-002 (ADR-206) — Check now or Refresh now of one configured list, as the API
+/// took it (and as it crosses the cluster channel to the primary).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ListNowWrite {
+    /// The list's name.
+    pub name: String,
+    /// Refresh now; `false`: Check now.
+    pub refresh: bool,
+    /// Who: the actor's name.
+    pub by: String,
+    /// REQ: FLT-004 (ADR-180) — the caller is an administrator, who alone is told what went wrong
+    /// reading a list's local file and sees its lines.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_admin: bool,
+}
+
 /// REQ: CLU-001 (ADR-155) — a request to remove a node, as the API checked it (and as it crosses
 /// the cluster channel to the primary).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -957,9 +1024,10 @@ pub enum ManagedKind {
     /// REQ: FLT-017 (T15.1) — a `[[kubernetes.map]]` rule (`/kubernetes/map/{namespace}/{kind}/{name}`,
     /// `*` for any): the group of the workloads it matches. API rules come before the files'.
     KubernetesMap,
-    /// REQ: T8.2, API-002 — a router integration (`/routers/{name}`): a UniFi console or an
-    /// OPNsense box whose clients name devices. Its key, secret, or password may come in the
-    /// body; they're written to files in the data directory, never stored or returned (ADR-181).
+    /// REQ: T8.2, API-002 — a router integration (`/routers/{name}`): a UniFi console, an
+    /// OPNsense box, a MikroTik router, or a FRITZ!Box that signs in (ADR-208), whose clients name
+    /// devices. Its key, secret, or password may come in the body; they're written to files in the
+    /// data directory, never stored or returned (ADR-181).
     Router,
 }
 
@@ -1164,6 +1232,12 @@ fn rest_router(backend: Shared, auth: Arc<auth::Auth>) -> Router {
             cache_api::flush_routes(Arc::clone(&backend), Arc::clone(&auth))
                 .route_layer(from_fn(auth::routes::require_operator)),
         )
+        // REQ: FLT-004, API-002 (ADR-206) — Check now and Refresh now of one list need operator
+        // (agents: Check now with config:write:lists; Refresh now is refused).
+        .merge(
+            lists_api::routes(Arc::clone(&backend), Arc::clone(&auth))
+                .route_layer(from_fn(auth::routes::require_operator)),
+        )
         // REQ: AGT-007 (T7.1) — operators approve or reject agents' plans.
         .merge(
             plans::decide_routes(Arc::clone(&auth))
@@ -1326,14 +1400,14 @@ async fn fallback(
         auth::routes::user_tokens, auth::routes::revoke_user_token,
         auth::routes::audit_log, auth::routes::audit_verify, auth::routes::oidc_start,
         auth::routes::oidc_callback, config_api::put_client, config_api::delete_client,
-        local_names, zones, alerts_status, config_api::put_alert_destination, config_api::delete_alert_destination, config_api::put_alert_rule, config_api::delete_alert_rule, config_api::test_alert_destination, config_api::check_upstream, config_api::check_list, config_api::put_schedule, config_api::delete_schedule, config_api::put_router, config_api::delete_router, config_api::put_anomaly_mute, config_api::delete_anomaly_mute, config_api::put_ratelimit, config_api::delete_ratelimit, config_api::put_exclusions, config_api::delete_exclusions, config_api::put_simulate_settings, config_api::delete_simulate_settings, config_api::put_rollout_settings, config_api::delete_rollout_settings, rollout_api::rollout_status, rollout_api::cluster_versions, rollout_api::rollout_promote, rollout_api::rollout_abort, rollout_api::pin_version, rollout_api::unpin_cluster, cluster_nodes_api::remove_node, simulate_api::simulate, identify_api::identities, identify_api::identity, kubernetes_api::workloads, kubernetes_api::status, config_api::put_kubernetes_map, config_api::delete_kubernetes_map, forwards, rules, anomalies, annotations_api::list_annotations, annotations_api::add_note, anomaly_api::acknowledge, anomaly_api::unacknowledge, new_domains, vqlog_query, dhcp_leases, cache_api::stats, cache_api::lookup, cache_api::entries, cache_api::flush, blocking_api::state, blocking_api::pause, blocking_api::resume, config_entries, config_api::put_upstream, config_api::delete_upstream, config_api::put_upstream_group, config_api::delete_upstream_group, config_api::put_list, config_api::delete_list, config_api::put_group, config_api::delete_group, config_api::put_records, config_api::delete_records, config_api::put_rule, config_api::delete_rule,
+        local_names, zones, alerts_status, config_api::put_alert_destination, config_api::delete_alert_destination, config_api::put_alert_rule, config_api::delete_alert_rule, config_api::test_alert_destination, config_api::check_upstream, config_api::check_list, lists_api::check_now, lists_api::refresh_now, config_api::put_schedule, config_api::delete_schedule, config_api::put_router, config_api::delete_router, config_api::put_anomaly_mute, config_api::delete_anomaly_mute, config_api::put_ratelimit, config_api::delete_ratelimit, config_api::put_exclusions, config_api::delete_exclusions, config_api::put_simulate_settings, config_api::delete_simulate_settings, config_api::put_rollout_settings, config_api::delete_rollout_settings, rollout_api::rollout_status, rollout_api::cluster_versions, rollout_api::rollout_promote, rollout_api::rollout_abort, rollout_api::pin_version, rollout_api::unpin_cluster, cluster_nodes_api::remove_node, simulate_api::simulate, identify_api::identities, identify_api::identity, kubernetes_api::workloads, kubernetes_api::status, config_api::put_kubernetes_map, config_api::delete_kubernetes_map, forwards, rules, anomalies, annotations_api::list_annotations, annotations_api::add_note, anomaly_api::acknowledge, anomaly_api::unacknowledge, new_domains, vqlog_query, dhcp_leases, cache_api::stats, cache_api::lookup, cache_api::entries, cache_api::flush, blocking_api::state, blocking_api::pause, blocking_api::resume, config_entries, config_api::put_upstream, config_api::delete_upstream, config_api::put_upstream_group, config_api::delete_upstream_group, config_api::put_list, config_api::delete_list, config_api::put_group, config_api::delete_group, config_api::put_records, config_api::delete_records, config_api::put_rule, config_api::delete_rule,
         config_api::put_forward, config_api::delete_forward
     ),
     components(schemas(
         Problem, problem::Code, model::NodeUpdate, model::NodeUpdateRequest, model::NodeUpdatePending, model::NodeUpdateRun, model::NodeUpdateHeld, SystemInfo, MaskedClients, ClusterInfo, ClusterPeer, ClusterView, ClusterNode, ClusterEvent, ClusterCheck, ClusterConflict, ClusterFailover, ClusterSource, HostReport, HostInfo, HostPoint, model::RuleInput, model::RuleInfo, model::CacheNodeStats, model::CacheEntry, model::CacheLookup, model::CacheFlushRequest, model::CacheFlushNode, model::CacheFlushResult, model::CacheSettings, model::CacheWarmStart, model::CachePoint, model::CacheSizing, model::CacheSizingStep, model::CacheMakeup, model::CacheTopEntry, model::CacheNodeEntries, model::BlockingRequest, model::BlockingNode, model::PauseInfo, model::ConfigEntry, plans::Plan, model::ServiceInfo, PromoteRequest, model::PromotePlan, Summary, TimeBucket, TopItem, model::ClientStatusCounts, LatencyRow, QueryPage, QueryRow,
         TailDropped,
         ScanStats, Explanation, ExplainClient, ExplainBlock, ExplainFilter, ExplainRule,
-        ExplainLine, ExplainRoute, ListInfo, GroupInfo, ClientInfo, ClientInput, ClientChange, LocalName, RecordInput, RecordsInput, ForwardInfo, ForwardInput, ConfigChange, AnomalyFinding, model::AnomalyAckInfo, model::AnomalyAckRequest, model::AnomalyAckResult, model::Annotation, model::AnnotationPage, model::NoteRequest, model::Health, model::HealthReason, model::NodeMaintenance, model::MaintenanceRequest, model::MaintenanceResult, model::DrillAll, model::DrillTargets, model::DrillRequest, model::DrillMode, model::DrillCheck, model::DrillTargetDevice, model::DrillStart, model::ActiveDrill, model::DrillDevice, model::DrillNodeCount, model::DrillSummary, model::DrillReport, model::DrillPage, model::AffinityNode, model::AffinityRow, model::AffinityPage, model::GuardReadings, model::ClusterPin, model::ClusterRollout, model::RolloutFailure, model::RolloutNode, model::RolloutStatus, model::ClusterVersion, model::ClusterVersions, model::PinRequest, model::RolloutAction, model::NodeRemoval, model::SupportPackageRequest, model::DeviceIdentity, model::IdentityEvidence, model::WorkloadEvidence, model::ExplainWorkload, model::WorkloadInfo, model::WorkloadPod, model::WorkloadPage, model::KubernetesStatus, model::MatchedDomain, model::IdentityRunnerUp, model::Simulation, model::SimulatedClass, model::SimulatedName, model::SimulatedDevice, model::SimulatedGroup, model::SimulateRequest, model::SloStatus, attribution::SloAttribution, attribution::AttributionBudget, attribution::AttributionPoint, attribution::AttributionRow, attribution::AttributionCoverage, heatmap::Heatmap, flow::QueryFlow, flow::FlowNode, flow::FlowLink, compare::NodeCompare, compare::NodeNumbers, compare::NodeSeries, compare::NodeFinding, rhythm_api::ClientRhythm, rhythm_api::RhythmDomain, timeline::DeviceTimeline, timeline::TimelineLane, timeline::TimelineEvent, latency_heatmap::LatencyHeatmap, latency_heatmap::LatencyExemplar, latency_heatmap::LatencyExemplars, model::SloObjective, model::SloBurn, model::ProbeResult, model::UpstreamChecks, model::UpstreamQuality, model::EdeCount, model::UpstreamDisagreement, model::ShadowListStats, model::NameCount, model::OverblockSuspect, NewDomain, VqlogResult, VqlogCost, ZoneInfo, model::RewriteInfo, model::AlertsStatus, model::FiringAlert, model::AlertDelivery, model::AlertTest, model::CheckResult, ListShare, DhcpLease, UpstreamInfo, Step, TopKind,
+        ExplainLine, ExplainRoute, ListInfo, GroupInfo, ClientInfo, ClientInput, ClientChange, LocalName, RecordInput, RecordsInput, ForwardInfo, ForwardInput, ConfigChange, AnomalyFinding, model::AnomalyAckInfo, model::AnomalyAckRequest, model::AnomalyAckResult, model::Annotation, model::AnnotationPage, model::NoteRequest, model::Health, model::HealthReason, model::NodeMaintenance, model::MaintenanceRequest, model::MaintenanceResult, model::DrillAll, model::DrillTargets, model::DrillRequest, model::DrillMode, model::DrillCheck, model::DrillTargetDevice, model::DrillStart, model::ActiveDrill, model::DrillDevice, model::DrillNodeCount, model::DrillSummary, model::DrillReport, model::DrillPage, model::AffinityNode, model::AffinityRow, model::AffinityPage, model::GuardReadings, model::ClusterPin, model::ClusterRollout, model::RolloutFailure, model::RolloutNode, model::RolloutStatus, model::ClusterVersion, model::ClusterVersions, model::PinRequest, model::RolloutAction, model::NodeRemoval, model::SupportPackageRequest, model::DeviceIdentity, model::IdentityEvidence, model::WorkloadEvidence, model::ExplainWorkload, model::WorkloadInfo, model::WorkloadPod, model::WorkloadPage, model::KubernetesStatus, model::MatchedDomain, model::IdentityRunnerUp, model::Simulation, model::SimulatedClass, model::SimulatedName, model::SimulatedDevice, model::SimulatedGroup, model::SimulateRequest, model::SloStatus, attribution::SloAttribution, attribution::AttributionBudget, attribution::AttributionPoint, attribution::AttributionRow, attribution::AttributionCoverage, heatmap::Heatmap, flow::QueryFlow, flow::FlowNode, flow::FlowLink, compare::NodeCompare, compare::NodeNumbers, compare::NodeSeries, compare::NodeFinding, rhythm_api::ClientRhythm, rhythm_api::RhythmDomain, timeline::DeviceTimeline, timeline::TimelineLane, timeline::TimelineEvent, latency_heatmap::LatencyHeatmap, latency_heatmap::LatencyExemplar, latency_heatmap::LatencyExemplars, model::SloObjective, model::SloBurn, model::ProbeResult, model::UpstreamChecks, model::UpstreamQuality, model::EdeCount, model::UpstreamDisagreement, model::ShadowListStats, model::NameCount, model::OverblockSuspect, NewDomain, VqlogResult, VqlogCost, ZoneInfo, model::RewriteInfo, model::AlertsStatus, model::FiringAlert, model::AlertDelivery, model::AlertTest, model::CheckResult, model::ListNowResult, ListShare, DhcpLease, UpstreamInfo, Step, TopKind,
         Hour, model::TopHour, LatencyBy, NameMatch, auth::Role, auth::Scope, auth::routes::Me,
         auth::routes::AuthStatus, auth::routes::SetupRequest, auth::routes::LoginRequest,
         auth::routes::LoginResponse, auth::routes::PasswordChange, auth::routes::TotpSetup,
@@ -1489,13 +1563,25 @@ async fn system_info(State(b): State<Shared>) -> Json<SystemInfo> {
 /// cluster every node is asked; one that doesn't answer is listed in `missingNodes`. Each
 /// condition is judged over its own window (the circuit breaker, the last 5 minutes, the
 /// cluster heartbeat), so a brief blip doesn't change the level. Device anomalies don't count.
+/// An agent reads a failing list's reason without the text of a line it quotes (AGT-009).
 #[utoipa::path(get, path = "/api/v1/system/health", tag = "system",
     responses((status = 200, body = model::Health, description = "The level and its reasons.")))]
-async fn system_health(State(b): State<Shared>) -> Result<Json<model::Health>, Problem> {
-    tokio::task::spawn_blocking(move || b.health())
+async fn system_health(
+    State(b): State<Shared>,
+    ext: axum::http::Extensions,
+) -> Result<Json<model::Health>, Problem> {
+    let agent = auth::routes::principal(&ext).is_ok_and(|p| p.agent.is_some());
+    let mut health = tokio::task::spawn_blocking(move || b.health())
         .await
-        .map(Json)
-        .map_err(|e| Problem::internal(format!("health: {e}")))
+        .map_err(|e| Problem::internal(format!("health: {e}")))?;
+    if agent {
+        // REQ: AGT-009, FLT-004 (ADR-206) — `list_failing` says why the list fails: an agent
+        // (the MCP tool `health` reads this route too) gets it without line text.
+        for r in &mut health.reasons {
+            r.summary = config_api::error_without_text(&r.summary);
+        }
+    }
+    Ok(Json(health))
 }
 
 /// Synthetic probes of the DNS listeners.
@@ -1850,6 +1936,7 @@ async fn stats_timeseries(
         (status = 200, description = "`text/event-stream` of `query` (QueryRow) and `dropped` (TailDropped) events.",
             content_type = "text/event-stream", body = String),
         (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
+        (status = 422, body = Problem, description = "`client_id_device_unsupported`: `client` names a device recognized by client ID (the stream shows the addresses its queries came from); `client_id_given`: a client ID was given."),
         (status = 503, body = Problem, description = "Not available on this node right now.")))]
 async fn queries_stream(
     State(b): State<Shared>,
@@ -1872,6 +1959,12 @@ async fn queries_stream(
         ),
         ("qtypeNot", p.qtype_not, "qtype", listed(p.qtype.as_ref())),
     ])?;
+    // REQ: API-010, OBS-008 (ADR-218, condition 9) — the live tail shows the address each query
+    // came from, so it can't follow a device recognized by client ID yet: refused with the
+    // reason. An ID names nothing.
+    if let Some(c) = &p.client {
+        client_ids::query_log(b.as_ref(), c)?;
+    }
     let rx = b.tail(&p)?;
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         let event = match rx.recv().await? {
@@ -1904,21 +1997,30 @@ async fn queries_stream(
 /// 5-minute slots) rather than of the clock hour, with exact counts (`errorBound` 0); with
 /// `group`, the clients whose settings come from that group.
 /// With `from=-24h`, the hours the window overlaps, summed per key (stored hours and the
-/// current one).
+/// current one). A device recognized by client ID is one client row under its name
+/// (`byClientId`), whatever addresses its queries came from, and is given by that name as
+/// `client` (REQ: OBS-001, API-010; ADR-218).
 #[utoipa::path(get, path = "/api/v1/stats/top", tag = "stats", params(TopParams),
-    responses((status = 200, body = Items<TopItem>, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it.")))]
+    responses((status = 200, body = Items<TopItem>, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
+        (status = 422, body = Problem, description = "`client_id_given`: a client ID was given as `client` (a device recognized by client ID is given by its name).")))]
 async fn stats_top(
     State(b): State<Shared>,
     Query(p): Query<TopParams>,
 ) -> Result<Json<Items<TopItem>>, Problem> {
     let b = pick(&b, p.scope.as_deref())?;
     let limit = p.limit.unwrap_or(10).clamp(1, 100);
+    // REQ: API-010 (ADR-218) — an address, or a device recognized by client ID by its name (its
+    // key: the analytics keep its domains under it); an ID never.
     let client = match &p.client {
         None => None,
-        Some(c) => Some(
-            c.parse::<IpAddr>()
-                .map_err(|_| Problem::invalid(format!("`client`: `{c}` is not an IP address")))?,
-        ),
+        Some(c) => Some(match client_ids::analytics(b.as_ref(), c)? {
+            Some((key, _)) => key,
+            None => c.parse::<IpAddr>().map_err(|_| {
+                Problem::invalid(format!("`client`: `{c}` is not an IP address")).hint(
+                    "Give an address, or the name of a device recognized by client ID (Clients page).",
+                )
+            })?,
+        }),
     };
     if client.is_some() && p.kind != TopKind::Domains {
         return Err(Problem::invalid("`client` only applies to kind=domains"));
@@ -2035,11 +2137,16 @@ pub const MAX_QUERY_PAGE: usize = 1_000;
 /// the other filters leave, so give a time range or another filter on a long log.
 #[utoipa::path(get, path = "/api/v1/queries", tag = "queries", params(QueryParams),
     responses((status = 200, body = QueryPage, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
+        (status = 422, body = Problem, description = "`client_id_device_unsupported`: `client` names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given."),
         (status = 503, body = Problem, description = "The query log is off.")))]
 async fn queries(
     State(b): State<Shared>,
     Query(p): Query<QueryParams>,
 ) -> Result<Json<QueryPage>, Problem> {
+    // REQ: OBS-028, CLU-007 (ADR-219) — a node's scope is read by the whole backend, which finds the
+    // node's rows wherever they are kept (the parts a node in ship mode delivered are on another node).
+    let whole = Arc::clone(&b);
+    let node_scope = p.scope.clone().filter(|s| s.starts_with("node:"));
     let b = pick(&b, p.scope.as_deref())?;
     let now = b.now_unix_seconds();
     let from = time_param(p.from.as_deref(), 0, now, "from")?;
@@ -2060,6 +2167,12 @@ async fn queries(
         ("qtypeNot", p.qtype_not, "qtype", listed(p.qtype.as_ref())),
         ("rcodeNot", p.rcode_not, "rcode", listed(p.rcode.as_ref())),
     ])?;
+    // REQ: API-010, OBS-003 (ADR-218, condition 9) — the query log keeps the address each query
+    // came from, so it can't be searched by a device recognized by client ID yet: refused with
+    // the reason. An ID names nothing.
+    if let Some(c) = &p.client {
+        client_ids::query_log(b.as_ref(), c)?;
+    }
     // REQ: OBS-017 (ADR-110) — a trace ID names the microsecond its query started; of the rows
     // logged then, the one whose fields give the same ID. Checked here, after every node
     // answered, so nodes that don't know `trace` still help.
@@ -2078,7 +2191,15 @@ async fn queries(
         None => (from.saturating_mul(1_000_000), to.saturating_mul(1_000_000)),
     };
     let bk = Arc::clone(&b);
-    let mut page = blocking(move || bk.queries(&p, from_us, to_us, limit)).await?;
+    let (mut page, by_node) = blocking(move || {
+        if let Some(s) = node_scope.as_deref()
+            && let Some(page) = whole.node_queries(s, &p, from_us, to_us, limit)
+        {
+            return Ok((page?, true));
+        }
+        Ok((bk.queries(&p, from_us, to_us, limit)?, false))
+    })
+    .await?;
     if let Some(id) = trace {
         page.items.retain(|r| {
             telltale_telemetry::event::trace_id(r.ts_unix_micros, &r.client, &r.qtype, &r.name)
@@ -2086,7 +2207,10 @@ async fn queries(
         });
         page.next_cursor = None;
     }
-    page.missing_nodes = b.missing_nodes();
+    // A node's read names the nodes it missed itself.
+    if !by_node {
+        page.missing_nodes = b.missing_nodes();
+    }
     Ok(Json(page))
 }
 
@@ -2096,7 +2220,8 @@ async fn queries(
 /// every matching rule in every list (with the list line), which rule decides, and where the
 /// query would be forwarded. Example: `GET /api/v1/explain?name=ads.example.com&client=192.168.1.20`.
 #[utoipa::path(get, path = "/api/v1/explain", tag = "queries", params(ExplainParams),
-    responses((status = 200, body = Explanation, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it.")))]
+    responses((status = 200, body = Explanation, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
+        (status = 422, body = Problem, description = "`client_id_device_unsupported`: `client` names a device recognized by client ID (an explanation is asked as if from an address); `client_id_given`: a client ID was given.")))]
 async fn explain(
     State(b): State<Shared>,
     ext: axum::http::Extensions,
@@ -2121,14 +2246,18 @@ async fn explain(
 /// Every configured list with its kind (block/allow), source, download state (`ok`, `failed`,
 /// `pending`) and last error, size, and how many names it contributes to the active snapshot.
 /// `hits` adds up every node's in a cluster. For a list read from a local file, the error is
-/// shown in full to an administrator; anyone else sees a generic reason (ADR-180).
+/// shown in full to an administrator; anyone else sees a generic reason (ADR-180). An agent
+/// reads any other list's error without the text of a line it quotes (AGT-009): why a body was
+/// refused keeps only the reason, as the parser names it.
 #[utoipa::path(get, path = "/api/v1/lists", tag = "config",
     responses((status = 200, body = Items<ListInfo>, description = "The result.")))]
 async fn lists(
     State(b): State<Shared>,
     ext: axum::http::Extensions,
 ) -> Result<Json<Items<ListInfo>>, Problem> {
-    let admin = auth::routes::principal(&ext).is_ok_and(|p| config_api::by_admin(&p));
+    let who = auth::routes::principal(&ext).ok();
+    let admin = who.as_ref().is_some_and(config_api::by_admin);
+    let agent = who.as_ref().is_some_and(|p| p.agent.is_some());
     let bk = Arc::clone(&b);
     // REQ: OBS-009 (T7.14) — hits from every node: in a cluster the API's node may answer
     // few or no queries itself.
@@ -2141,6 +2270,12 @@ async fn lists(
             // it, whether it is there) is an administrator's to see; the node's log has it too.
             if !admin && l.error.is_some() && l.local {
                 l.error = Some(LOCAL_LIST_ERROR.to_owned());
+            } else if agent && let Some(e) = &l.error {
+                // REQ: AGT-009, FLT-004 (ADR-206) — a list's lines are its content: an agent
+                // (the MCP tool `list_effectiveness` reads this route too) learns why a download
+                // was refused, never text of the line the reason quotes. People keep the whole
+                // message, to put the list right.
+                l.error = Some(config_api::error_without_text(e));
             }
         }
         Ok(items)
@@ -2153,8 +2288,8 @@ async fn lists(
 }
 
 /// REQ: FLT-004 (ADR-180) — what a caller below admin sees of a failing list read from a local
-/// file.
-const LOCAL_LIST_ERROR: &str = "the list's local file couldn't be used; an administrator sees why here, and the node's log says";
+/// file (here, and in Check now and Refresh now: ADR-206).
+pub const LOCAL_LIST_ERROR: &str = "the list's local file couldn't be used; an administrator sees why here, and the node's log says";
 
 /// Blockable services.
 ///
@@ -2268,10 +2403,10 @@ async fn anomalies(
 
 /// Devices found on the network (API-010; T8.2, T8.3).
 ///
-/// The DHCP clients of the routers TelltaleDNS reads (`[[router]]`: UniFi, OPNsense), then the
-/// names devices announce over mDNS (`[clients] mdns`), each with the name the device has in
-/// TelltaleDNS. TelltaleDNS doesn't run a DHCP server itself (ADR-091); the path keeps its name
-/// because these are the router's DHCP leases.
+/// The DHCP clients of the routers TelltaleDNS reads (`[[router]]`: UniFi, OPNsense, MikroTik,
+/// FRITZ!Box), then the names devices announce over mDNS (`[clients] mdns`), each with the name
+/// the device has in TelltaleDNS. TelltaleDNS doesn't run a DHCP server itself (ADR-091); the
+/// path keeps its name because these are the router's DHCP leases.
 #[utoipa::path(get, path = "/api/v1/dhcp/leases", tag = "config",
     responses((status = 200, body = Items<DhcpLease>, description = "The result.")))]
 async fn dhcp_leases(State(b): State<Shared>) -> Json<Items<DhcpLease>> {
@@ -2289,13 +2424,19 @@ async fn dhcp_leases(State(b): State<Shared>) -> Json<Items<DhcpLease>> {
 /// in an hour also shows up in `/analytics/anomalies` as `dga`.
 #[utoipa::path(get, path = "/api/v1/analytics/new-domains", tag = "stats",
     params(NewDomainParams),
-    responses((status = 200, body = Items<NewDomain>, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it.")))]
+    responses((status = 200, body = Items<NewDomain>, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
+        (status = 422, body = Problem, description = "`client_id_given`: a client ID was given as `client` (a device recognized by client ID is given by its name).")))]
 async fn new_domains(
     State(b): State<Shared>,
     Query(p): Query<NewDomainParams>,
 ) -> Result<Json<Items<NewDomain>>, Problem> {
     let now = b.now_unix_seconds();
     let since = time_param(p.since.as_deref(), now.saturating_sub(86_400), now, "since")?;
+    // REQ: API-010 (ADR-218) — `client` is an address or a device recognized by client ID by its
+    // name (as the rows show it); an ID names nothing.
+    if let Some(c) = &p.client {
+        client_ids::no_id(c)?;
+    }
     Ok(Json(Items {
         missing_nodes: Vec::new(),
         items: b.new_domains(
@@ -2323,6 +2464,7 @@ async fn new_domains(
 #[utoipa::path(get, path = "/api/v1/analytics/vqlog", tag = "queries",
     params(VqlogParams),
     responses((status = 200, body = VqlogResult, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says what's wrong in the query and how to fix it."),
+        (status = 422, body = Problem, description = "`client_id_device_unsupported`: a `client` condition names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given."),
         (status = 503, body = Problem, description = "The query log is off.")))]
 async fn vqlog_query(
     State(b): State<Shared>,
@@ -2332,6 +2474,16 @@ async fn vqlog_query(
         let p = Problem::invalid(format!("`q`: {}", e.message));
         if e.hint.is_empty() { p } else { p.hint(e.hint) }
     })?;
+    // REQ: API-010, AGT-012 (ADR-218, condition 9) — the query log keeps the address each query
+    // came from, so a `client` condition can't name a device recognized by client ID yet: refused
+    // with the reason. An ID names nothing.
+    for c in q.conds.iter().chain(q.any_of.iter().flatten().flatten()) {
+        if c.field == vqlog::Field::Client {
+            for v in &c.values {
+                client_ids::query_log(b.as_ref(), v)?;
+            }
+        }
+    }
     let now = b.now_unix_seconds();
     let from = time_param(Some(q.from.as_deref().unwrap_or("-24h")), 0, now, "from")?;
     let to = time_param(q.to.as_deref(), 0, now, "to")?;
@@ -2348,11 +2500,23 @@ async fn vqlog_query(
 /// The alerts firing at this moment and the last delivery to each destination (with its
 /// error, if it failed). Rules are checked on the cluster's primary; on another node
 /// `evaluating` is false. The destinations and rules themselves are configuration:
-/// `GET /api/v1/config/entries?kind=alert_destination` and `kind=alert_rule`.
+/// `GET /api/v1/config/entries?kind=alert_destination` and `kind=alert_rule`. An agent reads a
+/// failing list's alert without the text of a line it quotes (AGT-009); the messages sent to the
+/// destinations are unchanged.
 #[utoipa::path(get, path = "/api/v1/alerts", tag = "stats",
     responses((status = 200, body = model::AlertsStatus, description = "The result.")))]
-async fn alerts_status(State(b): State<Shared>) -> Json<model::AlertsStatus> {
-    Json(b.alerts_status())
+async fn alerts_status(
+    State(b): State<Shared>,
+    ext: axum::http::Extensions,
+) -> Json<model::AlertsStatus> {
+    let mut status = b.alerts_status();
+    if auth::routes::principal(&ext).is_ok_and(|p| p.agent.is_some()) {
+        // REQ: AGT-009, FLT-004 (ADR-206) — `list_failing` carries the list's error.
+        for f in &mut status.firing {
+            f.summary = config_api::error_without_text(&f.summary);
+        }
+    }
+    Json(status)
 }
 
 /// Authoritative zones (DNS-018).

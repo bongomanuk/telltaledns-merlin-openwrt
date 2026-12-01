@@ -21,7 +21,8 @@
 # OBS-033): a forwarded change is a marker on both nodes with one sequence, a note made on the
 # replica is in the primary's read, and the stopped replica is listed as missing there.
 # (OPS-011, ADR-172): a cluster support package from the primary holds both nodes' parts, redacted on their
-# own nodes, and refuses keepMap.
+# own nodes, and refuses keepMap. (T32.1, FLT-004, ADR-206): Check now and Refresh now made on the
+# replica run on the primary, which downloads the lists.
 # Usage: deploy/cluster/e2e.sh [path/to/telltale]   (default: target/debug/telltale)
 set -euo pipefail
 B=${1:-target/debug/telltale}
@@ -413,6 +414,35 @@ for _ in $(seq 50); do [ "$(q 25302 fwd.e2e.test)" = 10.0.0.1 ] && break; sleep 
 get '/api/v1/audit' | grep -q 'admin via r' || fail "the primary's audit log doesn't name the user and entry node"
 echo "ok"
 
+# REQ: FLT-004, CLU-002 (ADR-206) — lists are downloaded on the primary, so Check now and Refresh now
+# made on the replica run there: the answer names the primary, its limit (one check and one refresh of
+# a list every 10 s) answers the replica with Retry-After, a list the cluster doesn't have (the
+# replica's own, replaced) is 404, and the primary's audit log names the user and the entry node.
+echo "== Check now and Refresh now on the replica run on the primary (FLT-004)"
+plabel=$(curl -sf -b "$E/rjar" "$RAPI/api/v1/cluster" \
+  | field 'next((n.get("pod") or n.get("site") or n["nodeId"]) for n in d["nodes"] if n.get("role") == "primary")') \
+  || fail "the replica's cluster view names no primary"
+lnow() { # op list -> HTTP status; the body in lnow.json, the headers in lnow.h
+  curl -s -D "$E/lnow.h" -o "$E/lnow.json" -w '%{http_code}' -b "$E/rjar" -X POST -H "x-csrf-token: $CSRF" \
+    "$RAPI/api/v1/lists/$2/$1"
+}
+code=$(lnow check p-block)
+[ "$code" = 200 ] || fail "Check now on the replica answered $code: $(cat "$E/lnow.json")"
+got=$(field 'd["node"] + " " + d["outcome"] + " " + str(d["ok"])' < "$E/lnow.json")
+[ "$got" = "$plabel unchanged True" ] || fail "Check now on the replica: '$got', not '$plabel unchanged True': $(cat "$E/lnow.json")"
+code=$(lnow check p-block)
+[ "$code" = 429 ] && grep -qi '^retry-after: [0-9]' "$E/lnow.h" \
+  || fail "a second check of the list within 10 s answered $code without Retry-After: $(cat "$E/lnow.h" "$E/lnow.json")"
+code=$(lnow refresh r-block)
+[ "$code" = 404 ] || fail "Refresh now of the replica's own (replaced) list answered $code, not 404: $(cat "$E/lnow.json")"
+code=$(lnow refresh p-block)
+[ "$code" = 200 ] || fail "Refresh now on the replica right after a check answered $code: $(cat "$E/lnow.json")"
+got=$(field 'd["node"] + " " + d["outcome"] + " " + d["state"]' < "$E/lnow.json")
+[ "$got" = "$plabel unchanged ok" ] || fail "Refresh now on the replica: '$got', not '$plabel unchanged ok': $(cat "$E/lnow.json")"
+get '/api/v1/audit?action=list.refresh' | grep -q 'admin via r' \
+  || fail "the primary's audit log doesn't name the user and entry node of the refresh"
+echo "ok (both ran on $plabel)"
+
 # REQ: OPS-011 (ADR-172) — one support package for the cluster: the primary makes a key and asks the
 # replica for its part over the cluster stream; each node redacts its own data; the package holds both,
 # under folders that are pseudonyms, never the nodes' real names ("p" and "r"). keepMap is refused.
@@ -511,18 +541,30 @@ echo "ok ($names)"
 
 echo "== query-log ship mode (CLU-007)"
 q 25302 ship1.r.test >/dev/null
-# A part closes after interval_secs (on the next query), then the shipper delivers it. Wait
-# for the part holding ship1 (an earlier part may already have arrived).
-shipped="" node=""
+# The replica's node ID, as the primary knows it.
+rid=$(get '/api/v1/cluster' | field 'next(n["nodeId"] for n in d["nodes"] if n["site"] == "r")')
+# A part closes after interval_secs (on the next query), then the shipper delivers it and drops its
+# own copy. Wait until the replica no longer holds ship1 (`scope=site:r` on the replica: the only
+# node of site r, answering from its own log) and the primary finds it through the replica's scope
+# (REQ: OBS-028, ADR-219: a node's scope reads its rows wherever they are kept).
+shipped="" held="" node=""
 for i in $(seq 60); do
   q 25302 "tick$i.r.test" >/dev/null
-  node=$(get '/api/v1/queries?name=ship1.r.test&scope=node:local' | field '" ".join(r.get("node","") for r in d["items"])')
-  [ "$node" = r ] && break; sleep 1
+  held=$(curl -sf -b "$E/rjar" "$RAPI/api/v1/queries?name=ship1.r.test&scope=site:r" | field 'len(d["items"])')
+  node=$(get "/api/v1/queries?name=ship1.r.test&scope=node:$rid" | field '" ".join(r.get("node","") for r in d["items"])')
+  [ "$held" = 0 ] && [ "$node" = r ] && break; sleep 1
 done
 shipped=$(curl -s http://127.0.0.1:29001/metrics | awk '/^telltale_qlog_received_segments_total/ {print $2}')
 [ "${shipped:-0}" -gt 0 ] || fail "the primary never received the replica's query log"
-ls "$E/p/qlog-nodes/"*/ >/dev/null 2>&1 || fail "no shipped query log under the primary's qlog-nodes"
-[ "$node" = r ] || fail "the primary's own search doesn't show the shipped row as the replica's (got '$node')"
+ls "$E/p/qlog-nodes/$rid/" >/dev/null 2>&1 || fail "no shipped query log under the primary's qlog-nodes/$rid"
+[ "$held" = 0 ] || fail "the replica still holds ship1.r.test: it was never shipped (got $held rows)"
+[ "$node" = r ] || fail "the replica's scope on the primary doesn't show its shipped row as the replica's (got '$node')"
+# The primary's own rows (`node:local`) don't include what the replica shipped to it, and the whole
+# cluster's log lists the row once, as the replica's: nothing lost, nothing counted twice.
+own=$(get '/api/v1/queries?name=ship1.r.test&scope=node:local' | field 'len(d["items"])')
+[ "$own" = 0 ] || fail "scope=node:local on the primary listed the replica's shipped row ($own rows)"
+all=$(get '/api/v1/queries?name=ship1.r.test' | field '" ".join(r.get("node","") for r in d["items"])')
+[ "$all" = r ] || fail "the cluster's query log doesn't list the shipped row once, as the replica's (got '$all')"
 # REQ: CLU-007 (T9.3) — and its per-minute counts (dashboard history that outlives the node).
 minutes=0
 for _ in $(seq 90); do

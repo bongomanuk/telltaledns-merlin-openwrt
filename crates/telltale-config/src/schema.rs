@@ -1194,8 +1194,10 @@ pub struct AnomalyMuteConfig {
     /// Unique name; the key the API and the Anomalies page use.
     pub name: SafeString,
     /// Devices it applies to: device names (`[[client]] name`), IPs, or CIDRs. A name stands for
-    /// the IPs and networks its `match` lists (a MAC address or client ID can't be muted by:
-    /// the address changes with the lease, and the engine sees addresses).
+    /// the IPs and networks its `match` lists, and for a device recognized by client ID its own
+    /// row in the analytics (so such a device can be muted by name without an address). A MAC
+    /// address can't be muted by: the address changes with the lease, and the engine sees
+    /// addresses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<SafeString>,
     /// Groups it applies to: the networks of the group and the devices that name it.
@@ -1304,12 +1306,19 @@ const fn default_zone_negative_ttl() -> u32 {
 pub struct RouterConfig {
     /// Unique name (logs, the leases' source).
     pub name: SafeString,
-    /// `unifi` (UniFi OS consoles and the Network application) or `opnsense`.
+    /// `unifi` (UniFi OS consoles and the Network application), `opnsense`, `mikrotik`
+    /// (RouterOS v7, through its REST API), or `fritzbox` (TR-064; one read without a sign-in is
+    /// in the configuration file only).
     #[serde(rename = "type")]
     pub kind: RouterKind,
     /// The console or controller: `https://192.168.1.1` (UniFi OS), `https://controller:8443`
-    /// (Network application), `https://opnsense.lan`.
+    /// (Network application), `https://opnsense.lan`, `https://192.168.88.1` (MikroTik, the
+    /// `www-ssl` service), `https://192.168.178.1:49443` (a FRITZ!Box signed in;
+    /// `http://192.168.178.1:49000` without a sign-in).
     pub url: SafeString,
+    /// FRITZ!Box: IPv4 client networks whose Hosts entries this router may supply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_subnets: Vec<SafeString>,
     /// UniFi: the site (default `default`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<SafeString>,
@@ -1319,8 +1328,9 @@ pub struct RouterConfig {
     /// OPNsense: the API secret (a file).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_secret_file: Option<SafeString>,
-    /// UniFi without an API key: a local (read-only is enough) user and a file holding its
-    /// password.
+    /// UniFi without an API key, or MikroTik: a local (read-only is enough) user and a file
+    /// holding its password. FRITZ!Box: a FRITZ!Box user and its password, to read the whole host
+    /// list at once (HTTP Digest); without them, one request a host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<SafeString>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1342,9 +1352,9 @@ pub struct RouterConfig {
     /// holds an address, and a read that fails is asked again within that time).
     #[serde(default = "default_router_interval")]
     pub interval_secs: u32,
-    /// UniFi: also name the clients that are offline now, if UniFi saw them within this many
-    /// days (their queries then show a name, not a bare address); at most 1,024 of them, most
-    /// recently seen first. 0: only the connected clients.
+    /// UniFi and MikroTik: also name the clients that are offline now, if the router saw them
+    /// within this many days (their queries then show a name, not a bare address); at most
+    /// 1,024 of them, most recently seen first. 0: only the connected clients.
     #[serde(
         default = "default_router_offline_days",
         skip_serializing_if = "is_default_offline_days"
@@ -1406,14 +1416,23 @@ impl Default for AlertsConfig {
 pub struct AlertDestination {
     /// Unique name, used in a rule's `to`.
     pub name: SafeString,
-    /// `webhook` (JSON POST), `ntfy`, `gotify`, `slack` (Slack-compatible webhooks:
+    /// `webhook` (JSON POST), `ntfy`, `gotify`, `telegram`, `slack` (Slack-compatible webhooks:
     /// Slack, Mattermost, Discord's `/slack` endpoint), or `email`.
     #[serde(rename = "type")]
     pub kind: AlertKind,
     /// The webhook URL, the ntfy topic URL (`https://ntfy.sh/my-topic`), the Gotify server,
     /// or the mail server: `smtp://smtp.gmail.com:587` (STARTTLS), `smtps://host:465` (TLS),
     /// or `smtp+insecure://127.0.0.1:1025` (no encryption: a local mail catcher only).
+    /// Left out for `telegram`.
+    #[serde(default)]
     pub url: SafeString,
+    /// REQ: OBS-010 (ADR-209) — `telegram`: a file holding the bot's token, so it stays out of the
+    /// config and Git.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_token_file: Option<SafeString>,
+    /// `telegram`: the chat's ID (`-1001234567890`), or a public channel's `@name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<SafeString>,
     /// A file holding the token (ntfy access token, Gotify application token), so it stays
     /// out of the config and Git.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1443,6 +1462,7 @@ pub enum AlertKind {
     Webhook,
     Ntfy,
     Gotify,
+    Telegram,
     Slack,
     /// REQ: OBS-010 (T9.4)
     Email,
@@ -2208,8 +2228,10 @@ impl Default for CacheConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DnssecMode {
-    /// Answers pass through as the upstream sent them (its AD bit is kept for clients that
-    /// ask).
+    /// Answers pass through as the upstream sent them (every query asks the upstream for the
+    /// AD bit, which is kept for clients that set DO or AD). That AD bit is the upstream's own
+    /// claim, not checked here; an upstream or a device on the path that copies a query's header
+    /// bits into its answers makes every answer carry it. Use `validate` where this matters.
     #[default]
     Off,
     /// Validate every forwarded answer against the root trust anchor: bogus answers become
