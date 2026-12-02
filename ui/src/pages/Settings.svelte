@@ -499,7 +499,7 @@
 {#snippet monospan(x: string)}<span class="mono" translate="no">{x}</span>{/snippet}
 {#snippet code(x: string)}<code translate="no">{x}</code>{/snippet}
 {#snippet app(x: string)}<a href={totp?.otpauthUrl}>{x}</a>{/snippet}
-{#snippet guide(x: string)}<a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#users-and-sign-in" target="_blank" rel="noreferrer">{x}</a>{/snippet}
+{#snippet guide(x: string)}<a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/users-and-sign-in.md#users-and-sign-in" target="_blank" rel="noreferrer">{x}</a>{/snippet}
 {#snippet cachepage(x: string)}<a href="#/cache">{x}</a>{/snippet}
 {#snippet authheader()}<code translate="no">Authorization: Bearer &lt;token&gt;</code>{/snippet}
 {#snippet agentname()}<code translate="no">agent:&lt;name&gt;</code>{/snippet}
