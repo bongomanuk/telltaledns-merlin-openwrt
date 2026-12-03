@@ -5,6 +5,7 @@
   import { session, refreshSession, signOut } from './lib/session.svelte';
   import { route, href } from './lib/router.svelte';
   import { poll } from './lib/poll';
+  import { registerRoutes } from './lib/routes';
   import Logo from './lib/components/Logo.svelte';
   import Wall from './pages/Wall.svelte';
   import Display from './pages/Display.svelte';
@@ -21,6 +22,7 @@
   import Login from './pages/Login.svelte';
   import Setup from './pages/Setup.svelte';
   import Dashboard from './pages/Dashboard.svelte';
+  import ServiceHealth from './pages/ServiceHealth.svelte';
   import Traffic from './pages/Traffic.svelte';
   import Heatmap from './pages/Heatmap.svelte';
   import Flow from './pages/Flow.svelte';
@@ -71,6 +73,7 @@
     { path: "/cache", label: "Cache", page: Cache, icon: "cache", section: "System", hint: "The response cache: size, hit rate and what it holds." },
     { path: "/settings", label: "Settings", page: Settings, icon: "settings", section: "System", hint: "Your account, tokens, the router, and this node's housekeeping." },
   ];
+  registerRoutes(pages.map((p) => p.path));
   const sections = [...new Set(pages.map((p) => p.section))];
   const listsTip = t('lists failing to download');
   const anomaliesTip = t('new anomalies in the last 24 hours (not acknowledged)');

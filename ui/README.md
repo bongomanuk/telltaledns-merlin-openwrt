@@ -56,6 +56,9 @@ tests/demo/run.sh            # or `tests/demo/run.sh 60` for a quick look
   CSSOM, which CSP allows). The suite fails on any CSP violation.
 - Every chart gets a table view; every page works at 360 px.
 - Filters and tabs live in the URL hash (`#/queries?client=...`).
+- The brand mark (a mast with two flags) is the same picture in four places: `../site/assets/logo.svg`,
+  the logo in `../site/partials/header.html`, `src/lib/components/Logo.svelte` and
+  `public/favicon.svg`. `python3 site/build.py --check` fails when their shapes differ.
 
 ## Languages
 
@@ -63,7 +66,10 @@ The UI's text goes through a small layer of its own (`src/lib/i18n/`, `spec/11` 
 English is the key: the English stays in the source, and with English active `t()` returns it
 unchanged. Every other language is a data file fetched before the page is drawn; a translation is
 shown only if it agrees with the English it replaces, otherwise English is. No language is offered
-yet; `?lang=en-XA` shows the pseudo-locale (accented, longer English) for one page load.
+yet; `?lang=en-XA` shows the pseudo-locale (accented, longer English) for one page load. The in-app
+help (the tooltip and panel of each "?" button) and the words the server composes (error details,
+alert text) are outside the layer: they stay in English, a pack's count of translated texts leaves
+them out, and the help is marked `lang="en"` on a page in another language.
 
 **Add a string.** In the file that shows it, bind the file's context (its name in lower camel case:
 `pages/Cache.svelte` is `cache`; `src/locales/contexts.json` renames a file whose name another

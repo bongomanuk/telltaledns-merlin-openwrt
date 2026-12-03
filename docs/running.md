@@ -113,6 +113,8 @@ curl -fsSLO https://raw.githubusercontent.com/paimonsoror/telltaledns/main/deplo
 docker compose up -d
 docker compose exec telltale telltale auth setup-token     # then open http://<host>:8053/
 ```
+Check port 53 before the first start: `sudo ss -Hultpn 'sport = :53'` should print nothing. If it shows a program (on Ubuntu, systemd-resolved), the container stops at start with "Address in use" and Docker restarts it in a loop, with the reason only in `docker compose logs`: see **Port 53 already in use**, below.
+
 The container uses the host network, a read-only root filesystem, and only `NET_BIND_SERVICE`, as root inside the container by default. To run it as the image's unprivileged user, set `net.ipv4.ip_unprivileged_port_start=53` on the host (`echo net.ipv4.ip_unprivileged_port_start=53 | sudo tee /etc/sysctl.d/50-telltale.conf && sudo sysctl --system`) and switch `user:` in `compose.yaml`. Updates: `docker compose pull && docker compose up -d`. Reload the config without a restart: see [Reload in Docker](#reload-in-docker).
 
 **Port 53 already in use:** the default listeners are on `0.0.0.0` and `[::]`, and on Linux a program that listens on port 53 on any one address of the machine is enough to block them (always for TCP; for UDP, a program that also sets `SO_REUSEPORT` and runs as the same user doesn't block the bind, and then shares the port with TelltaleDNS). The start then stops with, for example, `telltale: Udp 0.0.0.0:53: Address already in use (os error 98)`, followed on the same line by what to do. To see which program holds the port (`sudo` shows the processes of every user):
@@ -137,6 +139,25 @@ On Ubuntu and some Debian setups, systemd-resolved's stub listener holds `127.0.
 **Small Pis and SD cards:** the query log writes continuously; keep `[telemetry.qlog] retention_days` short (the starter config uses 7) or put `/var/lib/telltale` on a USB SSD. On a Pi Zero 2 W (512 MB) also set `[node] workers = 2` and `[cache] max_bytes = "16MiB"`, and prefer smaller blocklists.
 
 Then point your router's DHCP DNS server setting at the Pi's address so every device uses it.
+
+## Unraid
+`deploy/unraid/telltale.xml` is a Docker template for Unraid 6.10 and later, contributed and tested on Unraid by a user. From the Unraid terminal:
+```sh
+curl -fsSL -o /boot/config/plugins/dockerMan/templates-user/my-TelltaleDNS.xml \
+  https://raw.githubusercontent.com/paimonsoror/telltaledns/main/deploy/unraid/telltale.xml
+mkdir -p /mnt/user/appdata/telltale/config      # optional: the starter config from deploy/compose
+curl -fsSL -o /mnt/user/appdata/telltale/config/telltale.toml \
+  https://raw.githubusercontent.com/paimonsoror/telltaledns/main/deploy/compose/telltale.toml
+mkdir -p /mnt/user/appdata/telltale/data /mnt/user/appdata/telltale/secrets
+chown -R 99:100 /mnt/user/appdata/telltale      # the container runs as nobody:users
+```
+Then **Docker → Add Container**, pick **TelltaleDNS**, give it a fixed IP address, and **Apply**. Sign in to the web UI with the setup token in `/mnt/user/appdata/telltale/data/setup-token`, or set the template's bootstrap admin variables.
+- The container uses `br0`, so it has its own LAN address: each device shows up as itself and port 53 doesn't clash with the server. Enable **Settings → Docker → Host access to custom networks** if the Unraid server itself should use it.
+- `appdata/telltale/config` is mounted read-only at `/etc/telltale`, `appdata/telltale/data` at `/var/lib/telltale`, and `appdata/telltale/secrets` read-only at `/run/secrets` for `*_file` settings.
+- Router keys: one pasted in the UI is saved in `appdata/telltale/data/secrets/` (the UI takes the key itself, not a file name). Key files for routers in `telltale.toml` go in `appdata/telltale/config` (`/etc/telltale/...`) or `appdata/telltale/secrets` (`/run/secrets/...`).
+- It runs as `nobody:users` (`--user 99:100`, the owner of Unraid's appdata) with every capability dropped, a read-only root filesystem, and `no-new-privileges`; on `br0` port 53 needs no capability. If the log says "Permission denied" for `/var/lib/telltale`, run `chown -R 99:100 /mnt/user/appdata/telltale` and restart it. The image has no shell, so use `docker exec TelltaleDNS telltale ...` from the Unraid terminal instead of the Docker page's Console.
+
+[deploy/unraid/README.md](../deploy/unraid/README.md) has the details.
 
 ## Moving from Pi-hole
 `telltale import pihole PATH -o pihole.toml` turns a Pi-hole setup into TelltaleDNS configuration. PATH is a Teleporter export (Settings → Teleporter → Export: a `.zip` from Pi-hole v6, a `.tar.gz` from v5), a `gravity.db`, or a copy of `/etc/pihole`. The output is checked to load before it's written.
@@ -356,11 +377,13 @@ Common causes and fixes:
 ## Upstream presets
 Instead of looking up addresses, start from a preset:
 ```sh
-telltale presets list                                   # Cloudflare, Google, Quad9, AdGuard, Mullvad, Control D, NextDNS, ...
+telltale presets list                                   # Cloudflare, Google, Quad9, AdGuard, Mullvad, Control D, NextDNS, AliDNS, DNSPod, ...
 telltale presets show quad9 --proto tls,https --group default >> telltale.toml
 telltale presets show nextdns --param profile=abc123    # templated presets need your account ID
 ```
 `show` prints explicit `[[upstream]]` entries plus a `fastest` group. Your config always lists exactly what's used and never depends on the catalog, which only helps you write it. The catalog covers every Pi-hole preset plus the common encrypted resolvers; a nightly job checks that every entry still answers. That includes the DoQ (`quic://`) endpoints.
+
+`alidns` (AliDNS, Alibaba Cloud) and `dnspod` (DNSPod Public DNS, Tencent) are free public recursive services. No filtering is documented for either, and the `FILTERS` column of `presets list` reads `none`. `alidns` lists the plain DNS addresses its provider documents for the free service, IPv4 and IPv6, and no encrypted endpoint: queries sent to it are not encrypted, and `telltale presets show alidns --proto tls,https` ends with the error `no usable endpoints for the chosen options` instead of printing plain DNS entries. `dnspod` adds DNS over TLS (`dot.pub`) and DNS over HTTPS (`doh.pub`), and its documentation places its first-level cache nodes in mainland China. `telltale presets show dnspod` without `--proto` puts the plain UDP addresses in the group next to those two; `--proto tls,https` gives only the two encrypted endpoints. Both are free services with limits and no availability commitment: AliDNS limits concurrent requests per source address and per resolver node, and DNSPod limits a single domain to 20 queries per second. A busy network can meet those limits, so give the group a second provider (`strategy = "fastest"` or `"failover"`). The `DNSSEC` and `ECS` columns of `presets list` follow what each provider documents: AliDNS states neither, DNSPod states ECS only.
 
 A group's `strategy` decides which members a query goes to:
 - `failover`: the first healthy member, in the order of `members`.
@@ -655,7 +678,7 @@ flowchart LR
   U -- all failed --> SF[SERVFAIL + EDE 22]
 ```
 - **Cache:** answers are cached for their TTL (clamped by `[cache] min_ttl`/`max_ttl`). Negative answers are cached when the upstream includes an SOA. SERVFAIL is cached for 5 seconds, and never served stale afterwards: an expired failure is asked again. Hot entries are refreshed in the background just before they expire.
-- **Upstreams:** if an upstream is slow, the next one is tried *in parallel* rather than after a timeout, and the first good answer wins. The last healthy upstream left to try (the only one, in a group of one) may wait for its answer for the rest of the query's 2 s (not just `timeout_ms`, 400 ms by default), so a name the upstream has to look up itself (often several hundred milliseconds) isn't cut short and answered SERVFAIL. With `strategy = "parallel"`, each healthy upstream in the race (`parallel_fanout`, 2 by default) may wait the same way, so the faster one's answer isn't thrown away. The price: one of them that stops answering is benched only after about 2 s (three timeouts) instead of almost at once, and until then a client whose other upstream answered SERVFAIL waits for it, up to the same 2 s (then up to its `timeout_ms`). An upstream that never answers costs each query up to those 2 s until three timeouts in a row bench it (in a group of one: the first three queries when they come one after another; every query started in the 2 s before those timeouts land waits the full 2 s), and then up to its `timeout_ms` for each query for as long as it still doesn't answer. Attempts still running when the client gets its answer finish in the background, each within its own timeout, so that their failures are counted: how many are in flight depends on the cache-miss rate and the 2 s budget. An upstream that fails 3 times in a row (or more than half the time) is benched for 10 seconds, doubling up to 5 minutes, then probed again (by the next query, or on a node without queries by the next health check). A SERVFAIL or REFUSED answer counts toward "more than half the time" but not toward "3 in a row", so a client retrying one broken domain can't bench a healthy upstream. A name an upstream takes longer than the 2 s to answer does count as a timeout, though: three of those in a row, with no other answer from it in between, bench even a healthy upstream for 10 seconds, and while it's benched, names it takes longer than its `timeout_ms` to look up get SERVFAIL until it's probed successfully. (Before 0.8.0 every attempt was cut at the shortest of `timeout_ms`, 3 × the upstream's usual time + 50 ms, and 1 s, often about 70 ms, so slower names counted the same way.) Identical concurrent questions share one upstream request.
+- **Upstreams:** if an upstream is slow, the next one is tried *in parallel* rather than after a timeout, and the first good answer wins. The last healthy upstream left to try (the only one, in a group of one) may wait for its answer for the rest of the query's 2 s (not just `timeout_ms`, 400 ms by default), so a name the upstream has to look up itself (often several hundred milliseconds) isn't cut short and answered SERVFAIL. With `strategy = "parallel"`, each healthy upstream in the race (`parallel_fanout`, 2 by default) may wait the same way, so the faster one's answer isn't thrown away. The price: one of them that stops answering is benched only after three of those waits, one after another, instead of almost at once (attempts that run at the same time count once: about 6 s under a slow steady stream for a group of one or a `parallel` race, about 1.2 s for one of several that others can take over from, and the first three queries when they come one after another; a faster stream, once ten of its attempts have ended, benches it through the "more than half" rule after about 2 s, or about 0.4 s for one of several), and until then a client whose other upstream answered SERVFAIL waits for it, up to the same 2 s (then up to its `timeout_ms`). An upstream that never answers costs each query up to those 2 s until three timeouts one after another bench it (every query started in those windows waits the full 2 s), and then up to its `timeout_ms` for each query for as long as it still doesn't answer. Attempts still running when the client gets its answer finish in the background, each within its own timeout, so that their failures are counted: how many are in flight depends on the cache-miss rate and the 2 s budget. An upstream that fails 3 times in a row that its own answers don't explain (or more than half the time) is benched for 10 seconds, doubling up to 5 minutes, then probed again by the node's own health check, within a quarter of a second of the time running out whether or not queries reach it (a query is the trial only if that check hasn't started within 3 seconds, or if the check was answered with a refusal: see "When an upstream is benched" below). A SERVFAIL or REFUSED answer counts toward "more than half the time" but not toward "3 in a row", so a client retrying one broken domain can't bench a healthy upstream. A name an upstream takes longer than the 2 s to answer does count as a timeout, but only while the upstream answers nothing else in that time: a timeout during which it answered another query doesn't count toward the three, and attempts that ran at the same time count once. Three of them one after another, with no answer from it in any of the three windows (one lookup that is retried window after window, on a node nothing else uses), bench even a healthy upstream for 10 seconds, and while it's benched, names it takes longer than its `timeout_ms` to look up get SERVFAIL until it's probed successfully. The converse holds too: an upstream that times out on up to half of what it is asked and answers the rest is never benched by these rules (the "more than half" rule needs more than half), and a burst of fewer than ten timeouts that ended together, followed by silence, counts as one: the upstream is benched on the third window of later traffic, or after a minute or two through its health checks, when nothing else uses it. Ten or more that ended together are more than half of a fresh window and bench it through the "more than half" rule, as before. (Before 0.8.0 every attempt was cut at the shortest of `timeout_ms`, 3 × the upstream's usual time + 50 ms, and 1 s, often about 70 ms, so slower names counted the same way.) Identical concurrent questions share one upstream request.
 - **When a shared request gets no answer,** every question waiting on it gets what a failure gets (a stale answer where one may be served, otherwise SERVFAIL). If one of them still has at least 100 ms left (its 2 s plus the 100 ms a client waits beyond it, counted from when it arrived), the request is tried once more within that time, and a question that arrives meanwhile gets that try's outcome. A request is never tried a third time.
 - **Serve-stale:** if upstreams don't answer within 1.8 s (`[cache] stale_answer_client_timeout_ms`) and an expired answer is still in the cache (up to a day old by default), it's served with TTL 30 and Extended DNS Error 3 ("Stale Answer"), while the refresh continues in the background.
 - **Answering recently expired names at once:** devices keep answers themselves, so most repeat questions reach the resolver just after the answer expired, and a plain cache misses them. With `stale_answer_client_timeout_ms = 0` an expired answer is given at once (TTL 30, EDE 3) while it's refreshed in the background, the way Pi-hole's cache optimizer works by default. `stale_max_age` bounds how old it may be (an hour matches Pi-hole), and `min_ttl` keeps short-lived answers a little longer (Technitium's default is 10 s):
@@ -987,14 +1010,15 @@ A device with a client ID in its `match` (`id:…`) is one device in every per-d
 - **Every query of such a device counts under it,** whatever recognized it: its ID, its MAC address, or its address. Its queries recognized by an address no longer count under that address's row. A client ID nobody configured is recognized as before (by MAC, address, network), so made-up IDs add no rows.
 - **A device with a client ID and a network** (a CIDR wider than one address in its `match`) keeps its addresses: each host of the network stays a row of its own, as before, so one ID can't merge a whole network into one row. `telltale config check` says so; to count the ID's queries as one device, give the ID a device entry without the network.
 - **Give it by its name** wherever an address is taken (`client=Kids%20phone` for its top domains, the heatmap's `key`, `/api/v1/clients/{name}/rhythm` and `/identity`, MCP's `top_items`, `activity_heatmap` and `get_client_profile`). A client ID itself (`id:…`) is never accepted there: the answer (`422 client_id_given`) is the same whether or not a device has that ID.
-- **The query log keeps the address each query came from** (the proxy's, for many of these devices), as do the live view, dnstap, the event sinks and the exports: that is where you check what the device row adds up. Until the query log names these devices, the views read from it refuse such a device by name with the reason (`422 client_id_device_unsupported`): its day, the query log's client filter, the live view's, a vqlog `client` condition, a device's query flow, and the profile's recent queries. Explain and drills act on an address and can't take such a device yet: an explanation asked for the address its queries come from describes the device and groups that address is recognized as, and a drill by that address leaves these devices' queries out of its report (they count under the device; a drill is refused when nothing else comes from that address).
+- **The query log names the device on this node's own rows, and keeps the address each query came from** (the proxy's, for many of these devices). A row shows the device's name (`clientName`, with `byClientId` true in the API; a **client ID** tag on the Queries page) and, beside it, the address the query came from; that is where you check what the device row adds up. The name is found when the row is read, from the node's own history of which device each number was (see *After a restart* below), so nothing is stored in the log and nothing is added to a query. The tag says the device has a client ID: a row of such a device that was recognized by its address or its MAC is named too. Not named, so showing addresses as before: rows another node shipped here (the node that wrote a row names it, so a row that is named there shows an address once it has shipped), rows from before the history or from before the device had a client ID, the second around a change of the device list, and every row read at query-log privacy level 2 and above (a row written at a lower level and read at 2 shows its address; a row written at level 2 holds none). A device is its name: after a rename, or when a device is removed, its old rows are unnamed; when two devices swap names, old rows show under the name the other device holds now; and a new device that takes an old device's name shows that device's old rows. A `qlog/` that is restored or copied onto a node is read through that node's own history. A token restricted to a group sees a device's name on its group's old rows after the device has left the group (a row keeps the group it was logged with). The live view, dnstap, the event sinks and the exports keep addresses only. The reads from the log that take a device by name still refuse a device recognized by client ID, with the reason (`422 client_id_device_unsupported`; at privacy level 2 and above `privacy_level`): searching the query log by its name, the live view's client filter, a vqlog `client` condition, its day, a device's query flow, and the profile's recent queries; to search the log, give the address its queries came from, and read the name off the rows. Explain and drills act on an address and can't take such a device yet: an explanation asked for the address its queries come from describes the device and groups that address is recognized as, and a drill by that address leaves these devices' queries out of its report (they count under the device; a drill is refused when nothing else comes from that address).
+- **Why? on such a row** doesn't explain the query: the row says the device has a client ID, not how the query was recognized, and the address in the log may be a proxy's or a tunnel's, so the drawer says that and shows the address the query came from. **Make a quick rule** stays, filled in for the device by its name; it isn't tried on the query log, whose addresses don't say which queries were the device's. A rule for the proxy's address would apply to every query from it, whatever the device is, and an allow beats a block at the same rank; if you type that address as the device (in any spelling of it), the form says so. This covers the rows that are named. The Live view's rows carry no device, and neither does any row that isn't named (shipped to another node, older than the history, in the second around a change, from an older node), so there **Why?** still starts from the address, with the note that a rule for an address applies to every device that connects from it.
 - **Links that end in that refusal for now:** on the Anomalies page, a finding's **Show these queries** and **See the day**, and a new domain's link; the rhythm strip's domain links; and the Clients drawer's **Timeline**. These views don't mark such a device yet.
 - **It is only as sure as the ID is secret:** whoever uses the ID is counted as the device (and gets its group). Keep IDs like passwords, and check the query log's addresses when a row looks wrong.
-- **Privacy:** at query-log privacy level 2 and above no device is kept in the analytics, these included; reads by its name answer `privacy_level`. [Exclusions](running/monitoring.md#keeping-names-and-devices-out-of-the-log) leave queries out by domain or by the address they came from, so they can't leave one such device out yet; privacy level 2 is the way to keep none.
+- **Privacy:** at query-log privacy level 2 and above no device is kept in the analytics, these included, and no row of the query log is named (a row written at level 2 holds no address and no number); reads by its name answer `privacy_level`. [Exclusions](running/monitoring.md#keeping-names-and-devices-out-of-the-log) leave queries out by domain or by the address they came from, so they can't leave one such device out yet; privacy level 2 is the way to keep none.
 - **Renaming such a device** starts its per-device history afresh under the new name; the old name's rows leave the lists (a top list can then return fewer rows than its `limit` for a while). After the upgrade that brings this, and after each rename, each such device is a new device once: expect one new-device finding (and alert) per device.
 - **Groups:** a device with a client ID and no `groups` of its own shows `default` in the last hour, even when its queries get their network's group; the last hour's group filter follows that label.
 - **`telltale_client_queries_total`** names such a device by its name; a renamed device's earlier count is shown in `client="other"`, and its old slot stays taken until a restart. Don't name such a device `other`: it would share that label with the rest.
-- **After a restart** the last two hours come back under these devices too: each node keeps `client-refs.json` in its data directory (which device each of its queries was, by time: numbers, times and keys, no IDs and no names; never copied to other nodes, backups or support packages). Without it, or with a file it can't read (said once in the log), those rows come back under their addresses. So do the rows logged after a start whose clock was behind the time the file last recorded (a board without a real-time clock that starts before NTP), until a start whose clock is past it.
+- **After a restart** the last two hours come back under these devices too: each node keeps `client-refs.json` in its data directory (which device each of its queries was, by time: numbers, times and keys, no IDs and no names; never copied to other nodes, backups or support packages). Without it, or with a file it can't read (said once in the log), those rows come back under their addresses. So do the rows logged after a start whose clock was behind the time the file last recorded (a board without a real-time clock that starts before NTP), until a start whose clock is past it. The node also holds this history in memory, and it is what names the query log's rows: a write that fails (said in the log) leaves the file behind, never the names, and the next change, or the next start, writes the whole history. A restart after a failed write names the rows since the unsaved change by the last saved span, as it does for the top lists, so a device that changed place meanwhile can show under the other device's name for those rows. After a crash, or after a run of a build that doesn't keep this history, the last span stays open over that time, and the rows of the last minutes can be named through the list that was last recorded.
 - **A query whose source address is in `100::/64` or `100:0:0:1::/64`** (the prefixes the analytics use for Kubernetes workloads and for these devices; no real device has such an address) is counted under `100:0:0:ffff::`, never under a workload or a device.
 - **In a cluster** a device's row adds up every node's queries. During a rolling upgrade, a node on an earlier version still counts the device's queries under the address they came from, so both rows show until every node runs this version; a node on an earlier version that serves the page shows the device's row by its name, without the tag. The rhythm and the identity ask the other nodes by the device's name: a node on an earlier version answers for the device's first configured address instead (its identity may then show a classification, and the rhythm adds that address's part) until it is upgraded.
 - **An anomaly mute** that names such a device (or a group it is in) covers its row, even when its `match` has no address.
@@ -1022,7 +1046,8 @@ networks = ["192.168.10.0/24"]
   network are in `default`.
 - **Filtering doesn't change** unless you give the group `lists`: a group without `lists` uses
   every list, like `default`.
-- **A network belongs to one group:** the same CIDR in two groups is a configuration error.
+- **A network belongs to one group:** the same CIDR in two groups is a configuration error,
+  unless both groups apply at different sites (see [Several sites on one cluster](#several-sites-on-one-cluster)).
   Nested networks are fine; the most specific wins.
 - **Where it shows:**
   - the dashboard's **Traffic by group** chart (in the Advanced view), and a group selector for its top lists;
@@ -1034,7 +1059,84 @@ networks = ["192.168.10.0/24"]
   - the metric `telltale_group_queries_total{group,status}`, a series for each group.
 - **At most 63 `[[group]]` entries** (plus the implicit `default`): a configuration with more is refused.
 - **In a cluster**, groups and networks are shared configuration, so every node attributes devices
-  the same way.
+  the same way, except for groups that apply at some sites only (next section).
+
+### Several sites on one cluster
+One cluster can serve several sites (homes, offices) that reuse an address range such as
+`192.168.1.0/24`. Their devices have the same addresses, so one network can't say which group a
+device is in. Give each site its own group for the range, with `nodes`:
+```toml
+[[group]]
+name = "home1"
+nodes = ["site:home1"]
+networks = ["192.168.1.0/24"]
+
+[[group]]
+name = "home2"
+nodes = ["site:home2"]
+networks = ["192.168.1.0/24"]
+
+[[group]]
+name = "home1-rest"               # no networks: the default of the site
+nodes = ["site:home1"]
+```
+- **A selector is `site:<name>`.** A node's site is the one it announced when it created or joined
+  the cluster (its `[cluster] site` then): the one the Cluster page shows, and the one rollouts'
+  `site:<name>` canaries and `scope=site:<name>` reads match. A node that is standalone, or hasn't
+  joined yet, uses its own `[cluster] site`. Changing `[cluster] site` afterwards doesn't change
+  the site: while a group has `nodes`, the node says so in its log, and in its health
+  (`site_differs`). A site is matched without the spaces at its ends.
+- **`nodes` and `networks` both have to match.** A group with `nodes` and no `networks` is the
+  default of those sites: a device that no `[[client]]` entry with groups and no network group
+  places gets it there, in place of `default`. A Kubernetes workload without a group of its own
+  gets it too.
+- **Decided when each node builds its groups**, so it costs nothing per query. No group is ever left
+  out: the numbers the query log and the per-group statistics are kept under are the same on every
+  node.
+- **What is allowed:** the same network in two groups only when both have `nodes` and no site is in
+  both; at most one default group per site; `default` itself can't have `nodes`. A mistake in a
+  site's name shows on the Cluster page (the **group_sites** check): a `site:` no node announces
+  gives its group to nobody (an ephemeral pod that left can make a site vanish until it is
+  replaced), and a node whose site no group names has the groups without `nodes`.
+- **`nodes` says where a network counts, not who may use the group.** A `[[client]]` with `groups`
+  puts its device in them at every site, and a token restricted to a group acts at every site.
+- **The group follows the node that answers.** Devices must reach their site's node with their own
+  address: one LoadBalancer for each site, with `externalTrafficPolicy: Local`, announced from that
+  site's node (with `Cluster` Kubernetes can send a query to a pod on another node, with another
+  source address). A device that is moved to another site's LoadBalancer gets that site's group.
+- **Address identity stays cluster-wide.** A `[[client]]` entry keyed by an address or network is
+  the same device at every site (the configuration check warns about one inside a reused network),
+  and per-device rows (top lists, a device's page) merge the sites' queries of one address. Name
+  such devices by a client ID instead where you can.
+- **MAC addresses that routers report identify devices only at the site of the router that listed
+  them.** Inside a network that a group with `nodes` lists, a router's MAC list identifies no
+  device; the configuration check warns about a site's default group while `[clients]
+  router_macs` is on and a `[[client]]` is named by a MAC address, because the default lists no
+  network.
+- **Reads say which site they are for.** A device with no group of its own, at an address whose
+  group depends on the site, has no one group. A site's default is also what a Kubernetes workload
+  without a group gets, and a device named by client ID with none. Where a read decides who may see
+  a device by its group, the device is in a group only when every site gives it that group:
+  - `GET /api/v1/clients` (the Clients page) lists each site's group for such a device, and shows it
+    to a token restricted to a group only then;
+  - `GET /api/v1/stats/top?kind=clients&hour=rolling&group=` (the last hour's top clients of a
+    group, which a token restricted to a group always reads) keeps such a device only then;
+  - in `GET /api/v1/stats/top?kind=clients&group=` for the current or previous hour, a row is in the
+    group's list because a node counted its query in the group, which each node decides for its own
+    site; such a row names that group only.
+
+  The list of the last hour and the Clients page, without a group, name every group an address
+  gets at a site, once each. `explain` takes a `site` (`GET /api/v1/explain?site=`, and the MCP tool
+  `explain_decision`): without one it answers for this node's site, says so, and lists every site's
+  group; a site no group names is said. The change simulator decides each logged query with the
+  group of the site of the node that logged it. The same routes serve the MCP tools that read them.
+- **Set it only once every node runs a version that has it.** An older node refuses a configuration
+  that sets `nodes` and keeps serving its last version. A write that sets `nodes` (the UI, the API
+  and the MCP plan) warns, naming the members on an earlier version, and the sites it names that no
+  member announces.
+- **In Helm**, `resolvers.siteFromNode: true` gives each resolver pod its Kubernetes node's name as
+  its site (see [Scaling in Kubernetes](running/kubernetes.md#scaling-in-kubernetes) for what a
+  site decides for a pod): the controller keeps `cluster.site`.
 
 ### Upstream servers per group
 Each group can send its questions to its own `[[upstream_group]]` instead of `default`: a
@@ -1417,7 +1519,7 @@ tls_ca = "/etc/telltale/mikrotik-ca.crt"   # the CA that signed the router's cer
   - **Check the router's certificate.** A router's list is now something that decides which rules a device gets, so `tls_insecure_skip_verify = true` matters more than it did: anything on your network that poses as the console can bind any address to any MAC. The node logs a warning when a router with an unchecked certificate starts to recognize devices. Use `tls_ca` and `tls_server_name`.
   - **Plain `http://` is warned about for every router type.** The configuration check (at start, on reload, in `telltale check`, and in the plan of every change made in the UI or the API) warns about each router whose `url` is `http://`, UniFi and OPNsense as well as FRITZ!Box, as it does for `tls_insecure_skip_verify = true`, and the node logs a warning when such a router starts to recognize devices. Prefer `https://` with `tls_ca`, or keep the route to the router private.
   - **High availability needs the key on two nodes, and the pods hear only the primary.** What the router says reaches the other nodes through the node that reads it, and only the nodes that have a direct stream to it: a replica's router reaches the primary (and, under automatic failover, the other voters), but a resolver pod connects to the primary alone and gets the primary's own router view. So the key belongs on the primary, and, for a failover, on the node that would be promoted. If the reading node goes away, devices named only by MAC fall back to recognition by address 15 minutes later. Put the router's key in `/etc/telltale-secrets/` or `/run/secrets/` on both, with the router defined in the configuration file. A key pasted in the UI stays on the node that saved it. While two nodes read one router they poll out of phase, so a device that has just moved can be withheld on both until both have polled (a MAC then sits at two addresses in their combined view). If one of the two loses its router (a key that stops working, a changed address), its old rows stop counting after 15 minutes of silence and withhold nothing on the other nodes.
-  - **Sites that reuse one private range.** Every full member's router counts, so in a cluster that spans sites using the same range (two homes both on 192.168.1.0/24), a member at another site can bind a local address to a MAC. Keep such clusters on one site's routers, or set `router_macs = false` (after every node is upgraded).
+  - **Sites that reuse one address range.** Every full member's router counts. In a cluster that spans sites using the same range (two homes both on 192.168.1.0/24), MAC addresses that routers report identify devices only at the site of the router that listed them: list each site's networks in groups with `nodes` (the networks listed in a group with `nodes` are covered: no router's MAC list identifies a device inside them), or set `router_macs = false` (after every node is upgraded).
 - Credentials stay in files, out of the configuration (a key pasted in the UI is saved to a file too). Keep them in `/etc/telltale-secrets/<router>/` (mode 0600, owned by the service user; the folder 0700), as above, or in `/run/secrets/` for Docker: in a cluster those are the folders a replica reads a key from (below). Routers in the file apply at start and on reload (`SIGHUP`), within 5 seconds after the reads in progress end, as do ones added or changed in the UI, and a router made in the UI with the name of one in the file replaces it until it's removed (**Revert to the file**).
 - In a cluster, only one node needs to read the router (or hear mDNS) for the names. Every node asks the nodes it has a direct stream to for the device names they know, once a minute, so a resolver pod without the router's key names devices the way the primary does (a pod hears only the primary: for MAC addresses see above).
 - **Which key files a node sends.** A node reads a router with a key file only if, for each of its key files: the file is in `/run/secrets/` (Docker, Compose) or `/etc/telltale-secrets/` (the Helm chart's `secretMounts`), on any node, links followed; or this node's own configuration files define that router with that file at the same address; or this node saved that key itself, through the UI, for that router and address. A key in those folders is read whatever the node's own file says (a replica's older copy of the primary's `[[router]]`, which it ignores anyway, doesn't stop it). A router made or changed in the UI may name only a key pasted there (in the data folder's `secrets/`) or the very key file and address the config file gives that router. So an override made in the UI that kept a key from the config file (in those folders or anywhere else) is used only while the config file gives that router the same key file and address: once the file moves the router to another address or removes it, the node that applies the UI's changes (a standalone node, or the primary) leaves the override out, logs a warning saying why, and the config file's router (if any) is the one in effect; the configuration it shares never carries the override, so no replica sends the key to the old address. (On a primary promoted after a failover, the configuration it was promoted with stands in for the config file.) Edit the router in the UI to save it for the new address, or remove the override (`DELETE /api/v1/routers/{name}`). An entry from the UI that names some other file in the data folder's `secrets/` (restored from a backup or edited in `state.db`, say) isn't left out: it stays in effect in place of the config file's router of that name, but no node reads it unless that node saved that key for that router and address itself; it is held back as below. A router held back is logged once as a warning, with why and what to do (information on a Helm resolver pod, which has no keys by design). On the node that takes configuration changes, its row says **key not used: enter it again** (or, when the file isn't there, **key missing** or **key file missing**). **A replica's Routers page shows the primary's status** (its own only while the primary can't be reached), not what the replica does: that is in the replica's log.
@@ -1511,7 +1613,7 @@ A quick rule allows or blocks a site, and everything under it, for one device, a
 - allow something a list blocks by mistake while you report it.
 
 **Making one:**
-- In the **query log**, press **Why?** on a query and use **Make a quick rule**. The site is filled in, and so is who it's for (see below): the device TelltaleDNS recognizes at the address; when it recognizes none, a device you named that the log names, but only if its own IP (or network) holds the address or its MAC address could be this one (when TelltaleDNS knows the address's MAC, the device's MAC must be that one, and a device known only by a client ID is never taken this way); otherwise the address itself. Where TelltaleDNS can tell, a name that merely matches what a router calls another device doesn't count. For a Kubernetes workload the rule starts for its group, as it is now, only when an operator placed the workload in one (a pod or namespace label, or a rule: the form says which); a workload that falls to its network's group or `default` starts from the pod's address instead, because a rule for that group would cover every device in it. Put the workload in a group first (click its name, then **Add to group…**) to make a rule for all its pods.
+- In the **query log**, press **Why?** on a query and use **Make a quick rule**. The site is filled in, and so is who it's for (see below): the device TelltaleDNS recognizes at the address; when it recognizes none, a device you named that the log names, but only if its own IP (or network) holds the address or its MAC address could be this one (when TelltaleDNS knows the address's MAC, the device's MAC must be that one, and a device known only by a client ID is never taken this way); otherwise the address itself. Where TelltaleDNS can tell, a name that merely matches what a router calls another device doesn't count. For a Kubernetes workload the rule starts for its group, as it is now, only when an operator placed the workload in one (a pod or namespace label, or a rule: the form says which); a workload that falls to its network's group or `default` starts from the pod's address instead, because a rule for that group would cover every device in it. Put the workload in a group first (click its name, then **Add to group…**) to make a rule for all its pods. For a query of a device recognized by client ID (the row shows its name with a **client ID** tag), the rule starts for the device by its name, with no explanation: the address in the log may be a proxy's, which many devices share, and typing that address as the device shows a warning (see [Devices recognized by client ID in the per-device views](#devices-recognized-by-client-id-in-the-per-device-views)).
 - On the **Quick rules** page (Filtering & DNS), which also lists what's in effect with a countdown, who made each rule, and Edit and Remove buttons.
 
 **Who a rule can be for:**
@@ -1725,12 +1827,37 @@ upstream_group = "lan"
 The longest matching suffix wins; routes can also match `match_qtype = ["PTR"]`.
 
 **The health check of a forward.** While no query uses an upstream, the node checks it now and then
-by asking it for the root's NS records (`. NS`); a NOERROR or NXDOMAIN answer passes. A server
+(and a benched one as soon as its time has run out) by asking it for the root's NS records
+(`. NS`); a NOERROR or NXDOMAIN answer passes. A server
 that answers only its own names (many routers, and a zone's authoritative servers) fails that
 check when it answers that question with FORMERR or REFUSED, or not at all. With every member of
 its upstream group failing, the group shows as down and the health level as severe, which also
 holds back a [failover drill](#failover-drills). Make such a server a
 [stub zone](#stub-zones-the-zones-own-servers) instead: its check asks the zone's SOA.
+
+**When an upstream is benched.** Its circuit breaker opens, and it sits out for 10 seconds
+(doubling to 5 minutes while it keeps failing), when more than half of its last 50 attempts
+failed, or after three failures in a row that its own answers don't explain. A timeout during
+which the upstream answered something else (a name it can't resolve in time, asked while it
+answers the rest) is that name's doing and doesn't count toward the three, and attempts that ran
+at the same time count once, so an upstream that is up isn't benched by one slow name asked as
+A, AAAA and HTTPS. An upstream that answers nothing at all is benched after three windows one
+after another: also when the only thing asked is one lookup that is retried window after window.
+The converse holds as well: an upstream that times out on up to half of what it is asked and
+answers the rest is not benched by these rules (the "more than half" rule needs more than half),
+and a burst of fewer than ten timeouts that ended together, followed by silence, counts as one (ten or more that ended together bench it through the "more than half" rule).
+
+Once the 10 seconds (or the doubled time) have run out, the node's own check, the question
+above, decides whether the upstream is used again, within a quarter of a second, whether or not
+queries reach it; a query is the trial only if that check hasn't started within 3 seconds. One
+exception keeps a documented setup working: an upstream whose check was answered, but not with
+NOERROR or NXDOMAIN (REFUSED, FORMERR or SERVFAIL for `. NS`: it is up, and it fails that
+question, which is what a stub zone is for), is tried by the next query once its time has run
+out, as before, so it recovers on a node with traffic; one whose check gets no answer at all
+keeps the check as its trial. Each opening is counted by cause in
+`telltale_upstream_breaker_opens_total{cause}` and written to the log once
+(`upstream benched: its circuit breaker opened`, with the upstream, the cause, and the seconds
+it stays open): see [Monitoring](running/monitoring.md#monitoring).
 
 ### Stub zones (the zone's own servers)
 Forwarding asks a server to look the name up for you (recursion desired). A zone's own
@@ -1909,6 +2036,41 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
   them. Every answer it serves is validated again, as a fresh one is; a validation that ends bogus,
   undecided or without an answer drops the answers it used, so the next one asks again; a client's
   own question always goes upstream; and a reload starts it empty (ADR-217).
+- **Questions asked together:** the first lookup of a name used to ask, one after another, the
+  questions of its walk: where each unsigned name of the answer lives in a zone (NS questions at the
+  name and at its parents) and, for each zone, its keys and then its DS. With `[dnssec] prefetch`
+  (on by default), the validator works those that don't depend on each other's answers out from the
+  question's own answer, as soon as it has arrived, and asks them together; the validation then
+  finds them in flight or answered. Every answer is checked as before: for upstreams whose answers
+  depend only on the question no verdict changes, only when its questions are asked; timing and
+  transient faults can make two runs differ, and so can a member that answers wrongly while another is
+  up, or an attempt timeout as long as the query budget (ADR-230).
+  - **Bounds:** at most 8 questions of one validation are out at once, a validation claims at most
+    16 keys, and a node has at most 32 questions of all its validations out at once; with none free
+    a validation asks one after another, as before, and nothing starts in the last 100 ms of the
+    validation's deadline. The bounds count questions, not packets: with `recursive://` upstreams a
+    question for a name several labels below its zone is up to 11 queries (a label at a time, RFC
+    9156) and, after a chain of referrals, up to 96 (the recursor's own cap), and a group that hedges
+    can send a question twice, so one validation sends up to 16 × 96 queries, at most 8 questions at
+    once. These questions sit outside `max_inflight`. Where the library would stop early (a failed
+    question at an unsigned owner), the plan has asked the owner's whole chain of parents: up to 16
+    times the questions of one cold query. A plan's questions that time out are counted in the
+    member's failures but don't open its breaker (the member's next attempt hands over to the next
+    member at once for 10 s, as it does after a failed question).
+  - **What isn't needed:** a question that its validation didn't end up asking ends within its
+    budget, detached from the validation, and its answer is kept for its TTL when the validation
+    ended with a verdict (secure or insecure) and dropped when it ended bogus, undecided or
+    without an answer (so is every answer that plan kept). `telltale_dnssec_prefetch_total{type,result}`
+    counts them (`asked`, `used`, `skipped`, `late`): `asked` minus `used` is the waste.
+  - **Cost:** the sum of `telltale_dnssec_question_seconds_total` can now add up to more than the
+    time of a validation, since questions wait together. Link-by-link validation of a CNAME chain
+    (below) stays one link after another, and a cache hit never reaches the validator.
+  - **Switching it off:** `prefetch = false` asks one after another, as before, from the next
+    reload on (validations already running finish as they were; nothing is flushed from the
+    cache). It isn't written while it is on, since the cluster shares `[dnssec]` and an older node
+    refuses a key it doesn't know: set `false` only once every node runs a build that knows the
+    key. After a reload the old validator's questions still out run to their end, up to 32 more
+    at once for a moment.
 - **A slow first lookup:** a validated miss waits as any miss does, the query budget plus
   100 ms (2.1 s by default). If its validation is still running then (a cold start with a
   slow upstream, or full recursion to distant servers), the client gets SERVFAIL with EDE 22
@@ -2065,8 +2227,10 @@ up or not.
 **Finding the primary.** A node dials the addresses it joined with and the ones the primary
 advertises; if none answers, it attaches to another eligible node, so it still gets the
 cluster's state. While it is attached to a node that isn't the primary, it looks for the
-primary again every 2 to 30 seconds (jittered, backing off) and moves back as soon as it
-answers, with `cluster: the primary answers again` in the log (`leaving=` is the link it leaves,
+primary again every 2 to 30 seconds (jittered, backing off; the first look comes 1 to 2
+seconds after the link has said Hello, or, if it hasn't within 10 seconds of the node starting
+to connect, 1 to 2 seconds after that) and moves back as soon as it answers, with
+`cluster: the primary answers again` in the log (`leaving=` is the link it leaves,
 `next=` the address that answered, which it tries first). It never moves to an address
 of a node it knows is not the primary. Only the node's own link counts: the primary also opens
 links to eligible nodes, and one of those doesn't stop the search. Configuration and blocklist
@@ -2389,10 +2553,28 @@ telltale cluster set-failover auto
   means they don't split the vote, short of a lost or badly delayed message, a restart, or a
   disagreement over the epoch; with more voters (two witnesses, say) a split is rarer than it
   used to be but still possible. A split costs one more lease.
-- **Never two primaries writing:** a voter votes once per epoch and won't vote for anyone else
-  while the lease it granted runs. A primary that loses its majority (for example, cut off by a
-  network split) stops taking changes before anyone else can be elected. Proven by a simulator
-  that runs 10,000 random partition, crash, and clock-drift schedules on every CI run.
+- **Never two primaries writing, while the voters' lists agree:** a voter votes once per epoch
+  and won't vote for anyone else while the lease it granted runs. A primary that loses its
+  majority (for example, cut off by a network split) stops taking changes before anyone else
+  can be elected. Proven by a simulator that runs 10,000 random partition, crash, and
+  clock-drift schedules on every CI run, with fixed sets of voters; see "Setting it up in
+  order", below, for adding voters.
+- **A vote survives a power cut.** A voter writes a new vote to disk, and syncs the directory the
+  file is in, before it answers it, so a power cut doesn't make it forget the vote it gave. That
+  holds on storage that honours sync: not `tmpfs`, an `emptyDir`, or a card that acknowledges
+  flushes it hasn't made. A voter that can't store a vote answers none: the log says
+  `can't store this node's ballot`, with the step and the directory, at most once a minute.
+  While that lasts it answers no new vote, and after a restart no renewal either: with two such
+  voters of three the primary loses its lease and stops taking changes, while DNS keeps
+  answering.
+- **A voter whose vote record can't be read doesn't vote.** If `ballot.json` in the cluster
+  directory can't be read (a permission, an I/O error, a directory in its place) or isn't a vote
+  record (damaged, cut off, empty), the voter can't tell what it voted before, so it answers no
+  vote request (a pre-vote either), and doesn't stand itself after a restart. The log says
+  `can't read this node's vote record`, with the file and the error, at most once a minute. It
+  votes again by itself once the file reads. Fix the storage; or, only when no election is under
+  way, remove the damaged file so the voter starts without a vote on record. DNS, and following
+  the primary, are not affected.
 - **Clock changes don't matter.** Leases are timed on a clock that never jumps, so a Pi (no
   battery-backed clock) setting its time from NTP after boot, or a machine resuming from sleep,
   can't cut a lease short. A voter that restarts keeps any lease it granted for a full 15 s.
@@ -2410,6 +2592,22 @@ telltale cluster set-failover auto
 - **Manual promotion is refused while automatic failover runs**; `telltale cluster
   set-failover manual` on the primary switches back. With fewer than three voters, `auto` acts
   as `manual`, and the Cluster page says so.
+- **Setting it up in order.** A node takes its list of members from the first configuration
+  version it applies, and a voter answers vote requests only from the nodes on its list. A node
+  that has joined and applied no version yet has no list, so it grants votes to the node it
+  joined through, and to no other node, until a version arrives. That is what lets `auto` be
+  set, or the primary be restarted into it, before the others have started: the others can join
+  and start before the first version is published. **Add voters one at a time**, and wait
+  until the Cluster page shows the new node synced before adding the next: a voter that has just
+  joined counts toward the primary's majority before the older members' lists have it. A node
+  that joined with an older build needs one version first. **Join voters through the
+  primary**: a replica that answers a join lists the new voter in its own list while the
+  primary doesn't list it as a voter, so the two disagree on who votes.
+- **If the primary never holds a lease.** When the primary shows no lease and changes answer
+  503 although the voters are connected, run `telltale cluster set-failover manual` on the
+  primary, wait until the voters have applied a version, then set `auto` again. A node that
+  refuses a vote request says so in its log, and so does the node that was refused: look for
+  `refused a vote request` (each is logged at most once a minute).
 - **Under a Git config authority,** an elected node that isn't Git-managed becomes an emergency
   primary: it keeps the cluster coordinated on the last version. While a Git-managed node is
   up, the other nodes leave the election to it (they still vote), so the emergency primary
@@ -3138,6 +3336,9 @@ primary kept can't be pinned there.
 <!-- stubs:begin Monitoring -->
 ## Monitoring
 Moved to [Monitoring and alerts](running/monitoring.md#monitoring).
+
+### Service health page
+Moved to [Monitoring and alerts](running/monitoring.md#service-health-page).
 
 ### Traffic map
 Moved to [Monitoring and alerts](running/monitoring.md#traffic-map).

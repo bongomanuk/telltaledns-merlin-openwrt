@@ -24,7 +24,7 @@ use telltale_net::{DohStats, TcpStats, WorkerStats};
 use telltale_telemetry::Metrics;
 use telltale_telemetry::prom::{CONTENT_TYPE, PromWriter};
 use telltale_upstream::Router;
-use telltale_upstream::health::{Breaker, Outcome};
+use telltale_upstream::health::{Breaker, OpenCause, Outcome};
 
 /// Everything `/metrics` reads.
 #[derive(Debug)]
@@ -112,6 +112,9 @@ pub(crate) struct Sources {
     pub(crate) shadow: Arc<crate::shadow::Shadow>,
     /// REQ: OBS-017 (T11.6) — latency exemplars and the queries waiting to go out as traces.
     pub(crate) traces: Arc<crate::traces::Traces>,
+    /// REQ: OBS-001, OBS-004 (ADR-218) — the node's client-ID history as this process holds it:
+    /// which `client_ref` was which device when, the key to naming this node's own query-log rows.
+    pub(crate) client_history: Arc<crate::client_ids::History>,
 }
 
 impl Sources {
@@ -1280,6 +1283,50 @@ fn render_dnssec(w: &mut PromWriter, s: &telltale_upstream::dnssec::Stats) {
         f.sample(name, &[("type", k.label())], s.question_seconds_of(k));
     }
     render_question_cache(w, s);
+    render_prefetch(w, s);
+}
+
+/// REQ: OBS-001, NFR-001 (ADR-230) — the questions the DNSSEC validator's plan claimed ahead of the
+/// validation library, by type and by what became of them, the validations that made a plan, and the
+/// questions of the plans in flight now.
+fn render_prefetch(w: &mut PromWriter, s: &telltale_upstream::dnssec::Stats) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use telltale_upstream::dnssec::{PrefetchResult, PrefetchType};
+    let name = "telltale_dnssec_prefetch_total";
+    let f = w.family(
+        name,
+        "counter",
+        "The questions the DNSSEC validator asked ahead of its validation library, by type and result: asked (sent to the upstream group), used (taken by the validation that planned them), skipped (planned, not asked: already held by the question cache, or no room in the window, the plan's keys, the pool or the deadline), late (answered after their validation ended). Questions, not packets: a question to a recursive upstream is several.",
+    );
+    for t in PrefetchType::ALL {
+        for r in PrefetchResult::ALL {
+            f.sample(
+                name,
+                &[("type", t.label()), ("result", r.label())],
+                s.prefetch_of(t, r),
+            );
+        }
+    }
+    w.family(
+        "telltale_dnssec_prefetch_plans_total",
+        "counter",
+        "Validations that started a prefetch plan: claimed at least one question ahead of the validation library.",
+    )
+    .sample(
+        "telltale_dnssec_prefetch_plans_total",
+        &[],
+        s.prefetch_plans.load(Relaxed),
+    );
+    w.family(
+        "telltale_dnssec_prefetch_in_flight",
+        "gauge",
+        "Questions of the DNSSEC validators' prefetch plans in flight now (a validator that a reload replaced still holds its own).",
+    )
+    .sample(
+        "telltale_dnssec_prefetch_in_flight",
+        &[],
+        s.prefetch_in_flight.load(Relaxed),
+    );
 }
 
 /// REQ: DNS-011, NFR-001 (ADR-217) — the DNSSEC validator's question cache: its answers and misses
@@ -1723,6 +1770,21 @@ fn render_upstreams(w: &mut PromWriter, router: &Router) {
             Breaker::Open => 2,
         };
         w.sample("telltale_upstream_breaker_state", &[("upstream", name)], v);
+    }
+    // REQ: UPS-006, OBS-011 (ADR-232) — how often a breaker opened, by cause, over every
+    // upstream (the log line of an opening names the upstream). Both series are always there.
+    w.family(
+        "telltale_upstream_breaker_opens_total",
+        "counter",
+        "Times an upstream's circuit breaker opened, by cause: consecutive (failures in a row that its answers don't explain) or rate (more than half of its recent attempts failed).",
+    );
+    for (i, cause) in OpenCause::ALL.iter().enumerate() {
+        let n: u64 = snaps.iter().map(|(_, s)| s.opens[i]).sum();
+        w.sample(
+            "telltale_upstream_breaker_opens_total",
+            &[("cause", cause.label())],
+            n,
+        );
     }
     w.family(
         "telltale_upstream_latency_ewma_seconds",

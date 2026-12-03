@@ -1517,8 +1517,10 @@ fn witness_keep(cluster: &Cluster, signed: &telltale_cluster::sync::Signed) -> b
         seq = m.seq,
         "witness: the registry and failover mode from the primary's manifest"
     );
-    if !m.nodes.is_empty() {
-        let _ = cluster.identity.save_registry(&m.nodes);
+    if !m.nodes.is_empty()
+        && let Err(e) = cluster.identity.save_registry(&m.nodes)
+    {
+        telltale_cluster::failover::log_registry_failure(&e);
     }
     if !m.failover.is_empty() {
         let _ = cluster.identity.save_failover(&m.failover);

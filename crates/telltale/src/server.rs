@@ -185,7 +185,8 @@ pub(crate) fn build_dynamic(
         info!(records = local.len(), "local records loaded");
     }
     let zones = load_zones(cfg)?;
-    let mut policy = Policy::from_config(cfg, local);
+    // REQ: FLT-005 (ADR-220) — the groups follow the site this node announces.
+    let mut policy = Policy::from_config_for_site(cfg, local, &crate::site_scope::announced(cfg));
     policy.zones = Arc::new(zones);
     Ok((router, policy))
 }
@@ -207,7 +208,7 @@ pub(crate) fn build_candidate(cfg: &Config) -> Result<(Arc<Router>, Policy), Vec
             .collect());
     }
     let zones = load_zones(cfg)?;
-    let mut policy = Policy::from_config(cfg, local);
+    let mut policy = Policy::from_config_for_site(cfg, local, &crate::site_scope::announced(cfg));
     policy.zones = Arc::new(zones);
     Ok((router, policy))
 }
@@ -342,6 +343,9 @@ pub(crate) struct MacInputs {
     router_macs: bool,
     own: Arc<crate::devices::Leases>,
     peers: Arc<crate::devices::PeerMacs>,
+    /// REQ: FLT-006, FLT-005 (ADR-183, ADR-220) — the networks groups with `nodes` list: inside
+    /// them, the MAC addresses routers report identify no device.
+    scoped: Arc<[telltale_config::Cidr]>,
 }
 
 impl MacInputs {
@@ -353,6 +357,7 @@ impl MacInputs {
             router_macs: state.policy.clients.router_macs(),
             own: p.router_leases.load_full(),
             peers: p.peer_router_macs.load_full(),
+            scoped: state.policy.clients.site_scoped_networks(),
         }
     }
 
@@ -375,7 +380,9 @@ pub(crate) fn should_rebuild(kernel_read: bool, last: Option<&MacInputs>, now: &
         || last.uses_macs != now.uses_macs
         || last.router_macs != now.router_macs
         || (now.uses_routers()
-            && (!Arc::ptr_eq(&last.own, &now.own) || !Arc::ptr_eq(&last.peers, &now.peers)))
+            && (!Arc::ptr_eq(&last.own, &now.own)
+                || !Arc::ptr_eq(&last.peers, &now.peers)
+                || last.scoped != now.scoped))
 }
 
 /// REQ: FLT-006 (ADR-183) — builds the table from the kernel's entries and, while they are in
@@ -388,7 +395,7 @@ pub(crate) fn rebuild_now(
 ) -> Arc<telltale_policy::MacTable> {
     let bindings = inputs
         .uses_routers()
-        .then(|| crate::devices::router_bindings(&inputs.own, &inputs.peers));
+        .then(|| crate::devices::router_bindings_for(&inputs.own, &inputs.peers, &inputs.scoped));
     p.neighbors
         .swap(crate::devices::build_table(kernel, bindings.as_ref()))
 }
@@ -1579,8 +1586,11 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
         .telemetry
         .spawn_aggregator(Duration::from_millis(25), sink)?;
     // REQ: OBS-004 (ADR-218) — this process's device list joins the node's client-ID history
-    // before the replay reads it (a small file; nothing is written while no device has an ID).
+    // before the replay reads it (a small file; nothing is written while no device has an ID). The
+    // handle holds the same history for naming this node's own query-log rows when they are read.
+    let client_history = Arc::new(crate::client_ids::History::default());
     crate::client_ids::record_change(
+        &client_history,
         Path::new(cfg.node.data_dir.as_str()),
         crate::client_ids::now_us(),
         crate::client_ids::refs(&pipeline.current().policy.clients),
@@ -1723,7 +1733,22 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
         probes: Arc::default(),
         shadow,
         traces,
+        client_history: Arc::clone(&client_history),
     });
+    // REQ: FLT-005, CLU-002 (ADR-220) — the groups follow the site this node announces, read from its
+    // identity file whenever a policy is built (at start and on every reload). A node that created or
+    // joined the cluster while it started (the Helm chart's pods) built its first policy before the
+    // identity existed; the identity it made carries its `[cluster] site`, so the two agree, and this
+    // guard builds the policy again only if they don't (the reload runs in the loop below). Nothing
+    // in a running node writes the identity.
+    {
+        let built_for = sources.pipeline.current().policy.clients.site().to_owned();
+        if crate::site_scope::stale(&built_for, &cfg) {
+            let (done, _) = tokio::sync::oneshot::channel();
+            let _ = sources.reload.try_send(done);
+        }
+        note_sites(&cfg, &sources, true);
+    }
     http::serve_peers(&sources);
     // REQ: OBS-025 — device identification, on a thread of its own.
     sources.identify.spawn(Arc::clone(&sources));
@@ -1950,6 +1975,7 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
     // REQ: OBS-004 (ADR-218) — no query is answered after this: the client-ID history's span in
     // force ends here, so a row logged later is never read through it.
     crate::client_ids::record_stop(
+        &client_history,
         Path::new(current.node.data_dir.as_str()),
         crate::client_ids::now_us(),
     );
@@ -2060,6 +2086,26 @@ fn save_cache(cfg: &Config, cache: &Cache) {
     }
 }
 
+/// REQ: FLT-005, CLU-002 (ADR-220) — says in the log what is wrong with the sites the groups name
+/// and the node announces (each line once; see [`crate::site_scope::note`]). At start-up (`start`)
+/// the primary doesn't say that a site has no member: the members that join later (a resolver pod
+/// takes a while to come up) aren't in its registry yet.
+fn note_sites(cfg: &Config, sources: &http::Sources, start: bool) {
+    let clients = Arc::clone(&sources.pipeline.current().policy.clients);
+    let (primary, members) = match &sources.cluster {
+        Some(c) => (
+            c.is_primary() && !start,
+            c.identity
+                .registry()
+                .into_iter()
+                .map(|n| n.site)
+                .collect::<Vec<_>>(),
+        ),
+        None => (false, Vec::new()),
+    };
+    crate::site_scope::note(cfg, &clients, primary, &members);
+}
+
 /// REQ: OPS-009 — validate the whole new config, then swap; on any error keep serving the
 /// running configuration.
 // Everything a reload swaps; grouping it would only rename the parameters.
@@ -2125,15 +2171,17 @@ async fn reload(
         health.abort();
         *health = spawn_health_checks(&router);
     }
-    pipeline.reload(router, policy);
     // REQ: OBS-004 (ADR-218) — the device list in force from now on, in the client-ID history (a
     // span is added only when the list of devices with an ID changed).
-    crate::client_ids::record_change(
+    crate::client_ids::apply_reload(
+        pipeline,
+        &sources.client_history,
         Path::new(new.node.data_dir.as_str()),
-        crate::client_ids::now_us(),
-        crate::client_ids::refs(&pipeline.current().policy.clients),
         new.telemetry.qlog.retention_days,
+        router,
+        policy,
     );
+    note_sites(&new, sources, false);
     pipeline.set_dnssec(&new);
     pipeline.set_upstream_check(&new);
     let stats = listeners.stats();
@@ -2296,6 +2344,13 @@ mod tests {
             of(validate),
             of("[dnssec]\nmode = \"validate\"\naggressive_nsec = false\n"),
             "another DNSSEC key"
+        );
+        // REQ: DNS-011 (ADR-230) — the prefetch changes when questions are asked, never an answer:
+        // switching it doesn't change what the cache was built under (no flush).
+        assert_eq!(
+            of(validate),
+            of("[dnssec]\nmode = \"validate\"\nprefetch = false\n"),
+            "prefetch is another DNSSEC key"
         );
     }
 
@@ -2633,6 +2688,7 @@ mod tests {
             router_macs: true,
             own: Arc::default(),
             peers: Arc::default(),
+            scoped: Arc::from(Vec::new()),
         };
         assert!(should_rebuild(false, None, &base), "the first look");
         assert!(!should_rebuild(false, Some(&base), &base.clone()), "idle");
@@ -2687,6 +2743,29 @@ mod tests {
             &MacInputs {
                 own: Arc::default(),
                 ..setting_off.clone()
+            }
+        ));
+        // REQ: FLT-005, FLT-006 (ADR-220) — the networks groups with `nodes` list: a reload that
+        // changes them builds the table again, but only while router entries are in use.
+        let net = telltale_config::Cidr::parse("10.0.0.0/28").unwrap();
+        let scoped = MacInputs {
+            scoped: Arc::from(vec![net]),
+            ..base.clone()
+        };
+        assert!(
+            should_rebuild(false, Some(&base), &scoped),
+            "networks listed"
+        );
+        assert!(
+            !should_rebuild(false, Some(&scoped), &scoped.clone()),
+            "unchanged"
+        );
+        assert!(!should_rebuild(
+            false,
+            Some(&off),
+            &MacInputs {
+                scoped: Arc::from(vec![net]),
+                ..off.clone()
             }
         ));
     }
@@ -2814,18 +2893,45 @@ mod tests {
         }
     }
 
+    /// A UDP socket on 127.0.0.2 and its port, which is free on 127.0.0.1 as well. The same port
+    /// number on two loopback addresses does not conflict, so the system may give 127.0.0.2 a port
+    /// that another test of this binary holds on 127.0.0.1; the server's own bind of 127.0.0.1
+    /// would then fail first, with another message than the one the test is about.
+    fn udp_on_127_0_0_2() -> (std::net::UdpSocket, u16) {
+        for _ in 0..100 {
+            let s = std::net::UdpSocket::bind("127.0.0.2:0").unwrap();
+            let port = s.local_addr().unwrap().port();
+            if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+                return (s, port);
+            }
+        }
+        panic!("no UDP port that is free on 127.0.0.1 and takes a socket on 127.0.0.2");
+    }
+
+    /// [`udp_on_127_0_0_2`] for TCP.
+    fn tcp_on_127_0_0_2() -> (std::net::TcpListener, u16) {
+        for _ in 0..100 {
+            let l = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return (l, port);
+            }
+        }
+        panic!("no TCP port that is free on 127.0.0.1 and takes a listener on 127.0.0.2");
+    }
+
     // REQ: OPS-004 — with `[[listen]]` on two addresses, this server holding the port on the
     // first says nothing about the second: another program that holds the second still gets
     // the hint. Every address in 127.0.0.0/8 is local on Linux, so 127.0.0.2 always exists.
     #[tokio::test]
     async fn ops_004_busy_port_on_another_address_still_hints() {
-        let udp = std::net::UdpSocket::bind("127.0.0.2:0").unwrap();
-        let tcp = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
-        let cases = [
-            (ListenProto::Udp, udp.local_addr().unwrap().port()),
-            (ListenProto::Tcp, tcp.local_addr().unwrap().port()),
-        ];
-        for (proto, port) in cases {
+        let (_udp, udp_port) = udp_on_127_0_0_2();
+        for proto in [ListenProto::Udp, ListenProto::Tcp] {
+            // The TCP socket is taken just before its own case: the number found free on
+            // 127.0.0.1 is not held there, so the time between the check and the server's bind
+            // should not include the whole UDP case.
+            let tcp = (proto == ListenProto::Tcp).then(tcp_on_127_0_0_2);
+            let port = tcp.as_ref().map_or(udp_port, |(_, port)| *port);
             let mine = SocketAddr::from(([127, 0, 0, 1], port));
             let theirs = SocketAddr::from(([127, 0, 0, 2], port));
             let os = if proto == ListenProto::Udp {

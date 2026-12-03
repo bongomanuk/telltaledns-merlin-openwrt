@@ -404,14 +404,27 @@ impl MacTable {
     /// each family in address order, so one table gives one order. One pass over the table: for an
     /// API read (a device named only by its MAC, looked up by name), never the query path.
     pub fn addresses_of(&self, mac: [u8; 6]) -> Vec<IpAddr> {
-        let mut out: Vec<IpAddr> = self
-            .map
-            .iter()
-            .filter(|(_, e)| e.mac == mac)
-            .map(|(ip, _)| *ip)
-            .collect();
-        // `IpAddr` orders every IPv4 address before every IPv6 one; the keys are distinct.
-        out.sort_unstable();
+        self.addresses_of_macs(&[mac])
+            .remove(&mac)
+            .unwrap_or_default()
+    }
+
+    /// REQ: FLT-006, OBS-025, OBS-031 (ADR-211, ADR-229) — [`Self::addresses_of`] for several MACs
+    /// in ONE pass over the table: an index from each MAC asked for (each has an entry, empty when
+    /// the table doesn't hold it) to its addresses, in the order `addresses_of` gives. For an API
+    /// read that looks up many devices by their MAC, never the query path.
+    pub fn addresses_of_macs(&self, macs: &[[u8; 6]]) -> HashMap<[u8; 6], Vec<IpAddr>> {
+        let mut out: HashMap<[u8; 6], Vec<IpAddr>> =
+            macs.iter().map(|m| (*m, Vec::new())).collect();
+        for (ip, e) in &self.map {
+            if let Some(addrs) = out.get_mut(&e.mac) {
+                addrs.push(*ip);
+            }
+        }
+        for addrs in out.values_mut() {
+            // `IpAddr` orders every IPv4 address before every IPv6 one; the keys are distinct.
+            addrs.sort_unstable();
+        }
         out
     }
 
@@ -588,13 +601,55 @@ pub struct ClientTable {
     /// REQ: FLT-006 (ADR-183) — `[clients] router_macs`: a router's or a member's entry in the
     /// MAC table identifies a device (the kernel's always does).
     router_macs: bool,
-    /// Index of the `default` group, and its name for unknown clients.
+    /// Index of the `default` group, for what can't be attributed to a device at all.
     default_group: [u16; 1],
-    default_names: Vec<Box<str>>,
+    /// REQ: FLT-005 (ADR-220) — what a device nothing else places gets: its site's default group,
+    /// else the `default` group (the same as `default_group` unless a group with `nodes` and no
+    /// `networks` selects this table's site). It is not a network match: [`Identity::net`] stays
+    /// empty for such a device.
+    unplaced: [u16; 1],
+    unplaced_names: [Box<str>; 1],
+    /// The site this table was built for: the one the node announces.
+    site: Box<str>,
+    /// REQ: FLT-005 (ADR-220) — what the groups' site selectors decide, kept so the table can be
+    /// read for another site. `None` while no group has a selector.
+    scoped: Option<Arc<Scoped>>,
     /// REQ: FLT-015 — some group filters answer addresses (else the check is skipped).
     any_answers: bool,
     /// REQ: DNS-016 — some group has DNS64.
     any_dns64: bool,
+}
+
+/// REQ: FLT-005 (ADR-220) — the part of the group table that depends on the site: every group
+/// network with the sites its group applies at, and each site's default group.
+#[derive(Debug)]
+struct Scoped {
+    /// Every group network, most specific first.
+    nets: Vec<ScopedNet>,
+    /// A site's default: a group with `nodes` and no `networks`, by site.
+    defaults: Vec<(Box<str>, u16)>,
+    /// Every site a selector names, sorted.
+    sites: Vec<Box<str>>,
+    /// Every network a group with selectors lists.
+    listed: Arc<[Cidr]>,
+}
+
+#[derive(Debug)]
+struct ScopedNet {
+    net: Cidr,
+    group: u16,
+    /// `None`: the group has no selector and applies at every site.
+    sites: Option<Box<[Box<str>]>>,
+}
+
+impl ScopedNet {
+    /// Whether the group applies at `site` (`None`: a site no selector names).
+    fn selects(&self, site: Option<&str>) -> bool {
+        match &self.sites {
+            None => true,
+            Some(list) => site.is_some_and(|s| !s.is_empty() && list.iter().any(|x| &**x == s)),
+        }
+    }
 }
 
 impl Default for ClientTable {
@@ -667,11 +722,71 @@ impl Group {
     }
 }
 
+/// REQ: FLT-005 (ADR-220) — what the groups' site selectors decide, `None` while no group has one.
+/// Groups are numbered as `cfg.group` lists them, which is how [`ClientTable`] numbers them too.
+fn scoped_of(cfg: &Config) -> Option<Arc<Scoped>> {
+    if cfg.group.iter().all(|g| g.nodes.is_empty()) {
+        return None;
+    }
+    let mut nets = Vec::new();
+    let mut defaults: Vec<(Box<str>, u16)> = Vec::new();
+    let mut sites: Vec<Box<str>> = Vec::new();
+    let mut listed: Vec<Cidr> = Vec::new();
+    for (i, g) in cfg.group.iter().enumerate() {
+        let Ok(gi) = u16::try_from(i) else { break };
+        // A group with selectors applies at the sites they name; a selector that names none (a
+        // configuration that wasn't checked) makes the group apply nowhere.
+        let own: Option<Vec<Box<str>>> = (!g.nodes.is_empty()).then(|| {
+            g.nodes
+                .iter()
+                .filter_map(|n| telltale_config::group_site(n.as_str()))
+                .map(Box::from)
+                .collect()
+        });
+        if let Some(own) = &own {
+            sites.extend(own.iter().cloned());
+            if g.networks.is_empty() && g.name.as_str() != "default" {
+                for s in own {
+                    if !defaults.iter().any(|(d, _)| d == s) {
+                        defaults.push((s.clone(), gi));
+                    }
+                }
+            }
+            listed.extend(g.networks.iter().copied());
+        }
+        nets.extend(g.networks.iter().map(|n| ScopedNet {
+            net: *n,
+            group: gi,
+            sites: own.clone().map(Vec::into_boxed_slice),
+        }));
+    }
+    nets.sort_by_key(|n| std::cmp::Reverse(n.net.prefix));
+    sites.sort();
+    sites.dedup();
+    listed.sort_by_key(ToString::to_string);
+    listed.dedup();
+    Some(Arc::new(Scoped {
+        nets,
+        defaults,
+        sites,
+        listed: listed.into(),
+    }))
+}
+
 impl ClientTable {
     /// Builds the table. The config is assumed validated (`telltale config check` rules);
     /// unparseable keys and unknown groups are skipped.
-    #[allow(clippy::too_many_lines)] // one pass over the groups, then the clients, then the keys
     pub fn from_config(cfg: &Config) -> Self {
+        Self::for_site(cfg, cfg.cluster.site.as_str())
+    }
+
+    /// REQ: FLT-005 (ADR-220) — [`Self::from_config`] for a node of `site`: the groups with `nodes`
+    /// apply only where one of their `site:` selectors names `site`, and a group with `nodes` and no
+    /// `networks` is what a device nothing else places gets. The decision is made here, once, so
+    /// [`Self::identify`] is the code it always was. No group is ever left out of the table: the
+    /// group numbers are the same for every site.
+    #[allow(clippy::too_many_lines)] // one pass over the groups, then the clients, then the keys
+    pub fn for_site(cfg: &Config, site: &str) -> Self {
         let mut groups: Vec<Group> = cfg.group.iter().map(Group::from_config).collect();
         let default_idx = if let Some(i) = groups.iter().position(|g| &*g.name == "default") {
             i
@@ -717,7 +832,10 @@ impl ClientTable {
             trust_mac: cfg.clients.trust_edns_mac_from.clone(),
             router_macs: cfg.clients.router_macs,
             default_group: [u16::try_from(default_idx).unwrap_or(0)],
-            default_names: vec!["default".into()],
+            unplaced: [u16::try_from(default_idx).unwrap_or(0)],
+            unplaced_names: ["default".into()],
+            site: site.trim().into(),
+            scoped: scoped_of(cfg),
             clients: Vec::new(),
             groups: Vec::new(),
             any_answers,
@@ -774,6 +892,11 @@ impl ClientTable {
         t.group_nets
             .sort_by_key(|(n, _)| std::cmp::Reverse(n.prefix));
         t.groups = groups;
+        // REQ: FLT-005 (ADR-220) — with site selectors, the networks and the default are the ones
+        // of this site's groups.
+        if t.scoped.is_some() {
+            t.retarget(site);
+        }
         t
     }
 
@@ -921,7 +1044,7 @@ impl ClientTable {
             _ => id
                 .net
                 .and_then(|g| self.single.get(usize::from(g)))
-                .map_or(&self.default_group, |s| s.as_slice()),
+                .map_or(&self.unplaced, |s| s.as_slice()),
         }
     }
 
@@ -932,7 +1055,7 @@ impl ClientTable {
             _ => id
                 .net
                 .and_then(|g| self.single_names.get(usize::from(g)))
-                .map_or(&self.default_names, |s| s.as_slice()),
+                .map_or(&self.unplaced_names, |s| s.as_slice()),
         }
     }
 
@@ -1400,6 +1523,32 @@ match = [\"192.168.1.30\"]
         );
         assert_eq!(table.addresses_of(PHONE), vec![addr("10.0.0.2")]);
         assert_eq!(table.addresses_of(STRANGER), Vec::<IpAddr>::new());
+    }
+
+    // REQ: FLT-006, OBS-025, OBS-031 (ADR-211, ADR-229) — one pass gives every MAC asked for its
+    // addresses, as `addresses_of` gives them one MAC at a time; a MAC the table doesn't hold has an
+    // entry with none, and a MAC not asked for has no entry.
+    #[test]
+    fn flt_006_addresses_of_macs_agrees_with_addresses_of() {
+        let table = MacTable::from_sources(
+            [
+                (addr("2001:db8::9"), TABLET),
+                (addr("10.0.0.9"), TABLET),
+                (addr("10.0.0.2"), PHONE),
+            ],
+            [(addr("10.0.0.7"), TABLET), (addr("10.0.0.2"), TABLET)],
+            [(addr("::ffff:10.0.0.3"), TABLET)],
+            0,
+        );
+        let both = table.addresses_of_macs(&[TABLET, PHONE, STRANGER]);
+        assert_eq!(both.len(), 3, "an entry for each MAC asked for: {both:?}");
+        for mac in [TABLET, PHONE, STRANGER] {
+            assert_eq!(both[&mac], table.addresses_of(mac), "{mac:?}");
+        }
+        assert_eq!(both[&STRANGER], Vec::<IpAddr>::new());
+        let only = table.addresses_of_macs(&[PHONE]);
+        assert_eq!(only.keys().copied().collect::<Vec<_>>(), vec![PHONE]);
+        assert_eq!(table.addresses_of_macs(&[]), HashMap::new());
     }
 
     // REQ: FLT-006, OBS-005 (ADR-183) — what each source put in the table is counted (the

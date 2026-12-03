@@ -93,6 +93,7 @@ A custom, append-only columnar segment format optimized for "filter by time, cli
 | `telltale_upstream_requests_total` | counter | `node, upstream, outcome` |
 | `telltale_upstream_duration_seconds` | histogram | `node, upstream, protocol` |
 | `telltale_upstream_breaker_state` | gauge | `node, upstream` |
+| `telltale_upstream_breaker_opens_total` (UPS-006, ADR-232) | counter | `cause` (`consecutive`, `rate`), summed over the upstreams |
 | `telltale_cache_entries`, `telltale_cache_bytes`, `telltale_cache_hits_total`, `telltale_cache_misses_total`, `telltale_cache_stale_served_total`, `telltale_cache_prefetch_total`, `telltale_cache_evictions_total` | | `node` |
 | `telltale_filter_rules`, `telltale_filter_snapshot_version`, `telltale_filter_compile_seconds`, `telltale_list_entries{list}` | | |
 | `telltale_blocked_total` | counter | `node, group, list` (cardinality bounded by #lists) |
@@ -111,6 +112,9 @@ A custom, append-only columnar segment format optimized for "filter by time, cli
 | `telltale_dnssec_questions_total`, `telltale_dnssec_question_seconds_total` (OBS-001, DNS-011, ADR-216) | counter | `type` (`question`, `ns`, `ds`, `dnskey`, `soa`, `other`) |
 | `telltale_dnssec_question_cache_total` (DNS-011, ADR-217) | counter | `type` (`ns`, `ds`, `dnskey`, `soa`), `result` (`hit`, `miss`) |
 | `telltale_dnssec_question_cache_entries`, `telltale_dnssec_question_cache_bytes` (NFR-001, ADR-217) | gauge | |
+| `telltale_dnssec_prefetch_total` (OBS-001, NFR-001, ADR-230) | counter | `type` (`ns`, `ds`, `soa`), `result` (`asked`, `used`, `skipped`, `late`) |
+| `telltale_dnssec_prefetch_plans_total` (NFR-001, ADR-230) | counter | |
+| `telltale_dnssec_prefetch_in_flight` (NFR-004, ADR-230) | gauge | |
 
 ### Others
 - **OTLP (P1):** the same metric set via OTLP/HTTP; optional QueryEvent export as OTel logs.
