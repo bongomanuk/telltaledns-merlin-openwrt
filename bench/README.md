@@ -167,7 +167,7 @@ python3 bench/bench.py multi-report ~/bench/res          # the runs of a compari
 - the server: no drops, `events` at least `queries`, no rise in `telltale_rollup_errors_total`, still running, peak RSS under 256 MiB;
 - the sets, at level 0 and 1 (`--expect-sets auto|none|N`): one stored set for every slot that had queries and closed (the slot's end, the 10 s grace and a flush of up to a minute) before the end of the run; none unreadable; the largest estimate within 10 % of `--expect-clients` (the sketch's standard error is 2.9 % at 4,096 clients and every run draws a new key, so 6 % would fail one correct run in twenty; auto: the sources, at most 4,096), and the largest stored set the dense 773 bytes when that is 1,000 clients or more; with more sources than the table holds, a set that says `capped`. At level 2 and above: no set and no hour or day row with a count. A binary without the table (the base commit) has nothing to check and is not failed for it.
 
-One server runs at a time (fixed ports 5300, 5301, 9153). `multi-report DIR` groups the runs by level and label and applies the comparison's rules: A, B and C are the binaries they are meant to be (the `bin_sha256` of A and C is one file and B's another, B has a `client_sets` table and at least `--min-sets` (2) stored sets in each run at level 0, A and C have no table), with `--rounds` (3) runs of each label at each level, so that a B that is really A, a C that is not a copy of A and a single round fail instead of passing silently; every run passed; B's CPU within the spread of A and its copy C, plus 1 %; B's peak RSS at most 512 KiB over A's at level 0, and within the A-C spread (and a quarter of a MiB) at level 2. The runs above the cap (`--sources 8192`) are judged by the same rule: run them in 2 or 3 rounds and give `--rounds 2` or `--rounds 3`; one run of each label is only noise. Runs too short to close two slots (a functional check) need `--min-sets 0`.
+One server runs at a time (fixed ports 5300, 5301, 9153). `multi-report DIR` groups the runs by level and label and applies the comparison's rules: A, B and C are the binaries they are meant to be (the `bin_sha256` of A and C is one file and B's another, B has a `client_sets` table and at least `--min-sets` (2) stored sets in each run at level 0, A and C have no table), with `--rounds` (3) runs of each label at each level, so that a B that is really A, a C that is not a copy of A and a single round fail instead of passing silently; every run passed; B's CPU within the spread of A and its copy C, plus 1 %; B's median final RSS (`server.rss_kib`) within the noise plus 512 KiB at level 0 and plus 256 KiB at level 2, where the noise is the larger of the gap between the medians of A and C and the range of all the A and C runs (the footprint of one binary flips between two allocator modes from run to run, so two medians of a few runs can agree by luck while single runs differ by tens of MiB), with median peak RSS printed as REPORT-only numbers next to it (a flat peak limit passes or fails by chance). When that noise is larger than the 512 KiB budget and B does not exceed the noise plus budget, `multi-report` prints `NEEDS-JUDGEMENT` ("not resolvable at this noise: needs the quiet measurement") instead of `PASS` or `FAIL`; a regression is only called when A and C agree closely enough to see it. The runs above the cap (`--sources 8192`) are judged by the same rule: run them in 2 or 3 rounds and give `--rounds 2` or `--rounds 3`; one run of each label is only noise. Runs too short to close two slots (a functional check) need `--min-sets 0`.
 
 The close time is not measured by `multi`: it is the ignored test `obs_041_bench_drain_and_close_time_for_4096_clients` (`cargo test --release -p telltale-telemetry obs_041_bench -- --ignored --nocapture --test-threads 1`, on x86 and on the Pi). It prints the close alone and the closing tick, which is the drain of 2,500 records that the server does every tick, plus the close. Judge the close first (it is what the feature adds, at most 10 ms): the tick figure on a Pi can pass 10 ms because of the drain while the close alone is far under it.
 
@@ -232,3 +232,82 @@ exits non-zero on any failure; it does not just print it).
 - `cargo deny check` right before the push. It fails on a yanked crate or a new advisory, which
   can appear without any change of ours.
 - `cargo clippy --workspace --all-targets -- -D warnings`, last.
+
+## Soak (OBS-040, OBS-045)
+`bench/soak/` exercises a node like an open Service health page over a 7-day soak (ADR-225) while
+recording resident memory and `rollups.db` growth. Everything in `bench/soak/` is Python 3.10+
+standard library only and strictly read-only (HTTP `GET` requests and local file/proc reads; it
+creates, modifies, and deletes nothing on the node).
+
+### Starting each piece
+- **Poller** (`GET /api/v1/health/overview?range=6h` every 30 s, backing off to 60 s after three
+  consecutive failures, one request in flight at a time, 30 s timeout; `GET /api/v1/system/health`
+  on the same 30 s cadence; and a `6h`, `24h`, `7d` sweep every 10 minutes):
+  ```sh
+  python3 bench/soak/poller.py --base-url https://<node>:8443 --token-file /path/to/token --out soak-poller.csv
+  ```
+  Add `--insecure` for a self-signed TLS certificate. The bearer token is read only from
+  `--token-file` (one line, never passed on the command line and never written to logs or CSVs);
+  both `poller.py` and `sampler.py` print one non-fatal warning on stderr at start if the token
+  file is accessible by group or others (`chmod 600` clears it).
+  Each row records `utc_time,range,http_status,response_bytes,total_ms,error`. Failed requests are
+  logged and the loop continues without exiting.
+
+- **Sampler** (every 5 minutes, appending `utc_time,mode,pid,rss_bytes,hwm_bytes,rollups_db_bytes,rollups_wal_bytes,rollups_note,error`):
+  - Local mode, run on the node as an ordinary user (reads `VmRSS` and `VmHWM` of `telltale` from
+    `/proc/<pid>/status` and stats `rollups.db` and `rollups.db-wal` if readable):
+    ```sh
+    python3 bench/soak/sampler.py --local --rollups-db /var/lib/telltale/rollups.db --out soak-sampler.csv
+    ```
+    The native systemd unit uses `StateDirectoryMode=0750` (`telltale:telltale`). If the user
+    running `sampler.py` cannot read `rollups.db`, the sampler leaves the size blank and says so
+    plainly in `rollups_note` and on stderr.
+  - Metrics mode, scraping `/metrics` over HTTP (add `--token-file` and `--insecure` if scraping
+    `/metrics` on the authenticated API port instead of the metrics listener on port 9153):
+    ```sh
+    python3 bench/soak/sampler.py --metrics-url http://<node>:9153/metrics --out soak-sampler.csv
+    ```
+    TelltaleDNS exports current resident memory as `telltale_resident_memory_bytes`. It does not
+    currently export a Prometheus metric for process high-water mark (`VmHWM`) or for `rollups.db`
+    size (`telltale_data_bytes` covers only `kind="qlog"` and `kind="snapshots"`), so those columns
+    remain blank with a note in `--metrics-url` mode. Use `--local` on the node to capture `VmHWM`
+    and `rollups.db` size.
+
+- **Summarizer**:
+  ```sh
+  python3 bench/soak/summarize.py --poller soak-poller.csv --sampler soak-sampler.csv
+  ```
+
+- **Tests** (standard-library mock HTTP server and fake `/proc` directory; no live node):
+  ```sh
+  python3 bench/test_soak.py -v
+  ```
+
+### Stopping and resuming
+Stop `poller.py` or `sampler.py` with `Ctrl-C` (`SIGINT`) or `SIGTERM`. Both flush after every row
+and exit cleanly. To resume after a stop or reboot, run the same command with the same `--out`
+file: existing non-empty CSVs are appended to without duplicating the header, and `summarize.py`
+reports the longest gap between consecutive timestamps so any pause stays visible.
+
+### Reading the summary
+`summarize.py` prints one table where every data row ends with `PASS`, `FAIL`, or `NEEDS-JUDGEMENT`
+beside its numbers, and exits `1` if any row is `FAIL` (`0` otherwise). A rule that cannot be
+evaluated states why and never passes silently:
+
+- **RSS high-water**: checked against the unit's 256 MiB `MemoryMax`. `FAIL` if peak memory exceeds
+  256 MiB; `PASS` only with kernel `VmHWM` over at least `--min-days` (default 7 days);
+  `NEEDS-JUDGEMENT` if only sampled `VmRSS` is present (`--metrics-url` mode) or the span is under
+  7 days.
+- **`rollups.db` growth / week**: net growth of `rollups.db` plus `rollups.db-wal` extrapolated to
+  7 days, checked against 4 MiB/week. `FAIL` if growth exceeds 4 MiB (or 4 MiB/week over 7+ days);
+  `NEEDS-JUDGEMENT` if `rollups.db` was unreadable or unavailable, had fewer than 2 samples, or
+  spanned less than 7 days.
+- **Overview `6h`, `24h`, `7d` and sidebar `system/health`**: `p50`, `p95`, and `max` response time
+  (ms) and response size (bytes) of successful (`200`) responses. Always `NEEDS-JUDGEMENT` because
+  ADR-225 records these measurements without a fixed numeric gate (and also when a range has no
+  successful samples).
+- **Poller errors / Sampler errors**: total failed rows (non-200 HTTP status, network/timeout
+  error, sampler error, or malformed CSV row) with grouped causes; `FAIL` on any error.
+- **Poller longest gap / Sampler longest gap**: longest interval between consecutive timestamps
+  (`PASS` at `<= 120 s` for poller and `<= 600 s` for sampler over 7+ days; `NEEDS-JUDGEMENT` above
+  those bounds or when the span is under 7 days).

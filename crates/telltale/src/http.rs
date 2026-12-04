@@ -520,6 +520,16 @@ fn render_maintenance(src: &Sources, w: &mut PromWriter) {
     );
 }
 
+/// REQ: CLU-009 (ADR-233, ADR-234) — `TELLTALE_CLUSTER_SITE` is empty, or unset where required.
+fn render_site_env(w: &mut PromWriter, env: telltale_config::SiteEnv) {
+    w.family(
+        "telltale_cluster_site_empty",
+        "gauge",
+        "1 while TELLTALE_CLUSTER_SITE is empty (or unset where a site is required): this node uses its [cluster] site.",
+    )
+    .sample("telltale_cluster_site_empty", &[], u8::from(env.fell_back()));
+}
+
 /// REQ: OPS-010 — peers' maintenance windows (kept while they're silent), so the chart's
 /// peer-down alert can stay quiet for a node stopped during its window.
 fn peer_maintenance_metrics(
@@ -776,6 +786,7 @@ pub(crate) fn render(src: &Sources) -> String {
     );
     cluster_metrics(src, &mut w);
     render_maintenance(src, &mut w);
+    render_site_env(&mut w, crate::site_scope::site_env());
     crate::simulate::render(&mut w);
     src.identify.render(&mut w);
     // REQ: FLT-017 — the workload table's size, age, and the watcher's errors.

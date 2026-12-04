@@ -79,7 +79,7 @@ test.beforeAll(async ({ browser }) => {
   const page = await context.newPage();
   await page.goto('/');
   const welcome = page.getByRole('heading', { name: 'Welcome to TelltaleDNS' });
-  await expect(welcome.or(page.getByRole('heading', { name: 'Sign in' }))).toBeVisible();
+  await expect(welcome.or(page.getByRole('heading', { name: 'Sign in', exact: true }))).toBeVisible();
   if (await welcome.isVisible()) {
     // This file alone: the first run's admin, as 1-ui.spec.ts creates it.
     const token = readFileSync(join(UI, '.e2e/data/setup-token'), 'utf8').trim();
@@ -366,7 +366,7 @@ test('api_013 the pack is paused on the sign-in setup and two-factor screens', a
   await storePack(s.page, FR_TEXT, { commit: 'unknown-when-signed-out' });
   // Sign-in: English, and the banner says it is paused.
   await s.page.goto('/');
-  await expect(s.page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+  await expect(s.page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
   await expect(s.page.locator('html')).toHaveAttribute('lang', 'en');
   await expect(banner(s.page)).toContainText('The test language pack fr.json is paused on this page.');
   await expect(s.page.getByTestId('devpack-once')).toBeVisible();
@@ -391,7 +391,7 @@ test('api_013 show the test pack on this page lasts one load', async ({ browser 
   const s = await fresh(browser, { signedOut: true });
   await storePack(s.page, FR_TEXT);
   await s.page.goto('/');
-  await expect(s.page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+  await expect(s.page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
   await Promise.all([s.page.waitForEvent('load'), s.page.getByTestId('devpack-once').click()]);
   await expect(s.page.getByRole('heading', { name: valueOf(SIGN_IN.ctx) })).toBeVisible();
   await expect(s.page.locator('html')).toHaveAttribute('lang', 'fr');
@@ -399,7 +399,7 @@ test('api_013 show the test pack on this page lasts one load', async ({ browser 
   expect(await s.page.evaluate(() => sessionStorage.getItem('telltale.devpack.once'))).toBeNull();
   // The next load is paused again.
   await s.page.reload();
-  await expect(s.page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+  await expect(s.page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
   await expect(banner(s.page)).toContainText('is paused on this page');
   await done(s);
 });
@@ -430,7 +430,7 @@ test('api_013 signing out takes the pack off the page', async ({ browser }) => {
   await expect(s.page.locator('html')).toHaveAttribute('lang', 'fr', { timeout: 30_000 });
   await expect(banner(s.page)).toContainText('Test language pack: fr.json');
   await Promise.all([s.page.waitForEvent('load'), s.page.getByRole('button', { name: 'Sign out' }).click()]);
-  await expect(s.page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+  await expect(s.page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
   await expect(s.page.locator('html')).toHaveAttribute('lang', 'en');
   await expect(banner(s.page)).toContainText('The test language pack fr.json is paused on this page.');
   await done(s);
@@ -454,7 +454,7 @@ test('api_013 signing out at the provider leaves for it with a pack in use', asy
     });
     await s.page.getByRole('button', { name: 'Sign out' }).click();
     await expect(s.page, pack ? 'with a pack in use' : 'without a pack').toHaveURL(/\?devpack-test=provider-logout(#|$)/, { timeout: 15_000 });
-    await expect(s.page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+    await expect(s.page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
     await expect(s.page.locator('html')).toHaveAttribute('lang', 'en');
     if (pack) await expect(banner(s.page)).toContainText('The test language pack fr.json is paused on this page.');
     await done(s);
@@ -487,7 +487,7 @@ test('api_013 back after signing out at the provider never shows the pack', asyn
     await s.page.goBack({ waitUntil: 'commit' });
     await expect(s.page).not.toHaveURL(/devpack-test=provider-logout/);
     await expect(s.page.locator('html')).toHaveAttribute('lang', 'en', { timeout: 15_000 });
-    await expect(s.page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+    await expect(s.page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
     await expect(banner(s.page)).toContainText('The test language pack fr.json is paused on this page.');
     // The page that left was shown again from the cache (then reloaded): the fix was exercised.
     const shown = await howShown(s.page);
@@ -534,7 +534,7 @@ test('api_013 a provider sign-out that never leaves the page lets a later sessio
     (r) => r.fulfill({ status: 401, json: { type: 'about:blank', title: 'Unauthorized', status: 401, code: 'unauthorized', detail: 'the session is gone' } }),
   );
   await Promise.all([s.page.waitForEvent('load'), s.page.evaluate(() => (location.hash = '#/queries')).catch(() => undefined)]);
-  await expect(s.page.getByRole('heading', { name: 'Sign in' })).toBeVisible({ timeout: 30_000 });
+  await expect(s.page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible({ timeout: 30_000 });
   await expect(s.page.locator('html')).toHaveAttribute('lang', 'en');
   await expect(banner(s.page)).toContainText('is paused on this page');
   await done(s);
@@ -571,7 +571,7 @@ test('api_013 a session that ends while the sign-out waits for its answer reload
     answer();
     if (provider) await expect(s.page).toHaveURL(/\?devpack-test=provider-logout(#|$)/, { timeout: 15_000 });
     else await expect.poll(() => loads, { timeout: 15_000 }).toBe(1);
-    await expect(s.page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+    await expect(s.page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
     await expect(s.page.locator('html')).toHaveAttribute('lang', 'en');
     await expect(banner(s.page)).toContainText('The test language pack fr.json is paused on this page.');
     await done(s);
@@ -621,7 +621,7 @@ test('api_013 a second sign-out while the first waits for its answer leaves the 
   await out.click();
   letGo();
   await expect(s.page).toHaveURL(/\?devpack-test=provider-logout(#|$)/, { timeout: 15_000 });
-  await expect(s.page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+  await expect(s.page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
   await expect(s.page.locator('html')).toHaveAttribute('lang', 'en');
   await expect(banner(s.page)).toContainText('The test language pack fr.json is paused on this page.');
   await s.page.waitForTimeout(1000);
@@ -647,7 +647,7 @@ test('api_013 a session that ends takes the pack off the page', async ({ browser
   // The next request the page makes finds the session gone (one already running may: then the page reloads
   // before this navigation is done).
   await Promise.all([s.page.waitForEvent('load'), s.page.evaluate(() => (location.hash = '#/queries')).catch(() => undefined)]);
-  await expect(s.page.getByRole('heading', { name: 'Sign in' })).toBeVisible({ timeout: 30_000 });
+  await expect(s.page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible({ timeout: 30_000 });
   await expect(s.page.locator('html')).toHaveAttribute('lang', 'en');
   await expect(banner(s.page)).toContainText('is paused on this page');
   await s.page.waitForTimeout(3000);
@@ -687,7 +687,7 @@ test('api_013 reads of who is signed in that disagree reload a page once for a s
   await expect(s.page.getByRole('button', { name: 'Sign out' })).toBeVisible();
   await s.page.unroute('**/api/v1/auth/status', nobody);
   await s.page.getByRole('button', { name: 'Sign out' }).click();
-  await expect(s.page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+  await expect(s.page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
   await Promise.all([s.page.waitForEvent('load'), signInHere(s.page)]);
   await expect(s.page.locator('html')).toHaveAttribute('lang', 'fr', { timeout: 30_000 });
   await expect(banner(s.page)).toContainText('Test language pack: fr.json');
@@ -762,7 +762,7 @@ test('api_013 the user who loaded a pack gets it back after signing in again and
   await expect(banner(s.page)).toContainText('another user of this browser loaded it', { timeout: 30_000 });
   await expect(s.page.locator('html')).toHaveAttribute('lang', 'en');
   await s.page.getByRole('button', { name: 'Sign out' }).click();
-  await expect(s.page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+  await expect(s.page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
   await signInHere(s.page);
   await expect(s.page.locator('html')).toHaveAttribute('lang', 'fr', { timeout: 30_000 });
   await expect(banner(s.page)).toContainText('Test language pack: fr.json');
@@ -843,9 +843,12 @@ test('api_013 a pack is cleared when the server build changes', async ({ browser
   const b = await fresh(browser);
   await b.page.clock.install();
   await storePack(b.page, FR_TEXT);
+  // A first answer of a load with another build reloads (as above), so only a later one may say one.
+  const firstBuild = b.page.waitForResponse((r) => new URL(r.url()).pathname === '/api/v1/system/info' && r.frame().url().includes('tab=account'));
   await b.page.goto('/#/settings?tab=account');
   await expect(b.page.locator('html')).toHaveAttribute('lang', 'fr');
   await expect(banner(b.page)).toContainText('Test language pack: fr.json');
+  await firstBuild;
   await b.page.route('**/api/v1/system/info', async (r) => {
     const res = await r.fetch();
     const info = await res.json();
@@ -853,11 +856,43 @@ test('api_013 a pack is cleared when the server build changes', async ({ browser
     await r.fulfill({ response: res, json: info });
   });
   await b.page.evaluate(() => ((window as unknown as { __dvpNoReload: boolean }).__dvpNoReload = true));
-  await b.page.clock.runFor(61_000);
-  await expect(banner(b.page)).toContainText('TelltaleDNS was updated: the test pack goes away when you reload.');
+  // The poll sets its next tick only once it has handled an answer, which may be after an advance.
+  await expect(async () => {
+    await b.page.clock.runFor(61_000);
+    await expect(banner(b.page)).toContainText('TelltaleDNS was updated: the test pack goes away when you reload.', { timeout: 1_000 });
+  }).toPass({ timeout: 15_000 });
   expect(await b.page.evaluate(() => (window as unknown as { __dvpNoReload?: boolean }).__dvpNoReload)).toBe(true);
   expect(JSON.parse((await kept(b.page)) ?? '{}').gone).toBe('upgrade');
   await done(b);
+});
+
+test('api_013 a first build answer without a commit still ends the first answer of a load', async ({ browser }) => {
+  // A later answer with another build is said in the tab, without a reload, as in the test above.
+  const s = await fresh(browser);
+  await s.page.clock.install();
+  await storePack(s.page, FR_TEXT);
+  let answers = 0;
+  await s.page.route('**/api/v1/system/info', async (r) => {
+    // Only this load's answers: the page storePack opened may still ask.
+    if (!r.request().frame().url().includes('tab=account')) return r.continue();
+    const res = await r.fetch();
+    const info = await res.json();
+    info.build.commit = answers++ === 0 ? '' : 'a-newer-build';
+    await r.fulfill({ response: res, json: info });
+  });
+  await s.page.goto('/#/settings?tab=account');
+  await expect(s.page.locator('html')).toHaveAttribute('lang', 'fr');
+  await expect(banner(s.page)).toContainText('Test language pack: fr.json');
+  await expect.poll(() => answers).toBeGreaterThanOrEqual(1);
+  await s.page.evaluate(() => ((window as unknown as { __dvpNoReload: boolean }).__dvpNoReload = true));
+  // The poll sets its next tick only once it has handled an answer, which may be after an advance.
+  await expect(async () => {
+    await s.page.clock.runFor(61_000);
+    await expect(banner(s.page)).toContainText('TelltaleDNS was updated: the test pack goes away when you reload.', { timeout: 1_000 });
+  }).toPass({ timeout: 15_000 });
+  expect(await s.page.evaluate(() => (window as unknown as { __dvpNoReload?: boolean }).__dvpNoReload)).toBe(true);
+  expect(JSON.parse((await kept(s.page)) ?? '{}').gone).toBe('upgrade');
+  await done(s);
 });
 
 test('api_013 a page that fails to draw with the pack loads once more without it', async ({ browser }) => {

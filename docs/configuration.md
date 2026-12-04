@@ -44,6 +44,7 @@ Any scalar key can be set from the environment. Upper-case the path and join it 
 
 - Values are converted to the key's type. Booleans accept `true/false/1/0/yes/no/on/off`. Lists accept a TOML array (`["a","b"]`) or comma-separated text (`a,b`).
 - Arrays of tables (`[[listen]]`, `[[upstream]]`, ...) can't be set from the environment. Use a file.
+- An empty `TELLTALE_CLUSTER_SITE` (or one of spaces) counts as unset: the node keeps `[cluster] site` from its files, warns at start, and reports the health reason `site_empty` and `telltale_cluster_site_empty 1`. A Kubernetes `valueFrom` on a label the node doesn't have gives such a value.
 - An invalid value is an error that names the variable: `cache.max_ttl (from TELLTALE_CACHE_MAX_TTL): expected an integer, got "soon"`.
 - Unknown `TELLTALE_*` variables are logged as warnings and ignored. This is deliberate: Kubernetes injects `TELLTALE_PORT`, `TELLTALE_SERVICE_HOST`, and similar variables for any Service named `telltale`.
 - `TELLTALE_CONFIG`, `TELLTALE_NODE_CONFIG`, `TELLTALE_LOG`, and `TELLTALE_LOG_FORMAT` are reserved for the binary itself, as are `TELLTALE_BOOTSTRAP_ADMIN_USER`, `TELLTALE_BOOTSTRAP_ADMIN_PASSWORD`, and `TELLTALE_BOOTSTRAP_ADMIN_PASSWORD_HASH` (the first admin from a secret; see `docs/running/users-and-sign-in.md`).

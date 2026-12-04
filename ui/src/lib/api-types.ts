@@ -4170,7 +4170,8 @@ export interface components {
             /**
              * Format: int64
              * @description Distinct clients in the last closed 5-minute slot, every node together (null when not
-             *     available).
+             *     available or when the newest recorded slot is older than three 5-minute slots). An
+             *     estimate (standard error at most 3.25 %); present as "about N" past a dozen or so.
              */
             active?: number | null;
             /**
@@ -4185,12 +4186,28 @@ export interface components {
             masked: boolean;
             note?: components["schemas"]["Coded"] | null;
             /**
+             * @description REQ: OBS-041 (ADR-227) — true when `active` or `peak` is a lower bound ("at least N")
+             *     rather than an estimate of the full union (e.g. a capped, partial, or lossy slot, a
+             *     missing node or older peer, thinned sets, count-only summary merge, mixed keys, or 7 days
+             *     with two or more nodes).
+             */
+            orMore?: boolean;
+            /**
              * Format: int64
              * @description The most in any slot of the range.
              */
             peak?: number | null;
-            /** @description A node saw 4,096 clients or more in a slot: show the count as "4,096 or more". */
+            /**
+             * @description A node's per-client table reached its 4,096-client cap and refused a client in a slot of
+             *     the range.
+             */
             saturated: boolean;
+            /**
+             * Format: int64
+             * @description REQ: OBS-041 (ADR-227) — width of each client-count window in seconds: `300` (5-minute
+             *     slots) for 1 h, 6 h, and 24 h; `3600` (hour counts) for 7 d.
+             */
+            windowSeconds?: number;
         };
         /** @description One health check with a plain-language fix when it fails. */
         ClusterCheck: {
@@ -5514,7 +5531,8 @@ export interface components {
              *     `slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,
              *     `rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:
              *     degraded, never severe), `site_differs` (a node's groups follow the site it announced, not
-             *     the one `[cluster] site` says now).
+             *     the one `[cluster] site` says now), `site_empty` (`TELLTALE_CLUSTER_SITE` is empty, or unset
+             *     where a site is required: the node uses its `[cluster] site`).
              * @example upstream_down
              */
             code: string;
@@ -7771,10 +7789,18 @@ export interface components {
              */
             answers: (number | null)[];
             /**
-             * @description REQ: OBS-041 — distinct clients per bucket, every node together without counting a
-             *     device twice; null where nothing is recorded (see `signals.clients`).
+             * @description REQ: OBS-041 (ADR-227) — distinct clients per bucket (an estimate, standard error at most
+             *     3.25 %): merged across nodes without counting a device twice for ranges of 24 hours or
+             *     less (5-minute slots, repeated across the 5 one-minute buckets of a 1-hour view); over
+             *     7 days, hour counts (a lower bound with two or more nodes). Null where nothing is recorded
+             *     or for the open slot (see `signals.clients`).
              */
             clients: (number | null)[];
+            /**
+             * @description REQ: OBS-041 (ADR-227) — parallel to `clients`: true where that bucket's count is a lower
+             *     bound ("at least N") rather than an estimate of the full union.
+             */
+            clientsOrMore?: boolean[];
             /**
              * @description Latency percentiles of the bucket's answers, estimated as in `signals.latency` (null
              *     without answers).

@@ -85,7 +85,7 @@ sudo -u telltale /usr/local/bin/telltale auth setup-token -c /etc/telltale/tellt
 ```
 **Guided setup.** Run in a terminal on a new machine, the installer asks one question first: press Enter for the recommended settings (the starter config: encrypted upstreams, one balanced blocklist, a 7-day query log), or choose **Walk me through the options**. Each step shows its default in `[brackets]`; Enter or `skip` keeps it:
 1. **Builds:** releases or edge.
-2. **Upstreams:** Cloudflare and Quad9 (encrypted, the default), one provider (Cloudflare, Quad9, Google, Mullvad, AdGuard), plain DNS for networks that block port 853, your own server, or Alibaba and Tencent together (AliDNS and DNSPod, encrypted, whichever is faster). Whichever you choose, each provider sees the names looked up through it, under its own terms, and the free public services have rate limits.
+2. **Upstreams:** Cloudflare and Quad9 (encrypted, the default), one provider (Cloudflare, Quad9, Google, Mullvad, AdGuard), plain DNS for networks that block port 853, your own server, or Alibaba and Tencent together (AliDNS as plain DNS, which is how its provider documents the free service, and DNSPod encrypted; whichever is faster). Whichever you choose, each provider sees the names looked up through it, under its own terms, and the free public services have rate limits.
 3. **Starting blocklists:** one or more of HaGeZi Pro (the default), Light, Pro++, Threat Intelligence, Steven Black's hosts, and OISD small, or none (add lists later on the Lists page).
 4. **Where DNS listens:** every address, or one.
 5. **systemd-resolved:** turn its stub listener off if it holds port 53.
@@ -95,7 +95,7 @@ sudo -u telltale /usr/local/bin/telltale auth setup-token -c /etc/telltale/tellt
 A summary comes before anything is installed. The answers become `/etc/telltale/telltale.toml`, checked with `telltale config check` before the service starts.
 - **No guided questions** when stdin isn't a terminal (`curl … | sh`, automation), with `--yes`, or when `/etc/telltale/telltale.toml` already exists (a re-run upgrades the binary and keeps your config). One question can still come, in a terminal, even on a re-run or with `--yes`: when systemd-resolved is running with its stub listener on (Ubuntu and some Debian setups), the installer asks `[Y/n]` whether to turn the stub off. `--disable-resolved-stub` answers it in advance; without a terminal the installer leaves systemd-resolved as it is. To see the guided questions again on a machine that already has TelltaleDNS, run `sh install.sh --config-only /tmp/test.toml` (it changes nothing), or uninstall first (below).
 - **Automation:** `--interactive` asks even without a terminal and reads the answers from stdin; `--config-only FILE` writes the config and stops (no root needed), to see what the answers produce. The menu numbers stay the same from one version to the next, so a fixed answer stream keeps its meaning: a new choice takes the next number (for the upstreams, 7 is plain DNS, 8 your own server, and 9 Alibaba and Tencent).
-- **Language:** the installer's questions and messages, and the comments of a config the walk-through writes, are English by default (the starter config, which Enter, `--yes` and a piped run install, is the same in every language). For Simplified Chinese, run `sudo sh install.sh --lang zh-Hans`, or `sudo TELLTALE_LANG=zh-Hans sh install.sh` (a variable set before `sudo` doesn't reach the installer); the tag is case-insensitive. The machine's locale (`LANG`, `LC_ALL`) doesn't choose the language: it will once the web UI offers that language, so that one rule decides when a language is picked for you. In Chinese, a yes/no question also takes `是` or `否` (or a full-width `ｙ` or `ｎ`) and asks again for anything it can't read. Other language tags are accepted as placeholders for now and print English. `--help` follows the same choice, with `--lang` before or after it.
+- **Language:** the installer's questions and messages, and the comments of a config the walk-through writes, are English, except with a Simplified Chinese locale (the starter config, which Enter, `--yes` and a piped run install, is the same in every language). With `LANG` or `LC_ALL` set to `zh_CN`, `zh_SG`, `zh_Hans` or `zh` the installer picks Chinese by itself, as the web UI does for a browser that asks for it (the installer lists the languages the web UI offers that it has a catalog for); any other locale, Traditional Chinese `zh_TW` and `zh_HK` included, stays English. `sudo sh install.sh --lang zh-Hans` (or `sudo TELLTALE_LANG=zh-Hans sh install.sh`: a variable set before `sudo` doesn't reach the installer) asks for Chinese on any machine, and `--lang en` or `TELLTALE_LANG=en` forces English on a Chinese one; the tag is case-insensitive and `--lang` wins. In Chinese, a yes/no question also takes `是` or `否` (or a full-width `ｙ` or `ｎ`) and asks again for anything it can't read. Other language tags are accepted as placeholders for now and print English. `--help` follows the same choice, with `--lang` before or after it.
 - **The first admin "now"** is created on the service's first start from an Argon2id hash in a root-only systemd drop-in, which the installer removes once the service is up. The password itself isn't stored.
 
 Re-running it upgrades the binary in place. `sudo telltale self-update --restart` does the same check-and-swap from the binary itself (`--channel edge` for builds from main, `--check` to only look): it verifies the signature with the release key built into the binary and the binary's SHA-256, test-runs the download, swaps it in atomically, and keeps the previous binary as `telltale.old`. In containers it refuses (pull a new image instead). `--to 0.8.0` installs that version only, from its own release page (older than the running one too: that's how to go back), and `--to 0.8.0-edge.393` an edge build while it is still the newest on the edge channel (edge binaries are replaced on every build, so an older one can't be downloaded); the release's signed `releases.json` must name the version and list the same checksum. To let the cluster upgrade the node for you, see [Upgrading from the cluster](#upgrading-from-the-cluster) (`install.sh --cluster-updates`).
@@ -158,6 +158,15 @@ Then **Docker → Add Container**, pick **TelltaleDNS**, give it a fixed IP addr
 - It runs as `nobody:users` (`--user 99:100`, the owner of Unraid's appdata) with every capability dropped, a read-only root filesystem, and `no-new-privileges`; on `br0` port 53 needs no capability. If the log says "Permission denied" for `/var/lib/telltale`, run `chown -R 99:100 /mnt/user/appdata/telltale` and restart it. The image has no shell, so use `docker exec TelltaleDNS telltale ...` from the Unraid terminal instead of the Docker page's Console.
 
 [deploy/unraid/README.md](../deploy/unraid/README.md) has the details.
+
+## OpenWrt
+TelltaleDNS can run directly on an OpenWrt router with an `x86_64`, `aarch64`, or hard-float `armv7` CPU as a manual static-binary install managed by `procd` (MIPS and older ARM routers aren't supported, and there is no `.ipk`/`.apk` package feed or LuCI app).
+
+- **Storage and memory:** allow about 30 MB for the static binary and set `[node] data_dir` to persistent flash or USB storage (on OpenWrt `/var` lives in `/tmp`, which is RAM). Bound `[telemetry.qlog]` (2 GiB by default) or turn it off on flash. Leave 256 MiB or more of RAM for compiling large blocklists.
+- **Coexistence and WAN access:** keep `dnsmasq` for DHCP with its DNS port turned off (or forwarding `.lan` only), bind `[[listen]]`, `[api] listen`, and `[telemetry.metrics] listen` to the LAN address only, and keep ports 53, 8053, and 9153 blocked from the WAN zone.
+- **Updates:** replace the verified binary and restart the `procd` service rather than running `telltale self-update` (which assumes `systemd` and keeps a second copy of the binary).
+
+[docs/openwrt.md](openwrt.md) walks through the full manual setup, `procd` script, `dnsmasq` options, and firewall rules.
 
 ## Moving from Pi-hole
 `telltale import pihole PATH -o pihole.toml` turns a Pi-hole setup into TelltaleDNS configuration. PATH is a Teleporter export (Settings → Teleporter → Export: a `.zip` from Pi-hole v6, a `.tar.gz` from v5), a `gravity.db`, or a copy of `/etc/pihole`. The output is checked to load before it's written.
@@ -529,7 +538,7 @@ tls_server_name = "dns.adguard-dns.com"
 - **Hostname upstreams** are looked up through `bootstrap` servers, or the system resolvers from `/etc/resolv.conf` when `bootstrap` is empty (never through TelltaleDNS itself), and the result is cached for its TTL. To skip the lookup, put the IP in the URL and set `tls_server_name`.
 - Connections are kept open and reused: many queries share one DoT connection (`pool_size`, default 4; closed after `idle_timeout_ms`, default 30 s), and DoH multiplexes every query over a single HTTP/2 connection. A new connection finishes its handshake even when the query that started it runs out of time, so the next query finds it ready. A connection that stops answering altogether (queries waiting 3 s with nothing coming back, as when something along the way drops it silently) is closed, and its queries retry at once on a new one. The `telltale_upstream_connections_*` metrics show how often connections open, why they close, and whether TLS sessions resume. DoQ keeps one QUIC connection per upstream with a stream per query, reconnects when it closes, and never uses 0-RTT; DoH over HTTP/3 does the same with a request per query.
 - **DoQ and DoH over HTTP/3 retries:** a query that finds the connection it reused already closed or reset by the server (or timed out) is sent once more on a new connection, within its own time; with `TELLTALE_LOG=debug` that logs one line. A query on a connection it just opened isn't sent again (a server that refuses a handshake isn't asked twice), and neither is one whose stream the server reset or stopped (for example `stream reset by peer: error 5`): that's the server's answer to that query, and the connection stays in use. A connection the server closes for excessive load (DoQ error 4, HTTP/3 `H3_EXCESSIVE_LOAD`) isn't answered with a retry either. A new DoQ connection finishes its handshake even when the query that started it runs out of time, so the next query finds it ready. The handshake gets 3 s, counted after the upstream's address is known (a bootstrap lookup has its own timeouts); one that takes longer is given up and the next query starts a new one. The pre-save check of a draft upstream and the synthetic probes give it their own, longer timeout (5 s, and `probe.timeout_ms`).
-- **DoQ connection metrics:** DoQ connections are counted in the `telltale_upstream_connections_*` metrics like DoT's. `telltale_upstream_connection_retries_total` counts the queries that found the connection they reused gone (closed or reset by the server, or timed out) and were sent once more on a new connection, whether or not that one answered; `telltale_upstream_connections_closed_total{reason="server"}` counts the closes and resets. Neither can show a server that forgets a connection without saying so (no close, no reset): that connection is ended by our own idle timer and counted as `reason="idle"`, and every query sent on it until then times out. Failed or slow new connections show in `telltale_upstream_connections_opened_total{outcome="failed"}` and `telltale_upstream_connect_seconds_total`. In one report, quiet DoQ upstreams to a public resolver failed far less often with `idle_timeout_ms = 600000` than with the default 30000, which keeps a connection open instead of opening new ones; whether that helps depends on the server and the network path, so compare these metrics before and after.
+- **DoQ connection metrics:** DoQ connections are counted in the `telltale_upstream_connections_*` metrics like DoT's. `telltale_upstream_connection_retries_total` counts the queries that found the connection they reused gone (closed or reset by the server, timed out, or closed for silence) and were sent once more on a new connection, whether or not that one answered; `telltale_upstream_connections_closed_total{reason="server"}` counts closes and resets from the server. When a DoQ connection stops receiving anything at all from the server (no answers, no resets, and no QUIC ACKs across two non-overlapping timeouts spanning at least 1 s, or when `consecutive` opens the breaker), it is closed synchronously (at most once every 10 s, backing off up to 300 s while silent replacements do not answer), counted as `reason="unanswered"`, and in-flight queries retry once on a new connection; a QUIC idle timeout while queries went unanswered is counted as `reason="unanswered"` too, while quiet idle closes stay `reason="idle"`. A live connection whose server still acknowledges packets keeps serving even on slow names. With `TELLTALE_LOG=debug`, timeouts and connection closes log the connection's QUIC frame and path counters (never query names). Failed or slow new connections show in `telltale_upstream_connections_opened_total{outcome="failed"}` and `telltale_upstream_connect_seconds_total`. In one report, quiet DoQ upstreams to a public resolver failed far less often with `idle_timeout_ms = 600000` than with the default 30000, which keeps a connection open instead of opening new ones; whether that helps depends on the server and the network path, so compare these metrics before and after.
 - `http_version = "3"` on an `https://` upstream uses HTTP/3 only; `"auto"` (the default) and `"2"` use HTTP/2.
 - `doh_method = "get"` sends DoH queries as `GET /dns-query?dns=…` (RFC 8484 §4.1) instead of POST, for providers or HTTP caches that prefer it. The query ID is 0 either way, so identical questions make identical URLs.
 
@@ -1134,9 +1143,10 @@ nodes = ["site:home1"]
   that sets `nodes` and keeps serving its last version. A write that sets `nodes` (the UI, the API
   and the MCP plan) warns, naming the members on an earlier version, and the sites it names that no
   member announces.
-- **In Helm**, `resolvers.siteFromNode: true` gives each resolver pod its Kubernetes node's name as
-  its site (see [Scaling in Kubernetes](running/kubernetes.md#scaling-in-kubernetes) for what a
-  site decides for a pod): the controller keeps `cluster.site`.
+- **In Helm**, `resolvers.site` gives the resolver pods their site: a fixed `value`, or a
+  `valueFrom` read for each pod, such as its node's name or its zone (see
+  [Scaling in Kubernetes](running/kubernetes.md#scaling-in-kubernetes) for the forms, what a site
+  decides for a pod, and what an empty one does): the controller keeps `cluster.site`.
 
 ### Upstream servers per group
 Each group can send its questions to its own `[[upstream_group]]` instead of `default`: a
@@ -2063,14 +2073,16 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
     without an answer (so is every answer that plan kept). `telltale_dnssec_prefetch_total{type,result}`
     counts them (`asked`, `used`, `skipped`, `late`): `asked` minus `used` is the waste.
   - **Cost:** the sum of `telltale_dnssec_question_seconds_total` can now add up to more than the
-    time of a validation, since questions wait together. Link-by-link validation of a CNAME chain
-    (below) stays one link after another, and a cache hit never reaches the validator.
+    time of a validation, since questions wait together. Cold validations save the round trips that
+    now overlap; on a warm zone where no round trip can be saved, planning adds about 20 to 30 µs
+    per validation (within 0.2% once upstream hops are 5 ms or more). Link-by-link validation of a
+    CNAME chain (below) stays one link after another, and a cache hit never reaches the validator.
   - **Switching it off:** `prefetch = false` asks one after another, as before, from the next
     reload on (validations already running finish as they were; nothing is flushed from the
-    cache). It isn't written while it is on, since the cluster shares `[dnssec]` and an older node
-    refuses a key it doesn't know: set `false` only once every node runs a build that knows the
-    key. After a reload the old validator's questions still out run to their end, up to 32 more
-    at once for a moment.
+    cache), restoring the previous sequential behaviour and timing exactly. It isn't written while
+    it is on, since the cluster shares `[dnssec]` and an older node refuses a key it doesn't know:
+    set `false` only once every node runs a build that knows the key. After a reload the old
+    validator's questions still out run to their end, up to 32 more at once for a moment.
 - **A slow first lookup:** a validated miss waits as any miss does, the query budget plus
   100 ms (2.1 s by default). If its validation is still running then (a cold start with a
   slow upstream, or full recursion to distant servers), the client gets SERVFAIL with EDE 22
@@ -2708,8 +2720,9 @@ telltale cluster status
 ```
 
 - **The cluster port** is `[cluster] listen` (default `0.0.0.0:8443`). It opens only once the node
-  is in a cluster. Only the first node's port must be reachable: joining nodes connect out
-  to it, so they can sit behind NAT. If you also serve DoH on 8443, change one of them
+  is in a cluster, and never on an ephemeral member (a Helm resolver pod), which only connects
+  out. Only the first node's port must be reachable: joining nodes connect out to it, so they
+  can sit behind NAT. If you also serve DoH on 8443, change one of them
   (`telltale config check` warns about the clash).
 - **Connections on the cluster port:** a new connection has 5 s to send its TLS `ClientHello`
   and 10 s to finish its handshake. Then a connection whose client certificate is a member's (a
@@ -3429,6 +3442,9 @@ Moved to [Monitoring and alerts](running/monitoring.md#email).
 <!-- stubs:begin Web UI -->
 ## Web UI
 Moved to [Web UI, API and agents](running/web-ui-api-and-agents.md#web-ui).
+
+### Language
+Moved to [Web UI, API and agents](running/web-ui-api-and-agents.md#language).
 
 ### Domain icons
 Moved to [Web UI, API and agents](running/web-ui-api-and-agents.md#domain-icons).
