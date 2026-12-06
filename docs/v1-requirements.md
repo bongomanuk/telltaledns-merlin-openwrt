@@ -8,7 +8,7 @@ of these on each push to `main`.
 
 | Requirement | Tests | End-to-end and CI | Other evidence | Code |
 |---|---|---|---|---|
-| **DNS-001** Serve DNS over UDP and TCP (RFC 1035, RFC 7766) on configurable addresses/ports, IPv4 a… | 17: `dns_001_listener_connection_caps`, `dns_001_per_address_cap`, `dns_001_sockaddr_roundtrip` … | — | — | 16 |
+| **DNS-001** Serve DNS over UDP and TCP (RFC 1035, RFC 7766) on configurable addresses/ports, IPv4 a… | 23: `dns_001_listener_interface_reload_and_probes`, `dns_001_agent_scope_for_network_interfaces`, `dns_001_listener_connection_caps` … | — | — | 56 |
 | **DNS-002** Serve DoT (RFC 7858) with configurable cert/key, plus ACME (via cert files that cert-ma… | 3: `dns_002_loads_and_reloads_on_change`, `dns_002_dot_answers_with_sni_client_id_and_reloads_cert`, `dns_002_version_1_rows_decode` | — | — | 4 |
 | **DNS-003** Serve DoH (RFC 8484) over HTTP/2 with GET and POST on /dns-query and /dns-query/{client… | 3: `dns_003_base64url`, `dns_003_doh_get_post_client_ids_and_errors`, `dns_003_doh_http1_and_proxy_protocol` | — | — | 4 |
 | **DNS-005** EDNS(0) (RFC 6891), with a configurable advertised UDP payload size (default 1232) and… | 17: `dns_005_advertised_payload_size_is_configurable`, `dns_005_oversized_cached_answer_is_truncated_not_missed`, `dns_005_dnsmasq_mac_encodings` … | — | — | 12 |

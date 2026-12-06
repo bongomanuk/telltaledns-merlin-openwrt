@@ -140,11 +140,15 @@ const TABLE: &[(&str, Class)] = &[
     ("list[].rules[]", Free),
     ("list[].url", Url),
     ("listen[].addr", Scan),
+    // REQ: OPS-011, DNS-001 (ADR-236) — interface name (`eth0`, `br-lan`).
+    ("listen[].interface", Plain),
     ("listen[].path", Scan),
     ("listen[].tls.cert", Scan),
     ("listen[].tls.key", Scan),
     // REQ: OPS-011, DNS-003 (ADR-194) — the proxies' addresses, like `api.trusted_proxies[]`.
     ("listen[].trusted_proxies[]", Scan),
+    // REQ: OPS-011, DNS-003 (ADR-194) — octal file mode for a Unix DoH socket.
+    ("listen[].unix_mode", Plain),
     ("local.hosts_files[]", Scan),
     ("node.data_dir", Scan),
     ("node.name", Name(C::Node)),
