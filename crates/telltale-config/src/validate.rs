@@ -292,6 +292,21 @@ fn routers(cfg: &Config, r: &mut Report<'_>) {
                     );
                 }
             }
+            crate::RouterKind::Mikrotik => {
+                if x.username.is_none() || x.password_file.is_none() {
+                    r.err(
+                        p.clone(),
+                        "MikroTik needs username and password_file (a read-only RouterOS user)",
+                    );
+                }
+                mikrotik(x, &p, r);
+            }
+            crate::RouterKind::Fritzbox => {
+                fritzbox(x, i, &p, &mut fritz_networks, r);
+            }
+        }
+        if x.kind != crate::RouterKind::Fritzbox && !x.client_subnets.is_empty() {
+            r.err(format!("{p}.client_subnets"), "only for type fritzbox");
         }
         if x.interval_secs < 30 {
             r.err(format!("{p}.interval_secs"), "at least 30 seconds");

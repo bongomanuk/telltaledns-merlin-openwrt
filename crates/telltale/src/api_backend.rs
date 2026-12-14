@@ -3026,6 +3026,7 @@ impl Backend for ApiBackend {
 
     fn clients(&self) -> Vec<ClientInfo> {
         let managed = managed_names(&self.src);
+        let inherited = self.src.managed_base.load().is_some();
         let state = self.src.pipeline.current();
         let clients = &state.policy.clients;
         // REQ: OBS-025 — what each named device looks like (its first address seen).
@@ -3041,11 +3042,12 @@ impl Backend for ApiBackend {
             .client
             .iter()
             .map(|c| {
-                let mut info = client_info(c, &managed);
+                let mut info = client_info(c, &managed, inherited);
                 // ADR-050 — a device without its own groups takes its network's.
-                let (effective, from) = effective_groups(clients, c);
+                let (effective, from, by_site) = effective_groups(clients, c);
                 info.effective_groups = effective;
                 from.clone_into(&mut info.groups_from);
+                info.groups_by_site = by_site;
                 // REQ: OBS-025, FLT-006 (ADR-211) — at its address keys, else (a device named only
                 // by its MAC) where the MAC table recognizes it now.
                 info.identity = device_lookup_addresses(&self.src, c)
@@ -3084,6 +3086,7 @@ impl Backend for ApiBackend {
                 source: "router".to_owned(),
                 effective_groups: vec!["default".to_owned()],
                 groups_from: "default".to_owned(),
+                groups_by_site: Vec::new(),
                 kind: None,
                 identity: None,
             });
@@ -8272,10 +8275,15 @@ impl ApiBackend {
                 !matches!(kind, TopKind::Clients)
                     || !t.key.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
             })
-            .map(|(t, s)| {
-                let (name, groups) = self.client_labels(kind, &t.key);
-                TopItem {
-                    key: t.key,
+            .filter_map(|(t, s)| {
+                let (name, mut groups, by_site) = self.client_labels_site(&ids, kind, &t.key);
+                if let (true, Some(g)) = (by_site, group) {
+                    groups = vec![g.to_owned()];
+                }
+                // REQ: OBS-001, API-010 (ADR-218) — a client-ID device by its name, never its key.
+                let (key, by_client_id) = client_row(&ids, kind, t.key)?;
+                Some(TopItem {
+                    key,
                     name,
                     groups,
                     count: t.count,

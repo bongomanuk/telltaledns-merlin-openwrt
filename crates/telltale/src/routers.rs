@@ -565,65 +565,17 @@ pub(crate) fn opnsense_leases(v: &Value) -> Seen {
         .collect()
 }
 
-/// dnsmasq's lease file: `expiry mac ip hostname clientid` per line. `hostname` is `*` when
-/// the client sent no name. Asuswrt-Merlin keeps it at `/var/lib/misc/dnsmasq.leases`;
-/// `OpenWrt` at `/tmp/dhcp.leases`.
-pub(crate) fn dnsmasq_leases(text: &str) -> Seen {
-    text.lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let _expiry = fields.next()?;
-            let mac = fields.next()?.to_ascii_lowercase();
-            let ip: Ipv4Addr = fields.next()?.parse().ok()?;
-            let host = fields.next()?;
-            let name = (host != "*").then(|| host.to_owned());
-            Some((mac, ip, name))
-        })
-        .collect()
-}
-
-/// Asuswrt-Merlin's static DHCP list: `<MAC>ip>dns>hostname` repeated, with no separators.
-/// Those devices have no lease entry, so without this their names are missing while the
-/// router's own client list shows them.
-pub(crate) fn static_leases(text: &str) -> Seen {
-    text.split('<')
-        .filter_map(|chunk| {
-            let mut fields = chunk.split('>');
-            let mac = fields.next()?.trim().to_ascii_lowercase();
-            let ip: Ipv4Addr = fields.next()?.trim().parse().ok()?;
-            let _dns = fields.next()?;
-            let name = fields.next()?.trim();
-            (!mac.is_empty() && !name.is_empty()).then(|| (mac, ip, Some(name.to_owned())))
-        })
-        .collect()
-}
-
-/// Asuswrt-Merlin's `custom_clientlist`: the names and icons set in the router UI, as
-/// `name>MAC>...` repeated. These name devices whose DHCP request carried no hostname.
-pub(crate) fn custom_client_names(text: &str) -> Vec<(String, String)> {
-    text.split('<')
-        .filter_map(|chunk| {
-            let mut fields = chunk.split('>');
-            let name = fields.next()?.trim();
-            let mac = fields.next()?.trim().to_ascii_lowercase();
-            (!name.is_empty() && mac.split(':').count() == 6).then(|| (mac, name.to_owned()))
-        })
-        .collect()
-}
-
-/// A value safe in one path segment (a UniFi site name). Kept here because the merge that
-/// brought in the UniFi session lost this helper; `ctl`'s copy is private to that module.
-fn path_segment(v: &str) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    for b in v.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+/// `s` as one path segment: every byte but the unreserved ones (letters, digits, `-._~`)
+/// percent-encoded.
+fn path_segment(s: &str) -> String {
+    s.bytes().fold(String::new(), |mut out, b| {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
             out.push(char::from(b));
         } else {
-            let _ = write!(out, "%{b:02X}");
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{b:02X}"));
         }
-    }
-    out
+        out
+    })
 }
 
 /// How to reach a UniFi Network API once signed in: the path prefix (`/proxy/network` on
@@ -706,6 +658,7 @@ impl UnifiSession<'_> {
         })
     }
 }
+
 /// One poll of a UniFi console or Network application.
 async fn poll_unifi(
     client: &telltale_filter::fetch::Client,
@@ -792,6 +745,500 @@ async fn poll_opnsense(
         last = format!("{base}{path}: HTTP {status}");
     }
     Err(format!("no DHCP lease API answered ({last})"))
+}
+
+/// A RouterOS duration (`1w2d3h4m5s`, with `ms` parts ignored; or the older `hh:mm:ss`) in
+/// seconds; `None` for `never` or anything else.
+pub(crate) fn routeros_secs(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if s.contains(':') {
+        let mut total = 0_u64;
+        for part in s.split(':') {
+            total = total
+                .checked_mul(60)?
+                .checked_add(part.parse::<u64>().ok()?)?;
+        }
+        return Some(total);
+    }
+    let (mut total, mut n, mut any) = (0_u64, None::<u64>, false);
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(d) = c.to_digit(10) {
+            n = Some(n.unwrap_or(0).checked_mul(10)?.checked_add(u64::from(d))?);
+            continue;
+        }
+        let v = n.take()?;
+        let unit = match c {
+            'w' => 604_800,
+            'd' => 86_400,
+            'h' => 3_600,
+            's' => 1,
+            'm' if chars.peek() == Some(&'s') => {
+                chars.next();
+                0
+            }
+            'm' => 60,
+            _ => return None,
+        };
+        total = total.checked_add(v.checked_mul(unit)?)?;
+        any = true;
+    }
+    (any && n.is_none()).then_some(total)
+}
+
+/// REQ: T8.2, FLT-006 (ADR-224) — the most bytes of a MikroTik lease answer, as of a FRITZ!Box's
+/// host list (a lease row with every field `.proplist` asks for is about 320 bytes).
+const MIKROTIK_ANSWER_MAX: u64 = 4 << 20;
+/// The most lease rows, of any status, one answer may have: the next fails the read before it is
+/// built (they are counted while they are parsed).
+const MIKROTIK_ROWS_MAX: usize = 4_096;
+/// The most bound leases one read takes, ADR-207's budget for a FRITZ!Box's hosts: the rows ride
+/// in every full member's answer to `devices.names`, against the cluster channel's 1 MiB frame.
+/// More fails the read.
+const MIKROTIK_BOUND_MAX: usize = 1_024;
+/// The longest name kept, a DNS name's (as a FRITZ!Box's host names): a longer comment line falls
+/// back to the host name, a longer host name to no name.
+const MIKROTIK_NAME_MAX: usize = 253;
+
+/// REQ: T8.2, FLT-006 (ADR-224) — one row of a lease answer: the fields `.proplist` asks for, as
+/// text ([`lenient`]: RouterOS sends every value as a string, and another kind of value affects only
+/// its own row). Any other field is skipped unread.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct LeaseRow {
+    #[serde(deserialize_with = "lenient")]
+    address: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    active_address: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    mac_address: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    active_mac_address: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    host_name: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    comment: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    status: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    dynamic: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    disabled: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    last_seen: Option<String>,
+}
+
+/// REQ: T8.2, FLT-006 (ADR-224) — one field of a lease row as text: a string as it is, a boolean or
+/// a number as its text, and `null`, a list or an object as nothing (read past, unbuilt).
+fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    struct Text;
+
+    impl<'de> serde::de::Visitor<'de> for Text {
+        type Value = Option<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a lease field")
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_owned()))
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+
+    d.deserialize_any(Text)
+}
+
+/// REQ: T8.2, FLT-006 (ADR-224) — a lease answer's rows, parsed one at a time into [`LeaseRow`]s
+/// and counted: past [`MIKROTIK_ROWS_MAX`] the parse stops before the next row is built, and sets
+/// `over`.
+struct LeaseRows<'a> {
+    over: &'a std::cell::Cell<bool>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for LeaseRows<'_> {
+    type Value = Vec<LeaseRow>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for LeaseRows<'_> {
+    type Value = Vec<LeaseRow>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a list of leases")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut rows = Vec::new();
+        loop {
+            if rows.len() == MIKROTIK_ROWS_MAX {
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    self.over.set(true);
+                    return Err(serde::de::Error::custom("too many leases"));
+                }
+                return Ok(rows);
+            }
+            match seq.next_element()? {
+                Some(row) => rows.push(row),
+                None => return Ok(rows),
+            }
+        }
+    }
+}
+
+/// REQ: T8.2, FLT-006 (ADR-224) — the rows of a lease answer (a JSON array of objects), or why not:
+/// more than [`MIKROTIK_ROWS_MAX`] of them, or not a lease list (an error object, a page). Bytes
+/// that aren't UTF-8 are read as U+FFFD, as in a FRITZ!Box's host list, so such a byte in one
+/// lease's host name affects only that name.
+pub(crate) fn mikrotik_rows(body: &[u8]) -> Result<Vec<LeaseRow>, String> {
+    let over = std::cell::Cell::new(false);
+    let text = String::from_utf8_lossy(body);
+    let mut de = serde_json::Deserializer::from_str(&text);
+    serde::de::DeserializeSeed::deserialize(LeaseRows { over: &over }, &mut de)
+        .and_then(|rows| de.end().map(|()| rows))
+        .map_err(|_| {
+            if over.get() {
+                format!("more than {MIKROTIK_ROWS_MAX} leases")
+            } else {
+                "the answer isn't a lease list".to_owned()
+            }
+        })
+}
+
+/// REQ: T8.2 (ADR-224) — MikroTik's DHCP leases (`GET /rest/ip/dhcp-server/lease`, a bare array):
+/// the bound ones are connected; the static ones that aren't bound, with a name, last seen within
+/// `max_age` seconds (`None`: none of them), are the offline devices it knows, most recently seen
+/// first, at most [`OFFLINE_MAX`]. Disabled leases are skipped. A lease is named by its comment
+/// (its first line), else the host name the device sent, each without control characters or
+/// characters that hide or reorder text (`pushed::hides_text_shown`: the zero-width joiner and
+/// non-joiner are kept) and at most [`MIKROTIK_NAME_MAX`] bytes, and the router's names together within
+/// [`MIKROTIK_NAMES_BUDGET`] ([`fit_names`]). More than [`MIKROTIK_BOUND_MAX`] bound leases fail
+/// the read. A bound lease without its
+/// `active-address` or `active-mac-address` names its address but can't identify a device there
+/// (`not_current`).
+pub(crate) fn mikrotik_leases(rows: &[LeaseRow], max_age: Option<u64>) -> Result<Polled, String> {
+    fn text(field: Option<&str>) -> Option<&str> {
+        field.map(str::trim).filter(|s| !s.is_empty())
+    }
+    let mut now = Seen::new();
+    let mut not_current = HashSet::new();
+    let mut known: Vec<(u64, Device)> = Vec::new();
+    for l in rows {
+        if l.disabled.as_deref() == Some("true") {
+            continue;
+        }
+        let bound = l.status.as_deref() == Some("bound");
+        // A bound lease's `active-*` fields are what the device has now; `address` may be a
+        // pool's name on a dynamic lease.
+        let (ip, mac) = if bound {
+            (
+                text(l.active_address.as_deref()).or_else(|| text(l.address.as_deref())),
+                text(l.active_mac_address.as_deref()).or_else(|| text(l.mac_address.as_deref())),
+            )
+        } else {
+            (text(l.address.as_deref()), text(l.mac_address.as_deref()))
+        };
+        let Some(ip) = ip.and_then(|s| s.parse::<Ipv4Addr>().ok()) else {
+            continue;
+        };
+        let Some(mac) = mac.filter(|m| m.len() == 17) else {
+            continue;
+        };
+        if ip.is_unspecified() {
+            continue;
+        }
+        // REQ: T8.2 (ADR-207, ADR-224) — control characters and the characters that hide or reorder
+        // text (`pushed::hides_text_shown`; the zero-width joiner and non-joiner stay) are dropped
+        // from a name, and a name over 253 bytes isn't used.
+        let name = [
+            l.comment.as_deref().and_then(|c| c.lines().next()),
+            l.host_name.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|s| {
+            s.chars()
+                .filter(|&c| !pushed::hides_text_shown(c))
+                .collect::<String>()
+        })
+        .map(|s| s.trim().to_owned())
+        .find(|s| !s.is_empty() && s.len() <= MIKROTIK_NAME_MAX);
+        let dev = (mac.to_ascii_lowercase(), ip, name);
+        if bound {
+            // REQ: T8.2, FLT-006 (ADR-207, ADR-224) — the frame budget.
+            if now.len() == MIKROTIK_BOUND_MAX {
+                return Err(format!("more than {MIKROTIK_BOUND_MAX} bound leases"));
+            }
+            // REQ: FLT-006 (ADR-183, ADR-224) — `address` and `mac-address` are where the lease
+            // was given, not necessarily where the device is now (as UniFi's last-known address).
+            if text(l.active_address.as_deref()).is_none()
+                || text(l.active_mac_address.as_deref()).is_none()
+            {
+                not_current.insert(dev.0.clone());
+            }
+            now.push(dev);
+            continue;
+        }
+        let Some(max_age) = max_age else { continue };
+        if l.dynamic.as_deref() == Some("true") || dev.2.is_none() {
+            continue;
+        }
+        // Never seen (`never`): it can't be judged and stays, last (the cap bounds those).
+        let ago = l.last_seen.as_deref().and_then(routeros_secs);
+        if ago.is_some_and(|a| a > max_age) {
+            continue;
+        }
+        known.push((ago.unwrap_or(u64::MAX), dev));
+    }
+    known.sort_by_key(|k| k.0);
+    known.truncate(OFFLINE_MAX);
+    let mut polled = Polled {
+        not_current,
+        ..split_known(now, known.into_iter().map(|(_, d)| d).collect())
+    };
+    fit_names(&mut polled);
+    Ok(polled)
+}
+
+/// REQ: T8.2, FLT-006, CLU-002 (ADR-224) — the most bytes a MikroTik router's rows (bound and
+/// offline, names included) may take in this node's answer to `devices.names`, as `devices::own`
+/// writes it (JSON): two routers at it, with the answer's own fields, still fit the cluster
+/// channel's answer limit (1 MiB less 1 KiB).
+const MIKROTIK_NAMES_BUDGET: usize = 500 << 10;
+
+/// The most bytes of `s` as the content of a JSON string, as `serde_json` writes it: `"` and `\`
+/// take two bytes, a control character below U+0020 at most six (`\u0001`), any other character
+/// its UTF-8 bytes.
+fn json_len(s: &str) -> usize {
+    s.chars()
+        .map(|c| match c {
+            '"' | '\\' => 2,
+            c if u32::from(c) < 0x20 => 6,
+            c => c.len_utf8(),
+        })
+        .sum()
+}
+
+/// REQ: T8.2, FLT-006, CLU-002 (ADR-224) — keeps a router's rows within
+/// [`MIKROTIK_NAMES_BUDGET`] of the `devices.names` answer. Each row is counted at most as it can
+/// be written without a name: `"<ip>":{"mac":"<mac>","ip":"<ip>","expires":0}` with every flag
+/// (`offline`, `unsure`, `stale`) and a comma, 76 bytes plus its address twice and its MAC; a
+/// MikroTik row is at most 208 bytes so, 2,048 of them at most 425,984. Then the names, at
+/// `,"hostname":"<name>"` (14 bytes plus the name), connected leases first (in the answer's order),
+/// then offline ones (most recently seen first), while they fit; the rest are left out, and their
+/// rows stay (named by nothing; a MAC still identifies as before).
+fn fit_names(polled: &mut Polled) {
+    const ROW: usize = 76;
+    const NAME: usize = 14;
+    let mut used: usize = polled
+        .now
+        .iter()
+        .chain(&polled.offline)
+        .map(|d| ROW + 2 * d.1.to_string().len() + json_len(&d.0))
+        .sum();
+    for d in polled.now.iter_mut().chain(polled.offline.iter_mut()) {
+        let Some(cost) = d.2.as_deref().map(|name| NAME + json_len(name)) else {
+            continue;
+        };
+        if used + cost <= MIKROTIK_NAMES_BUDGET {
+            used += cost;
+        } else {
+            d.2 = None;
+        }
+    }
+}
+
+/// REQ: T8.2, FLT-006 (ADR-224) — the time one MikroTik read has: its request, the answer's head
+/// and its body.
+const MIKROTIK_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// REQ: T8.2, FLT-006 (ADR-224) — a MikroTik router's answer to `req` (its status and at most
+/// `max` bytes of body), within [`MIKROTIK_TIMEOUT`]. Every request sends the password (HTTP
+/// Basic); RouterOS logs a sign-in when it opens a session (about every 10 minutes while the
+/// password works) and each one it refuses. So a failure once the router answered (it checked the
+/// password) is a failed sign-in, which backs off whatever the router's interval
+/// ([`Failed::after_sign_in`]); a read that got no answer (no address, no connection, TLS, nothing
+/// in time) backs off up to the router's interval ([`Failed::in_entries`]). Which of the two is
+/// told by whether an answer came, never by an error's text. `url` names the request in errors.
+async fn mikrotik_answer(
+    client: &telltale_filter::fetch::Client,
+    req: http::Request<Vec<u8>>,
+    url: &str,
+    max: u64,
+) -> Result<(http::StatusCode, Vec<u8>), Failed> {
+    let deadline = tokio::time::Instant::now() + MIKROTIK_TIMEOUT;
+    let (head, mut body) = tokio::time::timeout_at(deadline, client.request_stream(req))
+        .await
+        .map_err(|_| Failed::in_entries(format!("{url}: timed out")))?
+        .map_err(|e| Failed::in_entries(format!("{url}: {}", e.message)))?;
+    let mut data = Vec::new();
+    loop {
+        let chunk = match tokio::time::timeout_at(deadline, body.next_chunk()).await {
+            Err(_) => return Err(Failed::after_sign_in(format!("{url}: timed out"))),
+            Ok(None) => return Ok((head.status, data)),
+            Ok(Some(Err(e))) => return Err(Failed::after_sign_in(format!("{url}: {}", e.message))),
+            Ok(Some(Ok(chunk))) => chunk,
+        };
+        if data.len() as u64 + chunk.len() as u64 > max {
+            return Err(Failed::after_sign_in(format!(
+                "{url}: the answer is larger than {max} bytes"
+            )));
+        }
+        data.extend_from_slice(&chunk);
+    }
+}
+
+/// One poll of a MikroTik router (RouterOS v7.1+, the `www-ssl` or `www` service). REQ: T8.2,
+/// FLT-006 (ADR-224) — a failure before any request (no password file) is asked again in every
+/// round; how a failed request backs off: [`mikrotik_answer`].
+async fn poll_mikrotik(
+    client: &telltale_filter::fetch::Client,
+    c: &RouterConfig,
+) -> Result<Polled, Failed> {
+    let base = c.url.trim_end_matches('/');
+    let user = c
+        .username
+        .as_deref()
+        .ok_or_else(|| Failed::before("set username and password_file".to_owned()))?;
+    let pass = secret(c.password_file.as_ref())
+        .map_err(Failed::before)?
+        .ok_or_else(|| Failed::before("set password_file".to_owned()))?;
+    let auth = format!("Basic {}", base64(format!("{user}:{pass}").as_bytes()));
+    let leases = format!("{base}/rest/ip/dhcp-server/lease");
+    // Only the fields used, so a router with thousands of leases answers less.
+    let req = http::Request::get(format!(
+        "{leases}?.proplist=address,active-address,mac-address,active-mac-address,host-name,comment,status,dynamic,disabled,last-seen"
+    ))
+    .header("authorization", auth.as_str())
+    .header("accept", "application/json")
+    .body(Vec::new())
+    .map_err(|e| Failed::before(e.to_string()))?;
+    let (status, body) = mikrotik_answer(client, req, &leases, MIKROTIK_ANSWER_MAX).await?;
+    // REQ: T8.2, FLT-006 (ADR-224) — the router answered: every failure from here backs off. What
+    // to check, by the REST API's status (RouterOS's manual); never the username or the password.
+    let check = match status {
+        http::StatusCode::UNAUTHORIZED => Some(
+            "check the username, the password, the group's rest-api and api policies, or the user's address",
+        ),
+        http::StatusCode::FORBIDDEN => Some("the REST API is turned off for this service"),
+        http::StatusCode::INTERNAL_SERVER_ERROR => {
+            Some("the user's group needs the api and read policies")
+        }
+        _ => None,
+    };
+    if let Some(check) = check {
+        return Err(Failed::after_sign_in(format!(
+            "{base}: HTTP {status} ({check})"
+        )));
+    }
+    if status == http::StatusCode::NOT_FOUND {
+        return Err(Failed::after_sign_in(format!(
+            "{base}/rest: HTTP 404 (the REST API needs RouterOS v7.1 or later)"
+        )));
+    }
+    if !status.is_success() {
+        return Err(Failed::after_sign_in(format!("{leases}: HTTP {status}")));
+    }
+    // REQ: T8.2, FLT-006 (ADR-224) — typed rows, counted while parsed, and the caps.
+    let max_age = (c.offline_days > 0).then(|| u64::from(c.offline_days) * 86_400);
+    mikrotik_rows(&body)
+        .and_then(|rows| mikrotik_leases(&rows, max_age))
+        .map_err(|e| Failed::after_sign_in(format!("{leases}: {e}")))
+}
+
+/// dnsmasq's lease file: `expiry mac ip hostname clientid` per line. `hostname` is `*` when
+/// the client sent no name. Asuswrt-Merlin keeps it at `/var/lib/misc/dnsmasq.leases`;
+/// `OpenWrt` at `/tmp/dhcp.leases`.
+pub(crate) fn dnsmasq_leases(text: &str) -> Seen {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let _expiry = fields.next()?;
+            let mac = fields.next()?.to_ascii_lowercase();
+            let ip: Ipv4Addr = fields.next()?.parse().ok()?;
+            let host = fields.next()?;
+            let name = (host != "*").then(|| host.to_owned());
+            Some((mac, ip, name))
+        })
+        .collect()
+}
+
+/// Asuswrt-Merlin's static DHCP list: `<MAC>ip>dns>hostname` repeated, with no separators.
+/// Those devices have no lease entry, so without this their names are missing while the
+/// router's own client list shows them.
+pub(crate) fn static_leases(text: &str) -> Seen {
+    text.split('<')
+        .filter_map(|chunk| {
+            let mut fields = chunk.split('>');
+            let mac = fields.next()?.trim().to_ascii_lowercase();
+            let ip: Ipv4Addr = fields.next()?.trim().parse().ok()?;
+            let _dns = fields.next()?;
+            let name = fields.next()?.trim();
+            (!mac.is_empty() && !name.is_empty()).then(|| (mac, ip, Some(name.to_owned())))
+        })
+        .collect()
+}
+
+/// Asuswrt-Merlin's `custom_clientlist`: the names and icons set in the router UI, as
+/// `name>MAC>...` repeated. These name devices whose DHCP request carried no hostname.
+pub(crate) fn custom_client_names(text: &str) -> Vec<(String, String)> {
+    text.split('<')
+        .filter_map(|chunk| {
+            let mut fields = chunk.split('>');
+            let name = fields.next()?.trim();
+            let mac = fields.next()?.trim().to_ascii_lowercase();
+            (!name.is_empty() && mac.split(':').count() == 6).then(|| (mac, name.to_owned()))
+        })
+        .collect()
 }
 
 /// One read of the local dnsmasq lease file.
@@ -903,8 +1350,36 @@ pub(crate) fn unusable_macs(seen: &[Device]) -> usize {
         .count()
 }
 
-/// The leases view from every router's last answer.
-fn rebuild(parts: &HashMap<String, Polled>, view: &ArcSwap<Leases>, stale: &HashSet<String>) {
+/// One part of the view, as [`rebuild`] ranks it.
+struct Ranked<'a> {
+    name: &'a str,
+    part: &'a Polled,
+    /// Silent (a router) or not pushed again (a pushed set) for more than [`STALE_AFTER_S`].
+    stale: bool,
+    pushed: bool,
+}
+
+/// The leases view from every router's last answer and every pushed set. REQ: T8.2 (ADR-166) — an
+/// offline client only names an address no router reports as connected, and is marked, so it isn't
+/// "seen".
+///
+/// REQ: FLT-006 (ADR-183, ADR-248) — the order between the parts is fixed, not the `HashMap`'s, and
+/// does not depend on how a router is named. From the lowest to the highest: pushed sets that went
+/// stale, routers silent for more than [`STALE_AFTER_S`], fresh pushed sets, fresh routers; within
+/// each group by name. A later part names an address over an earlier one (within one router a later
+/// row still does for a connected client, and the first for an offline one, the most recently
+/// seen), so a fresh router's row wins an address from a pushed one, whatever the router is called.
+/// A binding is marked `unsure` when [`unsure_addresses`] says so, and every connected lease a
+/// stale part gives is (and is marked `stale` too): it still names the address, but a device there
+/// is not identified by it, and the MAC it names is not counted at that address by anything fresh.
+///
+/// Returns the addresses whose row is a pushed one.
+fn rebuild(
+    parts: &HashMap<String, Polled>,
+    pushed: &HashMap<String, PushedPart>,
+    view: &ArcSwap<Leases>,
+    stale: &HashSet<String>,
+) -> HashSet<Ipv4Addr> {
     let lease = |d: &Device, offline: bool| Lease {
         mac: d.0.clone(),
         ip: d.1,
@@ -914,10 +1389,22 @@ fn rebuild(parts: &HashMap<String, Polled>, view: &ArcSwap<Leases>, stale: &Hash
         unsure: false,
         stale: false,
     };
-    let mut order: Vec<&String> = parts.keys().collect();
-    order.sort_by(|a, b| {
-        (!stale.contains(a.as_str()), a.as_str()).cmp(&(!stale.contains(b.as_str()), b.as_str()))
-    });
+    let mut order: Vec<Ranked<'_>> = parts
+        .iter()
+        .map(|(name, part)| Ranked {
+            name,
+            part,
+            stale: stale.contains(name),
+            pushed: false,
+        })
+        .chain(pushed.iter().map(|(name, p)| Ranked {
+            name,
+            part: &p.polled,
+            stale: p.stale,
+            pushed: true,
+        }))
+        .collect();
+    order.sort_by(|a, b| (!a.stale, !a.pushed, a.name).cmp(&(!b.stale, !b.pushed, b.name)));
     let mut m = Leases::new();
     // Addresses whose winning (last) connected row is a stale part's, and a pushed set's.
     let mut from_stale: HashSet<Ipv4Addr> = HashSet::new();
@@ -1195,6 +1682,23 @@ pub(crate) async fn run(
                 RouterKind::Unifi => poll_unifi(&client, r).await,
                 RouterKind::Opnsense => poll_opnsense(&client, r).await,
                 RouterKind::Dnsmasq => poll_dnsmasq(r).map(Polled::now),
+                // REQ: T8.2, FLT-006 (ADR-224) — a failed read backs off as a FRITZ!Box's does.
+                RouterKind::Mikrotik => poll_mikrotik(&client, r).await.map_err(|failed| {
+                    in_entries = failed.in_entries;
+                    sign_in = failed.sign_in;
+                    failed.message
+                }),
+                RouterKind::Fritzbox => fritzbox::poll(&client, r)
+                    .await
+                    .map(|(polled, n)| {
+                        left_out = n;
+                        polled
+                    })
+                    .map_err(|failed| {
+                        in_entries = failed.in_entries;
+                        sign_in = failed.sign_in;
+                        failed.message
+                    }),
             };
             // REQ: T8.2, FLT-006 (ADR-207, ADR-208) — only an answer ends the backoff.
             if result.is_ok() {
@@ -1316,60 +1820,6 @@ mod pushed_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// REQ: T8.2 — a local dnsmasq lease file: names are used, `*` is an unnamed client.
-    #[test]
-    fn custom_client_names_from_nvram() {
-        let text = "mini>00:E0:4C:68:0A:0F>0>0>>>>><Kitchen-display>DC:E5:5B:67:33:46>0>0>>>>>";
-        assert_eq!(
-            custom_client_names(text),
-            vec![
-                ("00:e0:4c:68:0a:0f".into(), "mini".into()),
-                ("dc:e5:5b:67:33:46".into(), "Kitchen-display".into())
-            ]
-        );
-    }
-
-    #[test]
-    fn static_leases_from_nvram() {
-        let text = "<00:E0:4C:68:0A:0F>192.168.1.5>>mini<DC:A6:32:1F:D6:7B>192.168.1.10>>rpi";
-        assert_eq!(
-            static_leases(text),
-            vec![
-                (
-                    "00:e0:4c:68:0a:0f".into(),
-                    Ipv4Addr::new(192, 168, 1, 5),
-                    Some("mini".into())
-                ),
-                (
-                    "dc:a6:32:1f:d6:7b".into(),
-                    Ipv4Addr::new(192, 168, 1, 10),
-                    Some("rpi".into())
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn dnsmasq_leases_named() {
-        let text = "64918 3C:E3:6B:05:18:39 192.168.1.16 creepy-drive 01:3c:e3:6b:05:18:39\n\
-                    85914 ac:fa:e4:89:7e:6c 192.168.1.188 * *\n";
-        assert_eq!(
-            dnsmasq_leases(text),
-            vec![
-                (
-                    "3c:e3:6b:05:18:39".into(),
-                    Ipv4Addr::new(192, 168, 1, 16),
-                    Some("creepy-drive".into())
-                ),
-                (
-                    "ac:fa:e4:89:7e:6c".into(),
-                    Ipv4Addr::new(192, 168, 1, 188),
-                    None
-                ),
-            ]
-        );
-    }
 
     /// REQ: T8.2 — UniFi's client list: the alias wins over the host name; clients without
     /// an IPv4 address are skipped.

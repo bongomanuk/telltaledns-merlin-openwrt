@@ -902,6 +902,168 @@ impl ClientTable {
         t
     }
 
+    fn retarget(&mut self, site: &str) {
+        // A site is matched without the spaces at its ends (a selector has none).
+        let site = site.trim();
+        self.site = site.into();
+        let Some(s) = &self.scoped else {
+            return;
+        };
+        let at = Some(site);
+        self.group_nets = s
+            .nets
+            .iter()
+            .filter(|n| n.selects(at))
+            .map(|n| (n.net, n.group))
+            .collect();
+        let unplaced = s
+            .defaults
+            .iter()
+            .find(|(d, _)| !site.is_empty() && &**d == site)
+            .map_or(self.default_group[0], |(_, g)| *g);
+        self.unplaced = [unplaced];
+        self.unplaced_names = [self
+            .groups
+            .get(usize::from(unplaced))
+            .map_or_else(|| "default".into(), |g| g.name.clone())];
+    }
+
+    /// REQ: FLT-005, OBS-024 (ADR-220) — this table as a node of `site` would have it: for reading
+    /// what another site gives a device (the Clients page, `explain`, the change simulator). The
+    /// group numbers are this table's.
+    #[must_use]
+    pub fn at_site(&self, site: &str) -> Self {
+        let mut t = self.clone();
+        t.retarget(site);
+        t
+    }
+
+    /// The site this table was built for.
+    pub fn site(&self) -> &str {
+        &self.site
+    }
+
+    /// REQ: FLT-005 (ADR-220) — whether any group has `nodes`: whether what a device gets can
+    /// depend on the site.
+    pub fn site_scoped(&self) -> bool {
+        self.scoped.is_some()
+    }
+
+    /// REQ: FLT-005 (ADR-220) — the sites the groups' selectors name, sorted.
+    pub fn sites(&self) -> Vec<&str> {
+        self.scoped
+            .as_ref()
+            .map(|s| s.sites.iter().map(|x| &**x).collect())
+            .unwrap_or_default()
+    }
+
+    /// REQ: FLT-006, FLT-005 (ADR-183, ADR-220) — every network a group with `nodes` lists: the
+    /// MAC addresses routers report identify no device inside them. Empty without selectors.
+    pub fn site_scoped_networks(&self) -> Arc<[Cidr]> {
+        // One empty list for every table without selectors: a few atomic operations to take.
+        static NONE: std::sync::OnceLock<Arc<[Cidr]>> = std::sync::OnceLock::new();
+        if let Some(s) = &self.scoped {
+            return Arc::clone(&s.listed);
+        }
+        Arc::clone(NONE.get_or_init(|| Arc::from(Vec::new())))
+    }
+
+    /// REQ: FLT-005 (ADR-220) — whether a group with `nodes` selects `site`.
+    pub fn selects_site(&self, site: &str) -> bool {
+        let site = site.trim();
+        !site.is_empty()
+            && self
+                .scoped
+                .as_ref()
+                .is_some_and(|s| s.sites.iter().any(|x| &**x == site))
+    }
+
+    /// REQ: FLT-005, OBS-024 (ADR-220) — the group (its number) that the address alone gives a
+    /// device at `site` (`None`: a site no selector names): the group of the most specific network
+    /// that applies there, else the site's default, else `default`.
+    pub fn address_group_at(&self, ip: IpAddr, site: Option<&str>) -> u16 {
+        let ip = ip.to_canonical();
+        let Some(s) = &self.scoped else {
+            return self.network_group(ip).unwrap_or(self.default_group[0]);
+        };
+        let site = site.map(str::trim);
+        s.nets
+            .iter()
+            .find(|n| n.net.contains(ip) && n.selects(site))
+            .map(|n| n.group)
+            .or_else(|| {
+                site.filter(|x| !x.is_empty())
+                    .and_then(|x| s.defaults.iter().find(|(d, _)| &**d == x).map(|(_, g)| *g))
+            })
+            .unwrap_or(self.default_group[0])
+    }
+
+    /// REQ: FLT-005, OBS-024 (ADR-220) — whether the group an address gives a device is not the
+    /// same at every site.
+    pub fn depends_on_site(&self, ip: IpAddr) -> bool {
+        let Some(s) = &self.scoped else {
+            return false;
+        };
+        let first = self.address_group_at(ip, None);
+        s.sites
+            .iter()
+            .any(|x| self.address_group_at(ip, Some(x)) != first)
+    }
+
+    /// REQ: FLT-005, OBS-024 (ADR-220) — the group (its number) the address alone gives a device at
+    /// each site a selector names, and at any other site (`None`): what a page that reads groups for
+    /// every site lists. One entry (`None`) without selectors.
+    pub fn address_groups_by_site(&self, ip: IpAddr) -> Vec<(Option<&str>, u16)> {
+        let mut out: Vec<(Option<&str>, u16)> = self
+            .sites()
+            .into_iter()
+            .map(|s| (Some(s), self.address_group_at(ip, Some(s))))
+            .collect();
+        out.push((None, self.address_group_at(ip, None)));
+        out
+    }
+
+    /// REQ: FLT-005, AGT-004 (ADR-220) — the group (its number) a device nothing else places gets at
+    /// `site` (`None`: a site no selector names): that site's default, else `default`. What a
+    /// Kubernetes workload without a group, or a device named by client ID with no groups, is in.
+    pub fn unplaced_group_at(&self, site: Option<&str>) -> u16 {
+        self.scoped
+            .as_ref()
+            .zip(site.map(str::trim).filter(|x| !x.is_empty()))
+            .and_then(|(s, x)| s.defaults.iter().find(|(d, _)| &**d == x))
+            .map_or(self.default_group[0], |(_, g)| *g)
+    }
+
+    /// REQ: FLT-005, AGT-004 (ADR-220) — [`Self::unplaced_group_at`] for each site a selector names,
+    /// and for any other site (`None`), as [`Self::address_groups_by_site`] does for an address.
+    pub fn unplaced_groups_by_site(&self) -> Vec<(Option<&str>, u16)> {
+        let mut out: Vec<(Option<&str>, u16)> = self
+            .sites()
+            .into_iter()
+            .map(|s| (Some(s), self.unplaced_group_at(Some(s))))
+            .collect();
+        out.push((None, self.unplaced_group_at(None)));
+        out
+    }
+
+    /// REQ: FLT-005, AGT-004 (ADR-220) — whether what a device nothing else places gets is not the
+    /// same at every site (some site has a default of its own).
+    pub fn unplaced_depends_on_site(&self) -> bool {
+        let first = self.unplaced_group_at(None);
+        self.sites()
+            .into_iter()
+            .any(|s| self.unplaced_group_at(Some(s)) != first)
+    }
+
+    /// REQ: FLT-005, OBS-024 (ADR-220) — `id` with the group nothing placed it in made explicit
+    /// (in this table's numbers), for the code that reads an identity made by another table.
+    pub fn pin(&self, id: Identity) -> Identity {
+        Identity {
+            net: id.net.or(Some(self.unplaced[0])),
+            ..id
+        }
+    }
+
     /// True when this source may set the EDNS MAC (a forwarder we trust).
     pub fn trusts_mac_from(&self, peer: IpAddr) -> bool {
         self.trust_mac

@@ -1177,10 +1177,14 @@ impl Pipeline {
         // MAC in `add-mac`. Use the address the router leased to that MAC, so the log,
         // statistics and groups see the device rather than the router. The ACLs and rate
         // limits above still use the real peer.
+        let sender = meta.peer.ip();
+        let mut peer = sender;
+        if let Some(client) = ecs_client(&st.policy, sender, q.edns.as_ref()) {
+            peer = client;
+        }
         let mac = q.edns.as_ref().and_then(telltale_proto::Edns::client_mac);
-        let mut peer = meta.peer.ip();
         if let Some(mac) = mac
-            && st.policy.clients.trusts_mac_from(peer)
+            && st.policy.clients.trusts_mac_from(sender)
         {
             // A lease first, then the kernel neighbor table: a device with a static
             // address has no lease, but the router still knows its MAC.
@@ -1194,9 +1198,10 @@ impl Pipeline {
                 tracing::debug!(mac = ?mac, "client MAC from dnsmasq is in no lease and no neighbor entry");
             }
         }
-        oc.client_ip = Some(peer);
+        oc.client_ip = peer;
         let who = Who {
-            peer,
+            sender,
+            client: peer,
             mac,
             client_id: meta.client_id,
         };
@@ -1626,10 +1631,7 @@ impl Pipeline {
         let this = Arc::clone(self);
         let req = req.to_vec();
         let mut original = out[..len].to_vec();
-        let (transport, peer) = (
-            meta.transport,
-            oc.client_ip.unwrap_or_else(|| meta.peer.ip()),
-        );
+        let (transport, peer) = (meta.transport, oc.client_ip);
         Response::Deferred(Box::pin(async move {
             let waited = Instant::now();
             let q = parse_query(&req).ok()?;
@@ -2483,7 +2485,7 @@ impl Pipeline {
         let transport = meta.transport;
         // The device's address (a dnsmasq-forwarded query got its lease back), so the
         // query log and the per-client statistics name the device, not the router.
-        let peer = who.peer;
+        let peer = who.client;
         Response::Deferred(Box::pin(async move {
             let waited = Instant::now();
             let mut answer = Arc::clone(&this)
@@ -2993,9 +2995,9 @@ pub(crate) struct Outcome {
     pub(crate) rule: Option<Rule>,
     /// REQ: OBS-001 (review 04-07) — the upstream that answered a forwarded query (0: none).
     pub(crate) upstream: u16,
-    /// The device's address, after dnsmasq's `add-mac` gave a forwarded query its lease back.
-    /// Events and the query log use it instead of the forwarding peer.
-    pub(crate) client_ip: Option<std::net::IpAddr>,
+    /// REQ: OBS-001 (ADR-202) — this miss's own DNSSEC validation's own time, after its question's
+    /// answer arrived (0: none here).
+    pub(crate) t_dnssec_us: u32,
 }
 
 fn rule_of(a: &telltale_filter::matcher::Attribution, allow: bool) -> Rule {
@@ -3302,11 +3304,11 @@ impl QueryHandler for Handler {
             group: 0,
             rule: None,
             upstream: 0,
-            client_ip: None,
+            t_dnssec_us: 0,
         };
         let resp = self.0.handle_sync(req, meta, out, start, &mut oc);
         // The device's address, not the dnsmasq peer: top clients and the query log.
-        let peer = oc.client_ip.unwrap_or_else(|| meta.peer.ip());
+        let peer = oc.client_ip;
         // REQ: OBS-002 — counters on the hot path: lock-free, allocation-free. Deferred answers
         // are recorded when their future completes.
         match &resp {
@@ -7633,7 +7635,7 @@ value = "192.168.5.100"
                 group: 0,
                 rule: None,
                 upstream: 0,
-                client_ip: None,
+                t_dnssec_us: 0,
             };
             let req = raw.unwrap_or(&buf[..len]);
             let _ = p.handle_sync(req, &meta, &mut out, Instant::now(), &mut oc);

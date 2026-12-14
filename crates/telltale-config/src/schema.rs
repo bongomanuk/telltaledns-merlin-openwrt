@@ -1507,6 +1507,8 @@ pub enum RouterKind {
     Opnsense,
     /// A local dnsmasq lease file (Asuswrt-Merlin, `OpenWrt`).
     Dnsmasq,
+    Mikrotik,
+    Fritzbox,
 }
 
 /// REQ: OBS-010 (T7.12, `spec/06` §8) — alerts: rules checked on the primary (or a standalone
