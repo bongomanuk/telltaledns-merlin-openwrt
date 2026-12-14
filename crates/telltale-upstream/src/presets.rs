@@ -540,4 +540,61 @@ mod tests {
             assert_eq!(schemes.len(), transports, "{id}: {schemes:?}");
         }
     }
+
+    #[test]
+    fn ups_004_dns4eu_presets_expand_to_documented_endpoints() {
+        for (variant, first, second, filtering) in [
+            ("protective", "1", "201", Filtering::Malware),
+            ("child", "12", "212", Filtering::Family),
+            ("noads", "13", "213", Filtering::Ads),
+            ("child-noads", "11", "211", Filtering::Family),
+            ("unfiltered", "100", "200", Filtering::None),
+        ] {
+            let id = format!("dns4eu-{variant}");
+            let host = format!("{variant}.joindns4.eu");
+            let p = find(&id).unwrap_or_else(|| panic!("missing {id}"));
+            assert_eq!(p.filtering, filtering);
+            assert!(p.dnssec && !p.ecs);
+            assert_eq!(p.params, Vec::<String>::new());
+            assert_eq!(p.homepage, "https://joindns4.eu/for-public");
+            let expected = [
+                format!("udp://86.54.11.{first}"),
+                format!("udp://86.54.11.{second}"),
+                format!("udp://[2a13:1001::86:54:11:{first}]"),
+                format!("udp://[2a13:1001::86:54:11:{second}]"),
+                format!("tls://{host}"),
+                format!("https://{host}/dns-query"),
+            ];
+            let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
+            assert_eq!(urls(p), expected_refs, "{id}");
+            let all = p.expand(&ExpandOptions::default()).unwrap();
+            assert!(all.skipped.is_empty(), "{id}: {:?}", all.skipped);
+            // The names on the certificate are the host names themselves: no pinned server name.
+            assert!(
+                all.upstream.iter().all(|u| u.tls_server_name.is_none()),
+                "{id}"
+            );
+            let config = all.to_toml().unwrap();
+            let loaded = telltale_config::Loader::new()
+                .toml_str("preset.toml", config.clone())
+                .env(Vec::<(String, String)>::new())
+                .load()
+                .unwrap_or_else(|e| panic!("{id}: {e:?}\n{config}"));
+            assert_eq!(loaded.config.upstream_group[0].name.as_str(), id.as_str());
+            let encrypted = ExpandOptions {
+                protocols: vec![Protocol::Tls, Protocol::Https],
+                ..ExpandOptions::default()
+            };
+            let enc = p.expand(&encrypted).unwrap();
+            let enc_urls: Vec<&str> = enc.upstream.iter().map(|u| u.url.as_str()).collect();
+            assert_eq!(enc_urls, expected_refs[4..]);
+            let bootstrap = [format!("86.54.11.{first}"), format!("86.54.11.{second}")];
+            assert!(enc.upstream.iter().all(|u| u.bootstrap == bootstrap));
+            let v4 = ExpandOptions {
+                no_ipv6: true,
+                ..ExpandOptions::default()
+            };
+            assert_eq!(p.expand(&v4).unwrap().upstream.len(), 4);
+        }
+    }
 }

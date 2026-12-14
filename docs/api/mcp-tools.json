@@ -346,6 +346,26 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
+    "description": "Read-only. The failover test running on one node and the last five results that node kept in memory (newest first; a restart clears them). A running test has its group, the backups and the regular upstreams, the seconds left, who started it, how many names the backups have answered so far, and the probes that have come back with their verdict. A result has the verdict (passed: every probe passed; partly: some did; failed: none did; no_probes: probes were off or none came back), the probes (the backup, `ok` or the kind of failure: timeout, network, refused, servfail, bad_answer or other, and the milliseconds the node measured), and per upstream the change of its counters while the test ran. The verdict comes from the probes alone: a test the household's traffic did not reach has a verdict too. Start one with plan_failover_test. Needs analytics:read.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "node": {
+          "description": "The node: local (default), or a node's ID, site, or pod name (cluster_status lists them).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "failover_test_status"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
     "description": "Read-only. What kind of device an address is: a guess from its MAC vendor, the names it announces, and the domains it talks to, scored against TelltaleDNS's catalog (e.g. \"Roku player, likely\"), with the evidence (matched domains, vendor, name), a runner-up when close, and suggestedGroup when a group's device_classes asks for that kind. A device's configured kind wins (source override). Give an IP or a named device (one named only by its MAC is looked up where that MAC is recognized now; `client` says the address). For an IP it also says how that address is recognized now (`recognition`: the configured device and how, `identifiedBy`), and, with config:read (not restricted to a group), the MAC address a device there could be named by (`mac`, where it comes from in `macFrom`: neighbor, router or peer, `macShared` when the router reports it at several addresses and `macRandomized` for a made-up Wi-Fi address), or, when no MAC is offered though a router lists the address, why in `macWithheld`: router_stale, router_uncertain, unusable_mac, member_withheld or router_macs_off. Needs analytics:read.",
     "inputSchema": {
       "additionalProperties": false,
@@ -624,7 +644,9 @@
               "upstream.breaker",
               "note",
               "drill.started",
-              "drill.ended"
+              "drill.ended",
+              "failover_test.started",
+              "failover_test.ended"
             ],
             "type": "string"
           },
@@ -957,7 +979,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Read-only. One section of the running configuration, as the API shows it (no secrets): groups, lists, devices (clients), upstreams, local names (records), authoritative zones (zones), or forwarded domains (forwards). Also returns system information.",
+    "description": "Read-only. One section of the running configuration, as the API shows it (no secrets): groups, lists, devices (clients), upstreams, local names (records), authoritative zones (zones), or forwarded domains (forwards). Also returns system information. For groups, lists and upstreams it also returns `entries`: {kind, name, source} for each entry (at most 200; entriesTruncated and entriesTotal say when there are more), where source is file, added (made through the API or UI), override (replaces the file's entry) or hidden (a file entry left out, so not in the section's own list). Labels are the answering node's: after a failover they can differ from what a removal does, so read preview.after. They are not the items' own `source` (a list's URL, a forward's file or api). forwards shows plain suffix routes only, not their upstream group.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -1265,6 +1287,56 @@
       "type": "object"
     },
     "name": "plan_failover_drill"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Plans a change (nothing changes until apply_plan). A failover test of one upstream group (it needs backup upstreams) on one node: for 15 to 300 seconds (default 60) the group asks its backups first and its regular upstreams only when a backup is slow or fails, so the names that node looks up through the group go to the backups meanwhile (the answers it gives are cached as usual). Unless `probes` is false, the node also sends up to 6 lookups of made-up names under example.com straight to the backups, the first at the start and the rest spread over the time, and judges the answers (NOERROR and NXDOMAIN pass); failover_test_status then says the verdict: passed, partly, failed, or no_probes. With `probesOnly` it sends only those lookups: no group changes its order and no household name moves, so it is also allowed while the node is in maintenance. The preview lists every precondition (the node is not in maintenance (unless `probesOnly`), no test runs on it, no regular upstream of the group has an open circuit breaker, a backup has a closed one) and says what will be sent. Nothing is saved to the configuration; the test ends by itself, when the node enters maintenance, or when upstream, group, route or listener settings change anywhere in the cluster. Needs the ops:failover_test permission, which no API token has by default and only an admin's API token can hold.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "forSecs": {
+          "description": "How long (default 60).",
+          "maximum": 300,
+          "minimum": 15,
+          "type": "integer"
+        },
+        "group": {
+          "description": "The upstream group (it needs backup upstreams).",
+          "type": "string"
+        },
+        "node": {
+          "description": "The node to test: local (default), or a node's ID, site, or pod name (cluster_status lists them).",
+          "type": "string"
+        },
+        "probes": {
+          "description": "Send the lookups of made-up names straight to the backups and judge them (default true).",
+          "type": "boolean"
+        },
+        "probesOnly": {
+          "description": "Send only those lookups: no group changes its order and no household name moves (default false).",
+          "type": "boolean"
+        },
+        "reason": {
+          "description": "Why (required): goes into the audit log and is shown to whoever approves the plan.",
+          "type": "string"
+        },
+        "simulate": {
+          "description": "Optional: also replay the query log over this window (\"24h\", \"7d\"; at most 7 days) and show in preview.simulation what the change would have done to those queries: newly blocked, newly allowed, changed route, changed answer, by name, device, and group. Plans don't simulate unless you pass it (or an operator turned on plans_by_default). Takes seconds; needs the querylog:read scope.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "group",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "plan_failover_test"
   },
   {
     "annotations": {
@@ -1770,6 +1842,44 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
+    "description": "Plans a change (nothing changes until apply_plan). Turns device names from reverse DNS on or off: a device with no other name (none given to it, none from its router or mDNS) is named by the PTR record of its address, looked up the way a client's PTR query is answered (local names and zones, then forwarded domains and stub zones, then the upstreams). Only addresses in `networks` are looked up (replaces the current list; empty: none; 0.0.0.0/0 and ::/0 cover every address), so other devices' addresses never reach the upstreams; ::, 0.0.0.0 and multicast addresses never are, and nothing is while the query log's privacy level hides clients (2 or higher). Fields left out keep their current values. Applies to every node; DNS answers don't change. Needs config:write:reverse_dns (and config:read to read the current settings).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "description": "Name devices from reverse DNS (on) or not (off; the networks are kept).",
+          "type": "boolean"
+        },
+        "networks": {
+          "description": "Addresses or networks looked up, e.g. 10.20.0.0/16 (replaces the current list; empty: none; 0.0.0.0/0 and ::/0: every address).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reason": {
+          "description": "Why (required): goes into the audit log and is shown to whoever approves the plan.",
+          "type": "string"
+        },
+        "simulate": {
+          "description": "Optional: also replay the query log over this window (\"24h\", \"7d\"; at most 7 days) and show in preview.simulation what the change would have done to those queries: newly blocked, newly allowed, changed route, changed answer, by name, device, and group. Plans don't simulate unless you pass it (or an operator turned on plans_by_default). Takes seconds; needs the querylog:read scope.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "plan_set_reverse_dns"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
     "description": "Plans a change (nothing changes until apply_plan). Changes a group (or makes a new one): its networks, which lists apply, how blocked names are answered, its priority, its schedules, whether it gets IPv6 addresses. Fields left out keep their current values. Needs config:write:groups (and config:read to read the current group).",
     "inputSchema": {
       "additionalProperties": false,
@@ -1850,10 +1960,17 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Plans a change (nothing changes until apply_plan). Changes (or adds) an upstream server (`url`) or an upstream group (`members`, `strategy`: failover, round_robin, weighted, fastest, parallel). Fields left out keep their current values. Needs config:write:upstreams (and config:read to read the current entry).",
+    "description": "Plans a change (nothing changes until apply_plan). Changes (or adds) an upstream server (`url`, `max_backoff_secs`) or an upstream group (`members`, `strategy`: failover, round_robin, weighted, fastest, parallel, and `backup`: upstreams asked only while every member is benched). Fields left out keep their current values. Needs config:write:upstreams (and config:read to read the current entry).",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
+        "backup": {
+          "description": "upstream_group: upstream names asked, in this order, only while no member has a closed circuit breaker (every member benched). No backup gets a name while a regular member's breaker is closed, except while an admin has this group ask its backups first for a failover test (ADR-277). Not members of the group, and not `ecs = \"client\"` upstreams. Set it only once every node runs a version that has it: an older node refuses it (the plan's warnings name such nodes).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "kind": {
           "description": "A server or a group.",
           "enum": [
@@ -1861,6 +1978,12 @@
             "upstream_group"
           ],
           "type": "string"
+        },
+        "max_backoff_secs": {
+          "description": "upstream: the longest, in seconds, that a benched upstream waits before it is checked again (default 300). The first wait is 10 seconds and doubles after each failed check, up to this. Set it only once every node runs a version that has it: an older node refuses it (the plan's warnings name such nodes).",
+          "maximum": 300,
+          "minimum": 10,
+          "type": "integer"
         },
         "members": {
           "description": "upstream_group: upstream names.",
@@ -1905,6 +2028,166 @@
       "type": "object"
     },
     "name": "plan_update_upstreams"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Plans a change (nothing changes until apply_plan). Removes an upstream; every upstream group that lists it changes too (an override of each is stored), and it is refused as a group's only member. By source (get_config entries): added is deleted, override goes back to the file's entry, file is hidden (the file is not edited), hidden is brought back, so the same removal again undoes it. preview.after non-null: the entry stays. A brought-back upstream is not put back into the groups it was taken out of. Needs config:write:upstreams.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "The upstream's name (see get_config entries).",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why (required): goes into the audit log and is shown to whoever approves the plan.",
+          "type": "string"
+        },
+        "simulate": {
+          "description": "Optional: also replay the query log over this window (\"24h\", \"7d\"; at most 7 days) and show in preview.simulation what the change would have done to those queries: newly blocked, newly allowed, changed route, changed answer, by name, device, and group. Plans don't simulate unless you pass it (or an operator turned on plans_by_default). Takes seconds; needs the querylog:read scope.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "plan_remove_upstream"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Plans a change (nothing changes until apply_plan). Removes an upstream group; refused while a client group or a route uses it. By source (get_config entries): added is deleted, override goes back to the file's entry, file is hidden (the file is not edited), hidden is brought back, so the same removal again undoes it. preview.after non-null: the entry stays. Queries that match no route use the upstream group `default`, so its removal is planned only where an operator approves each plan ([agents] require_approval). Needs config:write:upstreams.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "The upstream group's name (see get_config entries).",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why (required): goes into the audit log and is shown to whoever approves the plan.",
+          "type": "string"
+        },
+        "simulate": {
+          "description": "Optional: also replay the query log over this window (\"24h\", \"7d\"; at most 7 days) and show in preview.simulation what the change would have done to those queries: newly blocked, newly allowed, changed route, changed answer, by name, device, and group. Plans don't simulate unless you pass it (or an operator turned on plans_by_default). Takes seconds; needs the querylog:read scope.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "plan_remove_upstream_group"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Plans a change (nothing changes until apply_plan). Removes a filter list; refused while a group's lists names it. By source (get_config entries): added is deleted, override goes back to the file's entry, file is hidden (the file is not edited), hidden is brought back, so the same removal again undoes it. preview.after non-null: the entry stays. Needs config:write:lists.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "The list's name (see get_config entries).",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why (required): goes into the audit log and is shown to whoever approves the plan.",
+          "type": "string"
+        },
+        "simulate": {
+          "description": "Optional: also replay the query log over this window (\"24h\", \"7d\"; at most 7 days) and show in preview.simulation what the change would have done to those queries: newly blocked, newly allowed, changed route, changed answer, by name, device, and group. Plans don't simulate unless you pass it (or an operator turned on plans_by_default). Takes seconds; needs the querylog:read scope.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "plan_remove_list"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Plans a change (nothing changes until apply_plan). Removes a client group; refused while the configuration still names it (the refusal says where). By source (get_config entries): added is deleted, override goes back to the file's entry, file is hidden (the file is not edited), hidden is brought back, so the same removal again undoes it. preview.after non-null: the entry stays. Needs config:write:groups.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "The client group's name (see get_config entries).",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why (required): goes into the audit log and is shown to whoever approves the plan.",
+          "type": "string"
+        },
+        "simulate": {
+          "description": "Optional: also replay the query log over this window (\"24h\", \"7d\"; at most 7 days) and show in preview.simulation what the change would have done to those queries: newly blocked, newly allowed, changed route, changed answer, by name, device, and group. Plans don't simulate unless you pass it (or an operator turned on plans_by_default). Takes seconds; needs the querylog:read scope.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "plan_remove_group"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Plans a change (nothing changes until apply_plan). Stops forwarding a domain made through the API or UI: its names use the normal upstreams again. A forward in this node's config file is refused; one a promoted primary inherited from the cluster is hidden, and removing it again does not bring it back (plan_forward_domain does). Needs config:write:forwards.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "domain": {
+          "description": "The forwarded domain (see get_config forwards).",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why (required): goes into the audit log and is shown to whoever approves the plan.",
+          "type": "string"
+        },
+        "simulate": {
+          "description": "Optional: also replay the query log over this window (\"24h\", \"7d\"; at most 7 days) and show in preview.simulation what the change would have done to those queries: newly blocked, newly allowed, changed route, changed answer, by name, device, and group. Plans don't simulate unless you pass it (or an operator turned on plans_by_default). Takes seconds; needs the querylog:read scope.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "domain",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "plan_remove_forward"
   },
   {
     "annotations": {

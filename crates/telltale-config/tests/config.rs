@@ -17,6 +17,56 @@ fn paths(errs: &[ConfigError]) -> Vec<&str> {
     errs.iter().map(|e| e.path.as_str()).collect()
 }
 
+/// REQ: API-015 (T48.1) — `[reverse_dns]` is off by default; on, empty `networks` covers nothing,
+/// `0.0.0.0/0` and `::/0` cover every address but those that identify no device (`0.0.0.0`, `::`,
+/// multicast), and a list covers only its networks; a bad network and a list of more than 1,000
+/// are refused at their path.
+#[test]
+fn api_015_reverse_dns_config() {
+    let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+    let d = load_str("").unwrap().config.reverse_dns;
+    assert!(!d.enabled && !d.covers(ip("10.0.0.1")));
+    let none = load_str("[reverse_dns]\nenabled = true\n")
+        .unwrap()
+        .config
+        .reverse_dns;
+    assert!(
+        !none.covers(ip("10.0.0.1")) && !none.covers(ip("fd00::1")),
+        "empty: none"
+    );
+    let all = load_str("[reverse_dns]\nenabled = true\nnetworks = [\"0.0.0.0/0\", \"::/0\"]\n")
+        .unwrap()
+        .config
+        .reverse_dns;
+    assert!(all.covers(ip("203.0.113.5")) && all.covers(ip("2001:db8::1")));
+    for no_device in ["0.0.0.0", "::", "::ffff:0.0.0.0", "224.0.0.251", "ff02::fb"] {
+        assert!(!all.covers(ip(no_device)), "{no_device}");
+    }
+    let some =
+        load_str("[reverse_dns]\nenabled = true\nnetworks = [\"10.20.0.0/16\", \"10.0.0.5\"]\n")
+            .unwrap()
+            .config
+            .reverse_dns;
+    assert!(some.covers(ip("10.20.4.12")) && some.covers(ip("10.0.0.5")));
+    assert!(!some.covers(ip("10.0.0.6")));
+    let errs = load_str("[reverse_dns]\nnetworks = [\"10.300.0.0/16\"]\n").unwrap_err();
+    assert!(
+        paths(&errs).iter().any(|p| p.starts_with("reverse_dns")),
+        "{:?}",
+        paths(&errs)
+    );
+    let many = (0..1001)
+        .map(|i| format!("\"10.{}.{}.0/24\"", i / 256, i % 256))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let errs = load_str(&format!("[reverse_dns]\nnetworks = [{many}]\n")).unwrap_err();
+    assert!(
+        paths(&errs).contains(&"reverse_dns.networks"),
+        "{:?}",
+        paths(&errs)
+    );
+}
+
 #[test]
 fn ops_005_defaults_are_valid() {
     let loaded = load_str("").unwrap();
@@ -34,6 +84,36 @@ fn ops_005_example_config_is_valid() {
     assert_eq!(c.cache.max_bytes, ByteSize::mib(32));
     assert_eq!(c.cluster.site.as_str(), "home-pi");
     assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+}
+
+/// REQ: OPS-004, FLT-004 (ADR-240) — `[outbound] proxy` is config-as-code: HTTP CONNECT or SOCKS5,
+/// with credentials in the URL if needed; a scheme or shape the check can't use is an error at
+/// `outbound.proxy`, not a silent direct connection.
+#[test]
+fn ops_004_outbound_proxy_is_validated() {
+    let loaded = load_str("[outbound]\nproxy = \"http://proxy.example:3128\"\n").unwrap();
+    assert_eq!(
+        loaded.config.outbound.proxy.as_ref().unwrap().as_str(),
+        "http://proxy.example:3128"
+    );
+    let loaded = load_str("[outbound]\nproxy = \"socks5://alice:secret@[::1]:1080\"\n").unwrap();
+    assert_eq!(
+        loaded.config.outbound.proxy.as_ref().unwrap().as_str(),
+        "socks5://alice:secret@[::1]:1080"
+    );
+    for bad in [
+        "https://proxy.example:3128",
+        "http://proxy.example",
+        "http://:3128",
+        "http://proxy.example:0",
+        "http://proxy.example:notaport",
+        "http://u@127.0.0.1:3128",
+        "http://:p@127.0.0.1:3128",
+        "socks5://u@127.0.0.1:1080",
+    ] {
+        let errs = load_str(&format!("[outbound]\nproxy = \"{bad}\"\n")).unwrap_err();
+        assert_eq!(paths(&errs), vec!["outbound.proxy"], "{bad}");
+    }
 }
 
 #[test]
@@ -116,6 +196,38 @@ fn ops_005_env_override_bad_value_names_variable() {
         .load()
         .unwrap_err();
     assert_eq!(errs[0].path, "cache.max_ttl (from TELLTALE_CACHE_MAX_TTL)");
+}
+
+/// REQ: DNS-002, UPS-001, OPS-005 (ADR-247) — `[node] post_quantum_key_exchange` is on unless it is
+/// set to `false`, in the file or in the environment (`TELLTALE_POST_QUANTUM_KEY_EXCHANGE`, as every
+/// `[node]` key); a value that isn't a boolean is an error at the key.
+#[test]
+fn dns_002_post_quantum_key_exchange_defaults_on_and_false_parses() {
+    assert!(Config::default().node.post_quantum_key_exchange);
+    assert!(load_str("").unwrap().config.node.post_quantum_key_exchange);
+    assert!(
+        load_str("[node]\npost_quantum_key_exchange = true\n")
+            .unwrap()
+            .config
+            .node
+            .post_quantum_key_exchange
+    );
+    let off = load_str("[node]\npost_quantum_key_exchange = false\n").unwrap();
+    assert!(!off.config.node.post_quantum_key_exchange);
+    assert!(
+        !off.warnings
+            .iter()
+            .any(|w| w.contains("post_quantum") || w.contains("post-quantum")),
+        "an operator's choice is not a config warning: {:?}",
+        off.warnings
+    );
+    let from_env = Loader::new()
+        .env([("TELLTALE_POST_QUANTUM_KEY_EXCHANGE", "false")])
+        .load()
+        .unwrap();
+    assert!(!from_env.config.node.post_quantum_key_exchange);
+    let errs = load_str("[node]\npost_quantum_key_exchange = \"no\"\n").unwrap_err();
+    assert_eq!(paths(&errs), vec!["node.post_quantum_key_exchange"]);
 }
 
 #[test]
@@ -369,6 +481,218 @@ trust_edns_mac_from = ["192.168.1.1/32"]
     assert!(c.clients.neighbor_table);
 }
 
+// REQ: FLT-006 (ADR-238) — off by default, and not written then (an older node refuses the key);
+// every address is refused, a network is warned about.
+#[test]
+fn flt_006_trusted_ecs_forwarders_are_hosts() {
+    let load = |nets: &str| load_str(&format!("[clients]\ntrust_edns_ecs_from = {nets}\n"));
+    let off = load_str("").unwrap().config;
+    assert_eq!(off.clients.trust_edns_ecs_from, Vec::new());
+    let hosts = load(r#"["192.168.1.10", "fd00::53/128"]"#).unwrap();
+    assert_eq!(hosts.config.clients.trust_edns_ecs_from.len(), 2);
+    assert!(
+        !hosts.warnings.iter().any(|w| w.contains("trust_edns_ecs")),
+        "{:?}",
+        hosts.warnings
+    );
+    for net in ["10.42.0.0/16", "fd00::/64"] {
+        let w = load(&format!("[\"192.168.1.10\", \"{net}\"]"))
+            .unwrap()
+            .warnings;
+        assert!(
+            w.iter()
+                .any(|w| w.starts_with("clients.trust_edns_ecs_from[1]:")
+                    && w.contains("list only your forwarders")),
+            "{w:?}"
+        );
+    }
+    for net in ["0.0.0.0/0", "::/0"] {
+        let errs = load(&format!("[\"{net}\"]")).unwrap_err();
+        assert_eq!(paths(&errs), ["clients.trust_edns_ecs_from[0]"], "{net}");
+    }
+}
+
+// REQ: FLT-006, API-010, T8.2 (ADR-248) — `[clients] dhcp_push_sources` is empty by default (no
+// pushed MAC identifies anything), takes names a push can use, and refuses a bad name, a name
+// twice, and more than eight.
+#[test]
+fn flt_006_dhcp_push_sources_are_names_a_push_can_use() {
+    let load = |list: &str| load_str(&format!("[clients]\ndhcp_push_sources = {list}\n"));
+    let off = load_str("").unwrap().config;
+    assert_eq!(off.clients.dhcp_push_sources, Vec::<String>::new());
+    let ok = load(r#"["dnsmasq-main", "ap.upstairs", "A_1"]"#)
+        .unwrap()
+        .config;
+    assert_eq!(ok.clients.dhcp_push_sources.len(), 3);
+    let bad = load(r#"["has space", "", "dnsmasq-main", "dnsmasq-main"]"#).unwrap_err();
+    assert_eq!(
+        paths(&bad),
+        [
+            "clients.dhcp_push_sources[0]",
+            "clients.dhcp_push_sources[1]",
+            "clients.dhcp_push_sources[3]"
+        ]
+    );
+    let long = format!("[\"{}\"]", "s".repeat(65));
+    assert_eq!(
+        paths(&load(&long).unwrap_err()),
+        ["clients.dhcp_push_sources[0]"]
+    );
+    let nine: Vec<String> = (0..9).map(|i| format!("\"s{i}\"")).collect();
+    assert_eq!(
+        paths(&load(&format!("[{}]", nine.join(", "))).unwrap_err()),
+        ["clients.dhcp_push_sources"]
+    );
+    let eight = &nine[..8];
+    assert!(load(&format!("[{}]", eight.join(", "))).is_ok());
+}
+
+/// The `[[dnsmasq_leases]]` entries of a loaded configuration as JSON (what `config check --print`
+/// shows), so a test says what the file holds, not how the struct is spelled.
+fn leases_json(loaded: &telltale_config::Loaded) -> serde_json::Value {
+    serde_json::to_value(&loaded.config)
+        .map_or(serde_json::Value::Null, |v| v["dnsmasq_leases"].clone())
+}
+
+/// Whether the check said nothing about `[[dnsmasq_leases]]` (it may say other things about a
+/// configuration with no upstream).
+fn no_lease_warning(loaded: &telltale_config::Loaded) -> bool {
+    !loaded.warnings.iter().any(|w| w.contains("dnsmasq_leases"))
+}
+
+// REQ: FLT-006, API-010, T8.2 (ADR-267) — `[[dnsmasq_leases]]` names a lease file on this host:
+// nothing by default (and then no key at all in the effective configuration), the source name
+// defaults to `dnsmasq`, and `identify` to false (names only).
+#[test]
+fn flt_006_dnsmasq_leases_defaults_and_parses() {
+    let none = load_str("").unwrap();
+    assert!(
+        serde_json::to_value(&none.config)
+            .unwrap()
+            .get("dnsmasq_leases")
+            .is_none(),
+        "an empty list is not written"
+    );
+    let one = load_str("[[dnsmasq_leases]]\npath = \"/tmp/dhcp.leases\"\n").unwrap();
+    assert!(no_lease_warning(&one), "{:?}", one.warnings);
+    assert_eq!(
+        leases_json(&one),
+        serde_json::json!([{"path": "/tmp/dhcp.leases", "name": "dnsmasq", "identify": false}])
+    );
+    let two = load_str(
+        "[[dnsmasq_leases]]\npath = \"/tmp/dhcp.leases\"\nidentify = true\n\
+         [[dnsmasq_leases]]\npath = \"/var/lib/misc/guest.leases\"\nname = \"guest\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        leases_json(&two),
+        serde_json::json!([
+            {"path": "/tmp/dhcp.leases", "name": "dnsmasq", "identify": true},
+            {"path": "/var/lib/misc/guest.leases", "name": "guest", "identify": false}
+        ])
+    );
+    // An unknown key, and a missing path, are errors at their place.
+    let errs = load_str("[[dnsmasq_leases]]\npath = \"/tmp/a\"\nbogus = 1\n").unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.to_string().contains("bogus")),
+        "{errs:?}"
+    );
+    let errs = load_str("[[dnsmasq_leases]]\nname = \"x\"\n").unwrap_err();
+    assert_eq!(paths(&errs), ["dnsmasq_leases[0].path"]);
+}
+
+// REQ: FLT-006, T8.2 (ADR-267) — each mistake in `[[dnsmasq_leases]]` is reported at its path: a
+// path that is empty, relative or ends in `/`, a name a push could not use, a name or a path twice,
+// and more than four entries.
+#[test]
+fn flt_006_dnsmasq_leases_are_checked_at_their_paths() {
+    let one = |body: &str| load_str(&format!("[[dnsmasq_leases]]\n{body}\n"));
+    assert_eq!(
+        paths(&one("path = \"\"").unwrap_err()),
+        ["dnsmasq_leases[0].path"]
+    );
+    assert_eq!(
+        paths(&one("path = \"dhcp.leases\"").unwrap_err()),
+        ["dnsmasq_leases[0].path"]
+    );
+    assert_eq!(
+        paths(&one("path = \"./dhcp.leases\"").unwrap_err()),
+        ["dnsmasq_leases[0].path"]
+    );
+    assert_eq!(
+        paths(&one("path = \"/var/lib/misc/\"").unwrap_err()),
+        ["dnsmasq_leases[0].path"]
+    );
+    assert_eq!(
+        paths(&one("path = \"/tmp/a\"\nname = \"has space\"").unwrap_err()),
+        ["dnsmasq_leases[0].name"]
+    );
+    assert_eq!(
+        paths(&one("path = \"/tmp/a\"\nname = \"\"").unwrap_err()),
+        ["dnsmasq_leases[0].name"]
+    );
+    assert_eq!(
+        paths(&one("path = \"/tmp/a\"\nname = \"a:b\"").unwrap_err()),
+        ["dnsmasq_leases[0].name"],
+        "`:` is what keeps a file's set apart from a push's"
+    );
+    let long = format!("path = \"/tmp/a\"\nname = \"{}\"", "n".repeat(65));
+    assert_eq!(paths(&one(&long).unwrap_err()), ["dnsmasq_leases[0].name"]);
+    let sixty_four = format!("path = \"/tmp/a\"\nname = \"{}\"", "n".repeat(64));
+    assert!(one(&sixty_four).is_ok());
+
+    let entry = |path: &str, name: &str| {
+        format!("[[dnsmasq_leases]]\npath = \"{path}\"\nname = \"{name}\"\n")
+    };
+    let same_name = format!("{}{}", entry("/tmp/a", "x"), entry("/tmp/b", "x"));
+    assert_eq!(
+        paths(&load_str(&same_name).unwrap_err()),
+        ["dnsmasq_leases[1].name"]
+    );
+    let same_path = format!("{}{}", entry("/tmp/a", "x"), entry("/tmp/a", "y"));
+    assert_eq!(
+        paths(&load_str(&same_path).unwrap_err()),
+        ["dnsmasq_leases[1].path"]
+    );
+    let five: String = (0..5)
+        .map(|i| entry(&format!("/tmp/f{i}"), &format!("n{i}")))
+        .collect();
+    assert_eq!(
+        paths(&load_str(&five).unwrap_err()),
+        ["dnsmasq_leases"],
+        "at most four"
+    );
+    let four: String = (0..4)
+        .map(|i| entry(&format!("/tmp/f{i}"), &format!("n{i}")))
+        .collect();
+    assert!(load_str(&four).is_ok());
+}
+
+// REQ: FLT-006, T8.2 (ADR-267) — an entry that asks for `identify` while `[clients] router_macs`
+// is off has no effect (the same word the push's answer says): the check warns, never refuses.
+#[test]
+fn flt_006_config_check_warns_when_identify_has_no_effect() {
+    let on = "[[dnsmasq_leases]]\npath = \"/tmp/a\"\nidentify = true\n";
+    let ok = load_str(on).unwrap();
+    assert!(no_lease_warning(&ok), "{:?}", ok.warnings);
+    let off = load_str(&format!("[clients]\nrouter_macs = false\n{on}")).unwrap();
+    assert!(
+        off.warnings
+            .iter()
+            .any(|w| w.contains("dnsmasq_leases[0]") && w.contains("router_macs")),
+        "{:?}",
+        off.warnings
+    );
+    let names_only =
+        load_str("[clients]\nrouter_macs = false\n[[dnsmasq_leases]]\npath = \"/tmp/a\"\n")
+            .unwrap();
+    assert!(
+        no_lease_warning(&names_only),
+        "names need no MAC rule: {:?}",
+        names_only.warnings
+    );
+}
+
 // REQ: FLT-005 (ADR-050) — a network can belong to one group; colors are #rrggbb.
 #[test]
 fn flt_005_group_networks_validation() {
@@ -543,6 +867,127 @@ expires = "tomorrow"
     ] {
         assert!(p.contains(&want), "{want} missing from {p:?}");
     }
+}
+
+/// REQ: FLT-005, OBS-038 (GitHub issue #200) — a rule's and a mute's `expires` has to be a time
+/// that exists: the day inside its month (Gregorian leap years), a UTC offset up to 23:59. The
+/// config files are refused at load, with the field named and the reason said; a text that is no
+/// time at all is refused as before.
+#[test]
+fn flt_005_an_expires_that_does_not_exist_is_refused_at_load() {
+    let rule = |at: &str| {
+        format!(
+            "[[rule]]\nid = \"r\"\naction = \"block\"\ndomain = \"a.example\"\nexpires = \"{at}\"\n"
+        )
+    };
+    let mute = |at: &str| {
+        format!(
+            "[[anomaly_mute]]\nname = \"m\"\ndevices = [\"10.0.0.7\"]\nkinds = [\"dga\"]\nexpires = \"{at}\"\n"
+        )
+    };
+    for (bad, said) in [
+        ("2099-02-31T00:00:00Z", "exist"),
+        ("2099-02-29T00:00:00Z", "exist"),
+        ("2100-02-29T00:00:00Z", "exist"),
+        ("2099-04-31T12:00:00+01:00", "exist"),
+        ("2099-13-01T00:00:00Z", "exist"),
+        ("2099-10-05T21:30:00+99:99", "offset"),
+        ("2099-10-05T21:30:00-24:00", "offset"),
+        ("2099-10-05T21:30:00+00:60", "offset"),
+        ("2099-10-05T21:30:00+-1:00", "offset"),
+        ("2099-10-05T21:30:00++1:00", "offset"),
+    ] {
+        for (path, toml) in [
+            ("rule[0].expires", rule(bad)),
+            ("anomaly_mute[0].expires", mute(bad)),
+        ] {
+            let errs = load_str(&toml).expect_err(bad);
+            let e = errs
+                .iter()
+                .find(|e| e.path == path)
+                .unwrap_or_else(|| panic!("{bad}: {errs:?}"));
+            assert!(
+                e.message.contains(bad) && e.message.contains(said),
+                "{path}: {}",
+                e.message
+            );
+        }
+    }
+    // What is no time at all is refused as before, and a real leap day loads.
+    let e = load_str(&rule("tomorrow")).unwrap_err();
+    assert!(
+        e.iter()
+            .any(|e| e.path == "rule[0].expires" && e.message.contains("RFC 3339")),
+        "{e:?}"
+    );
+    assert!(load_str(&rule("2096-02-29T00:00:00Z")).is_ok());
+    assert!(load_str(&mute("2096-02-29T00:00:00Z")).is_ok());
+}
+
+/// REQ: FLT-005, OBS-038, CLU-003 (GitHub issue #200) — an `expires` that was read before the
+/// calendar was checked may already be stored (a rule made through the API, a version a cluster
+/// sent). It is not a reason to set the whole stored configuration aside: the merged configuration
+/// still validates, says so in a warning, and the rule or mute counts as ended (never as having no
+/// end). A text that was never a time stays an error.
+#[test]
+fn flt_005_a_stored_expires_that_does_not_exist_closes_the_entry_and_warns() {
+    let mut c = load_str(
+        "[[rule]]\nid = \"r\"\naction = \"block\"\ndomain = \"a.example\"\nexpires = \"2099-01-01T00:00:00Z\"\n\
+         [[anomaly_mute]]\nname = \"m\"\ndevices = [\"10.0.0.7\"]\nkinds = [\"dga\"]\nexpires = \"2099-01-01T00:00:00Z\"\n",
+    )
+    .unwrap()
+    .config;
+    let safe = |s: &str| telltale_config::SafeString::new(s).unwrap();
+    // A day the month does not have, and an offset the reader before the calendar was checked took
+    // for one (`+-1:00`: a sign is what `i64` parses): an API-made rule or mute may hold either.
+    for stored in ["2099-02-31T00:00:00Z", "2099-03-01T00:00:00+-1:00"] {
+        c.rule[0].expires = Some(safe(stored));
+        c.anomaly_mute[0].expires = Some(safe(stored));
+        let warnings = telltale_config::validate_config(&c).expect("it still applies");
+        for field in ["rule[0].expires", "anomaly_mute[0].expires"] {
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains(field) && w.contains(stored) && w.contains("ended")),
+                "{stored} {field}: {warnings:?}"
+            );
+        }
+        let resolved = telltale_config::mute::resolve(&c);
+        assert_eq!(resolved.len(), 1, "{stored}: the mute is kept, not dropped");
+        assert_eq!(
+            resolved[0].expires_unix,
+            Some(0),
+            "{stored}: and it has ended"
+        );
+    }
+    // A text that never was a time is an error, as before.
+    c.rule[0].expires = Some(safe("tomorrow"));
+    assert!(telltale_config::validate_config(&c).is_err());
+}
+
+/// REQ: OBS-038 (GitHub issue #200) — a mute that ended before 1970 has ended: its end is not read
+/// as "no end" because it does not fit an unsigned second count.
+#[test]
+fn obs_038_a_mute_that_ended_before_1970_has_ended() {
+    let loaded = load_str(
+        "[[anomaly_mute]]\nname = \"m\"\ndevices = [\"10.0.0.7\"]\nkinds = [\"dga\"]\nexpires = \"1969-12-31T00:00:00Z\"\n",
+    )
+    .unwrap();
+    let resolved = telltale_config::mute::resolve(&loaded.config);
+    assert_eq!(resolved[0].expires_unix, Some(0));
+}
+
+/// REQ: OBS-038 (GitHub issue #200) — a mute with no `expires` has no end: the fix that makes a mute
+/// whose end cannot be read count as ended must not make one that has none count as ended too.
+#[test]
+fn obs_038_a_mute_with_no_expires_is_permanent() {
+    let loaded =
+        load_str("[[anomaly_mute]]\nname = \"m\"\ndevices = [\"10.0.0.7\"]\nkinds = [\"dga\"]\n")
+            .unwrap();
+    assert!(loaded.config.anomaly_mute[0].expires.is_none());
+    let resolved = telltale_config::mute::resolve(&loaded.config);
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].expires_unix, None, "no end is no end");
 }
 
 /// REQ: FLT-005 (GitHub issue #73) — a rule's device is a configured device's name (any case), an
@@ -784,6 +1229,78 @@ bot_token_file = "/run/secrets/telegram"
         let err = format!("{:?}", load(&bad).unwrap_err());
         assert!(err.contains(why), "{why}: {err}");
     }
+}
+
+/// REQ: OBS-010, UPS-013 (ADR-278) — the two alert kinds for a group that runs on its backup and a
+/// group that is down are accepted with the engine's defaults (`for_secs` 60, no `threshold`),
+/// are written in `snake_case` (the form a node file, the API and the shared configuration use), and
+/// leave the rules that exist unchanged; a kind that doesn't exist is still refused.
+#[test]
+fn obs_010_the_group_alert_kinds_are_accepted_and_round_trip() {
+    let load = |toml: &str| {
+        telltale_config::Loader::new()
+            .toml_str("t.toml", toml)
+            .env(Vec::<(String, String)>::new())
+            .load()
+    };
+    let rules = r#"
+[[alerts.destination]]
+name = "phone"
+type = "ntfy"
+url = "https://ntfy.sh/my-dns"
+[[alerts.rule]]
+name = "backup-in-use"
+when = "group_on_backup"
+for_secs = 120
+to = ["phone"]
+[[alerts.rule]]
+name = "group-down"
+when = "upstream_group_down"
+to = ["phone"]
+[[alerts.rule]]
+name = "upstreams"
+when = "upstream_down"
+to = ["phone"]
+"#;
+    let cfg = load(rules)
+        .unwrap_or_else(|e| panic!("both kinds load: {e:?}"))
+        .config;
+    let r = &cfg.alerts.rule;
+    assert_eq!(r[0].for_secs, 120);
+    assert_eq!(
+        r[1].for_secs, 60,
+        "the engine's default, the same for every kind"
+    );
+    assert_eq!(r[1].threshold, None);
+    assert_eq!(r[2].when, telltale_config::AlertWhen::UpstreamDown);
+
+    // The shared and API form: snake_case, and the rule round-trips through it.
+    let json = serde_json::to_value(r).unwrap();
+    assert_eq!(json[0]["when"], "group_on_backup");
+    assert_eq!(json[1]["when"], "upstream_group_down");
+    assert_eq!(
+        json[2]["when"], "upstream_down",
+        "an existing kind is written as before"
+    );
+    let back: Vec<telltale_config::AlertRule> = serde_json::from_value(json).unwrap();
+    assert_eq!(&back, r);
+
+    // A `threshold` is accepted and ignored, as for `upstream_down`; a kind that doesn't exist is
+    // still refused, naming it.
+    let with_threshold = rules.replace(
+        "when = \"group_on_backup\"",
+        "when = \"group_on_backup\"\nthreshold = 5",
+    );
+    assert!(
+        load(&with_threshold).is_ok(),
+        "{:?}",
+        load(&with_threshold).err()
+    );
+    let err = format!(
+        "{:?}",
+        load(&rules.replace("\"group_on_backup\"", "\"moon_phase\"")).unwrap_err()
+    );
+    assert!(err.contains("moon_phase"), "{err}");
 }
 
 /// REQ: OBS-016 (T11.1) — objectives below 100%, a threshold that is a histogram bucket bound,
@@ -1787,6 +2304,112 @@ fn api_004_config_check_warns_on_an_empty_break_glass_list() {
     assert!(
         warns("allowed_admin_networks = []").is_empty(),
         "with the flag off the list is not used"
+    );
+}
+
+/// REQ: API-004 (issue #193, ADR-263) — `[auth.oidc] auto_start` is off unless set, `true` is read,
+/// and the default is never written back: `telltale config check --print` (the same serialization)
+/// and every copy of its output carry the key only while it is on, so a configuration that does not
+/// use it stays readable by a node on an older build (the section refuses keys it doesn't know).
+#[test]
+fn api_004_auto_start_defaults_off_and_parses() {
+    let off = load_str("").unwrap().config;
+    assert!(!off.auth.oidc.auto_start);
+    assert!(!telltale_config::OidcConfig::default().auto_start);
+
+    let on = load_str("[auth.oidc]\nauto_start = true\n").unwrap().config;
+    assert!(on.auth.oidc.auto_start);
+
+    // `--print` is `toml::to_string` of the effective configuration.
+    let printed = toml::to_string(&off).unwrap();
+    assert!(!printed.contains("auto_start"), "{printed}");
+    let printed = toml::to_string(
+        &load_str("[auth.oidc]\nauto_start = false\n")
+            .unwrap()
+            .config,
+    )
+    .unwrap();
+    assert!(
+        !printed.contains("auto_start"),
+        "an explicit false is not written either: {printed}"
+    );
+    let printed = toml::to_string(&on).unwrap();
+    assert!(printed.contains("auto_start = true"), "{printed}");
+    let json = serde_json::to_value(&off.auth.oidc).unwrap();
+    assert!(json.get("auto_start").is_none(), "{json}");
+
+    let errs = load_str("[auth.oidc]\nauto_start = \"yes\"\n").unwrap_err();
+    assert_eq!(paths(&errs), ["auth.oidc.auto_start"], "{errs:?}");
+}
+
+/// REQ: API-004 (issue #193, ADR-263) — `telltale config check` says when `auto_start` has no effect
+/// (it never fails the check): it needs exactly one provider, and the password form must be
+/// restricted (`disable_local_login`), because it never takes away a form that is offered.
+#[test]
+fn api_004_config_check_warns_when_auto_start_has_no_effect() {
+    let provider = |id: &str| {
+        format!(
+            "[[auth.oidc.provider]]\nid = \"{id}\"\nissuer = \"https://auth.example.com/realms/{id}\"\nclient_id = \"telltale\"\n"
+        )
+    };
+    let warns = |oidc_keys: &str, providers: &[&str]| -> Vec<String> {
+        let providers: String = providers.iter().map(|p| provider(p)).collect();
+        load_str(&format!(
+            "[auth.oidc]\npublic_url = \"https://dns.example.com\"\n{oidc_keys}\n{providers}"
+        ))
+        .unwrap()
+        .warnings
+        .into_iter()
+        .filter(|w| w.contains("auto_start"))
+        .collect()
+    };
+    assert!(
+        warns("disable_local_login = true\nauto_start = true", &["kc"]).is_empty(),
+        "one provider, the form restricted: it takes effect"
+    );
+    let w = warns("auto_start = true", &["kc"]);
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].starts_with("auth.oidc.auto_start:"), "{}", w[0]);
+    assert!(w[0].contains("has no effect"), "{}", w[0]);
+    assert!(w[0].contains("disable_local_login"), "{}", w[0]);
+    let w = warns(
+        "disable_local_login = true\nauto_start = true",
+        &["kc", "ak"],
+    );
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].starts_with("auth.oidc.auto_start:"), "{}", w[0]);
+    assert!(w[0].contains("exactly one"), "{}", w[0]);
+    let w = warns("auto_start = true", &[]);
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].contains("exactly one"), "{}", w[0]);
+    for (keys, providers) in [
+        ("disable_local_login = true", vec!["kc"]),
+        (
+            "disable_local_login = true\nauto_start = false",
+            vec!["kc", "ak"],
+        ),
+        ("", vec![]),
+    ] {
+        assert!(warns(keys, &providers).is_empty(), "{keys}: option off");
+    }
+}
+
+/// REQ: CLU-003, CLU-006, API-004 (issue #193, ADR-263) — `[auth]` never leaves a node, so each node
+/// chooses for itself: the shared part of a configuration with `auto_start` is the same bytes as
+/// without it.
+#[test]
+fn api_004_auto_start_is_node_local_and_never_shared() {
+    let with = load_str("[auth.oidc]\nauto_start = true\ndisable_local_login = false\n")
+        .unwrap()
+        .config;
+    let without = load_str("").unwrap().config;
+    let shared = telltale_config::shared::shared_part(&with);
+    assert!(shared.get("auth").is_none(), "{shared}");
+    let text = serde_json::to_string(&shared).unwrap();
+    assert!(!text.contains("auto_start"), "{text}");
+    assert_eq!(
+        text,
+        serde_json::to_string(&telltale_config::shared::shared_part(&without)).unwrap()
     );
 }
 
@@ -3078,4 +3701,124 @@ fn dns_001_listener_interface_validation_and_serialization() {
             .any(|e| e.path == "listen[0].interface" && e.message.contains("unix socket")),
         "{unix_iface:?}"
     );
+}
+
+/// REQ: CLU-003 (ADR-253) — `cluster.git.max_bytes` is at most 64 MiB, because a fetch may inflate
+/// 16 times it.
+#[test]
+fn clu_003_git_max_bytes_has_a_ceiling() {
+    let load = |max: &str| {
+        load_str(&format!(
+            "[cluster.git]\nrepo = \"https://git.example/r\"\npath = \"telltale/shared.toml\"\nmax_bytes = \"{max}\"\n"
+        ))
+    };
+    for ok in ["1KiB", "1MiB", "32MiB", "64MiB"] {
+        assert!(load(ok).is_ok(), "{ok} should be accepted");
+    }
+    for bad in ["65MiB", "128MiB", "1GiB", "64GiB"] {
+        let errs = load(bad).unwrap_err();
+        assert_eq!(paths(&errs), ["cluster.git.max_bytes"], "{bad}");
+    }
+}
+
+/// REQ: CLU-003 (ADR-253) — `cluster.git.repo` may be plain `http://` only when the host is
+/// exactly this machine (`127.0.0.1`, `localhost` or `[::1]`, with an optional port): a longer
+/// name that starts the same way, or a name after user information, needs https.
+#[test]
+fn clu_003_plain_http_for_the_git_repo_is_for_this_machine_only() {
+    let load = |repo: &str| {
+        load_str(&format!(
+            "[cluster.git]\nrepo = \"{repo}\"\npath = \"telltale/shared.toml\"\n"
+        ))
+    };
+    for ok in [
+        "https://git.example/me/homelab",
+        "https://localhost.example/me/homelab",
+        "http://127.0.0.1",
+        "http://127.0.0.1/me/homelab",
+        "http://127.0.0.1:3000/me/homelab",
+        "http://localhost",
+        "http://localhost:8080/r.git",
+        "http://[::1]/r",
+        "http://[::1]:3000/r",
+    ] {
+        assert!(load(ok).is_ok(), "{ok} should be accepted");
+    }
+    for bad in [
+        "http://git.example/me/homelab",
+        "http://localhost.example/r",
+        "http://127.0.0.1.example/r",
+        "http://127.0.0.10/r",
+        "http://localhost@git.example/r",
+        "http://127.0.0.1:80@git.example/r",
+        "http://127.0.0.1@git.example/",
+        "http://user:pw@localhost/r",
+        "http://[::1]@git.example/r",
+        "http://[::1].example/r",
+        "http://[::2]/r",
+        "http://localhost:/r",
+        "http://localhost:99999/r",
+        "http://localhost:80x/r",
+        "http://localhost?x=1",
+        "http://localhost#x",
+        "http://",
+        "ftp://localhost/r",
+    ] {
+        let errs = load(bad).unwrap_err();
+        assert_eq!(
+            paths(&errs),
+            ["cluster.git.repo"],
+            "{bad} should be refused"
+        );
+    }
+}
+
+/// REQ: API-002, UPS-011 (ADR-261) — the check's reason for an upstream URL whose scheme is not
+/// supported quotes the text before `://` when it is a plain scheme name (a mistyped scheme still
+/// names itself, with the list of schemes), and says it without the quote otherwise: a text with a
+/// login, a path or a query before a later `://` is not found as an address by a reader, so nothing
+/// of it is quoted. The log lines and the answer to a write carry this reason.
+#[test]
+fn api_002_the_scheme_reason_quotes_a_text_only_when_it_is_a_scheme() {
+    let reason = |url: &str| -> String {
+        let errs = load_str(&format!("[[upstream]]\nname = \"a\"\nurl = '{url}'\n")).unwrap_err();
+        errs.iter()
+            .find(|e| e.path == "upstream[0].url")
+            .map(ToString::to_string)
+            .unwrap_or_default()
+    };
+    let expected = format!(
+        "(expected one of: {})",
+        telltale_config::UPSTREAM_SCHEMES.join(", ")
+    );
+    // A scheme: quoted, as in the page that shows the check.
+    for url in ["ftp://x", "htps://dns.example/x", "sdns+x.y-z://h"] {
+        let scheme = url.split_once("://").map_or("", |(s, _)| s);
+        let e = reason(url);
+        assert_eq!(
+            e,
+            format!("upstream[0].url: unsupported scheme `{scheme}://` {expected}"),
+            "{url}"
+        );
+    }
+    // Not a scheme before the `://`: nothing of the text is quoted, whatever a reader does with it.
+    for url in [
+        "gu:SECRET_G9@dns3.example://dns-query",
+        "dns.example/dns-query?token=SECRET_T&next=https://x.example",
+        "TOKEN_G3@dns3.example:443://x",
+        "9dns.example://x",
+        "://x",
+    ] {
+        let e = reason(url);
+        assert_eq!(
+            e,
+            format!("upstream[0].url: unsupported scheme {expected}"),
+            "{url}"
+        );
+        let shown = telltale_config::url_secrets::hide_urls_in_text(&e);
+        assert!(
+            !shown.contains("SECRET") && !shown.contains("TOKEN"),
+            "{shown}"
+        );
+    }
 }

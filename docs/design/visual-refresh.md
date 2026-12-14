@@ -48,7 +48,8 @@ template, so it isn't stored here. We borrow these general patterns from it, not
 - **Pass 2:**
   - charts with smooth lines, gradient fills, rounded bars (upstream exchanges), light gridlines,
     and a dot legend above the plot;
-  - an "Answers by status" donut with a breakdown grid;
+  - an "Answers by status" donut with a breakdown grid (it went with the previous dashboard,
+    which was removed in 0.12.0, ADR-274);
   - progress rings on the Blocked and Cache hits tiles;
   - inline share bars in the Lists and Upstreams tables (`ShareBar`);
   - group cards with the title bar in the group's color;

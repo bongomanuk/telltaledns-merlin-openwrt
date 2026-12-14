@@ -189,6 +189,88 @@ expires = "2026-10-05T21:30:00Z"
     assert_eq!(s.rules.expired(expiry), vec![Box::<str>::from("two-hours")]);
 }
 
+/// The table of the rules in `rules`, built from a configuration whose rule `id` has its `expires`
+/// set to `text` after it was loaded: what a stored rule (a row of the state database, a version a
+/// cluster sent) can be, whatever the config files are allowed to say.
+fn setup_stored(rules: &str, id: &str, text: &str) -> Setup {
+    let mut c = cfg(&format!("{BASE}{rules}"));
+    for r in c.rule.iter_mut().filter(|r| r.id.as_str() == id) {
+        r.expires = Some(telltale_config::SafeString::new(text).unwrap());
+    }
+    let table = ClientTable::from_config(&c);
+    let rules = QuickRules::from_config(&c, &table);
+    Setup {
+        table,
+        rules,
+        neighbors: Neighbors::default(),
+    }
+}
+
+const TWO_RULES: &str = r#"
+[[rule]]
+id = "stored"
+action = "block"
+domain = "game.example.com"
+devices = ["Mom phone"]
+expires = "2099-01-01T00:00:00Z"
+[[rule]]
+id = "kept"
+action = "allow"
+domain = "other.example.com"
+devices = ["Mom phone"]
+expires = "2099-01-01T00:00:00Z"
+[[rule]]
+id = "forever"
+action = "block"
+domain = "forever.example.com"
+devices = ["Mom phone"]
+"#;
+
+/// REQ: FLT-005 (GitHub issue #200) — a rule whose stored `expires` is not a time that exists (it
+/// was accepted before the calendar was checked) has ended: it never matches, whatever `now` is, and
+/// it is not read as a rule without an end, nor as a date in the next month. The others are as
+/// before: a rule with a later end matches until then, a rule with none always matches.
+#[test]
+fn flt_005_a_rule_whose_stored_expiry_does_not_exist_has_ended() {
+    // 2026-02-02: before the 3 March that 2026-02-31 used to be read as.
+    let now = 1_770_000_000;
+    for text in [
+        "2026-02-31T00:00:00Z",
+        "2025-02-29T00:00:00Z",
+        "2026-10-05T21:30:00+99:99",
+        // Not a time at all: not "no end" either.
+        "tomorrow",
+        "",
+    ] {
+        let s = setup_stored(TWO_RULES, "stored", text);
+        assert_eq!(s.ask(MOM, "game.example.com", now), None, "{text:?}");
+        assert_eq!(
+            s.ask(MOM, "game.example.com", 0),
+            None,
+            "{text:?}: not even at the epoch"
+        );
+        assert_eq!(s.ask(MOM, "other.example.com", now), Some(true), "{text:?}");
+        assert_eq!(
+            s.ask(MOM, "forever.example.com", now),
+            Some(false),
+            "{text:?}"
+        );
+        assert_eq!(
+            s.rules.expired(now),
+            vec![Box::<str>::from("stored")],
+            "{text:?}: the table lists it as ended"
+        );
+        // The one warning when the table is built names the rule and the value as it was written.
+        assert_eq!(
+            s.rules.unreadable_expiries(),
+            [(Box::<str>::from("stored"), Box::<str>::from(text))],
+            "{text:?}"
+        );
+    }
+    // Nothing to say about a table whose end times are all times that exist (or none at all).
+    assert_eq!(setup(TWO_RULES).rules.unreadable_expiries(), []);
+}
+
 #[test]
 fn flt_005_devices_by_address_and_no_rules_cost_nothing() {
     let s = setup(

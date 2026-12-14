@@ -112,7 +112,6 @@ ui/
       format.ts              # num, short, pct, ms (µs/ms/s), bytes, duration, ago, clock, dateTime, logTime
       components/
         Chart.svelte         # uPlot wrapper: stacked option, responsive width, theme-aware, Table toggle
-        Kpi.svelte           # KPI tile (label, value, sub, tone)
         Drawer.svelte        # right-side dialog (Escape/backdrop close)
         ErrorNote.svelte     # renders ApiError detail + hint (role=alert)
         StatusBadge.svelte   # status/rcode/state → toned badge
@@ -181,7 +180,7 @@ browser tab). `python3 site/build.py --check` fails if the shapes of the four di
 four together.
 
 **Primitives** (global classes): `.page` (grid with gap), `.page-head`, `.row`, `.grid-2`,
-`.grid-3` (auto-fit responsive), `.card`, `.card-head`, `.muted`, `.small`, `.spacer`,
+`.card`, `.card-head`, `.muted`, `.small`, `.spacer`,
 buttons (`button`, `.primary`, `.danger`, `.link`), `.seg` (segmented control using
 `aria-pressed`), forms (`label.field`, `form.stack`), tables (`.table-wrap`, `th.num`/`td.num`,
 `td.name`), `.badge` with tones `ok|bad|warn|info`, `.notice` with tones, `.empty`, `.sr-only`.
@@ -217,7 +216,7 @@ JSON is camelCase; units are in field names (`totalMs`, `ttlSeconds`, `*UnixSeco
 | **Local DNS** `#/local-dns` | none | explanatory note + example | Waits for the config API. |
 | **Settings** `#/settings?tab=` | `auth/me`, `auth/password`, `auth/totp/*`, `tokens`, `users`, `audit`, `audit/verify`, `system/info` | tabs: Account (password, two-factor), API tokens (create once, revoke), Users (admin: role, 2FA reset, Basic opt-in, disable, two-click delete), Audit log (admin: filter by action, Older paging, Verify chain), System | TOTP shows an `otpauth://` link + key (no QR library, by budget choice; a tiny dependency-free QR encoder would be acceptable if < ~8 KiB gz). |
 
-**Dashboard (ADR-157).** `Dashboard.svelte` only chooses between two pages: `DashboardCalm.svelte` (the default) and `DashboardLegacy.svelte` (the previous one, unchanged, until it is removed). `#/?view=legacy` shows the legacy page and remembers it in `localStorage` (`dashboard.view`); `#/?view=new` clears it. No link in the UI points at `view=legacy`, and it isn't in the user docs; the legacy page has a quiet "Switch to the new dashboard" link. The new page's parts live in `src/lib/dash/`: `data.svelte.ts` (the loading, the derived series, the range; the Advanced-only calls run on their own, one at a time), `SmoothChart.svelte` (rebucketing in `smooth.ts`, the tooltip, the Table view, the change markers), `TopList.svelte` with `names.ts` (reading Kubernetes, hash and reverse-zone names; merging search-suffix variants), `Stat.svelte`, `DashControls.svelte`, `DashHead.svelte`. A tooltip-only design is wrong for a phone: keep detail one tap away.
+**Dashboard (ADR-157, ADR-274).** The dashboard has one version: `Dashboard.svelte` shows `DashboardCalm.svelte`. The previous page (the six KPI tiles and the status donut that the row above describes) was removed in 0.12.0, and the old addresses `#/?view=legacy` and `#/?view=new` show the one dashboard; a `dashboard.view` that an earlier build kept in `localStorage` is cleared when the page loads. The page's parts live in `src/lib/dash/`: `data.svelte.ts` (the loading, the derived series, the range; the Advanced-only calls run on their own, one at a time), `SmoothChart.svelte` (rebucketing in `smooth.ts`, the tooltip, the Table view, the change markers), `TopList.svelte` with `names.ts` (reading Kubernetes, hash and reverse-zone names; merging search-suffix variants), `Stat.svelte`, `DashControls.svelte`, `DashHead.svelte`. A tooltip-only design is wrong for a phone: keep detail one tap away.
 
 ---
 

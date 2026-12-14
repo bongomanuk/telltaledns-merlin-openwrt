@@ -20,7 +20,7 @@ use crate::doh::Doh;
 use crate::doh3::Doh3;
 use crate::doq::Doq;
 use crate::endpoint::{Endpoint, Host, Protocol};
-use crate::health::{Finished, Health, OpenCause, Opened, Outcome};
+use crate::health::{Change, Finished, Health, MAX_BACKOFF, OpenCause, Outcome};
 use crate::tls::{TlsOptions, client_config, server_name};
 
 /// The question being forwarded, detached from the client's packet so it can move into
@@ -130,6 +130,12 @@ pub enum ExchangeError {
     BadResponse,
     #[error("could not resolve the upstream's hostname")]
     Unresolved,
+    /// REQ: UPS-006, DNS-012 (ADR-265) — a recursive lookup that failed after at least one
+    /// server had replied (a lame delegation, the zone's own servers not replying, a loop, the
+    /// lookup's deadline). To the group a failure like any other; to the member's health an
+    /// answer, as a forwarder's SERVFAIL is ([`Outcome::ServFail`]), not the upstream being down.
+    #[error("the lookup failed after servers replied")]
+    Lame,
 }
 
 /// Our advertised EDNS payload toward upstreams (DNS Flag Day 2020).
@@ -315,6 +321,10 @@ pub struct UpstreamOptions {
     /// (on by default; never for a self-probe). `false` leaves it out, for a resolver that drops
     /// queries carrying an EDNS option it doesn't know.
     pub loop_tag: bool,
+    /// REQ: UPS-006 (ADR-276) — `[[upstream]] max_backoff_secs`: the longest this upstream waits
+    /// before it is checked again once it is benched (the default, and the most, is 300 s; the
+    /// breaker holds it to 10 s ..= 300 s, [`Health::with_max_backoff`]).
+    pub max_backoff: Duration,
 }
 
 impl Default for UpstreamOptions {
@@ -340,6 +350,7 @@ impl Default for UpstreamOptions {
             doh_get: false,
             self_probe: false,
             loop_tag: true,
+            max_backoff: MAX_BACKOFF,
         }
     }
 }
@@ -726,7 +737,8 @@ impl Upstream {
             endpoint,
             timeout: opts.timeout,
             weight: opts.weight.max(1),
-            health: Health::default(),
+            // REQ: UPS-006 (ADR-276) — the only place a real upstream's health is built.
+            health: Health::default().with_max_backoff(opts.max_backoff),
             target,
             transport,
             ecs: opts.ecs.clone(),
@@ -773,14 +785,14 @@ impl Upstream {
             } else {
                 (Outcome::Timeout, t0.elapsed().max(self.attempt_timeout()))
             };
-            let opened = self.health.record_attempt(Finished {
+            let change = self.health.record_attempt(Finished {
                 outcome,
                 started: t0,
                 ended: Instant::now(),
                 latency,
                 probe,
             });
-            self.note_opening(opened, Instant::now());
+            self.note_change(change, Instant::now());
             return;
         }
         let _ = self
@@ -796,21 +808,36 @@ impl Upstream {
     /// REQ: OBS-011 (ADR-232) — one line when this upstream's breaker opens: which upstream,
     /// why, and for how long it stays open. A breaker that is already open, and one a failed
     /// probe opens again, add none: a line is an opening from closed.
-    fn note_opening(&self, opened: Option<Opened>, now: Instant) {
-        if let Some(o) = opened {
-            tracing::info!(
-                upstream = %self.name,
-                cause = o.cause.label(),
-                backoff_secs = o.backoff.as_secs(),
-                "upstream benched: its circuit breaker opened"
-            );
-            // REQ: UPS-002, UPS-006, UPS-008 (ADR-235) — when consecutive unexplained failures
-            // bench a DoQ upstream whose connection has shown no sign of life, close it now so
-            // the half-open probe opens a fresh connection instead of reusing the silent one.
-            if o.cause == OpenCause::Consecutive
-                && let Transport::Quic(doq) = &self.transport
-            {
-                doq.on_breaker_open(now);
+    ///
+    /// REQ: OBS-011, UPS-006 (ADR-276) — and one line when a probe closes it, naming the upstream
+    /// and nothing else, so that the time an upstream came back can be read without polling. It
+    /// follows the breaker as the opening line does: a line is a closing from half-open, so there
+    /// is at most one for each opening, and the first probe is 10 s after it at the soonest.
+    fn note_change(&self, change: Option<Change>, now: Instant) {
+        match change {
+            None => {}
+            Some(Change::Closed) => {
+                tracing::info!(
+                    upstream = %self.name,
+                    "upstream recovered: its circuit breaker closed"
+                );
+            }
+            Some(Change::Opened(o)) => {
+                tracing::info!(
+                    upstream = %self.name,
+                    cause = o.cause.label(),
+                    backoff_secs = o.backoff.as_secs(),
+                    "upstream benched: its circuit breaker opened"
+                );
+                // REQ: UPS-002, UPS-006, UPS-008 (ADR-235) — when consecutive unexplained
+                // failures bench a DoQ upstream whose connection has shown no sign of life, close
+                // it now so the half-open probe opens a fresh connection instead of reusing the
+                // silent one.
+                if o.cause == OpenCause::Consecutive
+                    && let Transport::Quic(doq) = &self.transport
+                {
+                    doq.on_breaker_open(now);
+                }
             }
         }
     }
@@ -911,7 +938,8 @@ impl Upstream {
     }
 
     /// Sends `q` and returns a validated response. Records the outcome in `health`: NOERROR
-    /// and NXDOMAIN are successes; SERVFAIL/REFUSED and transport errors are failures.
+    /// and NXDOMAIN are successes; any other code and transport errors are failures (a code
+    /// from the upstream is an answer to the breaker: [`Outcome::is_answer`]).
     pub async fn exchange(
         &self,
         q: &Question,
@@ -958,9 +986,13 @@ impl Upstream {
             Err(ExchangeError::Io(_)) => Outcome::Network,
             Err(ExchangeError::BadResponse) => Outcome::BadResponse,
             Err(ExchangeError::Unresolved) => Outcome::Unresolved,
+            // REQ: UPS-006, DNS-012 (ADR-265) — an answer to the health tracker (no failure in a
+            // row, the latency it took), still an error to the rolling window and to the group.
+            Err(ExchangeError::Lame) => Outcome::ServFail,
         };
         // A failure that is no answer counts as the whole timeout (a dead upstream sorts behind
-        // slow ones); a SERVFAIL or REFUSED came back in the time it took (review 03-04).
+        // slow ones); an error code from the upstream (SERVFAIL, REFUSED, FORMERR, ...) came back in
+        // the time it took (review 03-04, ADR-266).
         let latency = if outcome == Outcome::Ok || outcome.is_answer() {
             start.elapsed()
         } else {
@@ -975,7 +1007,7 @@ impl Upstream {
             latency,
             probe,
         };
-        let opened = if speculative {
+        let change = if speculative {
             self.health.record_speculative_attempt(finished)
         } else {
             self.health.record_attempt(finished)
@@ -994,7 +1026,7 @@ impl Upstream {
                 self.health.consecutive_failures(),
             );
         }
-        self.note_opening(opened, finished.ended);
+        self.note_change(change, finished.ended);
         result
     }
 
@@ -1096,14 +1128,37 @@ impl Upstream {
                 tokio::time::timeout(timeout, doq.exchange(query, timeout, doq_conn_id)).await,
             )?,
             Transport::H3(h3) => timed(tokio::time::timeout(timeout, h3.exchange(query)).await)?,
-            Transport::DnsCrypt(d) => d.exchange(query, timeout).await?,
-            Transport::Recursive(r) => tokio::time::timeout(timeout, r.answer(query))
-                .await
-                .map_err(|_| ExchangeError::Timeout)?
-                .map_err(|e| {
-                    tracing::debug!(error = %e, "recursion failed");
-                    ExchangeError::BadResponse
-                })?,
+            // REQ: UPS-003 (T39.4) — like the other transports, the whole exchange ends at a
+            // deadline, as a timeout. As over UDP, the adaptive timeout bounds the first
+            // round only; the certificate fetch (a set too large for UDP goes over TCP) and
+            // a truncated answer's TCP retry get the configured timeout (or the query's,
+            // when longer): the phases' bounds, added, are the bound of the whole.
+            Transport::DnsCrypt(d) => {
+                let budget = self.timeout.max(timeout);
+                let whole = budget.saturating_mul(2).saturating_add(timeout);
+                timed(tokio::time::timeout(whole, d.exchange(query, timeout, budget)).await)?
+            }
+            // REQ: UPS-006, DNS-012 (ADR-265) — the lookup has the deadline of this attempt, as
+            // its own (no timer of ours around it): a slow one ends as what it was, saying
+            // whether anything replied, which a timeout of ours can't. A lookup that begins at a
+            // cached zone cut keeps a tenth of the time, at most 250 ms, to ask the cut's parent
+            // if nothing has replied by then (the recursor's doing). A lookup in which nothing
+            // replied is the upstream being down (a timeout, as before; any other error, a bad
+            // response, as before); one in which something did is `Lame`, an answer to the
+            // health tracker. Only the failure path looks at the error.
+            Transport::Recursive(r) => match r.answer_within(query, timeout).await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    tracing::debug!(error = %e, replied = e.replied(), "recursion failed");
+                    return Err(match e {
+                        telltale_recursor::Error::Deadline { replied: false } => {
+                            ExchangeError::Timeout
+                        }
+                        e if e.replied() => ExchangeError::Lame,
+                        _ => ExchangeError::BadResponse,
+                    });
+                }
+            },
         };
         Ok(resp)
     }
@@ -1412,7 +1467,7 @@ mod tests {
         let der = cert.cert.der().clone();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
         let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()

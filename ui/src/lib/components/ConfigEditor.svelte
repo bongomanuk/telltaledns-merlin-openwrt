@@ -8,6 +8,11 @@
     /** `secret`: typed, never shown back (T8.2, ADR-181: a router's key or password). */
     type: 'text' | 'number' | 'select' | 'multi' | 'lines' | 'bool' | 'secret';
     options?: string[];
+    /** `multi` only: the options from the draft's other values, read again as they change (UPS-013: a backup is
+     *  offered only if it is not a member of the draft). Values already chosen stay listed. */
+    optionsFor?: (values: Record<string, unknown>) => string[];
+    /** `multi` only: an empty list is left out of the body, as for every other kind of field (UPS-013: `backup`). */
+    omitEmpty?: boolean;
     /** How `select`/`multi` options read (CLU-013: node IDs by their site or pod). */
     optionLabels?: Record<string, string>;
     placeholder?: string;
@@ -28,10 +33,22 @@
     toText?: (v: unknown) => string;
     fromText?: (s: string) => unknown;
   };
+
+  /** REQ: API-002 — a starter preset offered in the Add drawer (e.g. suggested blocklists). */
+  export type PresetOption = {
+    name: string;
+    title: string;
+    url: string;
+    description: string;
+    configured: boolean;
+    values?: Record<string, unknown>;
+  };
 </script>
 
 <script lang="ts">
+  import type { Snippet } from 'svelte';
   import { api, type S } from '../api';
+  import { num } from '../format';
   import { can } from '../session.svelte';
   import { currentMode } from '../mode.svelte';
   import Drawer from './Drawer.svelte';
@@ -50,23 +67,31 @@
     noun,
     fields,
     summary,
+    detail,
     onchanged,
     help,
     rowAction,
     formAction,
+    revision = 0,
     singleton = false,
     role,
     note,
+    caption,
     status,
     omit = [],
     notice = null,
+    extraTab,
+    presets,
+    onopen,
   }: {
-    kind: 'upstream' | 'upstream_group' | 'list' | 'group' | 'alert_destination' | 'alert_rule' | 'schedule' | 'ratelimit' | 'exclusions' | 'simulate' | 'rollout' | 'router' | 'listen_interfaces';
-    path: 'upstreams' | 'upstream-groups' | 'lists' | 'groups' | 'alerts/destinations' | 'alerts/rules' | 'schedules' | 'ratelimit' | 'exclusions' | 'simulate-settings' | 'cluster/rollout-settings' | 'routers' | 'listen-interfaces';
+    kind: 'upstream' | 'upstream_group' | 'list' | 'group' | 'alert_destination' | 'alert_rule' | 'schedule' | 'ratelimit' | 'exclusions' | 'simulate' | 'reverse_dns' | 'rollout' | 'router' | 'listen_interfaces' | 'outbound_proxy';
+    path: 'upstreams' | 'upstream-groups' | 'lists' | 'groups' | 'alerts/destinations' | 'alerts/rules' | 'schedules' | 'ratelimit' | 'exclusions' | 'simulate-settings' | 'reverse-dns' | 'cluster/rollout-settings' | 'routers' | 'listen-interfaces' | 'outbound-proxy';
     title: string;
     noun: string;
     fields: Field[];
     summary: (def: Record<string, unknown>) => string;
+    /** More of an entry's row, under its summary (UPS-013: a group's backups). */
+    detail?: Snippet<[Record<string, unknown>]>;
     onchanged?: () => void;
     help?: string;
     /** A button on each row (T9.6: "Send test"); `run` returns what to show. */
@@ -75,10 +100,13 @@
     formAction?: { label: string; run: (body: Record<string, unknown>) => Promise<{ ok: boolean; text: string }> };
     /** One entry that always exists (the rate limit): no Add, and no Remove, only Revert to the file. */
     singleton?: boolean;
+    revision?: number;
     /** Who may change it (CLU-013: the rollout settings are an admin's). */
     role?: 'operator' | 'admin';
     /** A sentence about the draft, under the fields (CLU-013: who gets a change first). */
     note?: (values: Record<string, unknown>) => string;
+    /** A paragraph at the bottom of the card that says what it is for (REQ: API-005: inside the card, not below it). */
+    caption?: Snippet;
     /** A badge on a row from what the server says of the entry (T8.2, ADR-181: "key saved"). */
     status?: (e: S['ConfigEntry']) => { text: string; cls: string } | null;
     /** Keys of an entry the body never sends back (T8.2, ADR-181: a router's key files; the
@@ -86,13 +114,21 @@
     omit?: string[];
     /** A warning at the top of the form (T8.2, ADR-181: a page opened over plain HTTP). */
     notice?: string | null;
+    /** An optional second tab inside this card (e.g. Suggested lists on the Lists page). */
+    extraTab?: { id: string; label: string; count?: number | null; onselect?: () => void; content: Snippet };
+    /** Starter presets offered as a quick-pick selector when adding a new entry. */
+    presets?: PresetOption[];
+    /** Called when the Add drawer opens so callers can ensure presets are loaded. */
+    onopen?: () => void;
   } = $props();
   let formOut = $state<{ ok: boolean; text: string } | null>(null);
   async function runFormAction() {
     if (!formAction || !editing) return;
     formOut = { ok: true, text: t('Testing…') };
     try {
-      formOut = await formAction.run(body());
+      // REQ: API-002, FLT-004 (ADR-261) — an entry that exists is checked under its name: the
+      // server puts the stored credentials in place of the `(hidden)` the editor holds.
+      formOut = await formAction.run(editing.isNew ? body() : { ...body(), name: editing.name });
     } catch (err) {
       formOut = { ok: false, text: err instanceof Error ? err.message : String(err) };
     }
@@ -117,9 +153,35 @@
   let result = $state<S['ConfigChange'] | null>(null);
   let busy = $state(false);
   let formError = $state<unknown>(null);
+  let activeTab = $state('configured');
+  let tablist = $state<HTMLDivElement>();
+  let selectedPreset = $state('');
   const writable = $derived(can(role ?? 'operator'));
   const advanced = $derived(currentMode() === 'advanced');
   const shown = $derived(fields.filter((f) => advanced || !f.advanced));
+  const pickedPreset = $derived(presets?.find((p) => p.name === selectedPreset) ?? null);
+
+  function selectTab(id: string) {
+    activeTab = id;
+    if (extraTab && id === extraTab.id) extraTab.onselect?.();
+  }
+
+  function onTabKey(e: KeyboardEvent) {
+    if (!extraTab) return;
+    const ids = ['configured', extraTab.id];
+    const i = ids.indexOf(activeTab);
+    const to: Record<string, number> = {
+      ArrowRight: (i + 1) % ids.length,
+      ArrowLeft: (i - 1 + ids.length) % ids.length,
+      Home: 0,
+      End: ids.length - 1,
+    };
+    const j = to[e.key];
+    if (j === undefined) return;
+    e.preventDefault();
+    selectTab(ids[j]);
+    tablist?.querySelector<HTMLButtonElement>(`#tab-${kind}-${ids[j]}`)?.focus();
+  }
 
   async function load() {
     try {
@@ -131,6 +193,7 @@
   }
   $effect(() => {
     void kind;
+    void revision;
     void load();
   });
 
@@ -143,16 +206,53 @@
   /** REQ: API-012 — an entry's source badge: the words and the class; a source the UI doesn't know
    * as it is (the source comes from the server: read with `Object.hasOwn`). */
   const badgeOf = (source: string): [string, string] => (Object.hasOwn(badge, source) ? [tk(badge[source][0]), badge[source][1]] : [source, '']);
+  /** REQ: OPS-005, API-002 (ADR-280) — what an entry that overrides the file, or hides what the file has, says under its badge: the
+   * file's entry is not used while it is. One plain sentence for each, and none for the other sources ("config file", "added here"). */
+  const unused: Record<string, Msg> = {
+    override: m("The config file's entry is not used while this is set here; a change to it in the file has no effect until it is reverted to the file."),
+    hidden: m("The config file's entry is not used while it is hidden."),
+  };
+  const unusedOf = (source: string): string => (Object.hasOwn(unused, source) ? tk(unused[source]) : '');
+
+  function initialValues(): Record<string, unknown> {
+    return Object.fromEntries(fields.filter((f) => f.initial !== undefined).map((f) => [f.key, f.initial]));
+  }
 
   function open(e?: S['ConfigEntry']) {
     preview = null;
     result = null;
     formError = null;
     formOut = null;
+    selectedPreset = '';
+    if (!e) onopen?.();
     const def = (e?.definition ?? {}) as Record<string, unknown>;
-    const initial = e ? {} : Object.fromEntries(fields.filter((f) => f.initial !== undefined).map((f) => [f.key, f.initial]));
+    const initial = e ? {} : initialValues();
     editing = { name: e?.name ?? '', isNew: !e, values: { ...initial, ...def }, entry: e };
     texts = Object.fromEntries(fields.filter((f) => f.toText).map((f) => [f.key, f.toText!(editing!.values[f.key])]));
+  }
+
+  /** Opens the Add drawer pre-filled with a draft (e.g. customizing a suggested list). */
+  export function openDraft(name: string, values: Record<string, unknown>, presetName = '') {
+    preview = null;
+    result = null;
+    formError = null;
+    formOut = null;
+    selectedPreset = presetName;
+    onopen?.();
+    editing = { name, isNew: true, values: { ...initialValues(), ...values } };
+    texts = Object.fromEntries(fields.filter((f) => f.toText).map((f) => [f.key, f.toText!(editing!.values[f.key])]));
+  }
+
+  function pickPreset(name: string) {
+    selectedPreset = name;
+    if (!editing || !name) return;
+    const p = presets?.find((x) => x.name === name);
+    if (!p) return;
+    preview = null;
+    formError = null;
+    formOut = null;
+    editing.name = p.name;
+    editing.values = { ...initialValues(), url: p.url, ...(p.values ?? {}) };
   }
 
   // The body: the fields shown, with empty ones left out (the defaults apply); other fields of
@@ -164,7 +264,7 @@
     for (const f of fields) if (f.fromText) v[f.key] = f.fromText(texts[f.key] ?? '');
     for (const f of fields) {
       const x = v[f.key];
-      if (x === '' || x === null || x === undefined || (Array.isArray(x) && x.length === 0 && f.type !== 'multi')) delete v[f.key];
+      if (x === '' || x === null || x === undefined || (Array.isArray(x) && x.length === 0 && (f.type !== 'multi' || f.omitEmpty))) delete v[f.key];
     }
     return v;
   }
@@ -230,43 +330,83 @@
     <h2>{title}{#if help}<HelpButton id={help} />{:else}<HelpButton id="config-sources" />{/if}</h2>
     {#if writable && !singleton}<button onclick={() => open()}>{t('Add {noun}', { noun })}</button>{/if}
   </div>
-  <ErrorNote {error} />
-  {#if entries.length === 0}
-    <p class="empty">{t('None yet.')}</p>
-  {:else}
-    <div class="table-wrap">
-      <table class="compact">
-        <tbody>
-          {#each entries as e (e.name)}
-            {@const [label, cls] = badgeOf(e.source)}
-            {@const st = status?.(e)}
-            <tr data-testid="entry-row">
-              <td><strong translate="no">{e.name}</strong><span class="badge {cls}">{label}</span>{#if st}<span class="badge {st.cls}" data-testid="entry-status">{st.text}</span>{/if}</td>
-              <td class="small muted">{e.definition ? summary(e.definition as Record<string, unknown>) : t('left out of the configuration')}</td>
-              {#if writable}
-                <td class="actions">
-                  {#if rowAction && e.source !== 'hidden'}
-                    <button class="link small" onclick={() => runAction(e.name)}>{rowAction.label}</button>
-                  {/if}
-                  {#if e.source !== 'hidden'}<button class="link small" onclick={() => open(e)}>{t('Edit')}</button>{/if}
-                  {#if e.source === 'override' || e.source === 'hidden'}
-                    <button class="link small" disabled={busy} onclick={() => remove(e)}>{t('Revert to the file')}</button>
-                  {:else if !singleton}
-                    <button class="link small danger" disabled={busy} onclick={() => remove(e)}>{t('Remove')}</button>
-                  {/if}
-                </td>
-              {/if}
-            </tr>
-          {/each}
-        </tbody>
-      </table>
+  {#if extraTab}
+    <div class="seg tabs" role="tablist" aria-label={title} bind:this={tablist}>
+      <button
+        type="button"
+        role="tab"
+        id="tab-{kind}-configured"
+        aria-selected={activeTab === 'configured'}
+        aria-controls="tabpanel-{kind}-configured"
+        tabindex={activeTab === 'configured' ? 0 : -1}
+        data-testid="tab-configured"
+        onclick={() => selectTab('configured')}
+        onkeydown={onTabKey}
+      >
+        {t('Configured')}<span class="count">{num(entries.length)}</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        id="tab-{kind}-{extraTab.id}"
+        aria-selected={activeTab === extraTab.id}
+        aria-controls="tabpanel-{kind}-{extraTab.id}"
+        tabindex={activeTab === extraTab.id ? 0 : -1}
+        data-testid="tab-{extraTab.id}"
+        onclick={() => selectTab(extraTab.id)}
+        onkeydown={onTabKey}
+      >
+        {extraTab.label}{#if extraTab.count != null}<span class="count">{num(extraTab.count)}</span>{/if}
+      </button>
     </div>
   {/if}
-  {#if actionOut}
-    <p class="notice small {actionOut.ok ? 'ok' : 'bad'}" role="status" data-testid="row-action-result">
-      <strong translate="no">{actionOut.name}</strong>: {actionOut.text}
-    </p>
+  {#if !extraTab || activeTab === 'configured'}
+    <div role={extraTab ? 'tabpanel' : undefined} id={extraTab ? `tabpanel-${kind}-configured` : undefined} aria-labelledby={extraTab ? `tab-${kind}-configured` : undefined}>
+      <ErrorNote {error} />
+      {#if entries.length === 0}
+        <p class="empty">{t('None yet.')}</p>
+      {:else}
+        <div class="table-wrap">
+          <table class="compact">
+            <tbody>
+              {#each entries as e (e.name)}
+                {@const [label, cls] = badgeOf(e.source)}
+                {@const st = status?.(e)}
+                {@const says = unusedOf(e.source)}
+                <tr data-testid="entry-row">
+                  <td><strong translate="no">{e.name}</strong><span class="badge {cls}">{label}</span>{#if st}<span class="badge {st.cls}" data-testid="entry-status">{st.text}</span>{/if}{#if says}<p class="entry-note small muted" data-testid="entry-note">{says}</p>{/if}</td>
+                  <td class="small muted">{e.definition ? summary(e.definition as Record<string, unknown>) : t('left out of the configuration')}{#if detail && e.definition}{@render detail(e.definition as Record<string, unknown>)}{/if}</td>
+                  {#if writable}
+                    <td class="actions">
+                      {#if rowAction && e.source !== 'hidden'}
+                        <button class="link small" onclick={() => runAction(e.name)}>{rowAction.label}</button>
+                      {/if}
+                      {#if e.source !== 'hidden'}<button class="link small" onclick={() => open(e)}>{t('Edit')}</button>{/if}
+                      {#if e.source === 'override' || e.source === 'hidden'}
+                        <button class="link small" disabled={busy} onclick={() => remove(e)}>{t('Revert to the file')}</button>
+                      {:else if !singleton}
+                        <button class="link small danger" disabled={busy} onclick={() => remove(e)}>{t('Remove')}</button>
+                      {/if}
+                    </td>
+                  {/if}
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+      {#if actionOut}
+        <p class="notice small {actionOut.ok ? 'ok' : 'bad'}" role="status" data-testid="row-action-result">
+          <strong translate="no">{actionOut.name}</strong>: {actionOut.text}
+        </p>
+      {/if}
+    </div>
+  {:else if extraTab}
+    <div role="tabpanel" id="tabpanel-{kind}-{extraTab.id}" aria-labelledby="tab-{kind}-{extraTab.id}" data-testid="tabpanel-{extraTab.id}">
+      {@render extraTab.content()}
+    </div>
   {/if}
+  {#if caption}<p class="muted small caption">{@render caption()}</p>{/if}
 </section>
 
 {#if editing}
@@ -278,6 +418,27 @@
     {:else}
       <form class="form" onsubmit={check}>
         {#if notice}<p class="notice warn small" role="note" data-testid="editor-notice">{notice}</p>{/if}
+        {#if editing.isNew && presets && presets.length > 0}
+          <label>
+            {t('Start from a suggested list')}
+            <select
+              aria-label={t('Start from a suggested list')}
+              data-testid="preset-select"
+              value={selectedPreset}
+              onchange={(ev) => pickPreset((ev.currentTarget as HTMLSelectElement).value)}
+            >
+              <option value="">{t('Custom list (enter details below)')}</option>
+              {#each presets as p (p.name)}
+                <option value={p.name} disabled={p.configured}>
+                  {p.title}{p.configured ? ` (${t('already configured')})` : ''}
+                </option>
+              {/each}
+            </select>
+            {#if pickedPreset}
+              <span class="muted small" data-testid="preset-description">{pickedPreset.description}</span>
+            {/if}
+          </label>
+        {/if}
         <label>
           {t('Name')}
           <input class="mono" bind:value={editing.name} required readonly={!editing.isNew} aria-label={t('Name')} />
@@ -294,9 +455,9 @@
               <!-- Values chosen earlier that aren't offered now (a node gone) stay visible. -->
               {@const chosen = (editing.values[f.key] as string[] | undefined) ?? []}
               <span class="multi" role="group" aria-label={f.label}>
-                {#each [...new Set([...(f.options ?? []), ...chosen])] as o (o)}
+                {#each [...new Set([...(f.optionsFor?.(editing.values) ?? f.options ?? []), ...chosen])] as o (o)}
                   {@const arr = (editing.values[f.key] as string[] | undefined) ?? []}
-                  <label class="check"
+                  <label class="check" translate={f.optionLabels ? undefined : 'no'}
                     ><input
                       type="checkbox"
                       checked={arr.includes(o)}
@@ -384,6 +545,13 @@
 {/if}
 
 <style>
+  .caption {
+    margin: 10px 0 0;
+  }
+  .entry-note {
+    margin: 4px 0 0;
+    max-width: 36ch;
+  }
   .head {
     display: flex;
     justify-content: space-between;
@@ -392,6 +560,33 @@
   }
   .head h2 {
     margin: 0;
+  }
+  .tabs {
+    justify-self: start;
+    max-width: 100%;
+    overflow-x: auto;
+    margin-bottom: 12px;
+  }
+  .tabs button {
+    white-space: nowrap;
+  }
+  .tabs button[aria-selected='true'] {
+    background: var(--accent);
+    color: var(--accent-text);
+  }
+  .count {
+    display: inline-block;
+    margin-inline-start: 6px;
+    padding: 0 6px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: var(--surface);
+    color: var(--muted);
+  }
+  [aria-selected='true'] .count {
+    background: rgb(255 255 255 / 25%);
+    color: inherit;
   }
   .badge {
     margin-left: 8px;

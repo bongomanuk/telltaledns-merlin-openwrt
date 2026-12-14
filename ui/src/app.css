@@ -234,11 +234,6 @@ code,
   gap: var(--gap);
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr));
 }
-.grid-3 {
-  display: grid;
-  gap: var(--gap);
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
-}
 .card {
   background: var(--surface);
   border: 1px solid var(--card-border);
@@ -317,6 +312,10 @@ button:hover,
 .btn:hover {
   background: var(--surface-2);
   text-decoration: none;
+}
+/* REQ: API-007 — a link drawn as a button is a box of its own, so it has the height of the buttons beside it. */
+a.btn {
+  display: inline-block;
 }
 button.primary {
   background: var(--accent);

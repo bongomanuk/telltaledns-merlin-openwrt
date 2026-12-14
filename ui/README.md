@@ -56,6 +56,10 @@ tests/demo/run.sh            # or `tests/demo/run.sh 60` for a quick look
   CSSOM, which CSP allows). The suite fails on any CSP violation.
 - Every chart gets a table view; every page works at 360 px.
 - Filters and tabs live in the URL hash (`#/queries?client=...`).
+- A component's CSS is tied to it by a class of `_` and a short base-36 number (`cssHash` in `svelte.config.js`, one
+  number for each `.svelte` file that has a `<style>` block), to keep the bundle small. A class of your own must not
+  start with `_`, and no test or rule may read a generated class name. The build writes one stylesheet
+  (`cssCodeSplit: false`): the CSS of the lazy chunks loads with the first page.
 - The brand mark (a mast with two flags) is the same picture in four places: `../site/assets/logo.svg`,
   the logo in `../site/partials/header.html`, `src/lib/components/Logo.svelte` and
   `public/favicon.svg`. `python3 site/build.py --check` fails when their shapes differ.

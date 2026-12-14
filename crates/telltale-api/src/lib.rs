@@ -20,7 +20,9 @@ pub mod client_ids;
 pub mod cluster_nodes_api;
 pub mod compare;
 pub mod config_api;
+pub mod dhcp_api;
 pub mod drill_api;
+pub mod failover_test_api;
 pub mod federation;
 pub mod flow;
 pub mod health_overview;
@@ -36,6 +38,8 @@ pub mod plans;
 pub mod problem;
 pub mod rhythm_api;
 pub mod rollout_api;
+pub mod secret_fields;
+pub mod settings_api;
 pub mod simulate_api;
 pub mod slo;
 pub mod support_api;
@@ -112,6 +116,33 @@ pub trait Backend: Send + Sync + 'static {
         Err(Problem::unavailable(
             "backups aren't available on this node",
         ))
+    }
+    /// REQ: API-014 (ADR-268) — the settings made by hand on this node, as a settings file, for
+    /// the kinds named (`kinds` empty: the default ones). Reads the entries stored on this node
+    /// (not the readers' view), changes nothing and takes no configuration lock; a replica refuses
+    /// (`Conflict`, naming the primary) and an unknown kind is `InvalidParameter`. Reads the config
+    /// files, so it is called on a blocking thread.
+    fn settings_export(&self, kinds: &[String]) -> Result<model::SettingsExport, Problem> {
+        let _ = kinds;
+        Err(Problem::unavailable(
+            "exporting settings isn't available on this node",
+        ))
+    }
+    /// REQ: API-014 (ADR-268) — reads a settings file back: with `req.apply` false, the preview
+    /// (nothing is stored); with it true, ONE change of every entry that is new, or none (an entry
+    /// that cannot be imported stops it), then one reload. Only a primary or a standalone node (a
+    /// replica refuses with `Conflict`, naming the primary); an agent never reaches it (the route
+    /// refuses an agent token before this is called).
+    fn settings_import(
+        &self,
+        req: model::SettingsImportRequest,
+    ) -> BoxFuture<Result<model::SettingsImport, Problem>> {
+        let _ = req;
+        Box::pin(async {
+            Err(Problem::unavailable(
+                "importing settings isn't available on this node",
+            ))
+        })
     }
     /// REQ: OPS-011 (ADR-156) — a support package: the archive (or, with `dry_run`, only its
     /// manifest). May take a few seconds (each part has a deadline); called on a blocking thread.
@@ -509,6 +540,14 @@ pub trait Backend: Send + Sync + 'static {
     fn dhcp_leases(&self) -> Vec<DhcpLease> {
         Vec::new()
     }
+    /// REQ: T8.2 (issue 150) — replaces the leases a source pushed (a DHCP server on another host).
+    fn dhcp_leases_push(
+        &self,
+        push: crate::model::DhcpLeasePush,
+    ) -> Result<crate::model::DhcpLeasePushed, Problem> {
+        let _ = push;
+        Err(Problem::unavailable("pushing leases isn't available here"))
+    }
     /// REQ: AGT-012 — runs a parsed `vqlog` query over `[from_us, to_us)` (or only
     /// estimates its cost).
     fn vqlog(
@@ -857,6 +896,36 @@ pub trait Backend: Send + Sync + 'static {
         let _ = days;
         Box::pin(async { Err(drill_api::no_drills()) })
     }
+    /// REQ: UPS-014 (ADR-277) — starts (or dry-runs) a failover test of an upstream group on
+    /// `node` (`local`, or a cluster node's ID, site, or pod name): for a time the group asks its
+    /// backups first. The node's own state, so a cluster sends the call to that node, as for a
+    /// drill.
+    fn failover_test_start(
+        &self,
+        node: &str,
+        w: FailoverTestWrite,
+    ) -> BoxFuture<Result<model::FailoverTestStart, Problem>> {
+        let _ = (node, w);
+        Box::pin(async { Err(failover_test_api::no_failover_tests()) })
+    }
+    /// REQ: UPS-014 (ADR-277) — ends the failover test running on `node` (`by` is the actor).
+    fn failover_test_end(
+        &self,
+        node: &str,
+        by: String,
+    ) -> BoxFuture<Result<model::FailoverTestResult, Problem>> {
+        let _ = (node, by);
+        Box::pin(async { Err(failover_test_api::no_failover_tests()) })
+    }
+    /// REQ: UPS-014 (ADR-277) — the failover test running on `node`, if any, and the last
+    /// results it kept.
+    fn failover_test_status(
+        &self,
+        node: &str,
+    ) -> BoxFuture<Result<model::FailoverTestState, Problem>> {
+        let _ = node;
+        Box::pin(async { Err(failover_test_api::no_failover_tests()) })
+    }
     /// REQ: CLU-013 (T13.2) — the staged rollout in progress, the guard, and the pin (from the
     /// primary).
     fn rollout_status(&self) -> BoxFuture<Result<model::RolloutStatus, Problem>> {
@@ -1025,6 +1094,33 @@ pub enum DrillWrite {
     },
 }
 
+/// REQ: UPS-014 (ADR-277) — a failover test to start (or dry-run), as the API checked it (and
+/// as it crosses the cluster channel to the node it's for).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FailoverTestWrite {
+    /// The upstream group.
+    pub group: String,
+    /// Seconds, checked (15 to 300).
+    pub for_secs: u32,
+    /// Why (empty when none was given).
+    pub reason: String,
+    /// Who: the actor's name.
+    pub by: String,
+    /// Only check the preconditions; nothing is started.
+    pub dry_run: bool,
+    /// The node also asks each backup directly for lookups of made-up names and judges them
+    /// (true unless the request said otherwise; true whenever `probes_only`).
+    #[serde(default = "yes")]
+    pub probes: bool,
+    /// Only those lookups: no group changes its order, and maintenance doesn't refuse it.
+    #[serde(default)]
+    pub probes_only: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
 pub type Shared = Arc<dyn Backend>;
 
 /// REQ: OPS-011 — a support package made by the backend.
@@ -1080,6 +1176,9 @@ pub enum ManagedKind {
     /// REQ: OBS-024 (T13.1) — `[simulate]` (`/simulate-settings/default`): change simulation's
     /// switches and bounds; one entry, like the rate limit.
     Simulate,
+    /// REQ: API-015 (T48.1) — `[reverse_dns]` (`/reverse-dns/default`): devices named from reverse
+    /// DNS, and which addresses are looked up; one entry, like the rate limit.
+    ReverseDns,
     /// REQ: CLU-013 (T13.2) — `[cluster.rollout]` (`/cluster/rollout-settings/default`): staged
     /// rollouts' canaries, bake, and guard; one entry, like the rate limit. Admins only.
     Rollout,
@@ -1095,6 +1194,26 @@ pub enum ManagedKind {
     /// restricts this node's wildcard DNS listeners (`0.0.0.0` / `[::]`) to the named network
     /// interfaces (empty = all interfaces). Admins only; never replicated across a cluster.
     ListenInterfaces,
+    /// REQ: OPS-004, FLT-004 (ADR-240) — `[outbound]` (`/outbound-proxy/default`): carries update
+    /// checks and URL blocklist downloads through an HTTP CONNECT or SOCKS5 proxy. Credentials are
+    /// never shown back through the API or UI. Admins only.
+    OutboundProxy,
+}
+
+impl ManagedKind {
+    /// REQ: API-002, FLT-004 (ADR-261) — the name [`secret_fields`] knows this kind of entry by, if
+    /// its definition can hold a credential that is not shown back: an upstream, a list, a forward,
+    /// an alert destination.
+    #[must_use]
+    pub fn credential_kind(self) -> Option<&'static str> {
+        match self {
+            Self::Upstream => Some("upstream"),
+            Self::List => Some("list"),
+            Self::Forward => Some("forward"),
+            Self::AlertDestination => Some("alert_destination"),
+            _ => None,
+        }
+    }
 }
 
 /// REQ: T8.2, API-002 (ADR-181) — the credentials of a router, as a body pastes them, and the
@@ -1249,6 +1368,7 @@ fn rest_router(backend: Shared, auth: Arc<auth::Auth>) -> Router {
         .route("/api/v1/queries", get(queries))
         .route("/api/v1/queries/stream", get(queries_stream))
         .route("/api/v1/explain", get(explain))
+        .route("/api/v1/presets/lists", get(list_presets))
         .route("/api/v1/lists", get(lists))
         .route("/api/v1/groups", get(groups))
         .route("/api/v1/services", get(services))
@@ -1282,6 +1402,8 @@ fn rest_router(backend: Shared, auth: Arc<auth::Auth>) -> Router {
         .merge(kubernetes_api::routes(Arc::clone(&backend)))
         // REQ: CLU-014 — the running drill, reports, and the affinity view.
         .merge(drill_api::read_routes(Arc::clone(&backend)))
+        // REQ: UPS-014 (ADR-277) — the running failover test and the last results.
+        .merge(failover_test_api::read_routes(Arc::clone(&backend)))
         // REQ: OPS-014 — a node's version, update service, and latest update.
         .merge(update_api::read_routes(Arc::clone(&backend)))
         .merge(rhythm_api::routes(Arc::clone(&backend)))
@@ -1307,6 +1429,13 @@ fn rest_router(backend: Shared, auth: Arc<auth::Auth>) -> Router {
             lists_api::routes(Arc::clone(&backend), Arc::clone(&auth))
                 .route_layer(from_fn(auth::routes::require_operator)),
         )
+        // REQ: API-014, AGT-004 (ADR-268; GitHub issue #196) — the settings export names every device
+        // and local name: operator (agents: `config:read` and an operator-level role, and never a
+        // token restricted to a group).
+        .merge(
+            settings_api::routes(Arc::clone(&backend), Arc::clone(&auth))
+                .route_layer(from_fn(auth::routes::require_operator)),
+        )
         // REQ: AGT-007 (T7.1) — operators approve or reject agents' plans.
         .merge(
             plans::decide_routes(Arc::clone(&auth))
@@ -1328,6 +1457,12 @@ fn rest_router(backend: Shared, auth: Arc<auth::Auth>) -> Router {
             blocking_api::write_routes(Arc::clone(&backend), Arc::clone(&auth))
                 .route_layer(from_fn(auth::routes::require_operator)),
         )
+        // REQ: T8.2 (ADR-248) — a DHCP server on another host pushes its leases: operator, or an
+        // agent-kind token with the `dhcp:push` scope (which allows nothing else).
+        .merge(
+            dhcp_api::write_routes(Arc::clone(&backend), Arc::clone(&auth))
+                .route_layer(from_fn(auth::routes::require_operator)),
+        )
         // REQ: T8.2 (ADR-181) — routers hold credentials and say where they're sent: admin.
         .merge(
             config_api::router_routes(Arc::clone(&backend), Arc::clone(&auth))
@@ -1337,6 +1472,12 @@ fn rest_router(backend: Shared, auth: Arc<auth::Auth>) -> Router {
         // admin-only (never for agents).
         .merge(
             config_api::listen_interfaces_routes(Arc::clone(&backend), Arc::clone(&auth))
+                .route_layer(from_fn(auth::routes::require_admin)),
+        )
+        // REQ: OPS-004, FLT-004 (ADR-240) — `[outbound] proxy` carries update checks and URL
+        // blocklist downloads (and may hold proxy credentials): admin-only, never for agents.
+        .merge(
+            config_api::outbound_proxy_routes(Arc::clone(&backend), Arc::clone(&auth))
                 .route_layer(from_fn(auth::routes::require_admin)),
         )
         // REQ: CLU-013 — the rollout settings decide what every node serves: admin (agents:
@@ -1372,6 +1513,13 @@ fn rest_router(backend: Shared, auth: Arc<auth::Auth>) -> Router {
         .merge(
             drill_api::write_routes(Arc::clone(&backend), Arc::clone(&auth))
                 .route_layer(from_fn(auth::routes::require_operator)),
+        )
+        // REQ: UPS-014 (ADR-277) — a failover test sends the group's names to its backups for a
+        // time, and is the node's own state, outside the configuration: admin (agent tools: the
+        // permission `ops:failover_test`, which only an admin's API token can hold).
+        .merge(
+            failover_test_api::write_routes(Arc::clone(&backend), Arc::clone(&auth))
+                .route_layer(from_fn(auth::routes::require_admin)),
         )
         .merge(
             auth::routes::admin(Arc::clone(&auth))
@@ -1464,30 +1612,30 @@ async fn fallback(
         license(name = "Apache-2.0 OR MIT")
     ),
     paths(
-        system_info, system_health, health_overview::health_overview, system_probes, system_interfaces, maintenance_api::start, maintenance_api::end, update_api::node_update_status, update_api::node_update_request, drill_api::start, drill_api::end, drill_api::active, drill_api::list, drill_api::report, drill_api::affinity, upstream_checks, shadow_lists, overblocking, update_check, plans::list, plans::approve, plans::reject, cluster, compare::cluster_compare, rhythm_api::client_rhythm, timeline::client_timeline, config_api::cluster_promote, config_api::backup_download, support_api::make, support_api::map, git_hook, stats_summary, stats_timeseries, stats_top, stats_latency, stats_slo, attribution::slo_attribution, heatmap::stats_heatmap, flow::stats_flow, latency_heatmap::latency_heatmap, latency_heatmap::latency_exemplars, queries,
+        system_info, system_health, health_overview::health_overview, system_probes, system_interfaces, maintenance_api::start, maintenance_api::end, update_api::node_update_status, update_api::node_update_request, drill_api::start, drill_api::end, drill_api::active, drill_api::list, drill_api::report, drill_api::affinity, failover_test_api::start, failover_test_api::end, failover_test_api::status, upstream_checks, shadow_lists, overblocking, update_check, plans::list, plans::approve, plans::reject, cluster, compare::cluster_compare, rhythm_api::client_rhythm, timeline::client_timeline, config_api::cluster_promote, config_api::backup_download, support_api::make, support_api::map, git_hook, stats_summary, stats_timeseries, stats_top, stats_latency, stats_slo, attribution::slo_attribution, heatmap::stats_heatmap, flow::stats_flow, latency_heatmap::latency_heatmap, latency_heatmap::latency_exemplars, queries,
         queries_stream,
-        explain, lists, groups, services, clients, upstreams,
+        explain, lists, list_presets, groups, services, clients, upstreams,
         auth::routes::status, auth::routes::setup, auth::routes::login, auth::routes::logout,
         auth::routes::get_me, auth::routes::change_password, auth::routes::totp_setup,
-        auth::routes::totp_enable, auth::routes::totp_disable, auth::routes::list_tokens,
+        auth::routes::totp_enable, auth::routes::totp_disable, auth::routes::list_tokens, auth::routes::token_scopes,
         auth::routes::create_token, auth::routes::delete_token, auth::routes::open_display, auth::routes::list_displays, auth::routes::create_display, auth::routes::revoke_display, auth::routes::list_users,
         auth::routes::create_user, auth::routes::update_user, auth::routes::delete_user,
         auth::routes::user_tokens, auth::routes::revoke_user_token,
         auth::routes::audit_log, auth::routes::audit_verify, auth::routes::oidc_start,
         auth::routes::oidc_callback, config_api::put_client, config_api::delete_client,
-        local_names, zones, alerts_status, config_api::put_alert_destination, config_api::delete_alert_destination, config_api::put_alert_rule, config_api::delete_alert_rule, config_api::test_alert_destination, config_api::check_upstream, config_api::check_list, lists_api::check_now, lists_api::refresh_now, config_api::put_schedule, config_api::delete_schedule, config_api::put_router, config_api::delete_router, config_api::put_anomaly_mute, config_api::delete_anomaly_mute, config_api::put_ratelimit, config_api::delete_ratelimit, config_api::put_exclusions, config_api::delete_exclusions, config_api::put_simulate_settings, config_api::delete_simulate_settings, config_api::put_rollout_settings, config_api::delete_rollout_settings, config_api::put_listen_interfaces, config_api::delete_listen_interfaces, rollout_api::rollout_status, rollout_api::cluster_versions, rollout_api::rollout_promote, rollout_api::rollout_abort, rollout_api::pin_version, rollout_api::unpin_cluster, cluster_nodes_api::remove_node, simulate_api::simulate, identify_api::identities, identify_api::identity, kubernetes_api::workloads, kubernetes_api::status, config_api::put_kubernetes_map, config_api::delete_kubernetes_map, forwards, rules, anomalies, annotations_api::list_annotations, annotations_api::add_note, anomaly_api::acknowledge, anomaly_api::unacknowledge, new_domains, vqlog_query, dhcp_leases, cache_api::stats, cache_api::lookup, cache_api::entries, cache_api::flush, blocking_api::state, blocking_api::pause, blocking_api::resume, config_entries, config_api::put_upstream, config_api::delete_upstream, config_api::put_upstream_group, config_api::delete_upstream_group, config_api::put_list, config_api::delete_list, config_api::put_group, config_api::delete_group, config_api::put_records, config_api::delete_records, config_api::put_rule, config_api::delete_rule,
+        local_names, zones, alerts_status, config_api::put_alert_destination, config_api::delete_alert_destination, config_api::put_alert_rule, config_api::delete_alert_rule, config_api::test_alert_destination, config_api::check_upstream, config_api::check_list, lists_api::check_now, lists_api::refresh_now, settings_api::settings_export, settings_api::settings_import, config_api::put_schedule, config_api::delete_schedule, config_api::put_router, config_api::delete_router, config_api::put_anomaly_mute, config_api::delete_anomaly_mute, config_api::put_ratelimit, config_api::delete_ratelimit, config_api::put_exclusions, config_api::delete_exclusions, config_api::put_simulate_settings, config_api::delete_simulate_settings, config_api::put_reverse_dns, config_api::delete_reverse_dns, config_api::put_rollout_settings, config_api::delete_rollout_settings, config_api::put_listen_interfaces, config_api::delete_listen_interfaces, config_api::put_outbound_proxy, config_api::delete_outbound_proxy, rollout_api::rollout_status, rollout_api::cluster_versions, rollout_api::rollout_promote, rollout_api::rollout_abort, rollout_api::pin_version, rollout_api::unpin_cluster, cluster_nodes_api::remove_node, simulate_api::simulate, identify_api::identities, identify_api::identity, kubernetes_api::workloads, kubernetes_api::status, config_api::put_kubernetes_map, config_api::delete_kubernetes_map, forwards, rules, anomalies, annotations_api::list_annotations, annotations_api::add_note, anomaly_api::acknowledge, anomaly_api::unacknowledge, new_domains, vqlog_query, dhcp_leases, dhcp_api::push, cache_api::stats, cache_api::lookup, cache_api::entries, cache_api::flush, blocking_api::state, blocking_api::pause, blocking_api::resume, config_entries, config_api::put_upstream, config_api::delete_upstream, config_api::put_upstream_group, config_api::delete_upstream_group, config_api::put_list, config_api::delete_list, config_api::put_group, config_api::delete_group, config_api::put_records, config_api::delete_records, config_api::put_rule, config_api::delete_rule,
         config_api::put_forward, config_api::delete_forward
     ),
     components(schemas(
-        Problem, problem::Code, model::NodeUpdate, model::NodeUpdateRequest, model::NodeUpdatePending, model::NodeUpdateRun, model::NodeUpdateHeld, SystemInfo, MaskedClients, ClusterInfo, ClusterPeer, ClusterView, ClusterNode, ClusterEvent, ClusterCheck, ClusterConflict, ClusterFailover, ClusterSource, HostReport, HostInfo, HostPoint, model::RuleInput, model::RuleInfo, model::CacheNodeStats, model::CacheEntry, model::CacheLookup, model::CacheFlushRequest, model::CacheFlushNode, model::CacheFlushResult, model::CacheSettings, model::CacheWarmStart, model::CachePoint, model::CacheSizing, model::CacheSizingStep, model::CacheMakeup, model::CacheTopEntry, model::CacheNodeEntries, model::BlockingRequest, model::BlockingNode, model::PauseInfo, model::ConfigEntry, plans::Plan, model::ServiceInfo, PromoteRequest, model::PromotePlan, Summary, TimeBucket, TopItem, model::ClientStatusCounts, LatencyRow, QueryPage, QueryRow,
+        Problem, problem::Code, model::NodeUpdate, model::NodeUpdateRequest, model::NodeUpdatePending, model::NodeUpdateRun, model::NodeUpdateHeld, SystemInfo, MaskedClients, ClusterInfo, ClusterPeer, ClusterView, ClusterNode, ClusterEvent, ClusterCheck, ClusterConflict, ClusterFailover, ClusterSource, HostReport, HostInfo, HostPoint, model::RuleInput, model::RuleInfo, model::CacheNodeStats, model::AnswerRecord, model::CacheEntry, model::CacheLookup, model::CacheFlushRequest, model::CacheFlushNode, model::CacheFlushResult, model::CacheSettings, model::CacheWarmStart, model::CachePoint, model::CacheSizing, model::CacheSizingStep, model::CacheMakeup, model::CacheTopEntry, model::CacheNodeEntries, model::BlockingRequest, model::BlockingNode, model::PauseInfo, model::ConfigEntry, plans::Plan, model::ServiceInfo, PromoteRequest, model::PromotePlan, Summary, TimeBucket, TopItem, model::ClientStatusCounts, LatencyRow, QueryPage, QueryRow,
         TailDropped,
         ScanStats, Explanation, ExplainClient, ExplainBlock, ExplainFilter, ExplainRule,
-        ExplainLine, ExplainRoute, ListInfo, GroupInfo, ClientInfo, ClientInput, ClientChange, LocalName, RecordInput, RecordsInput, ForwardInfo, ForwardInput, ConfigChange, AnomalyFinding, model::AnomalyAckInfo, model::AnomalyAckRequest, model::AnomalyAckResult, model::Annotation, model::AnnotationPage, model::NoteRequest, model::Health, model::HealthReason, health_overview::OverviewAnswer, health_overview::HealthOverview, health_overview::HealthSummary, health_overview::SummaryEvent, health_overview::SummaryText, health_overview::Coded, health_overview::CodedParam, health_overview::OverviewStatus, health_overview::OverviewIncident, health_overview::OverviewSignals, health_overview::ResolutionSignal, health_overview::LatencySignal, health_overview::NodesSignal, health_overview::UpstreamsSignal, health_overview::ClientsSignal, health_overview::OverviewSeries, health_overview::CauseSeries, health_overview::NodeRow, health_overview::NodeRun, health_overview::UpstreamRow, health_overview::OverviewEvent, health_overview::OverviewCheck, health_overview::MissingNode, model::NodeMaintenance, model::MaintenanceRequest, model::MaintenanceResult, model::DrillAll, model::DrillTargets, model::DrillRequest, model::DrillMode, model::DrillCheck, model::DrillTargetDevice, model::DrillStart, model::ActiveDrill, model::DrillDevice, model::DrillNodeCount, model::DrillSummary, model::DrillReport, model::DrillPage, model::AffinityNode, model::AffinityRow, model::AffinityPage, model::GuardReadings, model::ClusterPin, model::ClusterRollout, model::RolloutFailure, model::RolloutNode, model::RolloutStatus, model::ClusterVersion, model::ClusterVersions, model::PinRequest, model::RolloutAction, model::NodeRemoval, model::SupportPackageRequest, model::DeviceIdentity, model::IdentityEvidence, model::WorkloadEvidence, model::ExplainWorkload, model::WorkloadInfo, model::WorkloadPod, model::WorkloadPage, model::KubernetesStatus, model::MatchedDomain, model::IdentityRunnerUp, model::Simulation, model::SimulatedClass, model::SimulatedName, model::SimulatedDevice, model::SimulatedGroup, model::SimulateRequest, model::SloStatus, attribution::SloAttribution, attribution::AttributionBudget, attribution::AttributionPoint, attribution::AttributionRow, attribution::AttributionCoverage, heatmap::Heatmap, flow::QueryFlow, flow::FlowNode, flow::FlowLink, compare::NodeCompare, compare::NodeNumbers, compare::NodeSeries, compare::NodeFinding, rhythm_api::ClientRhythm, rhythm_api::RhythmDomain, timeline::DeviceTimeline, timeline::TimelineLane, timeline::TimelineEvent, latency_heatmap::LatencyHeatmap, latency_heatmap::LatencyExemplar, latency_heatmap::LatencyExemplars, model::SloObjective, model::SloBurn, model::ProbeResult, model::NetworkInterface, model::UpstreamChecks, model::UpstreamQuality, model::EdeCount, model::UpstreamDisagreement, model::ShadowListStats, model::NameCount, model::OverblockSuspect, NewDomain, VqlogResult, VqlogCost, ZoneInfo, model::RewriteInfo, model::AlertsStatus, model::FiringAlert, model::AlertDelivery, model::AlertTest, model::CheckResult, model::ListNowResult, ListShare, DhcpLease, UpstreamInfo, Step, TopKind,
+        ExplainLine, ExplainRoute, ListPreset, ListInfo, GroupInfo, ClientInfo, ClientInput, ClientChange, LocalName, RecordInput, RecordsInput, ForwardInfo, ForwardInput, ConfigChange, model::SettingsImport, model::SettingsImportEntry, AnomalyFinding, model::AnomalyAckInfo, model::AnomalyAckRequest, model::AnomalyAckResult, model::Annotation, model::AnnotationPage, model::NoteRequest, model::Health, model::HealthReason, health_overview::OverviewAnswer, health_overview::HealthOverview, health_overview::HealthSummary, health_overview::SummaryEvent, health_overview::SummaryText, health_overview::Coded, health_overview::CodedParam, health_overview::OverviewStatus, health_overview::OverviewIncident, health_overview::OverviewSignals, health_overview::ResolutionSignal, health_overview::LatencySignal, health_overview::NodesSignal, health_overview::UpstreamsSignal, health_overview::ClientsSignal, health_overview::OverviewSeries, health_overview::CauseSeries, health_overview::NodeRow, health_overview::NodeRun, health_overview::UpstreamRow, health_overview::OverviewEvent, health_overview::OverviewCheck, health_overview::MissingNode, model::NodeMaintenance, model::MaintenanceRequest, model::MaintenanceResult, model::DrillAll, model::DrillTargets, model::DrillRequest, model::DrillMode, model::DrillCheck, model::DrillTargetDevice, model::DrillStart, model::ActiveDrill, model::DrillDevice, model::DrillNodeCount, model::DrillSummary, model::DrillReport, model::DrillPage, model::AffinityNode, model::AffinityRow, model::AffinityPage, model::FailoverTestRequest, model::FailoverTestCheck, model::FailoverTestStart, model::FailoverTestProbe, model::ActiveFailoverTest, model::FailoverTestUpstream, model::FailoverTestResult, model::FailoverTestState, model::GuardReadings, model::ClusterPin, model::ClusterRollout, model::RolloutFailure, model::RolloutNode, model::RolloutStatus, model::ClusterVersion, model::ClusterVersions, model::PinRequest, model::RolloutAction, model::NodeRemoval, model::SupportPackageRequest, model::DeviceIdentity, model::IdentityEvidence, model::WorkloadEvidence, model::ExplainWorkload, model::WorkloadInfo, model::WorkloadPod, model::WorkloadPage, model::KubernetesStatus, model::MatchedDomain, model::IdentityRunnerUp, model::Simulation, model::SimulatedClass, model::SimulatedName, model::SimulatedDevice, model::SimulatedGroup, model::SimulateRequest, model::SloStatus, attribution::SloAttribution, attribution::AttributionBudget, attribution::AttributionPoint, attribution::AttributionRow, attribution::AttributionCoverage, heatmap::Heatmap, flow::QueryFlow, flow::FlowNode, flow::FlowLink, compare::NodeCompare, compare::NodeNumbers, compare::NodeSeries, compare::NodeFinding, rhythm_api::ClientRhythm, rhythm_api::RhythmDomain, timeline::DeviceTimeline, timeline::TimelineLane, timeline::TimelineEvent, latency_heatmap::LatencyHeatmap, latency_heatmap::LatencyExemplar, latency_heatmap::LatencyExemplars, model::SloObjective, model::SloBurn, model::ProbeResult, model::NetworkInterface, model::UpstreamChecks, model::UpstreamQuality, model::EdeCount, model::UpstreamDisagreement, model::ShadowListStats, model::NameCount, model::OverblockSuspect, NewDomain, VqlogResult, VqlogCost, ZoneInfo, model::RewriteInfo, model::AlertsStatus, model::FiringAlert, model::AlertDelivery, model::AlertTest, model::CheckResult, model::ListNowResult, ListShare, DhcpLease, model::DhcpLeasePush, model::DhcpLeaseIn, model::DhcpLeasePushed, UpstreamInfo, Step, TopKind,
         Hour, model::TopHour, LatencyBy, NameMatch, auth::Role, auth::Scope, auth::routes::Me,
         auth::routes::AuthStatus, auth::routes::SetupRequest, auth::routes::LoginRequest,
         auth::routes::LoginResponse, auth::routes::PasswordChange, auth::routes::TotpSetup,
         auth::routes::TotpCode, auth::routes::PasswordConfirm, auth::routes::RecoveryCodes,
-        auth::routes::TokenInfo, auth::routes::TokenKind, auth::routes::CreateToken, auth::routes::NewToken, auth::routes::DisplayInfo, auth::routes::CreateDisplay, auth::routes::NewDisplay, auth::routes::OpenDisplay, auth::routes::DisplayOpened,
+        auth::routes::TokenInfo, auth::routes::TokenKind, auth::routes::CreateToken, auth::routes::NewToken, auth::routes::TokenScope, auth::routes::TokenScopes, auth::agent::ScopeGroup, auth::routes::DisplayInfo, auth::routes::CreateDisplay, auth::routes::NewDisplay, auth::routes::OpenDisplay, auth::routes::DisplayOpened,
         auth::routes::UserInfo, auth::routes::UserList, auth::PasswordLogin,
         auth::routes::CreateUser, auth::routes::UpdateUser,
         auth::routes::AuditInfo, auth::routes::AuditPage, auth::routes::AuditVerify,
@@ -2389,6 +2537,30 @@ async fn explain(
     Ok(Json(e))
 }
 
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+struct ListPreset {
+    name: String,
+    title: String,
+    url: String,
+    description: String,
+}
+
+/// Suggested blocklists.
+///
+/// The curated starter lists with their source URLs and memory notes. Add a list by
+/// sending its name and URL through the normal list configuration endpoint.
+#[utoipa::path(get, path = "/api/v1/presets/lists", tag = "config",
+    responses((status = 200, body = [ListPreset], description = "Suggested lists.")))]
+async fn list_presets() -> Result<Json<Vec<ListPreset>>, Problem> {
+    #[derive(serde::Deserialize)]
+    struct Catalog {
+        list: Vec<ListPreset>,
+    }
+    toml::from_str::<Catalog>(include_str!("../../../presets/lists.toml"))
+        .map(|c| Json(c.list))
+        .map_err(|e| Problem::internal(format!("invalid built-in list catalog: {e}")))
+}
+
 /// Filter lists and their download state.
 ///
 /// Every configured list with its kind (block/allow), source, download state (`ok`, `failed`,
@@ -2414,6 +2586,8 @@ async fn lists(
         let mut items = bk.lists();
         for l in &mut items {
             l.hits = hits.get(&l.name).copied().unwrap_or(0);
+            // REQ: API-002, FLT-004 (ADR-261) — a list's address without the credentials in it.
+            l.source = secret_fields::hide_url_credentials(&l.source);
             // REQ: FLT-004, API-002 (ADR-180) — what went wrong reading a local file (a line of
             // it, whether it is there) is an administrator's to see; the node's log has it too.
             if !admin && l.error.is_some() && l.local {
@@ -2651,8 +2825,9 @@ async fn vqlog_query(
 /// error, if it failed). Rules are checked on the cluster's primary; on another node
 /// `evaluating` is false. The destinations and rules themselves are configuration:
 /// `GET /api/v1/config/entries?kind=alert_destination` and `kind=alert_rule`. An agent reads a
-/// failing list's alert without the text of a line it quotes (AGT-009); the messages sent to the
-/// destinations are unchanged.
+/// failing list's alert without the text of a line it quotes (AGT-009), and a failed delivery as
+/// "not delivered" without the error (ADR-255); the messages sent to the destinations are
+/// unchanged.
 #[utoipa::path(get, path = "/api/v1/alerts", tag = "stats",
     responses((status = 200, body = model::AlertsStatus, description = "The result.")))]
 async fn alerts_status(
@@ -2660,10 +2835,24 @@ async fn alerts_status(
     ext: axum::http::Extensions,
 ) -> Json<model::AlertsStatus> {
     let mut status = b.alerts_status();
+    // REQ: API-002, OBS-010 (ADR-261) — a delivery's error can quote the address it sent to: the
+    // credentials in it (a token in the query, a login) are not shown, to anyone.
+    for d in &mut status.deliveries {
+        if let Some(e) = d.error.as_mut() {
+            *e = secret_fields::hide_urls_in_text(e);
+        }
+    }
     if auth::routes::principal(&ext).is_ok_and(|p| p.agent.is_some()) {
         // REQ: AGT-009, FLT-004 (ADR-206) — `list_failing` carries the list's error.
         for f in &mut status.firing {
             f.summary = config_api::error_without_text(&f.summary);
+        }
+        // REQ: AGT-009, OBS-010 (ADR-255) — the last send's error is what a server or the
+        // network said: an agent is told only that it wasn't delivered, as for the test send.
+        for d in &mut status.deliveries {
+            if d.error.is_some() {
+                d.error = Some(config_api::AGENT_ALERT_DELIVERY_ERROR.to_owned());
+            }
         }
     }
     Json(status)
@@ -2709,7 +2898,13 @@ async fn local_names(State(b): State<Shared>) -> Result<impl IntoResponse, Probl
     responses((status = 200, body = Items<ForwardInfo>, description = "The result.")))]
 async fn forwards(State(b): State<Shared>) -> Result<impl IntoResponse, Problem> {
     // REQ: CLU-004 (ADR-174) — the version can wait for the primary: off the worker.
-    let (version, items) = blocking(move || Ok((b.config_version(), b.forwards()))).await?;
+    let (version, mut items) = blocking(move || Ok((b.config_version(), b.forwards()))).await?;
+    // REQ: API-002, FLT-004 (ADR-261) — a server's address without the credentials in it.
+    for f in &mut items {
+        for s in &mut f.servers {
+            *s = secret_fields::hide_url_credentials(s);
+        }
+    }
     Ok((
         [(axum::http::header::ETAG, format!("\"{version}\""))],
         Json(Items {
@@ -2725,9 +2920,19 @@ async fn forwards(State(b): State<Shared>) -> Result<impl IntoResponse, Problem>
 /// from (ADR-069): `file`, `added` (made through the UI or API), `override` (replaces the
 /// config files' entry of the same name), or `hidden` (the files' entry is left out; listed so
 /// it can be brought back). `DELETE` on an override's or a hidden entry's path brings the
-/// files' version back. Secrets aren't part of these sections. A router's key-file paths and
-/// `username` are shown to an administrator only (their own sign-in or an admin API token);
-/// everyone gets each router's `credentials` status.
+/// files' version back. Credentials in a definition are not shown back, to anyone, an
+/// administrator included: an upstream's `headers` values and `args` read `(hidden)` (the names
+/// and the number of arguments stay), and the password of the user part and every query value of
+/// an upstream's `url`, `proxy` and `relay`, of a list's or an alert destination's `url` and of a
+/// forwarded domain's servers read `(hidden)` (scheme, host, port and path stay). Writing a
+/// definition back as it was read keeps the stored value of each, while the definition still goes
+/// where the stored one went (each address keeps its scheme, host, port and path, and every field
+/// that only tunes it, such as a weight or a timeout, may change; the resolver, proxy, relay and
+/// TLS fields may not; the headers that name the site on a server stay as stored, and a header is
+/// added or renamed by writing the hidden values again); a `(hidden)` with nothing stored to keep, or in a definition that moved, is
+/// refused (422) and the answer names the field. A
+/// router's key-file paths and `username` are shown to an administrator only (their own sign-in or
+/// an admin API token); everyone gets each router's `credentials` status.
 #[utoipa::path(get, path = "/api/v1/config/entries", tag = "config",
     params(EntriesQuery),
     responses((status = 200, body = Items<ConfigEntry>, description = "The entries, by kind and name.")))]
@@ -2742,6 +2947,16 @@ async fn config_entries(
     let mut items = blocking(move || Ok(b.config_entries(q.kind.as_deref()))).await?;
     if !admin {
         items.iter_mut().for_each(redact_router);
+    }
+    // REQ: OPS-004, FLT-004 (ADR-240) — proxy credentials are never shown back through the API or UI.
+    items.iter_mut().for_each(redact_outbound_entry);
+    // REQ: API-002, FLT-004 (ADR-261) — nor those of an upstream's, a list's or a forwarded
+    // domain's definition, whoever reads (applied here, where the answer leaves the node, so a
+    // replica's copy of the primary's entries is hidden too).
+    for e in &mut items {
+        if let Some(def) = e.definition.as_mut() {
+            secret_fields::hide_credentials(&e.kind, def);
+        }
     }
     Ok(Json(Items {
         missing_nodes: Vec::new(),
@@ -2798,6 +3013,66 @@ pub(crate) fn mask_router_diff(ops: &mut [serde_json::Value]) {
 /// operator, any agent token, an MCP resource read): without where its keys are (the `*_file`
 /// fields) and who it signs in as (`username`). Its `credentials` status stays. Applied where
 /// the answer leaves the node, so a replica's copy of the primary's entries is redacted too.
+/// REQ: OPS-004, FLT-004 (ADR-240) — strips `user:password@` from a proxy URL so credentials
+/// never appear in API responses, diffs, audit logs, or the UI.
+pub fn redact_proxy_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let Some((_, hostport)) = rest.rsplit_once('@') else {
+        return url.to_owned();
+    };
+    format!("{scheme}://***@{hostport}")
+}
+
+/// REQ: OPS-004, FLT-004 (ADR-240) — redacts `proxy` credentials inside an `[outbound]` JSON object.
+pub fn redact_outbound_value(v: &mut serde_json::Value) {
+    if let Some(masked) = v
+        .get("proxy")
+        .and_then(serde_json::Value::as_str)
+        .map(redact_proxy_url)
+        && let Some(slot) = v.get_mut("proxy")
+    {
+        *slot = serde_json::Value::String(masked);
+    }
+}
+
+fn redact_outbound_entry(e: &mut ConfigEntry) {
+    if e.kind == "outbound_proxy"
+        && let Some(def) = e.definition.as_mut()
+    {
+        redact_outbound_value(def);
+    }
+}
+
+/// REQ: OPS-004, FLT-004 (ADR-240) — masks proxy credentials in JSON Patch diffs (rollouts, pins,
+/// `409 cluster_pinned`) regardless of caller role.
+pub(crate) fn mask_outbound_diff(ops: &mut [serde_json::Value]) {
+    for op in ops {
+        let path = op
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        if parts.first() != Some(&"outbound") {
+            continue;
+        }
+        let Some(value) = op.get_mut("value") else {
+            continue;
+        };
+        match parts.get(1) {
+            None => redact_outbound_value(value),
+            Some(&"proxy") => {
+                if let Some(s) = value.as_str() {
+                    *value = serde_json::Value::String(redact_proxy_url(s));
+                }
+            }
+            Some(_) => {}
+        }
+    }
+}
+
 fn redact_router(e: &mut ConfigEntry) {
     if e.kind != "router" {
         return;
@@ -2841,9 +3116,14 @@ async fn rules(State(b): State<Shared>) -> Result<impl IntoResponse, Problem> {
 #[utoipa::path(get, path = "/api/v1/upstreams", tag = "config",
     responses((status = 200, body = Items<UpstreamInfo>, description = "The result.")))]
 async fn upstreams(State(b): State<Shared>) -> Json<Items<UpstreamInfo>> {
+    let mut items = b.upstreams();
+    // REQ: API-002, FLT-004 (ADR-261) — an endpoint without the credentials in its address.
+    for u in &mut items {
+        u.endpoint = secret_fields::hide_url_credentials(&u.endpoint);
+    }
     Json(Items {
         missing_nodes: Vec::new(),
-        items: b.upstreams(),
+        items,
     })
 }
 

@@ -398,6 +398,7 @@ mod tests {
     // `Federated::overview` builds them. Every node together may be under the thresholds while one
     // node is not.
     #[test]
+    #[allow(clippy::too_many_lines)] // one fixture: two nodes through the whole assembly
     fn obs_040_the_tile_and_the_banner_come_from_the_same_data() {
         use telltale_api::health_overview::parts::{self, OverviewPart, SelfReport};
         use telltale_api::health_overview::{Inputs, LabelledPart, assemble};
@@ -446,7 +447,10 @@ mod tests {
                     probes: &[],
                     cert_warn_days: 14,
                     kubernetes_stale_s: None,
+                    kubernetes_missing_s: None,
                     history: None,
+                    unrouted_without_upstream: false,
+                    stored_refused: None,
                 });
                 reasons.extend(found.iter().cloned().map(|mut r| {
                     r.node = Some((*id).to_owned());
@@ -552,6 +556,67 @@ mod tests {
                 assert!(!text.contains(leak), "{leak} in {text}");
             }
         }
+    }
+
+    // REQ: UPS-007, OBS-015, OBS-040 (ADR-273) — a serving node whose running router has upstream
+    // groups, no `default` and no route that applies to every query says so where health is read
+    // (`GET /api/v1/system/health`) and in the overview: the level is severe, the reason is the
+    // severe `no_default_upstream`, the upstreams signal is severe and so is the verdict. With a
+    // `default`, or with such a route, none of it; a router with no group says nothing.
+    #[test]
+    fn obs_015_a_node_without_a_default_group_reports_it_in_health_and_overview() {
+        let node = |toml: &str| {
+            let src = crate::http::tests::sources();
+            let cfg = telltale_config::Loader::new()
+                .toml_str("t.toml", toml)
+                .env(Vec::<(String, String)>::new())
+                .load()
+                .map_err(|e| format!("{e:?}"))
+                .unwrap()
+                .config;
+            src.pipeline.reload(
+                Arc::new(telltale_upstream::Router::from_config(&cfg).unwrap()),
+                crate::pipeline::Policy::from_config(&cfg, telltale_policy::LocalData::default()),
+            );
+            crate::api_backend::ApiBackend { src: Arc::new(src) }
+        };
+        let base = "[[upstream]]\nname = \"a\"\nurl = \"udp://192.0.2.1:53\"\n\
+                    [[upstream_group]]\nname = \"edge\"\nmembers = [\"a\"]\n";
+        let reasons = |api: &crate::api_backend::ApiBackend| -> Vec<String> {
+            api.health()
+                .reasons
+                .into_iter()
+                .filter(|r| r.code == "no_default_upstream")
+                .map(|r| r.level)
+                .collect()
+        };
+
+        let api = node(base);
+        assert_eq!(reasons(&api), ["severe"]);
+        assert_eq!(api.health().level, "severe");
+        let o = api.health_overview(Range::Hour, Detail::Full).unwrap();
+        assert_eq!(o.status.level, "severe");
+        assert_eq!(o.signals.upstreams.level, "severe");
+        assert_eq!(o.status.headline.code, "no_default_upstream");
+
+        for fixed in [
+            format!("{base}[[upstream_group]]\nname = \"default\"\nmembers = [\"a\"]\n"),
+            format!("{base}[[route]]\nmatch_suffix = [\".\"]\nupstream_group = \"edge\"\n"),
+        ] {
+            let api = node(&fixed);
+            assert_eq!(reasons(&api), Vec::<String>::new(), "{fixed}");
+            let o = api.health_overview(Range::Hour, Detail::Full).unwrap();
+            assert_eq!(o.signals.upstreams.level, "healthy", "{fixed}");
+        }
+
+        // Not serving: the node says that and nothing about its groups.
+        let api = node(base);
+        api.src.readiness.set_stopping();
+        assert_eq!(reasons(&api), Vec::<String>::new());
+        assert!(
+            api.health().reasons.iter().any(|r| r.code == "not_serving"),
+            "a node that is shutting down says so"
+        );
     }
 }
 

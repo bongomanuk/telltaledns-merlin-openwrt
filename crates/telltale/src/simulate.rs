@@ -693,6 +693,9 @@ impl Decider {
         snapshots: &[Arc<Matcher>],
         changed: &BTreeSet<String>,
     ) -> Result<Self, String> {
+        // REQ: UPS-011 (ADR-251) — a plugin upstream of the candidate starts no program here: this
+        // runs on a thread of its own with no Tokio runtime, and `plugin::supervise` starts
+        // nothing without one. Run it on a runtime (`spawn_blocking`) and it would start one.
         let (router, policy) = crate::server::build_candidate(&cfg).map_err(|e| e.join("; "))?;
         let names: Vec<Arc<str>> = enabled_lists(&cfg)
             .iter()
@@ -850,6 +853,7 @@ impl Decider {
             &self.policy,
             &q,
             row.ip,
+            row.forwarded && self.policy.forwarded_only(row.ip),
             clients.group_names(ident),
         ) {
             Ok(s) => s,
@@ -1025,6 +1029,9 @@ struct RowIn<'a> {
     /// REQ: OBS-024, FLT-005 (ADR-220) — the site of the node that logged it, when that isn't this
     /// node's (a row shipped here from another site's node): `None` for this node's own rows.
     site: Option<&'a str>,
+    /// REQ: FLT-006 (ADR-238) — a forwarder sent it: it wasn't refused, though its client may not
+    /// ask itself.
+    forwarded: bool,
 }
 
 /// Logged outcomes that went through the decision: rate-limited, malformed, dropped, and
@@ -1425,8 +1432,8 @@ fn scan(
 
 /// A remembered pair of decisions: name, type, address, logged group, both schedule states, and
 /// the site the row was logged at (the log directory: an address means one thing at one site and
-/// another at the next).
-type MemoKey = (String, u16, IpAddr, u16, usize, usize, Option<String>);
+/// another at the next), and whether a forwarder sent it.
+type MemoKey = (String, u16, IpAddr, u16, usize, usize, Option<String>, bool);
 
 /// Both configurations' decisions over the replayed rows.
 struct Replay<'a> {
@@ -1457,6 +1464,7 @@ impl Replay<'_> {
             qtype: r.qtype,
             group,
             site,
+            forwarded: r.status != Status::Refused && self.base.policy.forwarded_only(ip),
         };
         let key = (
             r.name.clone(),
@@ -1466,6 +1474,7 @@ impl Replay<'_> {
             self.base.state(row.ts_s),
             self.cand.state(row.ts_s),
             site.map(str::to_owned),
+            row.forwarded,
         );
         let (b, c) = if let Some(v) = self.memo.get(&key) {
             v.clone()
@@ -1815,6 +1824,69 @@ pub(crate) async fn simulate(
     candidate: Arc<Config>,
     opts: &telltale_api::SimulateOpts,
 ) -> Result<Option<Simulation>, Problem> {
+    simulate_with(src, current, candidate, None, opts).await
+}
+
+/// REQ: UPS-011, CLU-003 (ADR-251) — the shared parts of the two configurations as the cluster
+/// holds them (plugin upstreams included), which the peers are sent when this node replays
+/// something else: it leaves out the plugin upstreams that its own configuration doesn't allow,
+/// and a peer that runs them must replay what the cluster publishes.
+pub(crate) struct PeerShared {
+    pub(crate) current: serde_json::Value,
+    pub(crate) candidate: serde_json::Value,
+}
+
+/// REQ: UPS-011, CLU-003 (ADR-251) — what `POST /api/v1/simulate` replays and sends: the posted
+/// shared configuration merged as this node would run it (`candidate`, with `current` the
+/// configuration in effect), and, for the peers, the same two as the cluster holds them: the
+/// shared part the node received (what it publishes), and the candidate as received. The same kind
+/// of parts the dry-run path sends.
+pub(crate) fn for_post(
+    src: &crate::http::Sources,
+    shared: &serde_json::Value,
+) -> Result<(Arc<Config>, Config, PeerShared), Vec<telltale_config::ConfigError>> {
+    let (received, run) = crate::replication::candidate_for_node(&src.file_config.load(), shared)?;
+    let now = src.running();
+    let current = now
+        .received_shared
+        .clone()
+        .unwrap_or_else(|| telltale_config::shared::shared_part(&now.config));
+    // The peers get the candidate under this node's download settings, as in the other path.
+    let candidate = with_this_nodes_downloads(&now.config, &received);
+    Ok((
+        Arc::clone(&now.config),
+        run,
+        PeerShared {
+            current,
+            candidate: telltale_config::shared::shared_part(&candidate),
+        },
+    ))
+}
+
+/// The shared parts sent to the peers: `peers` when given, else those of what this node replays.
+fn peer_parts(
+    peers: Option<PeerShared>,
+    current: &Config,
+    candidate: &Config,
+) -> (serde_json::Value, serde_json::Value) {
+    match peers {
+        Some(p) => (p.current, p.candidate),
+        None => (
+            telltale_config::shared::shared_part(current),
+            telltale_config::shared::shared_part(candidate),
+        ),
+    }
+}
+
+/// [`simulate`], sending `peers` to the other nodes in place of the shared parts of `current` and
+/// `candidate` when it has them.
+pub(crate) async fn simulate_with(
+    src: &Arc<crate::http::Sources>,
+    current: Arc<Config>,
+    candidate: Arc<Config>,
+    peers: Option<PeerShared>,
+    opts: &telltale_api::SimulateOpts,
+) -> Result<Option<Simulation>, Problem> {
     let running = src.config.load_full();
     if opts.auto && !running.simulate.plans_by_default {
         return Ok(None);
@@ -1845,9 +1917,10 @@ pub(crate) async fn simulate(
     )?;
     // Peers run while this node does.
     let peers = src.cluster.as_ref().map(|cluster| {
+        let (peer_current, peer_candidate) = peer_parts(peers, &current, &candidate);
         let req = Remote {
-            current: telltale_config::shared::shared_part(&current),
-            candidate: telltale_config::shared::shared_part(&candidate),
+            current: peer_current,
+            candidate: peer_candidate,
             window: w,
             devices_only,
             sent_ms: now_ms(),
@@ -1935,7 +2008,7 @@ pub(crate) async fn handle(
         }
         let file = src.file_config.load_full();
         let merge = |shared: &serde_json::Value| {
-            telltale_config::shared::with_shared(&file, shared).map_err(|errs| {
+            crate::replication::with_shared_for_node(&file, shared).map_err(|errs| {
                 Problem::new(
                     Code::InvalidConfig,
                     errs.iter()

@@ -337,3 +337,98 @@ endpoint = [
   { url = "tls://dot.pub" },
   { url = "https://doh.pub/dns-query" },
 ]
+
+# ------------------------------------------------- DNS4EU public resolver (Europe)
+#
+# https://joindns4.eu/for-public documents all five variants and their addresses.
+# DNSSEC validation is documented in the public resolver terms of use, section 5.
+# ECS is not documented; false follows the catalog's conservative convention.
+# Court-ordered blocks apply to every variant, including unfiltered.
+# The provider's terms make the free service for individuals in a personal capacity and exclude
+# enterprises and connectivity providers (sections 1 and 2); its page says rate limiting is in place.
+# The filtering enum has no combined family + ads value; the name records both.
+
+[[preset]]
+id = "dns4eu-protective"
+name = "DNS4EU (protective)"
+homepage = "https://joindns4.eu/for-public"
+sources = []
+filtering = "malware"
+dnssec = true
+ecs = false
+endpoint = [
+  { url = "udp://86.54.11.1" },
+  { url = "udp://86.54.11.201" },
+  { url = "udp://[2a13:1001::86:54:11:1]" },
+  { url = "udp://[2a13:1001::86:54:11:201]" },
+  { url = "tls://protective.joindns4.eu" },
+  { url = "https://protective.joindns4.eu/dns-query" },
+]
+
+[[preset]]
+id = "dns4eu-child"
+name = "DNS4EU (malware + child protection)"
+homepage = "https://joindns4.eu/for-public"
+sources = []
+filtering = "family"
+dnssec = true
+ecs = false
+endpoint = [
+  { url = "udp://86.54.11.12" },
+  { url = "udp://86.54.11.212" },
+  { url = "udp://[2a13:1001::86:54:11:12]" },
+  { url = "udp://[2a13:1001::86:54:11:212]" },
+  { url = "tls://child.joindns4.eu" },
+  { url = "https://child.joindns4.eu/dns-query" },
+]
+
+[[preset]]
+id = "dns4eu-noads"
+name = "DNS4EU (malware + ads)"
+homepage = "https://joindns4.eu/for-public"
+sources = []
+filtering = "ads"
+dnssec = true
+ecs = false
+endpoint = [
+  { url = "udp://86.54.11.13" },
+  { url = "udp://86.54.11.213" },
+  { url = "udp://[2a13:1001::86:54:11:13]" },
+  { url = "udp://[2a13:1001::86:54:11:213]" },
+  { url = "tls://noads.joindns4.eu" },
+  { url = "https://noads.joindns4.eu/dns-query" },
+]
+
+[[preset]]
+id = "dns4eu-child-noads"
+name = "DNS4EU (malware + child protection + ads)"
+homepage = "https://joindns4.eu/for-public"
+sources = []
+filtering = "family"
+dnssec = true
+ecs = false
+endpoint = [
+  { url = "udp://86.54.11.11" },
+  { url = "udp://86.54.11.211" },
+  { url = "udp://[2a13:1001::86:54:11:11]" },
+  { url = "udp://[2a13:1001::86:54:11:211]" },
+  { url = "tls://child-noads.joindns4.eu" },
+  { url = "https://child-noads.joindns4.eu/dns-query" },
+]
+
+[[preset]]
+id = "dns4eu-unfiltered"
+name = "DNS4EU (unfiltered)"
+homepage = "https://joindns4.eu/for-public"
+sources = []
+filtering = "none"
+dnssec = true
+ecs = false
+endpoint = [
+  { url = "udp://86.54.11.100" },
+  { url = "udp://86.54.11.200" },
+  { url = "udp://[2a13:1001::86:54:11:100]" },
+  { url = "udp://[2a13:1001::86:54:11:200]" },
+  { url = "tls://unfiltered.joindns4.eu" },
+  { url = "https://unfiltered.joindns4.eu/dns-query" },
+]

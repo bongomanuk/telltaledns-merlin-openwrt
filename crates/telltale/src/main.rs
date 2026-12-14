@@ -23,6 +23,7 @@ mod devices;
 mod dnstap;
 mod drill;
 mod explain;
+mod failover_test;
 mod federated;
 mod forward;
 mod gitsource;
@@ -48,7 +49,10 @@ mod pipeline;
 mod privacy;
 mod probes;
 mod qlog_cli;
+mod random_source;
+mod rdns;
 mod readiness;
+mod records;
 mod replay;
 mod replication;
 mod rollout;
@@ -60,6 +64,7 @@ mod routers;
 mod secret_path;
 mod selfupdate;
 mod server;
+mod settings_file;
 mod shadow;
 mod ship;
 mod simulate;
@@ -71,6 +76,9 @@ mod support_cli;
 mod support_log;
 mod tail;
 mod technitium;
+#[cfg(test)]
+mod test_log;
+mod tls_policy;
 mod traces;
 mod updates;
 mod upstream_checks;
@@ -805,13 +813,16 @@ fn main() -> ExitCode {
             to,
             request,
             result,
-        } => Ok(match request {
-            Some(request) => {
-                // REQ: OPS-014 (ADR-182) — the root update service's lines go to its journal.
-                init_journal_logging();
-                run_update_request(&request, &result, restart)
-            }
-            None => run_self_update(channel, check, restart, to),
+        } => Ok(if let Some(request) = request {
+            // REQ: OPS-014 (ADR-182) — the root update service's lines go to its journal.
+            init_journal_logging();
+            // REQ: DNS-002, UPS-001 (ADR-247) — both runs of this command dial GitHub, so both
+            // follow the node's setting: see `update_tls_setting`.
+            update_tls_setting();
+            run_update_request(&request, &result, restart)
+        } else {
+            update_tls_setting();
+            run_self_update(channel, check, restart, to)
         }),
         Command::Import { command } => Ok(run_import(command)),
         Command::Backup { command } => Ok(run_backup(command)),
@@ -895,6 +906,9 @@ fn run_cluster(command: ClusterCommand, config: Vec<PathBuf>) -> ExitCode {
     let Some(cfg) = server::load(&config_files(config)) else {
         return ExitCode::FAILURE;
     };
+    // REQ: DNS-002, UPS-001 (ADR-247) — a join and a witness dial the cluster port: the setting
+    // applies to them as to the server.
+    tls_policy::apply(&cfg);
     match command {
         ClusterCommand::Init {
             name,
@@ -1338,6 +1352,17 @@ fn health(url: &str) -> Result<(), String> {
     }
 }
 
+/// REQ: DNS-002, UPS-001 (ADR-247) — `self-update` (by hand, and as the root update service) takes
+/// no `--config`, so it reads the files `telltale run` would by default (`TELLTALE_CONFIG`, else
+/// /etc/telltale/telltale.toml; the unit's `-c` is that path), read-only and best effort: a missing
+/// or broken file leaves the built-in default (hybrid on), because an update is what you run when
+/// the configuration is broken. The file is root-owned and the node can't write it
+/// (`install.sh`: 0640 root:telltale), so the root service takes no setting from a less
+/// privileged party; it takes nothing from the request file either.
+fn update_tls_setting() {
+    tls_policy::apply_from_files(&config_files(Vec::new()));
+}
+
 fn run_self_update(
     channel: selfupdate::Channel,
     check: bool,
@@ -1629,10 +1654,21 @@ fn run(config: Vec<PathBuf>) -> io::Result<ExitCode> {
     // REQ: NFR-001 (T10.2) — freed memory goes back to the OS at once.
     telltale_net::allocator_purge_at_once();
     init_logging();
+    // REQ: OPS-001, NFR-005 (ADR-247) — the operating system's random source first: the library
+    // behind TLS and the tokens aborts the process at the draw when it is unavailable, so a node
+    // that can't draw says so here, before it loads its configuration, takes the data-directory
+    // lock, opens a file or binds a listener.
+    if let Err(message) = random_source::check() {
+        error!("{message}");
+        return Ok(ExitCode::FAILURE);
+    }
     let files = config_files(config);
     let Some(cfg) = server::load(&files) else {
         return Ok(ExitCode::FAILURE);
     };
+    // REQ: DNS-002, UPS-001 (ADR-247) — `[node] post_quantum_key_exchange`, before anything binds or
+    // dials: every TLS provider this process builds takes it from the one helper.
+    tls_policy::apply(&cfg);
     // REQ: CLU-008 (T6.14) — one process per data directory, held until exit.
     let data_dir = Path::new(cfg.node.data_dir.as_str());
     let lock = match datadir::lock(data_dir, std::time::Duration::from_secs(10)) {
@@ -1703,6 +1739,8 @@ fn run_lists(cmd: ListsCommand) -> io::Result<ExitCode> {
             let Some(cfg) = server::load(&config_files(config)) else {
                 return Ok(ExitCode::FAILURE);
             };
+            // REQ: DNS-002, UPS-001 (ADR-247) — the downloads dial out: the setting applies.
+            tls_policy::apply(&cfg);
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;

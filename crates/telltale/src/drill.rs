@@ -169,7 +169,7 @@ impl Gate {
         self.dropped.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn set(&self, t: Targets, until_ms: u64) {
+    pub(crate) fn set(&self, t: Targets, until_ms: u64) {
         self.targets.store(Arc::new(t));
         self.until_ms.store(until_ms, Ordering::Release);
     }
@@ -651,7 +651,7 @@ fn checks(src: &Arc<Sources>, now: u64) -> Vec<DrillCheck> {
 }
 
 /// A cluster member as people know it: its pod, site, or ID.
-fn member_label(m: &telltale_cluster::net::Member) -> String {
+pub(crate) fn member_label(m: &telltale_cluster::net::Member) -> String {
     if !m.pod.is_empty() {
         m.pod.clone()
     } else if !m.site.is_empty() {
@@ -751,6 +751,7 @@ pub(crate) async fn start_here(src: Arc<Sources>, req: Request) -> Result<DrillS
         handover: "not_needed".into(),
         preview: preview(for_secs, hit.len(), all, mode),
         note: None,
+        config_version: 0,
     };
     let no_device = !all && hit.is_empty();
     if dry_run {

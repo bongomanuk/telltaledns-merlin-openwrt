@@ -38,6 +38,10 @@ pub const KINDS: &[&str] = &[
     // REQ: CLU-014 — a failover drill started, and ended (with its report's summary).
     "drill.started",
     "drill.ended",
+    // REQ: UPS-014 (ADR-277) — a failover test of an upstream group started, and ended. The text
+    // carries the group, the node and the seconds, never the reason.
+    "failover_test.started",
+    "failover_test.ended",
 ];
 
 /// The longest note, in characters.

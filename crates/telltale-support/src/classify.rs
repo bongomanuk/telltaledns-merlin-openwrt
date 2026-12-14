@@ -11,6 +11,7 @@ use std::net::IpAddr;
 use std::sync::OnceLock;
 
 use serde_json::{Map, Value};
+use telltale_config::alert_fields::{ALERT_FIELDS, Support as AlertSupport};
 
 use crate::pseudo::Category;
 use crate::redact::{Known, Redactor};
@@ -39,18 +40,10 @@ use Class::{Free, Name, NameOrAddress, Plain, Scan, Secret, Url};
 
 /// Every string-valued field of the configuration, by normalized path (`[]` for a list entry, `{}`
 /// for a map key). Fields that are numbers, flags, or fixed words are plain by type and aren't here.
+/// An alert destination's fields aren't here either: they are read from `telltale-config`'s one
+/// declared list of them (`alert_destination_rows`).
 const TABLE: &[(&str, Class)] = &[
     ("access.allowed_networks[]", Scan),
-    ("alerts.destination[].bot_token_file", Scan),
-    ("alerts.destination[].chat_id", Secret),
-    ("alerts.destination[].from", Scan),
-    ("alerts.destination[].name", Plain),
-    ("alerts.destination[].password_file", Scan),
-    ("alerts.destination[].tls_ca", Scan),
-    ("alerts.destination[].to[]", Scan),
-    ("alerts.destination[].token_file", Scan),
-    ("alerts.destination[].url", Url),
-    ("alerts.destination[].username", Secret),
     ("alerts.rule[].name", Plain),
     ("alerts.rule[].to[]", Plain),
     ("anomaly_mute[].devices[]", NameOrAddress(C::Device)),
@@ -80,7 +73,9 @@ const TABLE: &[(&str, Class)] = &[
     ("lockdown.groups[]", Name(C::Group)),
     ("client[].match[]", NameOrAddress(C::Device)),
     ("client[].name", Name(C::Device)),
+    ("clients.dhcp_push_sources[]", Plain),
     ("clients.infrastructure[]", Scan),
+    ("clients.trust_edns_ecs_from[]", Scan),
     ("clients.trust_edns_mac_from[]", Scan),
     ("cache.max_bytes", Plain),
     ("cluster.bootstrap_secret_file", Scan),
@@ -99,6 +94,10 @@ const TABLE: &[(&str, Class)] = &[
     ("cluster.name", Name(C::Cluster)),
     ("cluster.rollout.canaries[]", Name(C::Node)),
     ("cluster.site", Name(C::Cluster)),
+    // REQ: OPS-011, FLT-006 (ADR-267) — the lease file's path (through the text redactor) and the
+    // source's name (a label the admin chose, like a router's).
+    ("dnsmasq_leases[].name", Plain),
+    ("dnsmasq_leases[].path", Scan),
     ("dnssec.negative_trust_anchors[]", Free),
     ("dnssec.trust_anchors_file", Scan),
     ("drill.clients[]", NameOrAddress(C::Device)),
@@ -157,6 +156,7 @@ const TABLE: &[(&str, Class)] = &[
     ("record[].name", Free),
     ("record[].type", Plain),
     ("record[].value", Free),
+    ("reverse_dns.networks[]", Scan),
     ("route[].match_group[]", Name(C::Group)),
     ("route[].match_qtype[]", Plain),
     ("route[].match_suffix[]", Free),
@@ -208,6 +208,8 @@ const TABLE: &[(&str, Class)] = &[
     ("telemetry.sink[].token_scheme", Plain),
     ("telemetry.sink[].url", Url),
     ("updates.index_url", Url),
+    // REQ: OPS-004, FLT-004 (ADR-240) — outbound proxy URL; credentials removed, host pseudonymized.
+    ("outbound.proxy", Url),
     ("upstream[].args[]", Secret),
     ("upstream[].bootstrap[]", Scan),
     ("upstream[].ecs", Scan),
@@ -225,6 +227,7 @@ const TABLE: &[(&str, Class)] = &[
     ("upstream[].tls_server_name", Scan),
     ("upstream[].url", Url),
     ("upstream_check.reference", Scan),
+    ("upstream_group[].backup[]", Plain),
     ("upstream_group[].members[]", Plain),
     ("upstream_group[].name", Plain),
     ("zone[].file", Scan),
@@ -235,16 +238,53 @@ const TABLE: &[(&str, Class)] = &[
     ("zone[].record[].value", Free),
 ];
 
+/// The paths of an alert destination's fields start with this.
+const ALERT_DESTINATION: &str = "alerts.destination[].";
+
+/// REQ: API-002, OPS-011 (ADR-261, ADR-156) — the rows for an alert destination's fields, read from
+/// `telltale_config::alert_fields::ALERT_FIELDS`, the one list of what each field of a destination
+/// is, so a field added to the type is classified where the destination's credentials are handled
+/// everywhere else. A field that is a fixed word (`type`) has no row, as no fixed word has.
+fn alert_destination_rows() -> &'static [(String, Class)] {
+    static ROWS: OnceLock<Vec<(String, Class)>> = OnceLock::new();
+    ROWS.get_or_init(|| {
+        ALERT_FIELDS
+            .iter()
+            .filter_map(|f| {
+                let class = match f.support {
+                    AlertSupport::Word => return None,
+                    AlertSupport::Plain => Plain,
+                    AlertSupport::Scan => Scan,
+                    AlertSupport::Url => Url,
+                    AlertSupport::Secret => Secret,
+                };
+                let list = if f.list { "[]" } else { "" };
+                Some((format!("{ALERT_DESTINATION}{}{list}", f.name), class))
+            })
+            .collect()
+    })
+}
+
 /// The class of a normalized path, if the table has one.
 #[must_use]
 pub fn class_of(path: &str) -> Option<Class> {
+    if path.starts_with(ALERT_DESTINATION) {
+        return alert_destination_rows()
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, c)| *c);
+    }
     TABLE.iter().find(|(p, _)| *p == path).map(|(_, c)| *c)
 }
 
 /// The table's paths (the completeness test checks each is a real field).
 #[must_use]
 pub fn table_paths() -> Vec<&'static str> {
-    TABLE.iter().map(|(p, _)| *p).collect()
+    TABLE
+        .iter()
+        .map(|(p, _)| *p)
+        .chain(alert_destination_rows().iter().map(|(p, _)| p.as_str()))
+        .collect()
 }
 
 /// What the generated schema says about the configuration's fields.

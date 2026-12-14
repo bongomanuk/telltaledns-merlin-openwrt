@@ -93,15 +93,18 @@ TELLTALE_BOOTSTRAP_ADMIN_PASSWORD_HASH='$argon2id$v=19$...'   # from: echo 'a lo
       </ol>
     </div>
     <div class="panel" id="people-api"><h3>API / CLI</h3>
-      <p>Admins manage users at <code>/api/v1/users</code> (here with an <code>admin</code>-scope token). <code>role</code> is <code>viewer</code>, <code>operator</code>, or <code>admin</code>:</p>
-<pre><code>curl -s -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+      <p>Admins manage users at <code>/api/v1/users</code>, from a signed-in session: sign in, then send the session cookie and its CSRF token with each change. <code>role</code> is <code>viewer</code>, <code>operator</code>, or <code>admin</code>:</p>
+<pre><code>CSRF=$(curl -s -c jar -H 'content-type: application/json' \
+  -d '{"username":"admin","password":"your passphrase"}' \
+  http://dns.example.com:8053/api/v1/auth/login | jq -r .csrfToken)
+curl -s -b jar -H "X-CSRF-Token: $CSRF" -H 'content-type: application/json' \
   -d '{"username":"ana","password":"a long passphrase","role":"operator"}' \
   http://dns.example.com:8053/api/v1/users</code></pre>
-      <p class="muted">Deleting a user also deletes their sessions and tokens.</p>
+      <p class="muted">An API token, or HTTP Basic, does everything its role allows except change accounts: it can read the list of users but gets <code>403</code> when it adds, changes, or deletes one (the same rule as for passwords, two-factor sign-in, and tokens). Deleting a user also deletes their sessions and tokens.</p>
     </div>
   </div>
   <div class="callout"><p><b>The last admin can't be removed or demoted.</b> Keep at least two admins, or set up <a href="#sso">break-glass access</a>, so you can't lock yourself out.</p></div>
-  <p class="muted">Each person changes their own password under <b>Settings → Account</b>. Changing it signs out their other sessions.</p>
+  <p class="muted">Each person changes their own password under <b>Settings → Account</b>. Changing it signs out their other sessions. (Someone who signs in with a provider has none here; <a href="#sso">their provider manages it</a>.)</p>
   <p class="muted">The language of the web UI is chosen there too, under <b>Language</b>: the browser's language (the default), English, French, Russian or Simplified Chinese, each with how complete its translation is. It is kept in that browser only, and the sign-in page has the same choice, so a page in a language you can't read still lets you go back to English.</p>
 </section>
 
@@ -119,7 +122,7 @@ TELLTALE_BOOTSTRAP_ADMIN_PASSWORD_HASH='$argon2id$v=19$...'   # from: echo 'a lo
         <li>Open <b>Settings → Account</b> and choose <b>Set up two-factor sign-in</b>.</li>
         <li>Add the account to your authenticator app: on a phone, open the link in the app, or type in the key shown.</li>
         <li>Enter the 6-digit code the app shows and choose <b>Turn on</b>.</li>
-        <li><b>Save the ten recovery codes now.</b> Each works once if you lose your phone, and they aren't shown again.</li>
+        <li><b>Save the ten recovery codes now.</b> Each works once if you lose your phone, and they aren't shown again. <b>Copy codes</b> puts the ten on the clipboard, one per line, and says <b>Copied</b> for a moment.</li>
       </ol>
       <p class="muted">To turn it off, enter your password and choose <b>Turn off two-factor</b>. When signing in without your phone, choose <b>Use a recovery code instead</b>.</p>
     </div>
@@ -180,7 +183,19 @@ role = "viewer"</code></pre></li>
   <ul>
     <li><b>Roles:</b> someone in several mapped groups gets the highest role. Someone in none can't sign in unless you set <code>default_role</code>. <code>require_verified_email = true</code> refuses addresses the provider hasn't verified.</li>
     <li><b>Usernames</b> come from <code>preferred_username</code> (or <code>username_claim</code>). A provider account is never attached to an existing local user: if the name is taken, the new account is called <code>name@provider</code>.</li>
-    <li><b>Signing out</b> also signs out at the provider. Provider accounts have no TelltaleDNS password, but they can still create API tokens.</li>
+    <li><b>Signing out</b> also signs out at the provider. Provider accounts have no TelltaleDNS password or two-factor sign-in of their own: the provider manages both, and <b>Settings → Account</b> says which provider instead of offering them. An admin can't set a password or turn on HTTP Basic for one (<code>409</code>), but can still disable it, change its role, or clear its two-factor sign-in (<b>Settings → Users</b> says under its role that the provider sets the role when the person signs in). They can still create API tokens.</li>
+    <li><b>Starting the sign-in without a click (<code>auto_start</code>).</b> With one provider and <code>disable_local_login = true</code>, a visitor outside <code>allowed_admin_networks</code> is shown only the provider's button. <code>auto_start = true</code> under <code>[auth.oidc]</code> makes the sign-in page send that visitor to the provider by itself, once, and bring them back to the page they asked for. It is off by default, and with it off the page is as it was. It takes effect only when there is exactly one provider, <code>disable_local_login = true</code>, and the visitor is not offered the password form (they are outside <code>allowed_admin_networks</code>): a visitor who is offered the form still gets the form and the button, so <b>it never takes the break-glass way in away</b>. <code>telltale config check</code> warns when the first two do not hold, and start-up says who is reached (a warning when the list covers whole networks: everyone on them still gets the button, so narrow the list).
+      <ul>
+        <li><b>It never loops.</b> The page starts once, then this tab starts nothing by itself for 10 minutes, whatever the server says about who is signed in. After a sign-out (the Sign out button, or <code>POST /api/v1/auth/logout</code> sent from the API explorer) it waits for a click, in every tab of that browser, until the next sign-in. It waits for a click too after a refusal (the reason is shown, with the button), after a return with no session or after Back from the provider (the page says that this tab started a sign-in by itself recently, and nothing more: if it keeps happening, check that the browser accepts cookies from this address), and when the browser cannot keep its two small marks (blocked storage). While the browser is on its way the page says "Taking you to <i>provider</i> to sign in…" with nothing to click, and shows the button if it is still there after five seconds.</li>
+        <li><b><code>#/?autostart=off</code></b> (or <code>?autostart=off</code> after any route, such as <code>#/queries?autostart=off</code>) shows the buttons without starting. It is read from the address each time, stored nowhere and not carried through the provider. <b>It is not a way to sign in with a password:</b> the server decides from the client's address whether the form is offered, as before. If the provider is down for visitors outside the list, the way in is the break-glass one below: set <code>auto_start = false</code> (or <code>disable_local_login = false</code>, or widen <code>allowed_admin_networks</code>) and restart.</li>
+        <li><b>Signing back in silently.</b> When a session ends (it expired, or was revoked elsewhere) the page goes to the provider, and a provider that keeps its own session signs the person straight back in. After Sign out the page waits for a click, but a provider that does not end its own session (Authentik's default flow does not) signs that click straight in.</li>
+        <li><b>Each automatic start holds one of the 20 sign-in places of its client</b> for 10 minutes (next item). Behind a reverse proxy, set <code>[api] trusted_proxies</code> so each person counts on their own. A monitor that opens the UI in a real browser starts one on every visit: give synthetic checks an API token instead. A client that is refused with <code>429</code> gets the API's JSON answer, not a page, and the tab stays on it (a reload asks the start address again): open the address of the web interface again in that tab, which has tried, and the page shows the button and a note.</li>
+        <li><b>Set it only after every node runs a version that knows it, and remove it before a downgrade.</b> It is a new key, and an older version refuses a file with a key it does not know (at start-up; a reload keeps the running configuration). With Helm, <code>config:</code> reaches every pod through one ConfigMap, so roll the new image out first. <code>[auth]</code> is never shared in a cluster, so each node decides.</li>
+        <li>Nothing changes for scripts and agents: a call without a session is a <code>401</code>, never a redirect. The public <code>GET /api/v1/auth/status</code> carries <code>autoStart: true</code> on the provider's entry, and only then, and is sent with <code>Cache-Control: no-store</code>.</li>
+      </ul>
+    </li>
+    <li><b>Sign-ins in progress are counted for each client.</b> A sign-in that has started and not finished counts for 10 minutes. One client address may have 20 at a time (the table as a whole holds 1,000); a further start from it is answered <code>429</code> with <code>Retry-After</code> (the seconds until its oldest one ends), and other clients are not affected. Behind a reverse proxy, list the proxy in <code>[api] trusted_proxies</code> so each person counts on their own (the log says so, once a minute, when a client is refused); an IPv6 client counts by its /64. A loopback address (a proxy on the same host that isn't listed) is not counted, and only the 1,000 of the table applies to it.</li>
+    <li><b>The provider's keys are fetched at a steady pace.</b> The discovery document and key set are kept for an hour and fetched again when a token is signed with a key this node doesn't know (the provider rotated its keys). Fetches run one at a time for each provider, and a new one waits at least 30 seconds after the last one that worked, or 60 seconds after one that failed; meanwhile the document held is used. A provider that is down is asked once a minute, and every 10 seconds when this node holds nothing from it yet. One try ends after 60 seconds at the latest, and counts as a failed one. While this node holds a document it keeps using it for a day past its hour, so sign-ins go on while the provider is down and the sign-in page says nothing of it. When nothing is held (the node started while the provider was down, or the document is older than that) the sign-in page says why the last try failed in a few words (such as "the provider did not answer") and when the next try is, and the log has the whole reason, once per try.</li>
     <li><b>Sessions are local:</b> the provider is only contacted while signing in. If a provider can't be set up (for example, its secret file is missing), it's logged and no "Sign in with" button is offered. Password sign-in is then whatever <code>disable_local_login</code> and <code>allowed_admin_networks</code> say: with the flag on, the break-glass networks still decide who can use a password.</li>
     <li><b>On Kubernetes,</b> mount the client secret with <code>secretMounts</code> (at <code>/etc/telltale-secrets/&lt;name&gt;</code>) and point <code>client_secret_file</code> at it. Put <code>[auth.oidc]</code> under <code>config:</code> in the values.</li>
   </ul>
@@ -190,6 +205,7 @@ role = "viewer"</code></pre></li>
     <p><b>The sign-in page and Settings say so too.</b> A client the password form is offered to sees "or, as an admin on a trusted network, with a password" above it (when there are "Sign in with" buttons), and "Password sign-in is limited to admins on trusted networks. Use it when your sign-in provider is down." under it. Admins see a "Password sign-in" card under Settings, Users: the networks from <code>allowed_admin_networks</code>, an "Includes whole networks" note when any of them is a range of more than one address (the default list is; single hosts such as <code>192.168.1.10/32</code> are not), and, for an empty list, that nobody can sign in with a password while the provider is down. With the flag off nothing is shown. In the API, the public <code>GET /api/v1/auth/status</code> has <code>passwordLoginRestricted</code> (a yes or no, no networks), and admins get the networks as <code>passwordLogin</code> in <code>GET /api/v1/users</code>.</p>
     <p><b>Before you rely on it:</b></p>
     <ul>
+      <li><b><code>auto_start</code> (above) never reaches a client that is offered the form,</b> so a way in from <code>allowed_admin_networks</code> is unchanged. For a client outside the list there is no password way in today either, and <code>#/?autostart=off</code> only shows the buttons and the reason: with the provider down, the way back is the config edit and restart below.</li>
       <li><b>Narrow the list to the machines you manage from:</b> <code>allowed_admin_networks = ["192.168.1.10/32"]</code> for one workstation (a list of single addresses is information at start-up; any range, even a <code>/31</code>, still gets the warning), or loopback (<code>["127.0.0.0/8", "::1/128"]</code>) for the host itself, reached through an SSH tunnel. <code>[]</code> turns password sign-in off for everyone, and then nobody can sign in with a password while the provider is down (the way back is <code>disable_local_login = false</code> and a restart; <code>telltale config check</code> warns about an empty list). In a container the server may see the Docker network's gateway instead of your machine, and that address differs from one Docker network to the next, so check the address the audit log records for your own sign-in first.</li>
       <li><b>A reverse proxy on the same host needs <code>trusted_proxies = ["127.0.0.1/32"]</code>.</b> Unless <code>127.0.0.1</code> is inside a network of <code>[api] trusted_proxies</code> (an ingress's network does not count), every browser a proxy serves appears to come from the proxy; for Caddy or nginx on <code>127.0.0.1</code> that is loopback, so a loopback-only list leaves password sign-in open to everyone the proxy serves. Loopback counts on its own only for <code>X-Forwarded-Proto</code>, never for <code>X-Forwarded-For</code>. When a request from this machine carries <code>X-Forwarded-For</code> and the proxy isn't listed, the log says so (an info line, at most once in ten minutes, naming the address the request came from and never the header); list the proxy and it stops. This node reads a client's address only from <code>X-Forwarded-For</code>, never from the standard <code>Forwarded</code> header, so for a proxy that sends only <code>Forwarded</code> the log says to make it send <code>X-Forwarded-For</code> first: listing it alone would silence the line and leave every client looking like the proxy.</li>
       <li><b>List only the proxies in <code>trusted_proxies</code>, never your LAN:</b> any other machine on the list can send <code>X-Forwarded-For</code> itself and claim to be <code>127.0.0.1</code>.</li>
@@ -204,13 +220,13 @@ role = "viewer"</code></pre></li>
 
 <section id="tokens">
   <h2>Tokens for scripts, tools, and agents</h2>
-  <p>Give each tool its own token with the smallest scope instead of your password. A token is shown once, only its hash is stored, and it never has more rights than its owner's role.</p>
+  <p>Give each tool its own API token with only what it needs instead of your password. An API token is shown once, only its hash is stored, and it never has more rights than its owner's role.</p>
   <div class="table-wrap"><table class="std wrap">
-    <thead><tr><th>Scope</th><th>Acts as</th></tr></thead>
+    <thead><tr><th>Role</th><th>Acts as</th></tr></thead>
     <tbody>
       <tr><td><code>read</code></td><td>viewer: dashboards, Grafana, a Homepage widget</td></tr>
       <tr><td><code>write</code></td><td>operator: a script that names devices</td></tr>
-      <tr><td><code>admin</code></td><td>admin. It can create users, so keep these rare and short-lived.</td></tr>
+      <tr><td><code>admin</code></td><td>admin. It can change nearly everything except accounts and downloading a backup (those need a signed-in session), so keep these rare and short-lived.</td></tr>
     </tbody>
   </table></div>
   <div class="tabs">
@@ -221,8 +237,8 @@ role = "viewer"</code></pre></li>
     <div class="panel" id="tokens-ui"><h3>Web UI</h3>
       <ol class="guide">
         <li>Open <b>Settings → API tokens</b>.</li>
-        <li>Give the token a name (for example <code>grafana</code>), pick <b>for my scripts</b>, a scope, and when it expires.</li>
-        <li>Choose <b>Create token</b> and copy it now; it won't be shown again. <b>Revoke</b> it from the same table at any time.</li>
+        <li>Give the API token a name (for example <code>grafana</code>), pick <b>a role (read, write or admin)</b> as its kind, then the role, and when it expires. A role above your own is disabled and says which role it needs.</li>
+        <li>Choose <b>Create token</b> and copy it now; it won't be shown again. <b>Copy</b> puts it on the clipboard and says <b>Copied</b> for a moment (on a page that is neither HTTPS nor localhost the browser may refuse, and the button stays <b>Copy</b>). <b>Create token</b> is off, and says <b>Creating…</b>, until the answer comes, so a double click makes one token. Click <b>Test in explorer</b> (or open <b>API explorer</b> below the table) to try endpoints from the browser with your session or that token. <b>Revoke</b> it from the same table at any time: the button asks twice (it then reads <b>Really revoke?</b>, and goes back after about four seconds).</li>
       </ol>
     </div>
     <div class="panel" id="tokens-api"><h3>API / CLI</h3>
@@ -231,7 +247,7 @@ role = "viewer"</code></pre></li>
   -d '{"name": "grafana", "scope": "read"}' \
   http://dns.example.com:8053/api/v1/tokens</code></pre>
       <p>It returns <code>tt_&lt;id&gt;_&lt;secret&gt;</code> once. Send it as <code>Authorization: Bearer ...</code>.</p>
-      <p>Creating and revoking tokens, and changing a password or two-factor sign-in, need a signed-in session: a token can use the account, but not change it.</p>
+      <p>Creating and revoking tokens, and changing a password or two-factor sign-in, need a signed-in session: a token can use the account, but not change it. Downloading a backup needs a signed-in session too, because a backup holds the user database; for scripts and cron, run <code>telltale backup create</code> on the node.</p>
     </div>
   </div>
 
@@ -244,7 +260,7 @@ telltale ctl queries --status blocked --from -1h</code></pre>
   <p class="muted">It talks to the node in <code>[api] listen</code> from your config, or the one you give with <code>--url http://dns.example.com:8053</code>. <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/web-ui-api-and-agents.md#from-the-shell-telltale-ctl">Every <code>ctl</code> command in the docs</a>.</p>
 
   <h3 id="agents">Agent tokens for AI assistants</h3>
-  <p>Give an AI assistant an <b>agent token</b> instead of your own account: <b>Settings → API tokens</b>, pick <b>for an AI agent</b>, and tick what it may do. The default is read-only, without the query log. Agents can't touch users, tokens, passwords, backups, or the audit log, must give a reason for every change, and all stop at once with <code>[agents] enabled = false</code>. See <a href="agents.html">AI agents</a>.</p>
+  <p>Give an AI assistant an <b>agent token</b> instead of your own account: <b>Settings → API tokens</b>, pick <b>chosen permissions (an agent token)</b> as its kind, and tick what it may do from the server's own list, grouped <b>Read</b>, <b>Change</b> and <b>Wide effect</b>; a box above your own role is disabled and says which role it needs, and <b>Create token</b> stays off until one box is ticked. <b>Group</b> is a menu of your groups, <b>All groups</b> first. The default is read-only, without the query log. Agents can't touch users, API tokens, passwords, backups, or the audit log, must give a reason for every change, and all stop at once with <code>[agents] enabled = false</code>. See <a href="agents.html">AI agents</a>.</p>
 
   <h3 id="basic">HTTP Basic for scrapers</h3>
   <p>For scrapers and widgets that can't send a token. It's off for each user until an admin ticks <b>HTTP Basic</b> for them in <b>Settings → Users</b> (<code>allowBasicApi</code> in the API). It's refused over plain HTTP unless you set:</p>
@@ -252,7 +268,7 @@ telltale ctl queries --status blocked --from -1h</code></pre>
 allow_insecure_basic = true   # default false; on plain HTTP anyone on the path can read the password</code></pre>
   <p class="muted">Verified credentials are cached for a minute. The Prometheus listener on <code>:9153</code> needs no sign-in (it's limited to <code>allowed_networks</code>); <code>/metrics</code> on the API port needs a viewer token or Basic.</p>
 
-  <div class="callout"><p><b>A leaked token?</b> Revoke it without disabling its owner: an admin opens <b>Settings → Users → Tokens</b> for that user and chooses <b>Revoke</b> (<code>DELETE /api/v1/users/{id}/tokens/{tokenId}</code>, audited as <code>token.revoke</code>).</p></div>
+  <div class="callout"><p><b>A leaked token?</b> Revoke it without disabling its owner: an admin opens <b>Settings → Users → Tokens</b> for that user and chooses <b>Revoke</b> (<code>DELETE /api/v1/users/{id}/tokens/{tokenId}</code>, audited as <code>token.revoke</code>). In the web UI <b>Revoke</b> asks twice here too, and so do <b>Revoke</b> on a wall display and <b>Delete</b> on a user.</p></div>
 </section>
 
 <section id="https">
@@ -276,7 +292,7 @@ tls = { self_signed = true }      # or: tls = { cert = "/etc/telltale/api.crt", 
     <li><b>Sessions</b> end after 7 days, or after a day unused. Signing in to the web UI sets an <code>HttpOnly; SameSite=Strict</code> cookie (<code>Secure</code> over HTTPS).</li>
     <li><b>Lockout:</b> after 5 failed sign-ins for a username or from an address, through the sign-in form or HTTP Basic alike, each further attempt waits 30 s, doubling up to 15 minutes (HTTP 429). A successful sign-in clears the count.</li>
     <li><b>Busy:</b> at most four password checks run at once. Beyond that a sign-in is answered 503 with <code>Retry-After: 1</code>, which doesn't count as a failed sign-in, and DNS keeps answering.</li>
-    <li><b>Audit log:</b> every sign-in, lockout, and change to users, passwords, two-factor sign-in, and tokens is recorded. Admins see it under <b>Settings → Audit log</b>.</li>
+    <li><b>Audit log:</b> every sign-in, lockout, and change to users, passwords, two-factor sign-in, and tokens is recorded. Admins see it under <b>Settings → Audit log</b>, where <b>Filter</b> narrows the entries loaded so far by actor, address, action, target, reason or details (<b>Older</b> loads more).</li>
   </ul>
 <pre><code>[auth]
 totp_required_roles = ["admin"]
@@ -310,6 +326,7 @@ trusted_proxies = ["10.42.0.5/32"]   # your ingress controller's address</code><
       <tr><td>Sign-in answers <b>429</b></td><td>Too many failed sign-ins for that username or address. Wait (up to 15 minutes); a successful sign-in clears the count. Behind a proxy, set <code>[api] trusted_proxies</code> so one person can't lock out everyone.</td></tr>
       <tr><td>Sign-in answers <b>503</b></td><td>Four password checks are already running. Try again in a second; it isn't counted as a failure.</td></tr>
       <tr><td>Lost your authenticator app</td><td>Choose <b>Use a recovery code instead</b>. Without recovery codes, an admin resets two-factor sign-in in <b>Settings → Users</b>.</td></tr>
+      <tr><td>No admin can sign in (lost password)</td><td>There is no reset command. Stop the server, make a hash with <code>telltale auth hash-password</code>, and write it into the account's <code>password_hash</code> in <code>&lt;data_dir&gt;/state.db</code> with <code>sqlite3</code>, and end that account's sessions (clear its two-factor state too if that is lost). On a cluster, do it on the primary. The steps are under <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/users-and-sign-in.md#users-and-sign-in">Lost the admin password</a>.</td></tr>
       <tr><td>Changing a user or token is refused on a node</td><td>It's a replica: make the change on the primary.</td></tr>
       <tr><td>Someone can't sign in with SSO</td><td>Their groups match no rule: add a <code>[[auth.oidc.provider.role]]</code> or set <code>default_role</code>. Check that the ID token carries the groups and that the provider has the redirect URI <code>&lt;public_url&gt;/api/v1/auth/oidc/&lt;id&gt;/callback</code>. Restart after any <code>[auth.oidc]</code> change.</td></tr>
       <tr><td>The "Sign in with ..." button is missing</td><td>The provider couldn't be set up (for example, its secret file is missing). The log says why, and password sign-in keeps working.</td></tr>

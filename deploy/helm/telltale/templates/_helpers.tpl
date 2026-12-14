@@ -52,7 +52,7 @@ app.kubernetes.io/component: all
 {{- define "telltale.scaled" -}}
 {{- if eq .Values.mode "scaled" }}true{{ end }}
 {{- end }}
-{{/* Every TelltaleDNS pod of this release (DNS goes to all of them in scaled mode). */}}
+{{/* Every TelltaleDNS pod of this release (DNS goes to all of them in scaled mode unless service.dns.includeController is false). */}}
 {{- define "telltale.podLabels" -}}
 app.kubernetes.io/name: {{ include "telltale.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}

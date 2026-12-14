@@ -18,6 +18,17 @@ pub(crate) fn sources() -> Sources {
     s
 }
 
+/// The running configuration with `[access] allowed_networks` set to `nets` (what a reload of
+/// `[access]` stores).
+fn allow_only(src: &Sources, nets: &[&str]) {
+    let mut cfg = telltale_config::Config::clone(&src.config.load());
+    cfg.access.allowed_networks = nets
+        .iter()
+        .map(|n| telltale_config::Cidr::parse(n).unwrap())
+        .collect();
+    src.config.store(Arc::new(cfg));
+}
+
 /// REQ: CLU-014 — sources whose data directory (and configuration's) is `dir`: a second call
 /// with the same directory is the node after a restart.
 pub(crate) fn sources_in(dir: &std::path::Path) -> Sources {
@@ -49,6 +60,7 @@ pub(crate) fn sources_in(dir: &std::path::Path) -> Sources {
             0,
         )),
         drills: Arc::default(),
+        failover_tests: Arc::default(),
         readiness,
         metrics,
         cache: Arc::clone(&cache),
@@ -66,9 +78,11 @@ pub(crate) fn sources_in(dir: &std::path::Path) -> Sources {
         lists: ArcSwapOption::empty(),
         qlog: None,
         config: ArcSwap::from_pointee(cfg),
+        running: ArcSwapOption::empty(),
         file_config: ArcSwap::from_pointee(telltale_config::Config::default()),
         managed_base: ArcSwapOption::empty(),
         files_unread: std::sync::atomic::AtomicBool::new(false),
+        stored_refused: ArcSwapOption::empty(),
         config_files: Vec::new(),
         update: Arc::new(std::sync::Mutex::new(crate::updates::initial(false))),
         rollups: None,
@@ -85,7 +99,6 @@ pub(crate) fn sources_in(dir: &std::path::Path) -> Sources {
         git_poke: Arc::default(),
         reload: tokio::sync::mpsc::channel(1).0,
         config_writes: tokio::sync::Mutex::new(()),
-        allowed: Vec::new(),
         probes: Arc::default(),
         shadow: Arc::new(crate::shadow::Shadow::new(0, 0)),
         traces: Arc::default(),
@@ -102,7 +115,7 @@ async fn ops_006_health_endpoints() {
     let mut src = sources();
     src.readiness = Arc::new(crate::readiness::Readiness::new(true));
     // The listener answers only `allowed_networks`; the test asks from loopback.
-    src.allowed = vec![telltale_config::Cidr::parse("127.0.0.0/8").unwrap()];
+    allow_only(&src, &["127.0.0.0/8"]);
     let src = Arc::new(src);
     let get = |path: &'static str| {
         let app = router(Arc::clone(&src));
@@ -195,6 +208,174 @@ async fn ops_010_readyz_reasons_and_metrics() {
     );
 }
 
+/// REQ: OBS-015, OPS-006 (ADR-280) — a node that runs without the settings saved from the web UI or
+/// API says so in its health (degraded, `stored_settings_not_applied`), and stays ready: `/readyz`
+/// answers 200 as it did, for the kubelet's readiness view and its startup view alike, and the
+/// reason goes away with the next load that isn't refused.
+#[tokio::test]
+async fn obs_015_a_node_without_its_stored_settings_stays_ready() {
+    use telltale_api::Backend as _;
+    use tower::ServiceExt as _;
+    let mut src = sources();
+    allow_only(&src, &["127.0.0.0/8"]);
+    src.readiness = Arc::new(crate::readiness::Readiness::new(true));
+    src.readiness.set_bound();
+    src.readiness.set_synced();
+    let src = Arc::new(src);
+    let get = |path: &'static str| {
+        let app = router(Arc::clone(&src));
+        async move {
+            let req = axum::http::Request::builder()
+                .uri(path)
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                    [127, 0, 0, 1],
+                    40000,
+                ))))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let r = app.oneshot(req).await.unwrap();
+            let status = r.status().as_u16();
+            let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        }
+    };
+    let api = crate::api_backend::ApiBackend {
+        src: Arc::clone(&src),
+    };
+    let ready = (200, "{\"ready\":true}\n".to_owned());
+    let codes = |api: &crate::api_backend::ApiBackend| -> Vec<String> {
+        api.health().reasons.into_iter().map(|r| r.code).collect()
+    };
+    assert_eq!(get("/readyz").await, ready);
+    assert!(!codes(&api).contains(&"stored_settings_not_applied".to_owned()));
+    // The load or reload refused the stored settings.
+    src.set_running_checked(
+        src.config.load_full(),
+        crate::replication::LoadNotes::with(
+            None,
+            Some(crate::managed::Refused {
+                path: Some("client[1].groups[0]".into()),
+            }),
+        ),
+    );
+    let h = api.health();
+    let r = h
+        .reasons
+        .iter()
+        .find(|r| r.code == "stored_settings_not_applied")
+        .expect("the reason is there");
+    assert_eq!(r.level, "degraded");
+    assert_eq!(h.level, "degraded", "degraded and no worse: DNS answers");
+    assert_eq!(get("/readyz").await, ready, "still ready");
+    assert_eq!(get("/readyz?startup=1").await.0, 200);
+    assert_eq!(get("/healthz").await.0, 200);
+    // The next one that isn't refused clears it.
+    src.set_running_checked(
+        src.config.load_full(),
+        crate::replication::LoadNotes::default(),
+    );
+    assert!(!codes(&api).contains(&"stored_settings_not_applied".to_owned()));
+    assert_eq!(get("/readyz").await, ready);
+}
+
+/// REQ: FLT-017, CLU-009, OPS-006 (ADR-249) — `/readyz` over HTTP is 503 `workloads_pending`
+/// while a resolver pod waits for the workload table (the startup view ignores it, so the
+/// kubelet never restarts the pod for it), and 200 once the wait is cleared.
+#[tokio::test]
+async fn flt_017_readyz_says_workloads_pending_and_the_startup_view_ignores_it() {
+    use tower::ServiceExt as _;
+    let mut src = sources();
+    src.readiness = Arc::new(crate::readiness::Readiness::new(true));
+    allow_only(&src, &["127.0.0.0/8"]);
+    let src = Arc::new(src);
+    let get = |path: &'static str| {
+        let app = router(Arc::clone(&src));
+        async move {
+            let req = axum::http::Request::builder()
+                .uri(path)
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                    [127, 0, 0, 1],
+                    40000,
+                ))))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let r = app.oneshot(req).await.unwrap();
+            let status = r.status().as_u16();
+            let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        }
+    };
+    src.readiness.set_bound();
+    src.readiness.set_workloads_pending();
+    src.readiness.set_synced();
+    assert_eq!(
+        get("/readyz").await,
+        (
+            503,
+            "{\"ready\":false,\"reason\":\"workloads_pending\"}\n".into()
+        )
+    );
+    assert_eq!(
+        get("/readyz?startup=1").await.0,
+        200,
+        "the startup probe ignores the wait"
+    );
+    assert!(src.readiness.clear_workloads_pending());
+    assert_eq!(get("/readyz").await, (200, "{\"ready\":true}\n".into()));
+}
+
+/// REQ: OPS-009, API-003 (ADR-029) — the metrics listener and the API listener answer the
+/// networks of the running `[access] allowed_networks`: a reload that narrows or widens the
+/// list changes who they answer from the next request on, as it does for DNS.
+#[tokio::test]
+async fn ops_009_http_allowed_networks_follows_a_reload() {
+    use tower::ServiceExt as _;
+    let src = Arc::new(sources());
+    let state = Arc::new(telltale_store::state::State::in_memory().unwrap());
+    let auth = Arc::new(telltale_api::auth::Auth::new(
+        state,
+        telltale_api::auth::Settings::default(),
+    ));
+    // The status of `/livez` on the metrics listener and on the API listener, from `peer`.
+    let ask = |peer: [u8; 4]| {
+        let metrics = router(Arc::clone(&src));
+        let api = api_router(Arc::clone(&src), Arc::clone(&auth));
+        async move {
+            let mut out = Vec::new();
+            for app in [metrics, api] {
+                let req = axum::http::Request::builder()
+                    .uri("/livez")
+                    .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                        peer, 40000,
+                    ))))
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                out.push(app.oneshot(req).await.unwrap().status().as_u16());
+            }
+            out
+        }
+    };
+    let (here, there) = ([127, 0, 0, 1], [10, 1, 2, 3]);
+
+    allow_only(&src, &["127.0.0.0/8"]);
+    assert_eq!(ask(here).await, [200, 200], "the loopback client is listed");
+    assert_eq!(ask(there).await, [403, 403], "the other network is not");
+
+    // Reload to a list without the loopback client: refused from the next request on.
+    allow_only(&src, &["10.0.0.0/8"]);
+    assert_eq!(ask(here).await, [403, 403], "removed from the list");
+    assert_eq!(ask(there).await, [200, 200], "added to the list");
+
+    // And back.
+    allow_only(&src, &["127.0.0.0/8"]);
+    assert_eq!(ask(here).await, [200, 200]);
+    assert_eq!(ask(there).await, [403, 403]);
+}
+
 /// REQ: OBS-017 (T11.6) — `/metrics` answers OpenMetrics (ending in `# EOF`) to a scraper
 /// that asks for it, the Prometheus text format otherwise or with `exemplars = false`.
 #[tokio::test]
@@ -248,6 +429,10 @@ fn obs_005_render_includes_core_families() {
         "telltale_tcp_stalled_closed_total",
         "telltale_doh_stalled_closed_total",
         "telltale_doh_idle_closed_total",
+        "telltale_doh_retries_total",
+        "telltale_doq_handshake_timeouts_total",
+        "telltale_doq_idle_closed_total",
+        "telltale_doq_retries_total",
     ] {
         assert!(
             text.contains(&format!("# TYPE {family} ")),
@@ -324,6 +509,133 @@ fn obs_011_the_breaker_opens_counter_is_one_series_per_cause() {
         2,
         "no per-upstream series"
     );
+}
+
+/// Two upstreams of TEST-NET-1 (RFC 5737, nothing is sent to it): a member and a backup of `g`.
+fn backed_up_group() -> (
+    Arc<telltale_upstream::Group>,
+    Arc<telltale_upstream::Upstream>,
+) {
+    use telltale_upstream::{Endpoint, Group, Strategy, Upstream};
+    let up = |id: u16| {
+        let ep = Endpoint::parse("udp://192.0.2.1:53").unwrap();
+        Arc::new(Upstream::new(id, format!("u{id}"), ep, Duration::from_millis(400), 1).unwrap())
+    };
+    let member = up(1);
+    let group = Arc::new(
+        Group::new("g", vec![Arc::clone(&member)], Strategy::Failover).with_backups(vec![up(2)]),
+    );
+    (group, member)
+}
+
+/// REQ: UPS-013, OBS-011 (ADR-264) — the group's gauge is 1 only while no regular member's
+/// breaker is closed (half-open counts as benched), and a group without backups has no series at
+/// all: neither metric appears on a node that sets no `backup`.
+#[test]
+fn obs_011_group_on_backup_is_one_only_while_every_regular_member_is_benched() {
+    use telltale_upstream::{Endpoint, Group, Strategy, Upstream};
+    let series = "telltale_upstream_group_on_backup{group=\"g\"}";
+    let (group, member) = backed_up_group();
+    let router = Router::from_groups(vec![Arc::clone(&group)]);
+    let scrape = || {
+        let mut w = PromWriter::new();
+        render_upstreams(&mut w, &router);
+        w.finish()
+    };
+    assert_eq!(sample_value(&scrape(), series), Some(0), "member closed");
+    let now = Instant::now();
+    for _ in 0..3 {
+        member.health.record(false, Duration::from_millis(1), now);
+    }
+    assert_eq!(sample_value(&scrape(), series), Some(1), "member benched");
+
+    // No backup anywhere: no series, not even the family.
+    let ep = Endpoint::parse("udp://192.0.2.1:53").unwrap();
+    let lone = Arc::new(Upstream::new(1, "u1", ep, Duration::from_millis(400), 1).unwrap());
+    let plain = Router::from_groups(vec![Arc::new(Group::new(
+        "g",
+        vec![lone],
+        Strategy::Failover,
+    ))]);
+    let mut w = PromWriter::new();
+    render_upstreams(&mut w, &plain);
+    let text = w.finish();
+    assert!(
+        !text.contains("telltale_upstream_group_on_backup"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("telltale_upstream_group_backup_answers_total"),
+        "{text}"
+    );
+}
+
+/// REQ: UPS-014, OBS-011 (ADR-277) — the seconds left of a failover test, per group with backups,
+/// read from the group's own deadline at the scrape: 0 while none runs, the seconds left (rounded
+/// up) while one does, 0 after it ends; the group does not count as running on its backups during
+/// a test (its regular member is closed); a node with no backup anywhere has no series.
+#[test]
+fn ups_014_the_failover_test_gauge_reads_the_groups_own_deadline() {
+    use telltale_upstream::{Endpoint, Group, Strategy, Upstream};
+    let series = "telltale_upstream_group_failover_test_seconds{group=\"g\"}";
+    let (group, _member) = backed_up_group();
+    let router = Router::from_groups(vec![Arc::clone(&group)]);
+    let scrape = || {
+        let mut w = PromWriter::new();
+        render_upstreams(&mut w, &router);
+        w.finish()
+    };
+    assert_eq!(sample_value(&scrape(), series), Some(0), "no test");
+    group
+        .begin_failover_test(Instant::now(), Duration::from_secs(60))
+        .unwrap();
+    let during = sample_value(&scrape(), series).unwrap();
+    assert!((59..=60).contains(&during), "{during}");
+    assert_eq!(
+        sample_value(&scrape(), "telltale_upstream_group_on_backup{group=\"g\"}"),
+        Some(0),
+        "a test is not the group running on its backups"
+    );
+    group.end_failover_test();
+    assert_eq!(sample_value(&scrape(), series), Some(0), "ended");
+
+    let ep = Endpoint::parse("udp://192.0.2.1:53").unwrap();
+    let lone = Arc::new(Upstream::new(1, "u1", ep, Duration::from_millis(400), 1).unwrap());
+    let plain = Router::from_groups(vec![Arc::new(Group::new(
+        "g",
+        vec![lone],
+        Strategy::Failover,
+    ))]);
+    let mut w = PromWriter::new();
+    render_upstreams(&mut w, &plain);
+    assert!(
+        !w.finish()
+            .contains("telltale_upstream_group_failover_test_seconds"),
+        "a group without backups has no series"
+    );
+}
+
+/// REQ: UPS-013, OBS-011 (ADR-264) — a backup's win is counted once, for its group: a member's win
+/// is not, and the winner of another group's query isn't either.
+#[test]
+fn obs_011_backup_answers_are_counted_per_group() {
+    let series = "telltale_upstream_group_backup_answers_total{group=\"g\"}";
+    let (group, _member) = backed_up_group();
+    let router = Router::from_groups(vec![Arc::clone(&group)]);
+    let scrape = || {
+        let mut w = PromWriter::new();
+        render_upstreams(&mut w, &router);
+        w.finish()
+    };
+    assert_eq!(sample_value(&scrape(), series), Some(0));
+    group.note_answer(1);
+    assert_eq!(sample_value(&scrape(), series), Some(0), "a member's win");
+    group.note_answer(2);
+    group.note_answer(2);
+    assert_eq!(sample_value(&scrape(), series), Some(2), "two backup wins");
+    group.note_answer(0);
+    group.note_answer(77);
+    assert_eq!(sample_value(&scrape(), series), Some(2), "unknown ids");
 }
 
 /// REQ: FLT-004, OBS-005 (ADR-206) — Check now and Refresh now are one counter by op and result,
@@ -497,6 +809,33 @@ async fn clu_009_join_refusals_are_exported_by_reason() {
     for (reason, want) in [("secret", 2), ("limit", 0), ("request", 1)] {
         let series = format!("telltale_cluster_join_refused_total{{reason=\"{reason}\"}}");
         assert_eq!(sample_value(&text, &series), Some(want), "{series}");
+    }
+}
+
+/// REQ: CLU-004, OBS-005 (ADR-252) — the requests a node answered busy are in `/metrics` by lane,
+/// every lane from the start at 0.
+#[test]
+fn clu_004_rpc_busy_answers_are_exported_by_lane() {
+    use telltale_cluster::node::Identity;
+    let dir = tempfile::tempdir().unwrap();
+    let id = Identity::init(
+        dir.path(),
+        "home",
+        vec!["https://127.0.0.1:1".into()],
+        "home",
+    )
+    .unwrap();
+    let cluster = telltale_cluster::net::Cluster::new(id, "0.1.0");
+    let mut src = sources();
+    src.cluster = Some(cluster);
+    let text = render(&src);
+    assert!(
+        text.contains("# TYPE telltale_cluster_rpc_busy_total counter\n"),
+        "{text}"
+    );
+    for lane in ["reads", "control", "leave"] {
+        let series = format!("telltale_cluster_rpc_busy_total{{lane=\"{lane}\"}}");
+        assert_eq!(sample_value(&text, &series), Some(0), "{series}");
     }
 }
 
@@ -1808,5 +2147,57 @@ fn clu_009_the_site_fallback_is_a_metric() {
     assert!(
         render(&sources()).contains("telltale_cluster_site_empty "),
         "rendered with the rest"
+    );
+}
+
+/// REQ: OBS-011 (ADR-244) — `telltale_upstream_won_total` counts winning answers per upstream.
+#[test]
+fn obs_011_metrics_include_upstream_won_total() {
+    let src = sources();
+    let cfg = telltale_config::Loader::new()
+        .toml_str(
+            "t.toml",
+            "[[upstream]]\nname = \"quad9\"\nurl = \"udp://192.0.2.9:53\"\n\
+             [[upstream]]\nname = \"cloudflare\"\nurl = \"udp://192.0.2.1:53\"\n\
+             [[upstream_group]]\nname = \"default\"\nmembers = [\"quad9\", \"cloudflare\"]\n",
+        )
+        .env(Vec::<(String, String)>::new())
+        .load()
+        .unwrap()
+        .config;
+    src.pipeline.reload(
+        Arc::new(Router::from_config(&cfg).unwrap()),
+        crate::pipeline::Policy::from_config(&cfg, telltale_policy::LocalData::default()),
+    );
+    let router = std::sync::Arc::clone(&src.pipeline.current().router);
+    let q9 = router
+        .upstreams()
+        .iter()
+        .find(|u| u.name == "quad9")
+        .unwrap()
+        .id;
+    let cf = router
+        .upstreams()
+        .iter()
+        .find(|u| u.name == "cloudflare")
+        .unwrap()
+        .id;
+    router.record_win(q9);
+    router.record_win(q9);
+    router.record_win(cf);
+    router.record_win(0); // ignored
+    let text = render(&src);
+    assert_eq!(
+        sample_value(&text, "telltale_upstream_won_total{upstream=\"quad9\"}"),
+        Some(2),
+        "{text}"
+    );
+    assert_eq!(
+        sample_value(
+            &text,
+            "telltale_upstream_won_total{upstream=\"cloudflare\"}"
+        ),
+        Some(1),
+        "{text}"
     );
 }

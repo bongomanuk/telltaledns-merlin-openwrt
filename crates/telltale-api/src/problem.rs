@@ -81,6 +81,14 @@ pub enum Code {
     /// REQ: CLU-014 — a drill's targets, length, or reason are unusable (an unknown group, no
     /// device seen, more than 300 seconds).
     DrillTargets,
+    /// REQ: UPS-014 (ADR-277) — a failover test is already running on the node (one at a time).
+    FailoverTestActive,
+    /// REQ: UPS-014 (ADR-277) — a failover test a precondition refuses (the detail says which: the
+    /// node is in maintenance, a regular upstream of the group is benched, no backup is closed).
+    FailoverTestRefused,
+    /// REQ: UPS-014 (ADR-277) — a failover test's group, length or reason is unusable (an unknown
+    /// group, a group without backups, a length outside 15 to 300 seconds).
+    FailoverTestRequest,
     /// REQ: CLU-001 (ADR-155) — the node to remove is the primary (it keeps the member list and
     /// can't remove itself).
     NodeIsPrimary,
@@ -156,6 +164,9 @@ impl Code {
             Self::DrillRefused => "https://telltaledns.dev/problems/drill_refused",
             Self::DrillActive => "https://telltaledns.dev/problems/drill_active",
             Self::DrillTargets => "https://telltaledns.dev/problems/drill_targets",
+            Self::FailoverTestActive => "https://telltaledns.dev/problems/failover_test_active",
+            Self::FailoverTestRefused => "https://telltaledns.dev/problems/failover_test_refused",
+            Self::FailoverTestRequest => "https://telltaledns.dev/problems/failover_test_request",
             Self::NodeIsPrimary => "https://telltaledns.dev/problems/node_is_primary",
             Self::NodeIsUp => "https://telltaledns.dev/problems/node_is_up",
             Self::ChangeInProgress => "https://telltaledns.dev/problems/change_in_progress",
@@ -208,6 +219,9 @@ impl Code {
             Self::DrillRefused => "Drill refused",
             Self::DrillActive => "A drill is already running",
             Self::DrillTargets => "Invalid drill request",
+            Self::FailoverTestActive => "A failover test is already running",
+            Self::FailoverTestRefused => "Failover test refused",
+            Self::FailoverTestRequest => "Invalid failover test request",
             Self::NodeIsPrimary => "The node is the primary",
             Self::NodeIsUp => "The node is up",
             Self::ChangeInProgress => "The change is still running",
@@ -240,6 +254,8 @@ impl Code {
             | Self::KubernetesDisabled
             | Self::DrillRefused
             | Self::DrillActive
+            | Self::FailoverTestActive
+            | Self::FailoverTestRefused
             | Self::NodeIsPrimary
             | Self::NodeIsUp
             | Self::ChangeInProgress
@@ -260,6 +276,7 @@ impl Code {
             | Self::HeatmapWindow
             | Self::PrivacyLevel
             | Self::DrillTargets
+            | Self::FailoverTestRequest
             | Self::UpdateInvalid
             | Self::ClientIdGiven
             | Self::ClientIdDeviceUnsupported => StatusCode::UNPROCESSABLE_ENTITY,

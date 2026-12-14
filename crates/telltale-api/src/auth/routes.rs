@@ -573,6 +573,12 @@ pub struct Me {
     pub role: Role,
     pub totp_enabled: bool,
     pub allow_basic_api: bool,
+    // REQ: API-004 (ADR-034)
+    /// The sign-in provider of an account made by a provider sign-in (absent for an account of
+    /// this server). Such an account has no local password or two-factor sign-in: they are
+    /// managed at the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc_provider: Option<String>,
     /// Unused recovery codes (when TOTP is on).
     pub recovery_codes_left: u64,
     /// How this request authenticated: `session`, `token`, or `basic`.
@@ -611,10 +617,18 @@ pub struct AuthStatus {
 
 /// A "Sign in with ..." button.
 #[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct OidcButton {
     pub id: String,
     /// Label.
     pub name: String,
+    // REQ: API-004 (issue #193, ADR-263)
+    /// Present (true) only when the operator turned on `[auth.oidc] auto_start`, this is the only
+    /// provider, and the password form is not offered to this client (`localLogin` is false): the
+    /// sign-in page may then send the browser to the start address once, without a click. Absent
+    /// otherwise, and from a server that does not know the option.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_start: bool,
 }
 
 /// `GET /auth/oidc/{id}/start` parameters.
@@ -744,18 +758,16 @@ pub struct TokenInfo {
 pub struct CreateToken {
     /// What it's for (`grafana`, `homepage-widget`, `claude-assistant`).
     pub name: String,
-    /// `user` (default) or `agent`: an AI agent or automation, limited to `scopes`, rate
-    /// limited, attributed as `agent:<name>` in the audit log, and switched off with
-    /// `[agents] enabled = false`.
+    /// `user` (default): acts with a role, `scope`. Or `agent`: an agent token for an AI
+    /// assistant or automation, limited to the chosen `scopes`, rate limited, attributed as
+    /// `agent:<name>` in the audit log, and switched off with `[agents] enabled = false`.
     pub kind: Option<TokenKind>,
     /// User tokens. Default: `read`.
     pub scope: Option<Scope>,
-    /// Agent tokens: any of `analytics:read`, `querylog:read`, `config:read`,
-    /// `config:write:clients`, `config:write:records`, `config:write:forwards`
-    /// (`config:write:*` for all three), `ops:pause`, `ops:cache`, `ops:anomalies`,
-    /// `cluster:admin`, `cluster:upgrade`.
-    /// Default: `analytics:read` and `config:read` (read-only, no query log). Each needs a
-    /// role you have.
+    /// Agent tokens: the permission ids to hold. `GET /api/v1/tokens/scopes` lists every one with
+    /// what it allows, the role it needs, and whether it is in the default; `config:write:*` is
+    /// an alias for every `config:write:` permission in that list. Default: `analytics:read` and
+    /// `config:read` (read-only, no query log). Each needs a role you have.
     #[serde(default)]
     pub scopes: Vec<String>,
     /// Agent tokens: only this client group's devices and queries.
@@ -781,6 +793,33 @@ pub struct NewToken {
     /// The token, shown only now: send as `Authorization: Bearer <token>`.
     pub token: String,
     pub info: TokenInfo,
+}
+
+/// One permission an API token with chosen permissions can hold (REQ: AGT-004, API-003; ADR-279).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenScope {
+    /// The id sent in `scopes` when an API token is created.
+    #[schema(example = "ops:failover_test")]
+    pub id: String,
+    /// What it allows, in one line of English: everything the routes behind it show or do.
+    pub description: String,
+    /// The role its owner needs to give it to an API token.
+    #[schema(example = "admin")]
+    pub needs: Role,
+    /// Whether an API token made without naming permissions holds it.
+    pub default: bool,
+    /// `read` only reads, `change` changes something, `wide` has a wide effect (it needs the
+    /// admin role, or it is never a default).
+    pub group: super::agent::ScopeGroup,
+}
+
+/// Every permission an API token can be made with, in the server's order.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenScopes {
+    /// `config:write:*` is not listed: it is an input alias for every `config:write:` entry.
+    pub scopes: Vec<TokenScope>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -813,8 +852,10 @@ pub struct CreateUser {
 pub struct UpdateUser {
     pub role: Option<Role>,
     pub disabled: Option<bool>,
+    /// Turning it on is refused (409) for an account made by a provider sign-in.
     pub allow_basic_api: Option<bool>,
-    /// Set a new password (ends the user's sessions).
+    /// Set a new password (ends the user's sessions). Refused (409) for an account made by a
+    /// provider sign-in.
     pub password: Option<String>,
     /// Turn off the user's TOTP (if they lost their device).
     pub reset_totp: Option<bool>,
@@ -851,6 +892,23 @@ fn user_info(u: &User) -> UserInfo {
     }
 }
 
+/// What a refused change to an account made by a provider sign-in says.
+const MANAGED_THERE: &str = "its password and two-factor sign-in are managed there";
+
+/// REQ: API-004, API-003 (ADR-034) — an account made by a provider sign-in has no local password
+/// or two-factor sign-in of its own: the provider manages them. `Err` (409) for such an account,
+/// naming the provider its account already shows; `Ok` for an account of this server.
+fn provider_account(u: &User, detail: &str, hint: &str) -> Result<(), Problem> {
+    match &u.oidc_provider {
+        Some(p) => Err(Problem::new(
+            Code::Conflict,
+            format!("this account signs in with {p}; {detail}"),
+        )
+        .hint(hint)),
+        None => Ok(()),
+    }
+}
+
 fn me(auth: &Auth, u: &User, p: Option<&Principal>) -> Result<Me, Problem> {
     Ok(Me {
         id: u.id,
@@ -858,6 +916,7 @@ fn me(auth: &Auth, u: &User, p: Option<&Principal>) -> Result<Me, Problem> {
         role: p.map_or_else(|| Role::parse(&u.role).unwrap_or(Role::Viewer), |p| p.role),
         totp_enabled: u.totp_enabled,
         allow_basic_api: u.allow_basic_api,
+        oidc_provider: u.oidc_provider.clone(),
         recovery_codes_left: auth
             .state()
             .recovery_codes_left(u.id)
@@ -927,6 +986,8 @@ pub fn self_service(auth: AuthState) -> Router {
         .route("/api/v1/auth/totp/enable", post(totp_enable))
         .route("/api/v1/auth/totp/disable", post(totp_disable))
         .route("/api/v1/tokens", get(list_tokens).post(create_token))
+        // REQ: AGT-004, API-003 (ADR-279) — beside `{id}`: a static path wins, and ids are random.
+        .route("/api/v1/tokens/scopes", get(token_scopes))
         .route("/api/v1/tokens/{id}", delete(delete_token))
         .with_state(auth)
 }
@@ -1019,6 +1080,11 @@ pub struct AuditParams {
 }
 
 fn audit_info(e: telltale_store::state::AuditEntry) -> AuditInfo {
+    let mut detail = serde_json::from_str(&e.detail).unwrap_or(serde_json::Value::Null);
+    // REQ: API-002, FLT-004 (ADR-261) — an entry that holds an upstream's, a list's or a forwarded
+    // domain's credentials, or a checked address, is read without them whenever it was written (the
+    // stored text, and so its hash, is as it was).
+    let target = crate::secret_fields::hide_audit(&e.action, &e.target, &mut detail);
     AuditInfo {
         seq: e.seq,
         time: crate::time::format_us(e.ts.saturating_mul(1_000_000)),
@@ -1027,8 +1093,8 @@ fn audit_info(e: telltale_store::state::AuditEntry) -> AuditInfo {
         actor_kind: e.actor_kind,
         remote: e.remote,
         action: e.action,
-        target: e.target,
-        detail: serde_json::from_str(&e.detail).unwrap_or(serde_json::Value::Null),
+        target,
+        detail,
         reason: e.reason,
         hash: crypto::hex(&e.hash),
     }
@@ -1108,7 +1174,7 @@ pub(crate) async fn status(
     State(auth): State<AuthState>,
     headers: HeaderMap,
     req_ext: axum::http::Extensions,
-) -> Result<Json<AuthStatus>, Problem> {
+) -> Result<([(header::HeaderName, HeaderValue); 1], Json<AuthStatus>), Problem> {
     let (session, bearer, basic) = presented(&headers);
     let https = is_https(&auth, &req_ext, &headers);
     let ip = remote(&auth, &req_ext, &headers);
@@ -1133,21 +1199,33 @@ pub(crate) async fn status(
             }
             None => (None, None),
         };
-        let oidc = auth.oidc().map_or_else(Vec::new, |o| {
-            o.providers()
-                .into_iter()
-                .map(|(id, name)| OidcButton { id, name })
-                .collect()
-        });
-        Ok(Json(AuthStatus {
-            setup_required,
-            authenticated: user.is_some(),
-            user,
-            csrf_token: csrf,
-            local_login: auth.local_login_allowed(ip),
-            password_login_restricted: auth.settings().disable_local_login,
-            oidc,
-        }))
+        let local_login = auth.local_login_allowed(ip);
+        let providers = auth.oidc().map_or_else(Vec::new, |o| o.providers());
+        // REQ: API-004 (issue #193, ADR-263) — the sign-in page may start the sign-in itself only when the operator
+        // opted in, there is exactly one provider to start, and the password form is not offered to THIS client
+        // (the same address as `localLogin`): a form that is offered is never taken away.
+        let auto_start = auth.settings().oidc_auto_start && providers.len() == 1 && !local_login;
+        let oidc = providers
+            .into_iter()
+            .map(|(id, name)| OidcButton {
+                id,
+                name,
+                auto_start,
+            })
+            .collect();
+        Ok((
+            // The answer differs per client address and follows the configuration: nothing may keep it.
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(AuthStatus {
+                setup_required,
+                authenticated: user.is_some(),
+                user,
+                csrf_token: csrf,
+                local_login,
+                password_login_restricted: auth.settings().disable_local_login,
+                oidc,
+            }),
+        ))
     })
     .await
 }
@@ -1664,7 +1742,9 @@ fn login_error(message: &str) -> Response {
 #[utoipa::path(get, path = "/api/v1/auth/oidc/{id}/start", tag = "auth",
     params(("id" = String, Path, description = "Provider ID"), OidcStart),
     responses((status = 302, description = "To the provider's sign-in page."),
-        (status = 404, body = Problem, description = "Not found."), (status = 503, body = Problem, description = "Not available on this node right now.")))]
+        (status = 404, body = Problem, description = "Not found."),
+        (status = 429, body = Problem, description = "This client already has the most sign-ins in progress that one address may have: wait for Retry-After seconds, or finish one."),
+        (status = 503, body = Problem, description = "Not available on this node right now.")))]
 pub(crate) async fn oidc_start(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -1676,7 +1756,9 @@ pub(crate) async fn oidc_start(
         return login_error("sign-in providers aren't configured");
     };
     let back = super::oidc::safe_return(q.return_to.as_deref());
-    match oidc.start(&id, &back).await {
+    // REQ: API-004 (ADR-258) — a client's own limit is answered as a rate limit, not a page for a browser.
+    let client = remote(&auth, &req_ext, &headers);
+    match oidc.start(&id, &back, client).await {
         Ok(s) => {
             let mut r = to_ui(&s.redirect);
             r.headers_mut().insert(
@@ -1685,6 +1767,7 @@ pub(crate) async fn oidc_start(
             );
             r
         }
+        Err(p) if p.retry_after.is_some() => p.into_response(),
         Err(p) => login_error(&p.detail),
     }
 }
@@ -1748,7 +1831,8 @@ pub(crate) async fn oidc_callback(
 /// Who am I.
 ///
 /// The signed-in user: role (capped by a token's scope), two-factor state, unused recovery
-/// codes, and how this request authenticated.
+/// codes, how this request authenticated, and `oidcProvider` for an account made by a provider
+/// sign-in.
 #[utoipa::path(get, path = "/api/v1/auth/me", tag = "auth", responses((status = 200, body = Me, description = "The result.")))]
 pub(crate) async fn get_me(
     State(auth): State<AuthState>,
@@ -1765,8 +1849,11 @@ pub(crate) async fn get_me(
 /// Change my password.
 ///
 /// Needs the current password. Ends every other session of this user. Needs a signed-in session: API tokens and Basic credentials get 403.
+/// An account made by a provider sign-in has no local password: its password is managed at the
+/// provider, and the answer is 409.
 #[utoipa::path(post, path = "/api/v1/auth/password", tag = "auth", request_body = PasswordChange,
-    responses((status = 204, description = "Changed."), (status = 401, body = Problem, description = "Not signed in, or the credentials are wrong.")))]
+    responses((status = 204, description = "Changed."), (status = 401, body = Problem, description = "Not signed in, or the credentials are wrong."),
+        (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
 pub(crate) async fn change_password(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -1780,8 +1867,15 @@ pub(crate) async fn change_password(
     Auth::require_session(&p)?;
     let (ip, why) = (remote(&auth, &req_ext, &headers), reason(&headers));
     blocking(move || {
-        super::valid_password(&r.new_password)?;
         let u = auth.active_user(p.user_id)?;
+        // REQ: API-004 (ADR-034) — before the password is checked, so the refusal is not counted
+        // as a failed sign-in.
+        provider_account(
+            &u,
+            MANAGED_THERE,
+            "Change your password at your sign-in provider.",
+        )?;
+        super::valid_password(&r.new_password)?;
         auth.check_own_password(&u, &r.current_password, now())
             .map_err(|e| match e.code {
                 Code::Unauthorized => {
@@ -1812,6 +1906,8 @@ pub(crate) async fn change_password(
 ///
 /// Returns a new TOTP secret (base32 and an `otpauth://` URL for a QR code). Nothing is
 /// enforced until POST /auth/totp/enable confirms a code from the app. Needs a signed-in session: API tokens and Basic credentials get 403.
+/// An account made by a provider sign-in has no two-factor sign-in here: it is managed at the
+/// provider, and the answer is 409.
 #[utoipa::path(post, path = "/api/v1/auth/totp/setup", tag = "auth",
     responses((status = 200, body = TotpSetup, description = "The result."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
 pub(crate) async fn totp_setup(
@@ -1824,6 +1920,12 @@ pub(crate) async fn totp_setup(
     Auth::require_session(&p)?;
     blocking(move || {
         let u = auth.active_user(p.user_id)?;
+        // REQ: API-004 (ADR-034) — before a secret is stored.
+        provider_account(
+            &u,
+            MANAGED_THERE,
+            "Set up two-factor sign-in at your sign-in provider.",
+        )?;
         if u.totp_enabled {
             return Err(
                 Problem::new(Code::Conflict, "two-factor sign-in is already on")
@@ -1846,8 +1948,11 @@ pub(crate) async fn totp_setup(
 ///
 /// Confirms a current code from the app enrolled with POST /auth/totp/setup, turns
 /// enforcement on, and returns ten single-use recovery codes (shown only now). Needs a signed-in session: API tokens and Basic credentials get 403.
+/// An account made by a provider sign-in has no two-factor sign-in here: it is managed at the
+/// provider, and the answer is 409.
 #[utoipa::path(post, path = "/api/v1/auth/totp/enable", tag = "auth", request_body = TotpCode,
-    responses((status = 200, body = RecoveryCodes, description = "The result."), (status = 401, body = Problem, description = "Not signed in, or the credentials are wrong.")))]
+    responses((status = 200, body = RecoveryCodes, description = "The result."), (status = 401, body = Problem, description = "Not signed in, or the credentials are wrong."),
+        (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
 pub(crate) async fn totp_enable(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -1862,6 +1967,11 @@ pub(crate) async fn totp_enable(
     let (ip, why) = (remote(&auth, &req_ext, &headers), reason(&headers));
     blocking(move || {
         let u = auth.active_user(p.user_id)?;
+        provider_account(
+            &u,
+            MANAGED_THERE,
+            "Turn on two-factor sign-in at your sign-in provider.",
+        )?;
         let Some(secret) = u.totp_secret.as_deref().filter(|_| !u.totp_enabled) else {
             return Err(Problem::new(Code::Conflict, "no enrollment in progress")
                 .hint("Call POST /auth/totp/setup first."));
@@ -1891,8 +2001,12 @@ pub(crate) async fn totp_enable(
 /// Turn off two-factor sign-in.
 ///
 /// Needs the current password. Removes the TOTP secret and the unused recovery codes. Needs a signed-in session: API tokens and Basic credentials get 403.
+/// An account made by a provider sign-in has no local password and no two-factor sign-in here: the
+/// answer is 409 (an administrator can clear a two-factor sign-in with `resetTotp` on
+/// `PATCH /users/{id}`).
 #[utoipa::path(post, path = "/api/v1/auth/totp/disable", tag = "auth", request_body = PasswordConfirm,
-    responses((status = 204, description = "Off."), (status = 401, body = Problem, description = "Not signed in, or the credentials are wrong.")))]
+    responses((status = 204, description = "Off."), (status = 401, body = Problem, description = "Not signed in, or the credentials are wrong."),
+        (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
 pub(crate) async fn totp_disable(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -1907,6 +2021,12 @@ pub(crate) async fn totp_disable(
     let (ip, why) = (remote(&auth, &req_ext, &headers), reason(&headers));
     blocking(move || {
         let u = auth.active_user(p.user_id)?;
+        // REQ: API-004 (ADR-034) — before the password is checked (and counted if it is wrong).
+        provider_account(
+            &u,
+            MANAGED_THERE,
+            "Turn it off at your sign-in provider; an administrator can reset it.",
+        )?;
         auth.check_own_password(&u, &r.password, now())?;
         auth.state().set_totp(u.id, None, false).map_err(db)?;
         auth.state().set_recovery_codes(u.id, &[]).map_err(db)?;
@@ -1945,10 +2065,42 @@ pub(crate) async fn list_tokens(
     .await
 }
 
+/// The permissions an API token with chosen permissions can hold.
+///
+/// REQ: AGT-004, API-003 (ADR-279) — the list the Settings page draws its checklist from: for each
+/// permission its `id` (what `scopes` takes in `POST /api/v1/tokens`), `description` (one line of
+/// English saying everything it shows or does), `needs` (the role its owner needs to give it to
+/// an API token: `viewer`, `operator` or `admin`; making one with a permission above your role is
+/// refused), `default` (whether an API token made without naming permissions holds it) and `group`
+/// (`read`, `change` or `wide`: a permission is `wide` when it needs the admin role or is never a
+/// default). The order is the server's. `config:write:*` is not listed: it is an input alias for
+/// every `config:write:` entry. The same answer for every role. Needs a sign-in; a wall display
+/// session and an API token with chosen permissions are refused (API tokens are made by people).
+/// Example: `GET /api/v1/tokens/scopes`, or `telltale ctl get tokens/scopes`.
+#[utoipa::path(get, path = "/api/v1/tokens/scopes", tag = "auth",
+    responses((status = 200, body = TokenScopes, description = "Every permission, in the server's order."),
+        (status = 403, body = Problem, description = "Not for a wall display session or for an API token with chosen permissions.")))]
+pub(crate) async fn token_scopes() -> Json<TokenScopes> {
+    Json(TokenScopes {
+        scopes: super::agent::SCOPES
+            .iter()
+            .map(|(id, description, group)| TokenScope {
+                id: (*id).to_owned(),
+                description: (*description).to_owned(),
+                needs: super::agent::scope_role(id),
+                default: super::agent::DEFAULT_SCOPES.contains(id),
+                group: *group,
+            })
+            .collect(),
+    })
+}
+
 /// Create an API token.
 ///
 /// For scripts, dashboards, and agents: send as `Authorization: Bearer <token>`. `scope`
 /// `read` acts as viewer, `write` as operator, `admin` as admin, never above the owner's role.
+/// With `kind` `agent` the API token holds only the chosen `scopes` (the list is in
+/// `GET /api/v1/tokens/scopes`; none given means the default) and each needs a role you have.
 /// The token is shown only in this response. Needs a signed-in session: API tokens and Basic credentials get 403.
 #[utoipa::path(post, path = "/api/v1/tokens", tag = "auth", request_body = CreateToken,
     responses((status = 201, body = NewToken, description = "Created."), (status = 403, body = Problem, description = "Signed in, but not allowed to do this (role, token scope, or agent restriction).")))]
@@ -2220,8 +2372,9 @@ pub(crate) async fn list_users(State(auth): State<AuthState>) -> Result<Json<Use
 /// Add a user (admin).
 ///
 /// `role` is `viewer`, `operator`, or `admin`. The password needs at least 10 characters.
+/// Needs a signed-in session: API tokens and Basic credentials get 403.
 #[utoipa::path(post, path = "/api/v1/users", tag = "auth", request_body = CreateUser,
-    responses((status = 201, body = UserInfo, description = "Created."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
+    responses((status = 201, body = UserInfo, description = "Created."), (status = 403, body = Problem, description = "Signed in, but not allowed to do this (role, token scope, or agent restriction)."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
 pub(crate) async fn create_user(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -2232,6 +2385,8 @@ pub(crate) async fn create_user(
     auth.identity_writable()?;
     let r = body(b)?;
     let p = principal(&req_ext)?;
+    // REQ: API-003 (T38.4, ADR-254) — adding a user comes from a signed-in session.
+    Auth::require_session(&p)?;
     let (ip, why) = (remote(&auth, &req_ext, &headers), reason(&headers));
     blocking(move || {
         let u = auth.create_user(
@@ -2255,10 +2410,13 @@ pub(crate) async fn create_user(
 /// Change a user (admin).
 ///
 /// Role, disabled, HTTP Basic opt-in, a new password (ends their sessions), or a TOTP reset.
-/// The last enabled admin can't be demoted or disabled.
+/// The last enabled admin can't be demoted or disabled. An account made by a provider sign-in has
+/// no local password: a new password, or turning HTTP Basic on, is refused with 409 (the rest, and
+/// a TOTP reset, are allowed).
+/// Needs a signed-in session: API tokens and Basic credentials get 403.
 #[utoipa::path(patch, path = "/api/v1/users/{id}", tag = "auth", request_body = UpdateUser,
     params(("id" = i64, Path, description = "User ID")),
-    responses((status = 200, body = UserInfo, description = "The result."), (status = 404, body = Problem, description = "Not found."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
+    responses((status = 200, body = UserInfo, description = "The result."), (status = 403, body = Problem, description = "Signed in, but not allowed to do this (role, token scope, or agent restriction)."), (status = 404, body = Problem, description = "Not found."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
 pub(crate) async fn update_user(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -2270,6 +2428,9 @@ pub(crate) async fn update_user(
     auth.identity_writable()?;
     let r = body(b)?;
     let p = principal(&req_ext)?;
+    // REQ: API-003 (T38.4, ADR-254) — changing a user (role, password, two-factor reset) comes
+    // from a signed-in session.
+    Auth::require_session(&p)?;
     let (ip, why) = (remote(&auth, &req_ext, &headers), reason(&headers));
     blocking(move || {
         let st = auth.state();
@@ -2277,6 +2438,22 @@ pub(crate) async fn update_user(
             .user(id)
             .map_err(db)?
             .ok_or_else(|| Problem::not_found(format!("no user {id}")))?;
+        // REQ: API-004, API-003 (ADR-034) — a provider account has no local password: none is set
+        // here and HTTP Basic (which needs one) is not turned on. Before anything is changed.
+        if r.password.is_some() {
+            provider_account(
+                &u,
+                "its password is managed there",
+                "Its password is changed at the provider.",
+            )?;
+        }
+        if r.allow_basic_api == Some(true) {
+            provider_account(
+                &u,
+                "it has no local password, so HTTP Basic can't be used",
+                "HTTP Basic needs a password of this server, and this account has none.",
+            )?;
+        }
         let was_admin = u.role == "admin" && !u.disabled;
         let stays_admin = r.role.map_or(u.role == "admin", |x| x == Role::Admin)
             && !r.disabled.unwrap_or(u.disabled);
@@ -2340,9 +2517,10 @@ pub(crate) async fn update_user(
 /// Delete a user (admin).
 ///
 /// Also deletes their sessions and tokens. The last enabled admin can't be deleted.
+/// Needs a signed-in session: API tokens and Basic credentials get 403.
 #[utoipa::path(delete, path = "/api/v1/users/{id}", tag = "auth",
     params(("id" = i64, Path, description = "User ID")),
-    responses((status = 204, description = "Deleted."), (status = 404, body = Problem, description = "Not found."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
+    responses((status = 204, description = "Deleted."), (status = 403, body = Problem, description = "Signed in, but not allowed to do this (role, token scope, or agent restriction)."), (status = 404, body = Problem, description = "Not found."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
 pub(crate) async fn delete_user(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -2352,6 +2530,8 @@ pub(crate) async fn delete_user(
     // REQ: CLU-003 (T9.1) — on a replica, identities come from the primary.
     auth.identity_writable()?;
     let p = principal(&req_ext)?;
+    // REQ: API-003 (T38.4, ADR-254) — removing a user comes from a signed-in session.
+    Auth::require_session(&p)?;
     let (ip, why) = (remote(&auth, &req_ext, &headers), reason(&headers));
     blocking(move || {
         let st = auth.state();

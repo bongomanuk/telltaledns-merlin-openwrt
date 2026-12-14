@@ -249,22 +249,56 @@ pub(crate) fn nodes_warning(src: &crate::http::Sources, sets_nodes: bool) -> Opt
     if !sets_nodes {
         return None;
     }
+    nodes_warning_for(&cluster_members(src)?, crate::build_info::VERSION)
+}
+
+/// REQ: UPS-013, CLU-010 (ADR-264) — the warning a write that sets a group's `backup` gets while a
+/// member runs an earlier version, whatever way the write came (the web UI, the API, an agent's
+/// plan: they all end in the one planning step): it names them. `None` when the write sets no
+/// `backup`, or no member is on an earlier version, or this node isn't in a cluster.
+pub(crate) fn backup_warning(src: &crate::http::Sources, sets_backup: bool) -> Option<String> {
+    key_warning(src, "backup", sets_backup)
+}
+
+/// REQ: UPS-006, CLU-010 (ADR-276) — [`backup_warning`] for another key of the shared configuration
+/// that an earlier version doesn't know: `key` is named in the text. The write of an upstream that
+/// sets `max_backoff_secs` and goes to the other nodes asks it, as the write of a group with a
+/// `backup` does.
+pub(crate) fn key_warning(src: &crate::http::Sources, key: &str, sets_key: bool) -> Option<String> {
+    if !sets_key {
+        return None;
+    }
+    key_warning_for(key, &cluster_members(src)?, crate::build_info::VERSION)
+}
+
+/// REQ: OBS-010, CLU-010 (ADR-278) — the warning a write of an alert rule that watches `kind` (one
+/// an earlier version doesn't know) gets while a member runs an earlier version, whatever way the
+/// write came (the web UI, the API, a plan made with the agent tools: they all end in the one
+/// planning step): it names them. `None` when `kind` is `None` (the rule watches a kind every
+/// version knows), or no member is on an earlier version, or this node isn't in a cluster.
+pub(crate) fn alert_kind_warning(src: &crate::http::Sources, kind: Option<&str>) -> Option<String> {
+    alert_kind_warning_for(&cluster_members(src)?, crate::build_info::VERSION, kind?)
+}
+
+/// `(label, version, witness)` of the cluster's members as this node sees them; `None` outside a
+/// cluster.
+fn cluster_members(src: &crate::http::Sources) -> Option<Vec<(String, String, bool)>> {
     let c = src.cluster.as_ref()?;
     let registry = c.identity.registry();
-    let members: Vec<(String, String, bool)> = c
-        .members()
-        .into_iter()
-        .map(|m| {
-            let witness = registry.iter().any(|r| r.node_id == m.node_id && r.witness);
-            let label = if m.site.is_empty() {
-                m.node_id.clone()
-            } else {
-                format!("{} (site {})", m.node_id, shown(&m.site))
-            };
-            (label, m.version, witness)
-        })
-        .collect();
-    nodes_warning_for(&members, crate::build_info::VERSION)
+    Some(
+        c.members()
+            .into_iter()
+            .map(|m| {
+                let witness = registry.iter().any(|r| r.node_id == m.node_id && r.witness);
+                let label = if m.site.is_empty() {
+                    m.node_id.clone()
+                } else {
+                    format!("{} (site {})", m.node_id, shown(&m.site))
+                };
+                (label, m.version, witness)
+            })
+            .collect(),
+    )
 }
 
 /// A site a member announced, as much of it as is shown in a warning or a check: a member says its
@@ -323,8 +357,47 @@ pub(crate) fn nodes_warning_for(members: &[(String, String, bool)], ours: &str) 
     })
 }
 
+/// [`backup_warning`] for these members (the same ones that refuse `nodes`: the members on an earlier
+/// version than this node's, or whose version can't be compared with it; a witness reads no groups).
+#[cfg(test)]
+pub(crate) fn backup_warning_for(members: &[(String, String, bool)], ours: &str) -> Option<String> {
+    key_warning_for("backup", members, ours)
+}
+
+/// [`key_warning`] for these members: the text names `key`.
+pub(crate) fn key_warning_for(
+    key: &str,
+    members: &[(String, String, bool)],
+    ours: &str,
+) -> Option<String> {
+    let refusing = members_that_refuse_nodes(members, ours);
+    (!refusing.is_empty()).then(|| {
+        format!(
+            "`{key}` isn't known to {}: a node on an earlier version refuses the shared configuration that sets it, keeps serving its last version and takes none of the changes made after it (the Cluster page shows it behind); set it once every node runs this version, and remove it before a node is rolled back",
+            refusing.join(", ")
+        )
+    })
+}
+
+/// [`alert_kind_warning`] for these members (the same ones that refuse `nodes` and `backup`: the
+/// members on an earlier version than this node's, or whose version can't be compared with it; a
+/// witness holds no data and takes no alert rules).
+pub(crate) fn alert_kind_warning_for(
+    members: &[(String, String, bool)],
+    ours: &str,
+    kind: &str,
+) -> Option<String> {
+    let refusing = members_that_refuse_nodes(members, ours);
+    (!refusing.is_empty()).then(|| {
+        format!(
+            "`{kind}` isn't known to {}: a node on an earlier version refuses the shared configuration that has a rule of this kind, keeps serving its last version and takes none of the changes made after it (the Cluster page shows it behind); set it once every node runs this version, and remove the rule, and let the removal replicate, before a node is rolled back",
+            refusing.join(", ")
+        )
+    })
+}
+
 /// Says each line once while the process runs.
-fn said(line: &str) -> bool {
+pub(crate) fn said(line: &str) -> bool {
     static SAID: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let mut said = SAID
         .get_or_init(Mutex::default)
@@ -596,6 +669,102 @@ networks = ["192.168.1.0/24"]
         // Everyone on this version or later, or a lone node: nothing to say.
         assert_eq!(nodes_warning_for(&members[2..4], "0.9.0-edge.447"), None);
         assert_eq!(nodes_warning_for(&[], "0.9.0-edge.447"), None);
+    }
+
+    // REQ: UPS-013, CLU-010 (ADR-264) — a write that sets a group's `backup` is warned about while a
+    // member runs an earlier version: it names them and says to remove the key before a rollback; a
+    // witness, the same version and a later one aren't named; and a write that sets no `backup`,
+    // or a node that is in no cluster, gets no warning at all (the same rule as `nodes`).
+    #[test]
+    fn clu_010_a_write_that_sets_backup_names_the_members_on_an_earlier_version() {
+        let m = |label: &str, version: &str, witness: bool| {
+            (label.to_owned(), version.to_owned(), witness)
+        };
+        let members = [
+            m("a", "0.11.0", false),
+            m("b (site home2)", "0.12.0-edge.3", false),
+            m("c", "0.12.0-edge.4", false),
+            m("d", "0.8.0", true),
+        ];
+        let w = backup_warning_for(&members, "0.12.0-edge.4").unwrap();
+        assert!(w.starts_with("`backup` isn't known to "), "{w}");
+        assert!(w.contains("a (version 0.11.0)"), "{w}");
+        assert!(w.contains("b (site home2) (version 0.12.0-edge.3)"), "{w}");
+        assert!(!w.contains("c ("), "{w}");
+        assert!(!w.contains("d ("), "a witness reads no groups: {w}");
+        assert!(w.contains("before a node is rolled back"), "{w}");
+        assert_eq!(backup_warning_for(&members[2..], "0.12.0-edge.4"), None);
+        assert_eq!(backup_warning_for(&[], "0.12.0-edge.4"), None);
+    }
+
+    // REQ: UPS-006, CLU-010 (ADR-276) — the same warning names `max_backoff_secs` for an upstream's
+    // write: it says which key, which members, and the way back; a witness, the same version and a
+    // later one aren't named, and no member on an earlier version means nothing to say.
+    #[test]
+    fn clu_010_a_write_that_sets_max_backoff_secs_names_the_members_on_an_earlier_version() {
+        let m = |label: &str, version: &str, witness: bool| {
+            (label.to_owned(), version.to_owned(), witness)
+        };
+        let members = [
+            m("a", "0.11.0", false),
+            m("b (site home2)", "0.12.0-edge.3", false),
+            m("c", "0.12.0-edge.4", false),
+            m("d", "0.8.0", true),
+        ];
+        let w = key_warning_for("max_backoff_secs", &members, "0.12.0-edge.4").unwrap();
+        assert!(w.starts_with("`max_backoff_secs` isn't known to "), "{w}");
+        assert!(w.contains("a (version 0.11.0)"), "{w}");
+        assert!(w.contains("b (site home2) (version 0.12.0-edge.3)"), "{w}");
+        assert!(!w.contains("c ("), "{w}");
+        assert!(!w.contains("d ("), "a witness reads no upstreams: {w}");
+        assert!(w.contains("before a node is rolled back"), "{w}");
+        assert!(!w.contains("`backup`"), "{w}");
+        assert_eq!(
+            key_warning_for("max_backoff_secs", &members[2..], "0.12.0-edge.4"),
+            None
+        );
+        assert_eq!(
+            key_warning_for("max_backoff_secs", &[], "0.12.0-edge.4"),
+            None
+        );
+    }
+
+    // REQ: OBS-010, CLU-010 (ADR-278) — the warning for a write of a rule of a kind an earlier
+    // version doesn't know names only the members that would refuse it: those on an earlier version
+    // (or one that can't be compared). A member on this version or a later one, and a witness, are
+    // left out; with none to name there is no warning; the text says which kind and how to go back.
+    #[test]
+    fn clu_010_an_alert_kind_warning_names_only_the_members_that_refuse_it() {
+        let m = |label: &str, version: &str, witness: bool| {
+            (label.to_owned(), version.to_owned(), witness)
+        };
+        let members = [
+            m("a", "0.11.0", false),
+            m("b (site home2)", "0.12.0-edge.3", false),
+            m("c", "0.12.0-edge.4", false),
+            m("d", "0.8.0", true),
+            m("e", "0.13.0", false),
+        ];
+        let w = alert_kind_warning_for(&members, "0.12.0-edge.4", "group_on_backup").unwrap();
+        assert!(w.starts_with("`group_on_backup` isn't known to "), "{w}");
+        assert!(w.contains("a (version 0.11.0)"), "{w}");
+        assert!(w.contains("b (site home2) (version 0.12.0-edge.3)"), "{w}");
+        assert!(!w.contains("c ("), "the same version is left out: {w}");
+        assert!(!w.contains("d ("), "a witness takes no alert rules: {w}");
+        assert!(!w.contains("e ("), "a later version is left out: {w}");
+        assert!(
+            w.contains("remove the rule, and let the removal replicate"),
+            "{w}"
+        );
+        // Only the members on this version or later and a witness, then a lone node: nothing to say.
+        assert_eq!(
+            alert_kind_warning_for(&members[2..], "0.12.0-edge.4", "group_on_backup"),
+            None
+        );
+        assert_eq!(
+            alert_kind_warning_for(&[], "0.12.0-edge.4", "upstream_group_down"),
+            None
+        );
     }
 
     // REQ: FLT-005 (ADR-220) — a write whose group names a site no member announces is warned about,

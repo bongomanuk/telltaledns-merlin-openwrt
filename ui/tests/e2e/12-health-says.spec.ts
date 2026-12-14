@@ -21,6 +21,9 @@ const REASONS: [string, Record<string, number | string>, string][] = [
   ['rate_limited', { total: 1200 }, '1,200 queries were rate-limited in the last 5 minutes'],
   ['disk_full', { pct: 93.4 }, 'The data disk is 93.4% full'],
   ['upstream_group_down', { group: 'default', upstreams: 'quad-one, fast-two' }, 'No upstream of group default answers (quad-one, fast-two)'],
+  ['group_on_backup', { group: 'default', backups: 'dot-one', upstreams: 'quad-one, fast-two' }, 'Group default is running on its backup (dot-one): every regular member is benched (quad-one, fast-two)'],
+  ['no_default_upstream', {}, 'No upstream is left for the queries no route matches'],
+  ['stored_settings_not_applied', { path: 'client[1].groups[0]' }, 'The settings saved from the web UI or API are not applied: the merge with the config files was refused at client[1].groups[0], so this node runs without them'],
   ['upstream_down', { upstream: 'quad-one', state: 'open' }, 'Upstream quad-one is benched: its circuit breaker is open'],
   ['upstream_down', { upstream: 'quad-one', state: 'half_open' }, 'Upstream quad-one is being probed after failures'],
   ['not_serving', { cause: 'not_bound' }, "Its listeners aren't bound, or it is shutting down"],
@@ -35,6 +38,7 @@ const REASONS: [string, Record<string, number | string>, string][] = [
   ['list_failing', { list: 'ads-one' }, 'List ads-one fails to download'],
   ['list_stale', { list: 'ads-one', days: 9 }, "List ads-one hasn't changed in 9 days"],
   ['kubernetes_stale', { seconds: 600 }, "The Kubernetes workload table hasn't updated for 10m"],
+  ['kubernetes_table_missing', { seconds: 125 }, 'No Kubernetes workload table has come from the cluster for 2m'],
   ['node_down', { node: 'beta', seconds: 125 }, "beta hasn't been heard from for 2m"],
   ['sync_lag', { node: 'beta', versions: 3, seconds: 3700 }, 'beta is 3 configuration versions behind, for 1h 1m'],
   ['sync_lag', { node: 'beta', versions: 1, seconds: 60 }, 'beta is 1 configuration version behind, for 1m'],
@@ -128,6 +132,7 @@ test('obs_040 api_012 every supporting check is written from its code', () => {
   // The code of a check and the code of a reason can be the same word: each place has its own sentence.
   expect(ck('kubernetes_stale')).toBe('The Kubernetes workload table is stale');
   expect(en('kubernetes_stale', { seconds: 600 }).text).toBe("The Kubernetes workload table hasn't updated for 10m");
+  expect(ck('kubernetes_table_missing')).toBe('A resolver pod has no Kubernetes workload table from the cluster');
   expect(['certificates', 'blocklists', 'storage', 'listeners', 'telemetry', 'alerts', 'config', 'clocks', 'kubernetes', 'a-new-check'].map(checkWord)).toEqual([
     'Certificates',
     'Blocklists',
@@ -282,6 +287,8 @@ test('obs_040 api_012 a code the page does not know, and a sentence without its 
   // A node on an older version sends a reason without `params`.
   expect(say({ code: 'servfail_rate', text: 'from an older node' }, 'status')).toEqual({ text: 'from an older node', en: true });
   expect(say(c('upstream_down', { upstream: 'quad-one' }, 'no state'), 'status')).toEqual({ text: 'no state', en: true });
+  // A refusal whose error names no key path sends no `path`: the server's sentence stands.
+  expect(say(c('stored_settings_not_applied', {}, 'the server words'), 'status')).toEqual({ text: 'the server words', en: true });
   expect(say(c('upstream_down', { upstream: 'quad-one', state: 'a_new_state' }, 'a state it does not know'), 'status')).toEqual({ text: 'a state it does not know', en: true });
   // A summary's event has a text and no code.
   expect(say({ code: null, text: 'a summary sentence' }, 'event')).toEqual({ text: 'a summary sentence', en: true });
@@ -393,6 +400,7 @@ test('obs_040 the table of the running guide is read as it is written (a changed
   expect(rows.get('not_serving')).toEqual(['cause', 'listeners']);
   expect(rows.get('slo_burn')).toEqual(['objective', 'alert']);
   expect(rows.get('history_unavailable')).toEqual(['op', 'failures']);
+  expect(rows.get('stored_settings_not_applied')).toEqual(['path']);
   expect(rows.get('cluster_pinned')).toEqual(['version', 'since', 'by', 'reason']);
 });
 

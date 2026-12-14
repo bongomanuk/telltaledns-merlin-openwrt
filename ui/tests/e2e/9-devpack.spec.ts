@@ -227,8 +227,9 @@ test('api_013 an english session loads no pack code and makes no pack request', 
   await expect(banner(s.page)).toHaveCount(0);
   // For the size measurement: what an English reader downloads.
   console.log(`DVP_EAGER ${JSON.stringify([...new Set(assets)].sort())}`);
-  // Exactly the entry chunk, its stylesheet and the brand icons: no lazy script or stylesheet, no template.
-  expect([...new Set(assets)].map((p) => p.replace(/-[\w-]+\.(js|css)$/, '-*.$1')).sort()).toEqual(['/assets/brands-*.js', '/assets/index-*.css', '/assets/index-*.js']);
+  // Exactly the entry chunk, the build's one stylesheet (`cssCodeSplit: false`: the lazy chunks carry none) and the brand
+  // icons: no lazy script, no template.
+  expect([...new Set(assets)].map((p) => p.replace(/-[\w-]+\.(js|css)$/, '-*.$1')).sort()).toEqual(['/assets/brands-*.js', '/assets/index-*.js', '/assets/style-*.css']);
   expect(await kept(s.page)).toBeNull();
   await done(s);
 });
@@ -461,6 +462,27 @@ test('api_013 signing out at the provider leaves for it with a pack in use', asy
   }
 });
 
+test('api_013 the automatic start of the sign-in leaves for the provider once with a pack in use', async ({ browser }) => {
+  // REQ: API-004 (issue #193, ADR-263), API-013 (ADR-190) — the sign-in page that goes to the provider by itself is a
+  // page that leaves: the pack's code never also reloads it, so the provider is asked once. The server has the option off
+  // and no provider, so the answer of `GET /auth/status` and the provider's page are made up.
+  const s = await fresh(browser, { signedOut: true });
+  await storePack(s.page, FR_TEXT);
+  const hits: string[] = [];
+  await s.page.route('**/api/v1/auth/status', (r) =>
+    r.fulfill({ json: { setupRequired: false, authenticated: false, localLogin: false, passwordLoginRestricted: true, oidc: [{ id: 'kc', name: 'Keycloak', autoStart: true }] } }),
+  );
+  await s.page.route('**/api/v1/auth/oidc/*/start*', (r) => {
+    hits.push(new URL(r.request().url()).pathname);
+    return r.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>Provider</title><h1>Provider sign-in</h1>' });
+  });
+  await s.page.goto('/');
+  await expect(s.page.getByRole('heading', { name: 'Provider sign-in' })).toBeVisible({ timeout: 15_000 });
+  await s.page.waitForTimeout(1000);
+  expect(hits, 'the provider is asked once').toEqual(['/api/v1/auth/oidc/kc/start']);
+  await done(s);
+});
+
 test('api_013 back after signing out at the provider never shows the pack', async () => {
   // REQ: API-004 — the page that leaves for the provider's sign-out is not reloaded on its way out. Back from the
   // provider's page returns to it, and the browser may show it again as it was, from its back-forward cache: it must
@@ -583,8 +605,10 @@ test('api_013 a second sign-out while the first waits for its answer leaves the 
   // server). The first answer gives a provider's address, and the provider's page is slow to come; an answer to a
   // second request would come after it, with no address. The second click asks nothing and changes nothing: the page
   // reaches the provider's address, loads once (there), and that page is paused.
-  // The first answer is held until the test has made the second click (no time window the click has to land in, so
-  // how busy the machine is changes nothing); an answer to a second request would follow the first.
+  // The first request is held until the test has made the second click, and is only then sent to the server (no time
+  // window the click has to land in, so how busy the machine is changes nothing; and the session is still alive while
+  // the page runs its own requests, so none of them is answered with a 401 that would draw the sign-in page and take
+  // the Sign out button away before the second click); a second request would follow the first answer.
   const s = await fresh(browser, { signedOut: true });
   await storePack(s.page, FR_TEXT);
   await s.page.goto('/');
@@ -597,13 +621,14 @@ test('api_013 a second sign-out while the first waits for its answer leaves the 
   const answeredFirst = new Promise<void>((go) => (firstDone = go));
   await s.page.route('**/api/v1/auth/logout', async (r) => {
     const first = ++asked === 1;
-    const res = await r.fetch();
     if (first) {
       await clicked;
+      const res = await r.fetch();
       await r.fulfill({ response: res, status: 200, json: { logoutUrl: '/?devpack-test=provider-logout' } });
       firstDone();
     } else {
       await answeredFirst;
+      const res = await r.fetch();
       await r.fulfill({ response: res });
     }
   });
@@ -1310,21 +1335,15 @@ test('api_013 api_005 a pack that reads one word draws every page with live data
   await shows();
   await expect(s.page.locator('ol.tl a.dom', { hasText: /^a\.b\.example$/ })).toHaveCount(2);
   await expect(s.page.getByTestId('chart-markers').first().locator('button.mk').first()).toBeAttached();
-  await s.page.goto('/#/?view=legacy');
-  await s.page.reload();
-  await shows();
-  await expect(s.page.locator('ol.bars').first().locator('a.name')).toHaveText(['a.b.example', 'a.b.example']);
-  await expect(s.page.locator('ol.bars').nth(1).locator('a.name')).toHaveText(['ads.b.example', 'ads.b.example']);
-  await expect(s.page.getByTestId('chart-markers').first().locator('button.mk').first()).toBeAttached();
   await s.page.goto('/#/cache');
   await shows();
   await expect(s.page.getByTestId('cache-node').locator('h2')).toHaveText(['home', 'home']);
   await s.page.goto('/#/settings?tab=account');
   await expect(s.page.getByRole('heading', { level: 1 })).toHaveText(WORD);
-  // Every route of the app (its list of pages), the previous dashboard and the wall, once each.
+  // Every route of the app (its list of pages) and the wall, once each.
   const routes = [...readFileSync(join(UI, 'src/App.svelte'), 'utf8').matchAll(/\{ path: '(\/[^']*)'/g)].map((m) => m[1]);
   expect(routes.length, 'the app lists its pages').toBeGreaterThan(15);
-  for (const path of [...routes, '/?view=legacy', '/wall']) {
+  for (const path of [...routes, '/wall']) {
     await s.page.goto(`/#${path}`);
     await shows();
     await s.page.waitForTimeout(600);

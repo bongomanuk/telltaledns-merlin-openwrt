@@ -6,7 +6,7 @@
     "license": {
       "name": "Apache-2.0 OR MIT"
     },
-    "version": "0.11.0"
+    "version": "0.12.0"
   },
   "paths": {
     "/api/v1/alerts": {
@@ -15,7 +15,7 @@
           "stats"
         ],
         "summary": "Alerts now (OBS-010).",
-        "description": "The alerts firing at this moment and the last delivery to each destination (with its\nerror, if it failed). Rules are checked on the cluster's primary; on another node\n`evaluating` is false. The destinations and rules themselves are configuration:\n`GET /api/v1/config/entries?kind=alert_destination` and `kind=alert_rule`. An agent reads a\nfailing list's alert without the text of a line it quotes (AGT-009); the messages sent to the\ndestinations are unchanged.",
+        "description": "The alerts firing at this moment and the last delivery to each destination (with its\nerror, if it failed). Rules are checked on the cluster's primary; on another node\n`evaluating` is false. The destinations and rules themselves are configuration:\n`GET /api/v1/config/entries?kind=alert_destination` and `kind=alert_rule`. An agent reads a\nfailing list's alert without the text of a line it quotes (AGT-009), and a failed delivery as\n\"not delivered\" without the error (ADR-255); the messages sent to the destinations are\nunchanged.",
         "operationId": "alerts_status",
         "responses": {
           "200": {
@@ -255,7 +255,7 @@
           "config"
         ],
         "summary": "Send a test alert to one destination (OBS-010, T9.6).",
-        "description": "Sends a message marked as a test, from this node, and answers with what happened: `ok`, or\nthe destination's error (a wrong password, an unreachable server). Nothing is stored, but\nthe test is audited. Needs the operator role. When the private CA file (`tls_ca`) can't be\nused, only an administrator is told why; anyone else gets that it couldn't be (ADR-180).",
+        "description": "Sends a message marked as a test, from this node, and answers with what happened: `ok`, or\nthe destination's error (a wrong password, an unreachable server). Nothing is stored, but\nthe test is audited. Needs the operator role (agents: `config:write:alerts`). An agent is\ntold only that the message wasn't delivered, not why (ADR-255); the audit log keeps the\nreason. When the private CA file (`tls_ca`) can't be used, only an administrator is told why;\nanyone else gets that it couldn't be (ADR-180).",
         "operationId": "test_alert_destination",
         "parameters": [
           {
@@ -298,7 +298,7 @@
           "config"
         ],
         "summary": "Add or change an alert rule (OBS-010, T9.6).",
-        "description": "The body has the same fields as `[[alerts.rule]]` (the name comes from the path):\n`{\"when\": \"upstream_down\", \"for_secs\": 60, \"to\": [\"phone\"]}`. `when` is one of\n`upstream_down`, `node_down`, `list_failing`, `anomaly`, `servfail_rate`,\n`update_available`, `sync_lag`, `new_device`, `disk_full`, `plan_pending`.",
+        "description": "The body has the same fields as `[[alerts.rule]]` (the name comes from the path):\n`{\"when\": \"upstream_down\", \"for_secs\": 60, \"to\": [\"phone\"]}`. `when` is one of\n`upstream_down`, `group_on_backup`, `upstream_group_down`, `node_down`, `list_failing`,\n`list_stale`, `anomaly`, `servfail_rate`, `update_available`, `sync_lag`, `new_device`,\n`disk_full`, `plan_pending`, `slo_burn`, `probe_failing`, `cert_expiring`, `maintenance`,\n`rollout_failed`, `cluster_pinned`, `chatty_loop`, `drill_report`.",
         "operationId": "put_alert_rule",
         "parameters": [
           {
@@ -1486,7 +1486,7 @@
           "auth"
         ],
         "summary": "Who am I.",
-        "description": "The signed-in user: role (capped by a token's scope), two-factor state, unused recovery\ncodes, and how this request authenticated.",
+        "description": "The signed-in user: role (capped by a token's scope), two-factor state, unused recovery\ncodes, how this request authenticated, and `oidcProvider` for an account made by a provider\nsign-in.",
         "operationId": "get_me",
         "responses": {
           "200": {
@@ -1606,6 +1606,16 @@
               }
             }
           },
+          "429": {
+            "description": "This client already has the most sign-ins in progress that one address may have: wait for Retry-After seconds, or finish one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "503": {
             "description": "Not available on this node right now.",
             "content": {
@@ -1625,7 +1635,7 @@
           "auth"
         ],
         "summary": "Change my password.",
-        "description": "Needs the current password. Ends every other session of this user. Needs a signed-in session: API tokens and Basic credentials get 403.",
+        "description": "Needs the current password. Ends every other session of this user. Needs a signed-in session: API tokens and Basic credentials get 403.\nAn account made by a provider sign-in has no local password: its password is managed at the\nprovider, and the answer is 409.",
         "operationId": "change_password",
         "requestBody": {
           "content": {
@@ -1643,6 +1653,16 @@
           },
           "401": {
             "description": "Not signed in, or the credentials are wrong.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicts with the current state: problem+json says what to change.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1734,7 +1754,7 @@
           "auth"
         ],
         "summary": "Turn off two-factor sign-in.",
-        "description": "Needs the current password. Removes the TOTP secret and the unused recovery codes. Needs a signed-in session: API tokens and Basic credentials get 403.",
+        "description": "Needs the current password. Removes the TOTP secret and the unused recovery codes. Needs a signed-in session: API tokens and Basic credentials get 403.\nAn account made by a provider sign-in has no local password and no two-factor sign-in here: the\nanswer is 409 (an administrator can clear a two-factor sign-in with `resetTotp` on\n`PATCH /users/{id}`).",
         "operationId": "totp_disable",
         "requestBody": {
           "content": {
@@ -1759,6 +1779,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "Conflicts with the current state: problem+json says what to change.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -1769,7 +1799,7 @@
           "auth"
         ],
         "summary": "Turn on two-factor sign-in.",
-        "description": "Confirms a current code from the app enrolled with POST /auth/totp/setup, turns\nenforcement on, and returns ten single-use recovery codes (shown only now). Needs a signed-in session: API tokens and Basic credentials get 403.",
+        "description": "Confirms a current code from the app enrolled with POST /auth/totp/setup, turns\nenforcement on, and returns ten single-use recovery codes (shown only now). Needs a signed-in session: API tokens and Basic credentials get 403.\nAn account made by a provider sign-in has no two-factor sign-in here: it is managed at the\nprovider, and the answer is 409.",
         "operationId": "totp_enable",
         "requestBody": {
           "content": {
@@ -1801,6 +1831,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "Conflicts with the current state: problem+json says what to change.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -1811,7 +1851,7 @@
           "auth"
         ],
         "summary": "Start two-factor enrollment.",
-        "description": "Returns a new TOTP secret (base32 and an `otpauth://` URL for a QR code). Nothing is\nenforced until POST /auth/totp/enable confirms a code from the app. Needs a signed-in session: API tokens and Basic credentials get 403.",
+        "description": "Returns a new TOTP secret (base32 and an `otpauth://` URL for a QR code). Nothing is\nenforced until POST /auth/totp/enable confirms a code from the app. Needs a signed-in session: API tokens and Basic credentials get 403.\nAn account made by a provider sign-in has no two-factor sign-in here: it is managed at the\nprovider, and the answer is 409.",
         "operationId": "totp_setup",
         "responses": {
           "200": {
@@ -1843,7 +1883,7 @@
           "system"
         ],
         "summary": "Download a backup of this node.",
-        "description": "One `.ttbk` file (ADR-063) with the configuration files, users and API tokens, devices and\nnames made through the API, the audit log, statistics history, and anomaly baselines.\nSign-in sessions, lists, and the cluster identity aren't included, and neither is the\nquery log (use `telltale backup create --include-qlog` for that). Restore it with\n`telltale backup restore FILE` on the new machine.\n\nThe file holds password hashes: keep it private. Admin only; audited as `backup.create`.",
+        "description": "One `.ttbk` file (ADR-063) with the configuration files, users and API tokens, devices and\nnames made through the API, the audit log, statistics history, and anomaly baselines.\nSign-in sessions, lists, and the cluster identity aren't included, and neither is the\nquery log (use `telltale backup create --include-qlog` for that). Restore it with\n`telltale backup restore FILE` on the new machine.\n\nThe file holds password hashes: keep it private. Admin only; audited as `backup.create`.\nNeeds a signed-in session: API tokens and Basic credentials get 403 (for scripts and cron, run\n`telltale backup create` on the node).",
         "operationId": "backup_download",
         "responses": {
           "200": {
@@ -1857,6 +1897,16 @@
                     "format": "int32",
                     "minimum": 0
                   }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Signed in, but not allowed to do this (role, token scope, or agent restriction).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -2534,7 +2584,7 @@
           "config"
         ],
         "summary": "Create, rename, or change a device (API-010).",
-        "description": "Names devices across every view: the query log, live tail, charts, and history (names\nare resolved when read, so earlier queries are relabelled too). To rename, send the new\n`name` in the body. Devices defined in the config files are read-only here (409), and so,\non a primary promoted from replica, are those of the cluster version it builds on. The\nchange is checked against the configuration the node applies (ADR-040, ADR-191): those\nfiles or that version, every device and setting made through the API, and the change.\nNeeds the operator role (or a `write` token).",
+        "description": "Names devices across every view: the query log, live tail, charts, and history (names\nare resolved when read, so earlier queries are relabelled too). To rename, send the new\n`name` in the body. Devices defined in the config files are read-only here (409); on a\nprimary promoted from replica, devices inherited from the cluster version it builds on can\nbe edited or renamed through the API (ADR-243). The change is checked against the\nconfiguration the node applies (ADR-040, ADR-191): those files or that version, every\ndevice and setting made through the API, and the change.\nNeeds the operator role (or a `write` token).",
         "operationId": "put_client",
         "parameters": [
           {
@@ -2596,7 +2646,7 @@
             }
           },
           "409": {
-            "description": "Defined in the config files (or in the cluster version a promoted primary builds on), or an Idempotency-Key reused for another request; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "description": "Defined in the config files, or an Idempotency-Key reused for another request; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2642,7 +2692,7 @@
           "config"
         ],
         "summary": "Delete a device named through the API.",
-        "description": "Its queries, past and future, go back to showing the address, and it leaves its groups\n(the `default` group applies). Devices from the config files can't be deleted here (409),\nnor, on a primary promoted from replica, those of the cluster version it builds on. A device\nstored through the API that isn't in effect (the files or that version have a device of its\nname, or the devices and settings made through the API don't apply) is removed too, even\nwhile they still don't apply after it (`warnings` then say why, ADR-191). Needs the operator\nrole (or a `write` token).",
+        "description": "Its queries, past and future, go back to showing the address, and it leaves its groups\n(the `default` group applies). Devices from the config files can't be deleted here (409);\non a primary promoted from replica, devices inherited from the cluster version it builds on\ncan be deleted through the API (ADR-243). A device stored through the API that isn't in\neffect (the config files have a device of its name, or the devices and settings made\nthrough the API don't apply) is removed too, even while they still don't apply after it\n(`warnings` then say why, ADR-191). Needs the operator role (or a `write` token).",
         "operationId": "delete_client",
         "parameters": [
           {
@@ -2704,7 +2754,7 @@
             }
           },
           "409": {
-            "description": "Defined in the config files (or in the cluster version a promoted primary builds on); or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "description": "Defined in the config files; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3539,7 +3589,7 @@
           "config"
         ],
         "summary": "The configuration's upstreams, upstream groups, lists, and groups, with their sources.",
-        "description": "Each definition in effect, with the same fields as in `telltale.toml`, and where it comes\nfrom (ADR-069): `file`, `added` (made through the UI or API), `override` (replaces the\nconfig files' entry of the same name), or `hidden` (the files' entry is left out; listed so\nit can be brought back). `DELETE` on an override's or a hidden entry's path brings the\nfiles' version back. Secrets aren't part of these sections. A router's key-file paths and\n`username` are shown to an administrator only (their own sign-in or an admin API token);\neveryone gets each router's `credentials` status.",
+        "description": "Each definition in effect, with the same fields as in `telltale.toml`, and where it comes\nfrom (ADR-069): `file`, `added` (made through the UI or API), `override` (replaces the\nconfig files' entry of the same name), or `hidden` (the files' entry is left out; listed so\nit can be brought back). `DELETE` on an override's or a hidden entry's path brings the\nfiles' version back. Credentials in a definition are not shown back, to anyone, an\nadministrator included: an upstream's `headers` values and `args` read `(hidden)` (the names\nand the number of arguments stay), and the password of the user part and every query value of\nan upstream's `url`, `proxy` and `relay`, of a list's or an alert destination's `url` and of a\nforwarded domain's servers read `(hidden)` (scheme, host, port and path stay). Writing a\ndefinition back as it was read keeps the stored value of each, while the definition still goes\nwhere the stored one went (each address keeps its scheme, host, port and path, and every field\nthat only tunes it, such as a weight or a timeout, may change; the resolver, proxy, relay and\nTLS fields may not; the headers that name the site on a server stay as stored, and a header is\nadded or renamed by writing the hidden values again); a `(hidden)` with nothing stored to keep, or in a definition that moved, is\nrefused (422) and the answer names the field. A\nrouter's key-file paths and `username` are shown to an administrator only (their own sign-in or\nan admin API token); everyone gets each router's `credentials` status.",
         "operationId": "config_entries",
         "parameters": [
           {
@@ -3581,6 +3631,56 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Items_DhcpLease"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "config"
+        ],
+        "summary": "Push a DHCP server's leases.",
+        "description": "For a DHCP server on another host than this node (a `dnsmasq` TelltaleDNS can't read). Replaces\neverything `source` pushed before with `leases` (so ended leases drop out; an empty list clears\nthe source) and names those devices in the query log and the clients list, below the routers\nTelltaleDNS reads itself. At most 8 sources hold a set at once, at most 2,048 leases across all\nof them, and a body is at most 1 MiB. A host name always names a device; the MAC addresses of a\nsource may identify devices (as a router's do) only when `[clients] dhcp_push_sources` lists it:\nthe answer says which (`identifies`, also `false` while `router_macs` is off). The list names\nsources; it does not tie a token to one: any token that may push can push under any source name,\nreplace or clear that source's set, and take up the 8 source slots, so give each DHCP host its\nown token and trust it as much as that host. A listed source can bind any IPv4 address, as a\n`[[router]]` can. A lease stops naming its address when it ends; a set not\npushed again within 15 minutes stops identifying devices, and one not pushed within an hour is\nforgotten, as is every set when the node restarts: push on every lease event and at least every\n5 to 10 minutes. The set is held on the node that gets the push; the other cluster members learn\nthe names from it through the device-name exchange within about a minute (a full member also\ntakes the MACs of a listed source, for up to 15 minutes after that node last answers), so push to\none full member, such as the primary's address. Needs the operator role, or an agent token with\nthe `dhcp:push` scope (which allows nothing else; send `X-Telltale-Reason`). Audit-logged as\n`dhcp.push` when the set changed.",
+        "operationId": "dhcp_leases_push",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DhcpLeasePush"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "What was kept.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DhcpLeasePushed"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A bad source name, MAC, address, or host name, more than 2,048 leases, a ninth source, more than 2,048 across all sources, or a body over 1 MiB.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Signed in, but not allowed to do this (role, token scope, or agent restriction).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -5743,6 +5843,210 @@
         }
       }
     },
+    "/api/v1/nodes/{id}/failover-test": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "The failover test running on a node, and the last results.",
+        "description": "The running test (its group, the backups and regular upstreams, the seconds left, who started\nit, how many names the backups have answered so far, and the probes that have come back with\nwhat they come to), and the last five results the node kept in memory, newest first (a restart\nclears them). Any signed-in user can read it (agent tools: `analytics:read`).",
+        "operationId": "failover_test_status",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "`local`, or a node's ID, site, or pod name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The running test (if any) and the last results.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailoverTestState"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such node.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The node isn't reachable over the cluster channel (`node_unreachable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Start a failover test of an upstream group on a node.",
+        "description": "For `forSecs` (15 to 300, default 60) the `group` asks its backup upstreams first, in the\norder they are listed, and its regular upstreams only when a backup is slow or fails. The\nnames this node looks up through that group go to its backups meanwhile, and the answers it\ngives are cached as usual. Nothing is saved to the configuration; the test ends by itself,\nwhen it is ended, when the node enters maintenance, or when the upstream, group, route, or\nlistener settings change, and a restart ends it. Refused (409 `failover_test_refused`, the\nfailing checks in the detail) while the node is in maintenance, a regular upstream of the group\nhas an open circuit breaker, or no backup has a closed one; 409 `failover_test_active` while\none runs on the node; 422 `failover_test_request` for an unknown group, a group without\nbackup upstreams, or a bad length or reason. `?dryRun=true` returns every check and the\npreview without starting anything or asking anyone. Unless `probes` is false, the node also\nasks each backup directly for lookups of made-up names under `example.com` (at most 3 per\nbackup and 6 in all, the first at the start and the rest spread over the time) and judges the\nanswers: NOERROR and NXDOMAIN pass; the `verdict` of the result comes from them alone.\n`probesOnly` runs only those lookups: no group changes its order and no household name\nmoves, so maintenance doesn't refuse it; it ends when the last lookup is done. Not a\nconfiguration change. Needs the admin role (agent tools: the permission `ops:failover_test`,\nwhich no API token has by default); audit-logged as `failover_test.start`.",
+        "operationId": "failover_test_start",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "`local`, or a node's ID, site, or pod name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dryRun",
+            "in": "query",
+            "description": "Only check the preconditions; nothing is started and nothing is asked.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FailoverTestRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "A dry run: every check and the preview.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailoverTestStart"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "The test started.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailoverTestStart"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such node (`node_unknown`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A precondition refuses it (`failover_test_refused`), or one is running (`failover_test_active`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "An unknown group, a group without backups, or a bad length or reason (`failover_test_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The node isn't reachable over the cluster channel (`node_unreachable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "system"
+        ],
+        "summary": "End a node's failover test early.",
+        "description": "The group asks its upstreams in the usual order again at once, and the result is returned (and\nkept with the last five on the node). 404 when no test runs there. Needs the admin role (agent\ntools: the permission `ops:failover_test`); audit-logged as `failover_test.end`.",
+        "operationId": "failover_test_end",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "`local`, or a node's ID, site, or pod name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The result of the test that ended.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailoverTestResult"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such node, or no test running there.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The node isn't reachable over the cluster channel (`node_unreachable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/nodes/{id}/maintenance": {
       "post": {
         "tags": [
@@ -6010,6 +6314,186 @@
         }
       }
     },
+    "/api/v1/outbound-proxy/default": {
+      "put": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Set the outbound HTTP/SOCKS5 proxy used for update checks and URL blocklist downloads.",
+        "description": "The body holds `{ \"proxy\": \"http://proxy.example:3128\" }` (or `{}` to connect directly).\nSupports `http://` (HTTP CONNECT) and `socks5://` / `socks5h://`, with optional `user:password@`\ncredentials sent verbatim. Credentials are never logged, shown in the UI, or echoed back in API\nresponses or diffs. Applies live on every cluster node without a restart. Admins only.",
+        "operationId": "put_outbound_proxy",
+        "parameters": [
+          {
+            "name": "dryRun",
+            "in": "query",
+            "description": "Validate and report the change without applying it.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "simulate",
+            "in": "query",
+            "description": "REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,\n`7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the\nchange would have done to those queries (`simulation`). `auto`: only when\n`[simulate] plans_by_default` is on.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "simulateUntil",
+            "in": "query",
+            "description": "REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).\nDefault now.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Applied (or, with dryRun, what would change).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigChange"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "The configuration changed since the If-Match version: re-read it and retry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The proxy URL is malformed or uses an unsupported scheme.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Go back to the config file's `[outbound] proxy` setting.",
+        "description": "Removes what the API or UI stored, so `[outbound] proxy` in the config files (or direct\nconnections by default) applies again. 404 when nothing was stored.",
+        "operationId": "delete_outbound_proxy",
+        "parameters": [
+          {
+            "name": "dryRun",
+            "in": "query",
+            "description": "Validate and report the change without applying it.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "simulate",
+            "in": "query",
+            "description": "REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,\n`7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the\nchange would have done to those queries (`simulation`). `auto`: only when\n`[simulate] plans_by_default` is on.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "simulateUntil",
+            "in": "query",
+            "description": "REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).\nDefault now.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigChange"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Nothing was changed through the API: the file's outbound proxy setting is in effect already.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/plans": {
       "get": {
         "tags": [
@@ -6131,6 +6615,31 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/presets/lists": {
+      "get": {
+        "tags": [
+          "config"
+        ],
+        "summary": "Suggested blocklists.",
+        "description": "The curated starter lists with their source URLs and memory notes. Add a list by\nsending its name and URL through the normal list configuration endpoint.",
+        "operationId": "list_presets",
+        "responses": {
+          "200": {
+            "description": "Suggested lists.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ListPreset"
+                  }
                 }
               }
             }
@@ -6983,6 +7492,186 @@
         }
       }
     },
+    "/api/v1/reverse-dns/default": {
+      "put": {
+        "tags": [
+          "config"
+        ],
+        "summary": "Name devices by reverse DNS (API-015).",
+        "description": "The body has the same fields as `[reverse_dns]` in `telltale.toml`: `enabled` (look up the\nreverse-DNS name of devices that have no other name; off by default) and `networks` (only\naddresses in these networks are looked up, e.g. `[\"10.20.0.0/16\"]`; empty: none; `0.0.0.0/0`\nand `::/0`: every address). Nothing is looked up while the query log hides clients. Names are\nasked the way a client's PTR query is answered: local names and zones, then the\nroutes (forwarded domains, stub zones), then the upstreams. It replaces the whole section\nuntil it's deleted again, on every node of a cluster.",
+        "operationId": "put_reverse_dns",
+        "parameters": [
+          {
+            "name": "dryRun",
+            "in": "query",
+            "description": "Validate and report the change without applying it.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "simulate",
+            "in": "query",
+            "description": "REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,\n`7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the\nchange would have done to those queries (`simulation`). `auto`: only when\n`[simulate] plans_by_default` is on.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "simulateUntil",
+            "in": "query",
+            "description": "REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).\nDefault now.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Applied (or, with dryRun, what would change).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigChange"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "The configuration changed since the If-Match version: re-read it and retry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A network isn't an address or a network, or the configuration wouldn't be valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "config"
+        ],
+        "summary": "Go back to the config file's reverse-DNS settings (API-015).",
+        "description": "Removes what the API or UI stored, so `[reverse_dns]` in the config files (or the default:\noff) applies again. 404 when nothing was stored.",
+        "operationId": "delete_reverse_dns",
+        "parameters": [
+          {
+            "name": "dryRun",
+            "in": "query",
+            "description": "Validate and report the change without applying it.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "simulate",
+            "in": "query",
+            "description": "REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,\n`7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the\nchange would have done to those queries (`simulation`). `auto`: only when\n`[simulate] plans_by_default` is on.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "simulateUntil",
+            "in": "query",
+            "description": "REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).\nDefault now.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigChange"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Nothing was changed through the API: the file's settings are in effect already.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/routers/{name}": {
       "put": {
         "tags": [
@@ -7654,6 +8343,202 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Items_ServiceInfo"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/settings/export": {
+      "get": {
+        "tags": [
+          "config"
+        ],
+        "summary": "Export the settings made by hand, as one TOML file.",
+        "description": "The entries made in the web UI or through the API and stored on this node: devices, local\nnames, forwarded domains, quick rules, upstreams, upstream groups, lists, groups and schedules,\nand, only when named in `kinds`, anomaly mutes. The answer is a settings file\n(`application/toml`, an attachment named `telltale-settings-<date>.toml`, `Cache-Control:\nno-store`): a `[telltale_settings]` header (an integer `format`, `created`, `from`, `kinds`,\nwhat was left out and why, the entries a credential was taken out of), then one `[[table]]` per\nentry. It is not a backup: no users, tokens, sessions, audit log, statistics, router keys or\ncluster identity. The whole user part of an address (name and password), the values of its query,\nits fragment and header values are left out of what is written (never marked `(hidden)`), but the\nfile names devices with their MAC addresses and client IDs, local names, addresses and notes:\ntreat it like a backup. Left out and named in the header: entries a config file (or the cluster\nversion a promoted primary builds on) defines, entries that name a file on this machine (a list's\n`path`; an upstream's `tls_ca`, `tls_client_cert`, `tls_client_key`), program or socket\nupstreams, node-only entries, expired rules and mutes, and entries with a value the file cannot\ncarry (`invalid`). On a primary promoted from a replica the header says\n(`inherited_left_out = true`) that the entries inherited from the cluster version are not in the\nfile. It runs on a standalone node or a cluster's primary: a replica answers 409 and names the\nprimary. Needs the operator role (agents: `config:read` plus another scope that gives the\noperator role, and no restriction to a group); audited as `settings.export` (counts only).\nChanges nothing.",
+        "operationId": "settings_export",
+        "parameters": [
+          {
+            "name": "kinds",
+            "in": "query",
+            "description": "The kinds to include, comma separated: `upstream`, `upstream_group`, `list`, `schedule`,\n`group`, `client`, `record`, `forward`, `rule`, `anomaly_mute`. Default: all but\n`anomaly_mute` (mutes are about particular devices and travel only when named).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The settings file, as an attachment.",
+            "content": {
+              "application/toml": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A kind that isn't in the settings file (`invalid_parameter`; the answer names the kinds there are, or says the kind is not in the file yet or never).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an operator, or an agent token that lacks `config:read` or is restricted to a group.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "This node is a cluster replica: export on the primary, which the answer names (`conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Exporting isn't available on this node (`unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/settings/import": {
+      "post": {
+        "tags": [
+          "config"
+        ],
+        "summary": "Import the settings from a settings file (a preview first; one change to apply it).",
+        "description": "The body is a settings file (the answer of `GET /api/v1/settings/export`, `text/plain` or\n`application/toml`, at most 2 MiB). By default this only checks it and answers what an import\nwould do (`dryRun: true`): for each entry of the kinds read (`kinds`) `add` (it is new here),\n`unchanged` (the same entry is stored here already), `conflict` (an entry of that name exists and\nis not the same, or a config file or the cluster version this node builds on defines it: the\nimport never replaces one, and there is no way to ask it to), `refused` (it cannot be imported:\nit names a file on this machine, which is never imported, or a program or socket upstream, or a\nreference to something that does not exist, or any other content this node refuses; nothing is\nstored while one is), `needs_value` (a credential was taken out of the entry when the file was\nwritten and has not been put back: the entry is not created) or `left_out` (an expired rule or\nmute). To import, repeat the request with `dryRun=false` and `If-Match` set to the preview's\n`configVersion`: every `add` entry is stored in ONE change (in the order upstreams, upstream\ngroups, lists, schedules, groups, devices, local names, forwarded domains, quick rules, mutes),\nor none is, and the node reloads once. **An import cannot be undone through the API**: take a\nbackup first (`telltale backup create`). If the reload fails after the change was stored, the\nanswer is a `500` that names the entries (they are saved, not applied). A change made since the\npreview (another version) stores nothing (`412`). Needs the operator role and a person: an agent\ntoken is refused whatever its scopes. A replica answers `409` and names the primary; a cluster\nwhose configuration comes from Git answers `409` (`gitops_managed`), and on a node whose\nconfiguration source is Git the answer carries `keepInGit`. One import is checked at a time on a\nnode (`503` with `Retry-After` for another). `Idempotency-Key` is honoured for an import. Audited\nas `settings.import` with the counts and the names, never the file.",
+        "operationId": "settings_import",
+        "parameters": [
+          {
+            "name": "dryRun",
+            "in": "query",
+            "description": "`true` (the default) only checks the file and says what an import would do: nothing is\nstored. `false` imports, and needs `If-Match` with the `configVersion` the preview answered\nwith. There is no way to import without having previewed: an apply without that version\nstores nothing.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "kinds",
+            "in": "query",
+            "description": "The kinds to read from the file, comma separated: `upstream`, `upstream_group`, `list`,\n`schedule`, `group`, `client`, `record`, `forward`, `rule`, `anomaly_mute`. Default: all but\n`anomaly_mute` (mutes are about particular devices and are imported only when named).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "A settings file (`GET /api/v1/settings/export`), at most 2 MiB.",
+          "content": {
+            "text/plain": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "What an import would do (`dryRun: true`), or did (`applied: true`). Send the `ETag` (the configuration version) as `If-Match` to apply a preview.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsImport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The file is not a settings file, is over 2 MiB, or is a newer format than this node reads; an unknown kind; or an apply without `If-Match` (`invalid_parameter`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an operator, or an agent token (agents never import).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "This node is a cluster replica (`conflict`, naming the primary), or the cluster's configuration comes from Git (`gitops_managed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "The configuration changed since the preview (`version_conflict`): preview again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "An entry cannot be imported (`invalid_config`; the detail names the entries and why: nothing was stored), or the file has more than 500 entries or names an entry twice.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The entries were saved but could not be applied (`internal`): the detail names them; the node's log says why.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Another import is being checked on this node, the file took too long to check, or too many changes are running (`unavailable`, with `Retry-After`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -8954,7 +9839,7 @@
           "auth"
         ],
         "summary": "Create an API token.",
-        "description": "For scripts, dashboards, and agents: send as `Authorization: Bearer <token>`. `scope`\n`read` acts as viewer, `write` as operator, `admin` as admin, never above the owner's role.\nThe token is shown only in this response. Needs a signed-in session: API tokens and Basic credentials get 403.",
+        "description": "For scripts, dashboards, and agents: send as `Authorization: Bearer <token>`. `scope`\n`read` acts as viewer, `write` as operator, `admin` as admin, never above the owner's role.\nWith `kind` `agent` the API token holds only the chosen `scopes` (the list is in\n`GET /api/v1/tokens/scopes`; none given means the default) and each needs a role you have.\nThe token is shown only in this response. Needs a signed-in session: API tokens and Basic credentials get 403.",
         "operationId": "create_token",
         "requestBody": {
           "content": {
@@ -8979,6 +9864,38 @@
           },
           "403": {
             "description": "Signed in, but not allowed to do this (role, token scope, or agent restriction).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tokens/scopes": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "The permissions an API token with chosen permissions can hold.",
+        "description": "REQ: AGT-004, API-003 (ADR-279) — the list the Settings page draws its checklist from: for each\npermission its `id` (what `scopes` takes in `POST /api/v1/tokens`), `description` (one line of\nEnglish saying everything it shows or does), `needs` (the role its owner needs to give it to\nan API token: `viewer`, `operator` or `admin`; making one with a permission above your role is\nrefused), `default` (whether an API token made without naming permissions holds it) and `group`\n(`read`, `change` or `wide`: a permission is `wide` when it needs the admin role or is never a\ndefault). The order is the server's. `config:write:*` is not listed: it is an input alias for\nevery `config:write:` entry. The same answer for every role. Needs a sign-in; a wall display\nsession and an API token with chosen permissions are refused (API tokens are made by people).\nExample: `GET /api/v1/tokens/scopes`, or `telltale ctl get tokens/scopes`.",
+        "operationId": "token_scopes",
+        "responses": {
+          "200": {
+            "description": "Every permission, in the server's order.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenScopes"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not for a wall display session or for an API token with chosen permissions.",
             "content": {
               "application/json": {
                 "schema": {
@@ -9032,7 +9949,7 @@
           "config"
         ],
         "summary": "Add or change an upstream group (ADR-069).",
-        "description": "The body has the same fields as `[[upstream_group]]` in `telltale.toml` (the name comes from the path),\ne.g. `{\"members\": [\"quad9\", \"cloudflare\"], \"strategy\": \"fastest\"}`. A name the config files use is overridden: this definition replaces theirs\nuntil it's deleted again (`GET /api/v1/config/overrides` lists such changes). The whole\nconfiguration is checked before anything is stored. On a node whose configuration comes from\nGit, the response's `toml` says what to add to the repository to keep the change.",
+        "description": "The body has the same fields as `[[upstream_group]]` in `telltale.toml` (the name comes from the path),\ne.g. `{\"members\": [\"quad9\", \"cloudflare\"], \"strategy\": \"fastest\"}`. `backup` lists upstreams\nasked, in that order, only while no member has a closed circuit breaker: no backup gets a name\nwhile a regular member's breaker is closed, except while an admin has this group ask its\nbackups first for a failover test (ADR-277). A write that sets it warns about the nodes that run\nan earlier version, which refuse it. A name the config files use is overridden: this definition replaces theirs\nuntil it's deleted again (`GET /api/v1/config/overrides` lists such changes). The whole\nconfiguration is checked before anything is stored. On a node whose configuration comes from\nGit, the response's `toml` says what to add to the repository to keep the change.",
         "operationId": "put_upstream_group",
         "parameters": [
           {
@@ -9272,7 +10189,7 @@
           "config"
         ],
         "summary": "Add or change an upstream resolver (ADR-069).",
-        "description": "The body has the same fields as `[[upstream]]` in `telltale.toml` (the name comes from the path),\ne.g. `{\"url\": \"tls://9.9.9.9\", \"tls_server_name\": \"dns.quad9.net\"}`. A name the config files use is overridden: this definition replaces theirs\nuntil it's deleted again (`GET /api/v1/config/overrides` lists such changes). The whole\nconfiguration is checked before anything is stored. On a node whose configuration comes from\nGit, the response's `toml` says what to add to the repository to keep the change. Plugin\nupstreams (`exec://`, `unix://`, and `args`) are defined in the config file: such a body is\nrefused for everyone, an administrator included (422, ADR-180).",
+        "description": "The body has the same fields as `[[upstream]]` in `telltale.toml` (the name comes from the path),\ne.g. `{\"url\": \"tls://9.9.9.9\", \"tls_server_name\": \"dns.quad9.net\"}`. A name the config files use is overridden: this definition replaces theirs\nuntil it's deleted again (`GET /api/v1/config/overrides` lists such changes). The whole\nconfiguration is checked before anything is stored. On a node whose configuration comes from\nGit, the response's `toml` says what to add to the repository to keep the change. Plugin\nupstreams (`exec://`, `unix://`, and `args`) are defined in the config file: such a body is\nrefused for everyone, an administrator included (422, ADR-180). `max_backoff_secs` (10 to 300,\ndefault 300) is the longest, in seconds, that a benched upstream waits before it is checked\nagain; set it only once every node runs a version that has it (the response's warnings name the\nnodes that don't).",
         "operationId": "put_upstream",
         "parameters": [
           {
@@ -9520,7 +10437,7 @@
           "auth"
         ],
         "summary": "Add a user (admin).",
-        "description": "`role` is `viewer`, `operator`, or `admin`. The password needs at least 10 characters.",
+        "description": "`role` is `viewer`, `operator`, or `admin`. The password needs at least 10 characters.\nNeeds a signed-in session: API tokens and Basic credentials get 403.",
         "operationId": "create_user",
         "requestBody": {
           "content": {
@@ -9539,6 +10456,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/UserInfo"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Signed in, but not allowed to do this (role, token scope, or agent restriction).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -9562,7 +10489,7 @@
           "auth"
         ],
         "summary": "Delete a user (admin).",
-        "description": "Also deletes their sessions and tokens. The last enabled admin can't be deleted.",
+        "description": "Also deletes their sessions and tokens. The last enabled admin can't be deleted.\nNeeds a signed-in session: API tokens and Basic credentials get 403.",
         "operationId": "delete_user",
         "parameters": [
           {
@@ -9579,6 +10506,16 @@
         "responses": {
           "204": {
             "description": "Deleted."
+          },
+          "403": {
+            "description": "Signed in, but not allowed to do this (role, token scope, or agent restriction).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           },
           "404": {
             "description": "Not found.",
@@ -9607,7 +10544,7 @@
           "auth"
         ],
         "summary": "Change a user (admin).",
-        "description": "Role, disabled, HTTP Basic opt-in, a new password (ends their sessions), or a TOTP reset.\nThe last enabled admin can't be demoted or disabled.",
+        "description": "Role, disabled, HTTP Basic opt-in, a new password (ends their sessions), or a TOTP reset.\nThe last enabled admin can't be demoted or disabled. An account made by a provider sign-in has\nno local password: a new password, or turning HTTP Basic on, is refused with 409 (the rest, and\na TOTP reset, are allowed).\nNeeds a signed-in session: API tokens and Basic credentials get 403.",
         "operationId": "update_user",
         "parameters": [
           {
@@ -9638,6 +10575,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/UserInfo"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Signed in, but not allowed to do this (role, token scope, or agent restriction).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -9855,6 +10802,98 @@
           }
         }
       },
+      "ActiveFailoverTest": {
+        "type": "object",
+        "description": "REQ: UPS-014 (ADR-277) — the failover test running on a node.",
+        "required": [
+          "id",
+          "node",
+          "group",
+          "since",
+          "until",
+          "forSecs",
+          "secondsLeft",
+          "backups",
+          "members",
+          "by",
+          "backupAnswers",
+          "statusLine"
+        ],
+        "properties": {
+          "backupAnswers": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Names the backups have answered so far.",
+            "minimum": 0
+          },
+          "backups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "by": {
+            "type": "string",
+            "description": "Who started it: the actor's name."
+          },
+          "forSecs": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "group": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "node": {
+            "type": "string"
+          },
+          "probeResults": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FailoverTestProbe"
+            },
+            "description": "The probes made so far, in the order they were made."
+          },
+          "probesOnly": {
+            "type": "boolean",
+            "description": "Whether only the probes run (no group changes its order)."
+          },
+          "probesPlanned": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many probe lookups it will make (0: none).",
+            "minimum": 0
+          },
+          "secondsLeft": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "since": {
+            "type": "string"
+          },
+          "statusLine": {
+            "type": "string",
+            "description": "In one line, for a banner."
+          },
+          "until": {
+            "type": "string"
+          },
+          "verdict": {
+            "type": "string",
+            "description": "What the probes made so far come to: `passed`, `partly`, `failed`, or `no_probes`."
+          }
+        }
+      },
       "AffinityNode": {
         "type": "object",
         "description": "REQ: CLU-014 — one node's share of a device's queries.",
@@ -9968,7 +11007,8 @@
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "Why it failed (the destination's own message where there is one). An agent is told only\nthat it wasn't delivered (ADR-255)."
           },
           "ok": {
             "type": "boolean"
@@ -9992,7 +11032,7 @@
               "string",
               "null"
             ],
-            "description": "Why it wasn't delivered (the destination's own message where there is one)."
+            "description": "Why it wasn't delivered (the destination's own message where there is one). An agent is\ntold only that it wasn't delivered (ADR-255)."
           },
           "ok": {
             "type": "boolean"
@@ -10076,7 +11116,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`config.applied`, `build.started`, `node.restarted`, `lists.refreshed`, `rollout.stage`,\n`maintenance.entered`, `maintenance.left`, `blocking.paused`, `blocking.resumed`,\n`cache.flushed`, `upstream.breaker`, `drill.started`, `drill.ended` (CLU-014), or\n`note`.",
+            "description": "`config.applied`, `build.started`, `node.restarted`, `lists.refreshed`, `rollout.stage`,\n`maintenance.entered`, `maintenance.left`, `blocking.paused`, `blocking.resumed`,\n`cache.flushed`, `upstream.breaker`, `drill.started`, `drill.ended` (CLU-014),\n`failover_test.started`, `failover_test.ended` (UPS-014), or `note`.",
             "example": "config.applied"
           },
           "lists": {
@@ -10434,6 +11474,35 @@
           "windowStart": {
             "type": "string",
             "description": "The window examined (RFC 3339 start, and length in seconds)."
+          }
+        }
+      },
+      "AnswerRecord": {
+        "type": "object",
+        "description": "REQ: DNS-006, FLT-013 (ADR-246, GitHub issue #152) — one decoded DNS resource record from a\ncached or local answer.",
+        "required": [
+          "name",
+          "rtype",
+          "ttl",
+          "value"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "example": "example.com"
+          },
+          "rtype": {
+            "type": "string",
+            "example": "A"
+          },
+          "ttl": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "value": {
+            "type": "string",
+            "example": "93.184.216.34"
           }
         }
       },
@@ -10938,6 +12007,13 @@
           "rcode": {
             "type": "string",
             "example": "NOERROR"
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AnswerRecord"
+            },
+            "description": "REQ: DNS-006 (ADR-246, GitHub issue #152) — decoded answer records from the cached\nresponse (absent for negative/NODATA entries or answers from older nodes)."
           },
           "ttlLeftSeconds": {
             "type": "integer",
@@ -12935,6 +14011,9 @@
           "drill_refused",
           "drill_active",
           "drill_targets",
+          "failover_test_active",
+          "failover_test_refused",
+          "failover_test_request",
           "node_is_primary",
           "node_is_up",
           "change_in_progress",
@@ -13163,7 +14242,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/TokenKind",
-                "description": "`user` (default) or `agent`: an AI agent or automation, limited to `scopes`, rate\nlimited, attributed as `agent:<name>` in the audit log, and switched off with\n`[agents] enabled = false`."
+                "description": "`user` (default): acts with a role, `scope`. Or `agent`: an agent token for an AI\nassistant or automation, limited to the chosen `scopes`, rate limited, attributed as\n`agent:<name>` in the audit log, and switched off with `[agents] enabled = false`."
               },
               {
                 "type": "null"
@@ -13199,7 +14278,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Agent tokens: any of `analytics:read`, `querylog:read`, `config:read`,\n`config:write:clients`, `config:write:records`, `config:write:forwards`\n(`config:write:*` for all three), `ops:pause`, `ops:cache`, `ops:anomalies`,\n`cluster:admin`, `cluster:upgrade`.\nDefault: `analytics:read` and `config:read` (read-only, no query log). Each needs a\nrole you have."
+            "description": "Agent tokens: the permission ids to hold. `GET /api/v1/tokens/scopes` lists every one with\nwhat it allows, the role it needs, and whether it is in the default; `config:write:*` is\nan alias for every `config:write:` permission in that list. Default: `analytics:read` and\n`config:read` (read-only, no query log). Each needs a role you have."
           }
         }
       },
@@ -13558,6 +14637,100 @@
           "source": {
             "type": "string",
             "description": "`router` (read from a `[[router]]`) or `mdns` (the name the device announces,\n`[clients] mdns`; no MAC)."
+          }
+        }
+      },
+      "DhcpLeaseIn": {
+        "type": "object",
+        "description": "One lease of a pushed set (`POST /api/v1/dhcp/leases`).",
+        "required": [
+          "mac",
+          "ip"
+        ],
+        "properties": {
+          "expiresUnixSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the lease ends (Unix seconds; 0 or left out when unknown). An ended one is skipped.",
+            "minimum": 0
+          },
+          "hostname": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its host name; empty or `*` (dnsmasq's \"none\") means it has none."
+          },
+          "ip": {
+            "type": "string",
+            "description": "Its IPv4 address."
+          },
+          "mac": {
+            "type": "string",
+            "description": "The device's MAC (`aa:bb:cc:dd:ee:ff` or `aa-bb-..`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "DhcpLeasePush": {
+        "type": "object",
+        "description": "The leases one DHCP server holds, pushed from another host (REQ: T8.2, issue 150).",
+        "required": [
+          "source",
+          "leases"
+        ],
+        "properties": {
+          "leases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DhcpLeaseIn"
+            },
+            "description": "All the server's current leases (at most 2,048, and at most 2,048 across all sources); an\nempty list clears the source."
+          },
+          "source": {
+            "type": "string",
+            "description": "Who pushes: 1 to 64 of letters, digits, `.`, `_`, `-` (for example `dnsmasq-main`). Each\npush replaces everything this source pushed before. At most 8 sources hold a set at once."
+          }
+        },
+        "additionalProperties": false
+      },
+      "DhcpLeasePushed": {
+        "type": "object",
+        "description": "What a lease push kept.",
+        "required": [
+          "source",
+          "accepted",
+          "skippedExpired",
+          "skippedUnusable",
+          "identifies",
+          "changed"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "integer",
+            "description": "Leases now held for the source.",
+            "minimum": 0
+          },
+          "changed": {
+            "type": "boolean",
+            "description": "Whether the set differs from the source's last one (a repeat of the same list only\nrefreshes its clock)."
+          },
+          "identifies": {
+            "type": "boolean",
+            "description": "Whether this source's MAC addresses may identify devices: it is listed in `[clients]\ndhcp_push_sources` (and `router_macs` is on). `false`: its host names name devices, and\nnothing else of it is used."
+          },
+          "skippedExpired": {
+            "type": "integer",
+            "description": "Leases left out because they had already ended.",
+            "minimum": 0
+          },
+          "skippedUnusable": {
+            "type": "integer",
+            "description": "Leases left out because no device can have them: a loopback, unspecified, multicast or\nbroadcast address, or a MAC that is all zero or multicast.",
+            "minimum": 0
+          },
+          "source": {
+            "type": "string"
           }
         }
       },
@@ -13927,6 +15100,12 @@
               "$ref": "#/components/schemas/DrillCheck"
             },
             "description": "Every precondition (on a start, all hold)."
+          },
+          "configVersion": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The configuration version this was checked against (a plan sends it back in `If-Match`).",
+            "minimum": 0
           },
           "devices": {
             "type": "array",
@@ -14488,6 +15667,13 @@
           "qtype": {
             "type": "string"
           },
+          "records": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AnswerRecord"
+            },
+            "description": "REQ: FLT-013 (ADR-246, GitHub issue #152) — decoded answer records currently known for\nthis name and type (from local records/zones or this node's cache; absent when blocked,\nrefused, or not cached)."
+          },
           "route": {
             "oneOf": [
               {
@@ -14502,6 +15688,403 @@
           "summary": {
             "type": "string",
             "description": "One sentence for people."
+          }
+        }
+      },
+      "FailoverTestCheck": {
+        "type": "object",
+        "description": "REQ: UPS-014 (ADR-277) — one precondition of a failover test and whether it holds.",
+        "required": [
+          "code",
+          "ok",
+          "detail"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "`maintenance` (the node is not in maintenance), `no_test` (no test runs on the node),\n`members_closed` (every regular upstream of the group has a closed breaker), or\n`backup_closed` (at least one backup has a closed breaker).",
+            "example": "members_closed"
+          },
+          "detail": {
+            "type": "string",
+            "description": "In one sentence."
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      },
+      "FailoverTestProbe": {
+        "type": "object",
+        "description": "REQ: UPS-014 (ADR-277) — one direct lookup of a made-up name that the node asked a backup:\nthe backup, how it came out, and how long the node waited.",
+        "required": [
+          "backup",
+          "result",
+          "ms"
+        ],
+        "properties": {
+          "backup": {
+            "type": "string",
+            "description": "The backup's name."
+          },
+          "ms": {
+            "type": "number",
+            "format": "double",
+            "description": "Milliseconds from asking to the answer or the failure, measured by the node."
+          },
+          "result": {
+            "type": "string",
+            "description": "`ok` (NOERROR or NXDOMAIN came back), or why not: `timeout`, `network`, `refused`,\n`servfail`, `bad_answer`, `other`. Never the text of an error: it can carry an address.",
+            "example": "ok"
+          }
+        }
+      },
+      "FailoverTestRequest": {
+        "type": "object",
+        "description": "REQ: UPS-014 (ADR-277) — `POST /api/v1/nodes/{id}/failover-test`.",
+        "required": [
+          "group"
+        ],
+        "properties": {
+          "forSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "How long, in seconds: 15 to 300 (default 60).",
+            "example": 60,
+            "minimum": 0
+          },
+          "group": {
+            "type": "string",
+            "description": "The upstream group to test: one with backup upstreams.",
+            "example": "default"
+          },
+          "probes": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the node also asks each backup directly for a few lookups of made-up names under\n`example.com` and judges the answers (default true): at most 3 per backup and 6 in all,\nthe first at the start and the rest spread over the time. The verdict comes from them.",
+            "example": true
+          },
+          "probesOnly": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Run only those lookups (default false): no household name moves and no group changes its\norder, so it is allowed in maintenance. Needs `probes` not to be false.",
+            "example": false
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why, in a few words (1 to 200 characters, one line); it shows in the audit log.",
+            "example": "do the backups answer?"
+          }
+        },
+        "additionalProperties": false
+      },
+      "FailoverTestResult": {
+        "type": "object",
+        "description": "REQ: UPS-014 (ADR-277) — the result of a failover test: exact figures only (counters read at\nthe start and the end), and sentences that say them.",
+        "required": [
+          "id",
+          "node",
+          "group",
+          "since",
+          "ended",
+          "forSecs",
+          "ranSecs",
+          "endedBy",
+          "by",
+          "backupAnswers",
+          "upstreams",
+          "backupBreakerOpened",
+          "household",
+          "summary"
+        ],
+        "properties": {
+          "backupAnswers": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Names the group's backups answered during the test.",
+            "minimum": 0
+          },
+          "backupBreakerOpened": {
+            "type": "boolean",
+            "description": "Whether a backup's circuit breaker opened during the test."
+          },
+          "by": {
+            "type": "string",
+            "description": "Who started it."
+          },
+          "ended": {
+            "type": "string"
+          },
+          "endedBy": {
+            "type": "string",
+            "description": "`expired` (its time ran out), `ended_early`, `config_changed` (the upstream, group, route\nor listener settings changed), `maintenance` (the node entered maintenance), or `done`\n(the last probe of a run of probes only came back)."
+          },
+          "forSecs": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "group": {
+            "type": "string"
+          },
+          "household": {
+            "type": "string",
+            "description": "\"A regular upstream answered N of M names while the backup was asked first.\""
+          },
+          "id": {
+            "type": "string"
+          },
+          "node": {
+            "type": "string"
+          },
+          "probeResults": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FailoverTestProbe"
+            },
+            "description": "Every probe that ran, in the order they ran."
+          },
+          "probesOnly": {
+            "type": "boolean",
+            "description": "Whether only the probes ran: no group changed its order and no household name moved."
+          },
+          "probesPlanned": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many probe lookups were planned (0: none).",
+            "minimum": 0
+          },
+          "ranSecs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long it ran, in seconds.",
+            "minimum": 0
+          },
+          "since": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string",
+            "description": "The result in a few sentences."
+          },
+          "upstreams": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FailoverTestUpstream"
+            },
+            "description": "Every regular upstream and backup of the group, in the order they are asked."
+          },
+          "verdict": {
+            "type": "string",
+            "description": "What the probes came to: `passed` (every one answered NOERROR or NXDOMAIN), `partly`,\n`failed` (none did), or `no_probes` (they were off, or none ran). From the probes only:\nthe household's counts never change it."
+          }
+        }
+      },
+      "FailoverTestStart": {
+        "type": "object",
+        "description": "REQ: UPS-014 (ADR-277) — a failover test started (or, with `dryRun`, what would happen).",
+        "required": [
+          "id",
+          "node",
+          "group",
+          "dryRun",
+          "since",
+          "until",
+          "forSecs",
+          "backups",
+          "members",
+          "checks",
+          "preview"
+        ],
+        "properties": {
+          "backups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The group's backup upstreams, in the order they are asked."
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FailoverTestCheck"
+            },
+            "description": "Every precondition (on a start, all hold)."
+          },
+          "configVersion": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The configuration version this was checked against (a plan sends it back in `If-Match`).",
+            "minimum": 0
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
+          "forSecs": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "group": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "description": "The test's ID (empty on a dry run)."
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The group's regular upstreams."
+          },
+          "node": {
+            "type": "string",
+            "description": "The node (its pod, site, or ID)."
+          },
+          "preview": {
+            "type": "string",
+            "description": "In plain words, what it will do."
+          },
+          "probes": {
+            "type": "boolean",
+            "description": "Whether the node asks the backups directly for lookups of made-up names."
+          },
+          "probesOnly": {
+            "type": "boolean",
+            "description": "Whether only those lookups run: no group changes its order and no household name moves."
+          },
+          "probesPlanned": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many lookups it will make (0 when there are none); at most 6.",
+            "minimum": 0
+          },
+          "since": {
+            "type": "string",
+            "description": "When it started and ends (RFC 3339; on a dry run, as if now)."
+          },
+          "until": {
+            "type": "string"
+          }
+        }
+      },
+      "FailoverTestState": {
+        "type": "object",
+        "description": "REQ: UPS-014 (ADR-277) — `GET /api/v1/nodes/{id}/failover-test`.",
+        "required": [
+          "node",
+          "recent"
+        ],
+        "properties": {
+          "active": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ActiveFailoverTest",
+                "description": "The test running now."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "node": {
+            "type": "string"
+          },
+          "recent": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FailoverTestResult"
+            },
+            "description": "The last five results the node kept in memory (a restart clears them), newest first."
+          }
+        }
+      },
+      "FailoverTestUpstream": {
+        "type": "object",
+        "description": "REQ: UPS-014 (ADR-277) — what one upstream of the group did during a failover test: the\nchange of its own counters between the start and the end.",
+        "required": [
+          "name",
+          "role",
+          "won",
+          "failures",
+          "failuresByKind",
+          "opens",
+          "breakerOpened"
+        ],
+        "properties": {
+          "breakerOpened": {
+            "type": "boolean",
+            "description": "Whether its breaker opened during the test."
+          },
+          "ewmaMs": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Its smoothed latency at the end, in milliseconds (absent before any answer)."
+          },
+          "failures": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Failed attempts, and the same by kind (`timeout`, `network`, `bad_response`,\n`unresolved`, `servfail`, `refused`, `other_rcode`; only the kinds that occurred).",
+            "minimum": 0
+          },
+          "failuresByKind": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "opens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How often its circuit breaker opened.",
+            "minimum": 0
+          },
+          "role": {
+            "type": "string",
+            "description": "`backup` or `member`."
+          },
+          "sharedWith": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Other groups it is a member or backup of: its counters count their queries too."
+          },
+          "verdict": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A backup's own probes: `passed` (every one answered), `partly`, `failed` (none did), or\n`no_probes`. Absent for a regular upstream."
+          },
+          "won": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Queries whose winning answer came from it (all groups it is in).",
+            "minimum": 0
           }
         }
       },
@@ -15088,7 +16671,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "Stable: `upstream_down`, `upstream_group_down`, `not_serving`, `node_down`,\n`sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,\n`slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,\n`rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:\ndegraded, never severe), `site_differs` (a node's groups follow the site it announced, not\nthe one `[cluster] site` says now), `site_empty` (`TELLTALE_CLUSTER_SITE` is empty, or unset\nwhere a site is required: the node uses its `[cluster] site`).",
+            "description": "Stable: `upstream_down`, `upstream_group_down`, `group_on_backup` (every regular member of\na group is benched and a backup answers: degraded), `no_default_upstream` (no upstream for\nthe queries no route matches: no group `default` and no route that applies to every query;\nsevere), `stored_settings_not_applied` (the merge of the config files with the settings saved\nfrom the web UI or API was refused, so the node runs without them: degraded; its `path`\nparameter is the key path of the first error),\n`not_serving`, `node_down`,\n`sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,\n`slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,\n`rollout_stuck`, `kubernetes_stale`, `kubernetes_table_missing` (a resolver pod turned\nready without the cluster's workload table), `history_unavailable` (a node's history store fails:\ndegraded, never severe), `site_differs` (a node's groups follow the site it announced, not\nthe one `[cluster] site` says now), `site_empty` (`TELLTALE_CLUSTER_SITE` is empty, or unset\nwhere a site is required: the node uses its `[cluster] site`).",
             "example": "upstream_down"
           },
           "level": {
@@ -17975,6 +19558,7 @@
                 "name",
                 "endpoint",
                 "groups",
+                "backupGroups",
                 "breaker",
                 "requests",
                 "failures",
@@ -17982,6 +19566,13 @@
                 "latencyEwmaMs"
               ],
               "properties": {
+                "backupGroups": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "REQ: UPS-013 (ADR-264) — groups that list it as a backup: asked only while no member of the\ngroup has a closed circuit breaker (except during a failover test, ADR-277). Never the same\ngroup as in `groups`."
+                },
                 "breaker": {
                   "type": "string",
                   "description": "Circuit breaker: `closed` (healthy), `open` (benched), or `half_open` (probing)."
@@ -18668,6 +20259,29 @@
           ]
         }
       },
+      "ListPreset": {
+        "type": "object",
+        "required": [
+          "name",
+          "title",
+          "url",
+          "description"
+        ],
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
       "ListShare": {
         "type": "object",
         "description": "Names a list shares with another (OBS-009).",
@@ -19087,6 +20701,13 @@
           "id": {
             "type": "integer",
             "format": "int64"
+          },
+          "oidcProvider": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The sign-in provider of an account made by a provider sign-in (absent for an account of\nthis server). Such an account has no local password or two-factor sign-in: they are\nmanaged at the provider."
           },
           "recoveryCodesLeft": {
             "type": "integer",
@@ -20166,6 +21787,10 @@
           "name"
         ],
         "properties": {
+          "autoStart": {
+            "type": "boolean",
+            "description": "Present (true) only when the operator turned on `[auth.oidc] auto_start`, this is the only\nprovider, and the password form is not offered to this client (`localLogin` is false): the\nsign-in page may then send the browser to the start address once, without a click. Absent\notherwise, and from a server that does not know the option."
+          },
           "id": {
             "type": "string"
           },
@@ -21195,6 +22820,13 @@
             "format": "int64",
             "minimum": 0
           },
+          "upstream": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "REQ: OBS-001, OBS-003 (ADR-244) — the upstream whose answer won for this query, resolved\nfrom the logged upstream ID (absent when no upstream answered or the ID is unknown)."
+          },
           "upstreamMs": {
             "type": "number",
             "format": "double"
@@ -21846,6 +23478,15 @@
           "admin"
         ]
       },
+      "ScopeGroup": {
+        "type": "string",
+        "description": "REQ: AGT-004, API-003 (ADR-279) — how the permission picker groups a permission: what only\nreads (`read`), what changes something (`change`), or what has a wide effect (`wide`: it\nneeds the admin role, or it is never a default). Every entry of the list of permissions names\none, so a permission cannot be added without choosing; `GET /api/v1/tokens/scopes` says it.",
+        "enum": [
+          "read",
+          "change",
+          "wide"
+        ]
+      },
       "ServiceInfo": {
         "type": "object",
         "description": "REQ: FLT-012 (T7.9) — a blockable service.",
@@ -21875,6 +23516,153 @@
           "name": {
             "type": "string",
             "example": "TikTok"
+          }
+        }
+      },
+      "SettingsImport": {
+        "type": "object",
+        "description": "REQ: API-014 (ADR-268) — what an import of a settings file would do (`dryRun: true`), or did.",
+        "required": [
+          "dryRun",
+          "applied",
+          "configVersion",
+          "format",
+          "from",
+          "kinds",
+          "summary",
+          "entries",
+          "impact",
+          "warnings"
+        ],
+        "properties": {
+          "applied": {
+            "type": "boolean",
+            "description": "True when the entries were stored and are in effect."
+          },
+          "configVersion": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The configuration version: of the preview (send it as `If-Match` to apply), or after the\nimport.",
+            "minimum": 0
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "True for a preview: nothing was stored."
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SettingsImportEntry"
+            },
+            "description": "Every entry of the kinds read, in the order an import applies them."
+          },
+          "format": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The file's `format`.",
+            "minimum": 0
+          },
+          "from": {
+            "type": "string",
+            "description": "The version that wrote the file."
+          },
+          "impact": {
+            "type": "string",
+            "description": "What the import does, in one sentence, with the numbers (AGT-002)."
+          },
+          "keepInGit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "On a node whose configuration comes from Git: the TOML to add to the repository to make the\nimported entries permanent there (the concatenation of what each entry would give)."
+          },
+          "kinds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The kinds read from the file."
+          },
+          "recentQueries": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Queries in the last two hours for the names an added record, forwarded domain or quick rule\ncovers (a lower bound).",
+            "minimum": 0
+          },
+          "saved": {
+            "type": "boolean",
+            "description": "True when the entries were stored but could not be applied (the answer is then an error that\nnames them; the node's log says why). Only in the audit entry: the route answers `500`."
+          },
+          "summary": {
+            "type": "object",
+            "description": "Entries per outcome (`add`, `unchanged`, `conflict`, `refused`, `needs_value`, `left_out`),\nand `not_selected` for entries of kinds that were not read.",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Configuration warnings after the import."
+          }
+        }
+      },
+      "SettingsImportEntry": {
+        "type": "object",
+        "description": "REQ: API-014 (ADR-268) — one entry of a settings file, and what an import does with it.",
+        "required": [
+          "kind",
+          "name",
+          "outcome"
+        ],
+        "properties": {
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "For `needs_value`: the fields to put a value in (`url`, `headers.<name>`, `servers[1]`)."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`upstream`, `upstream_group`, `list`, `schedule`, `group`, `client`, `record`, `forward`,\n`rule` or `anomaly_mute`."
+          },
+          "name": {
+            "type": "string",
+            "description": "The entry's name as the file writes it, with control characters and invisible or\nreordering characters shown as `?`."
+          },
+          "origin": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `unchanged` and `conflict`: where the name is defined: `stored` (made through the web UI\nor the API on this node), `file` (a config file) or `inherited` (the cluster version this\nnode builds on as a promoted primary)."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`add` (it would be, or was, added), `unchanged` (the same entry is stored here already),\n`conflict` (an entry of this name exists and is not the same: nothing is replaced),\n`refused` (the entry cannot be imported: nothing is stored while one is), `needs_value` (a\ncredential was taken out when the file was written and has not been put back: not created)\nor `left_out` (an expired rule or mute: not created)."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why, for everything but `add` and `unchanged`."
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Warnings about this entry: a reference to something only a config file defines, or a\ncredential in the file for an entry that is stored here (it is not compared and not imported)."
           }
         }
       },
@@ -23209,6 +24997,56 @@
           "agent"
         ]
       },
+      "TokenScope": {
+        "type": "object",
+        "description": "One permission an API token with chosen permissions can hold (REQ: AGT-004, API-003; ADR-279).",
+        "required": [
+          "id",
+          "description",
+          "needs",
+          "default",
+          "group"
+        ],
+        "properties": {
+          "default": {
+            "type": "boolean",
+            "description": "Whether an API token made without naming permissions holds it."
+          },
+          "description": {
+            "type": "string",
+            "description": "What it allows, in one line of English: everything the routes behind it show or do."
+          },
+          "group": {
+            "$ref": "#/components/schemas/ScopeGroup",
+            "description": "`read` only reads, `change` changes something, `wide` has a wide effect (it needs the\nadmin role, or it is never a default)."
+          },
+          "id": {
+            "type": "string",
+            "description": "The id sent in `scopes` when an API token is created.",
+            "example": "ops:failover_test"
+          },
+          "needs": {
+            "$ref": "#/components/schemas/Role",
+            "description": "The role its owner needs to give it to an API token."
+          }
+        }
+      },
+      "TokenScopes": {
+        "type": "object",
+        "description": "Every permission an API token can be made with, in the server's order.",
+        "required": [
+          "scopes"
+        ],
+        "properties": {
+          "scopes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TokenScope"
+            },
+            "description": "`config:write:*` is not listed: it is an input alias for every `config:write:` entry."
+          }
+        }
+      },
       "TopHour": {
         "type": "string",
         "description": "Which window a top list reads: an hour, or (clients only) the last 60 minutes.",
@@ -23379,7 +25217,8 @@
             "type": [
               "boolean",
               "null"
-            ]
+            ],
+            "description": "Turning it on is refused (409) for an account made by a provider sign-in."
           },
           "disabled": {
             "type": [
@@ -23392,7 +25231,7 @@
               "string",
               "null"
             ],
-            "description": "Set a new password (ends the user's sessions)."
+            "description": "Set a new password (ends the user's sessions). Refused (409) for an account made by a\nprovider sign-in."
           },
           "resetTotp": {
             "type": [
@@ -23516,6 +25355,7 @@
           "name",
           "endpoint",
           "groups",
+          "backupGroups",
           "breaker",
           "requests",
           "failures",
@@ -23523,6 +25363,13 @@
           "latencyEwmaMs"
         ],
         "properties": {
+          "backupGroups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "REQ: UPS-013 (ADR-264) — groups that list it as a backup: asked only while no member of the\ngroup has a closed circuit breaker (except during a failover test, ADR-277). Never the same\ngroup as in `groups`."
+          },
           "breaker": {
             "type": "string",
             "description": "Circuit breaker: `closed` (healthy), `open` (benched), or `half_open` (probing)."
@@ -23760,7 +25607,7 @@
           },
           "level": {
             "type": "string",
-            "description": "The worst level among the OBS-015 reasons about upstreams (`upstream_down`,\n`upstream_group_down`).",
+            "description": "The worst level among the OBS-015 reasons about upstreams (`upstream_down`,\n`upstream_group_down`, `group_on_backup`, `no_default_upstream`).",
             "example": "healthy"
           },
           "total": {

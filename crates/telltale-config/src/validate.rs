@@ -1,9 +1,9 @@
 //! Semantic validation beyond what serde enforces. Collects *every* problem, each with its path.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use crate::ConfigError;
 use crate::schema::{CONFIG_VERSION, Config, HttpVersion, Strategy};
+use crate::{ConfigError, SafeString};
 
 /// URL schemes accepted for upstreams (`spec/04` §2).
 pub const UPSTREAM_SCHEMES: &[&str] = &[
@@ -23,6 +23,9 @@ pub const UPSTREAM_SCHEMES: &[&str] = &[
 struct Report<'a> {
     errors: &'a mut Vec<ConfigError>,
     warnings: Vec<String>,
+    /// Whether what is checked is what a person wrote (config files being loaded), not a merged
+    /// configuration with entries stored earlier or a version a cluster sent: see [`expires`].
+    files: bool,
 }
 
 impl Report<'_> {
@@ -34,11 +37,14 @@ impl Report<'_> {
     }
 }
 
-/// Returns warnings; pushes errors.
-pub(crate) fn validate(cfg: &Config, errors: &mut Vec<ConfigError>) -> Vec<String> {
+/// Returns warnings; pushes errors. `files`: the configuration is what config files say (the
+/// loader, unless it was told its text is `stored`), not a merged one (REQ: FLT-005, OBS-038;
+/// issue #200).
+pub(crate) fn validate(cfg: &Config, errors: &mut Vec<ConfigError>, files: bool) -> Vec<String> {
     let mut r = Report {
         errors,
         warnings: Vec::new(),
+        files,
     };
     node(cfg, &mut r);
     listeners(cfg, &mut r);
@@ -49,6 +55,9 @@ pub(crate) fn validate(cfg: &Config, errors: &mut Vec<ConfigError>) -> Vec<Strin
     group_private_reverse(cfg, &mut r);
     lists(cfg, &mut r);
     clients(cfg, &mut r);
+    ecs_forwarders(cfg, &mut r);
+    dhcp_push_sources(cfg, &mut r);
+    dnsmasq_leases(cfg, &mut r);
     rules(cfg, &mut r);
     services(cfg, &mut r);
     schedules(cfg, &mut r);
@@ -66,11 +75,16 @@ pub(crate) fn validate(cfg: &Config, errors: &mut Vec<ConfigError>) -> Vec<Strin
     }
     upstream_check(cfg, &mut r);
     sinks(cfg, &mut r);
+    outbound(cfg, &mut r);
     routers(cfg, &mut r);
     rewrites(cfg, &mut r);
     zones(cfg, &mut r);
     otlp(cfg, &mut r);
     exclusions(cfg, &mut r);
+    // REQ: API-015 — at most 1,000 networks, so the check of each shown device stays cheap.
+    if cfg.reverse_dns.networks.len() > 1000 {
+        r.err("reverse_dns.networks", "at most 1,000");
+    }
     simulate(cfg, &mut r);
     identify(cfg, &mut r);
     kubernetes(cfg, &mut r);
@@ -336,6 +350,35 @@ fn wide_or_public(net: &crate::Cidr) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// The largest `cluster.git.max_bytes` (64 MiB). REQ: CLU-003 (ADR-253).
+const GIT_MAX_BYTES_CEILING: u64 = 64 * 1024 * 1024;
+
+/// Whether `url` is a plain `http://` URL whose host is this machine itself: exactly
+/// `127.0.0.1`, `localhost` or `[::1]`, with an optional port, then `/` or the end, and no
+/// user information. Anything else (a longer name that starts the same way, a name after an
+/// `@`) is not loopback. REQ: CLU-003 (ADR-253).
+fn is_loopback_http(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split_once('/').map_or(rest, |(a, _)| a);
+    let (host, tail) = if authority.starts_with('[') {
+        match authority.find(']') {
+            Some(i) => authority.split_at(i + 1),
+            None => return false,
+        }
+    } else {
+        authority
+            .find(':')
+            .map_or((authority, ""), |i| authority.split_at(i))
+    };
+    let port_ok = tail.is_empty()
+        || tail.strip_prefix(':').is_some_and(|p| {
+            !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()
+        });
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]") && port_ok
 }
 
 /// Whether `url` is an origin: a scheme, a host and a port (a trailing `/` allowed), with no path,
@@ -712,6 +755,81 @@ fn otlp(cfg: &Config, r: &mut Report<'_>) {
     if d.buffer < 100 {
         r.err("telemetry.dnstap.buffer", "at least 100");
     }
+}
+
+/// REQ: OPS-004, FLT-004 (ADR-240) — `[outbound] proxy` is a URL this node can parse: a scheme
+/// it supports, a host, and a port. The full parse (and a connection) happens when a fetch runs.
+fn outbound(cfg: &Config, r: &mut Report<'_>) {
+    if let Some(p) = &cfg.outbound.proxy
+        && let Err(why) = proxy_url(p.as_str())
+    {
+        r.err("outbound.proxy", why);
+    }
+}
+
+/// The shape of a proxy URL (`http://`, `socks5://` or `socks5h://`), without storing it.
+fn proxy_url(s: &str) -> Result<(), &'static str> {
+    let (scheme, rest) = s
+        .split_once("://")
+        .ok_or("a proxy URL looks like http://proxy.example:3128 or socks5://127.0.0.1:1080")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "socks5" | "socks5h") {
+        return Err("the scheme is http://, socks5:// or socks5h://");
+    }
+    let rest = rest.trim_end_matches('/');
+    let (auth, hostport) = match rest.rsplit_once('@') {
+        Some((a, h)) => (Some(a), h),
+        None => (None, rest),
+    };
+    if let Some(a) = auth {
+        if matches!(scheme.as_str(), "socks5" | "socks5h") {
+            let (u, p) = a
+                .split_once(':')
+                .ok_or("SOCKS5 proxy credentials look like user:password")?;
+            if u.is_empty() || p.is_empty() || u.len() > 255 || p.len() > 255 {
+                return Err("SOCKS5 proxy credentials are user:password, 1 to 255 bytes each");
+            }
+        } else {
+            let (u, _) = a
+                .split_once(':')
+                .ok_or("HTTP proxy credentials look like user:password")?;
+            if u.is_empty() {
+                return Err("HTTP proxy credentials look like user:password");
+            }
+        }
+    }
+    let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
+        let (host, tail) = v6
+            .split_once(']')
+            .ok_or("a bracketed IPv6 address needs ]")?;
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("the brackets hold an invalid IPv6 address");
+        }
+        (host, tail.strip_prefix(':').ok_or("a port is required")?)
+    } else {
+        let (host, port) = hostport.rsplit_once(':').ok_or("a port is required")?;
+        if host.contains(':') {
+            return Err("write an IPv6 address in brackets, e.g. [::1]:1080");
+        }
+        (host, port)
+    };
+    if host.is_empty() {
+        return Err("the host is empty");
+    }
+    if host.parse::<std::net::IpAddr>().is_err()
+        && !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err("the host is an IP address or a DNS name");
+    }
+    let port: u16 = port
+        .parse()
+        .map_err(|_| "the port is a number from 1 to 65535")?;
+    if port == 0 {
+        return Err("the port is a number from 1 to 65535");
+    }
+    Ok(())
 }
 
 fn sinks(cfg: &Config, r: &mut Report<'_>) {
@@ -1146,6 +1264,9 @@ fn anomaly_mutes(cfg: &Config, r: &mut Report<'_>) {
         for (field, msg) in crate::mute::problems(cfg, m) {
             r.err(format!("{p}.{field}"), msg);
         }
+        if let Some(e) = &m.expires {
+            expires(r, &format!("{p}.expires"), e, "mute");
+        }
     }
 }
 
@@ -1240,14 +1361,38 @@ fn rules(cfg: &Config, r: &mut Report<'_>) {
                 r.err(format!("{p}.groups[{j}]"), format!("unknown group `{g}`"));
             }
         }
-        if let Some(e) = &rule.expires
-            && crate::types::parse_rfc3339(e).is_none()
-        {
-            r.err(
-                format!("{p}.expires"),
-                format!("`{e}` isn't an RFC 3339 time like 2026-10-05T21:30:00Z"),
-            );
+        if let Some(e) = &rule.expires {
+            expires(r, &format!("{p}.expires"), e, "rule");
         }
+    }
+}
+
+/// REQ: FLT-005, OBS-038 (GitHub issue #200) — an `expires` that is not a time. A config file is
+/// refused, and the reason is said (a day the month does not have, a UTC offset past 23:59). A
+/// merged configuration (entries stored through the API, a version a cluster sent) may hold one that
+/// was read as a later time before the calendar was checked: it still validates, with a warning,
+/// because setting every stored entry aside for one end time would be worse, and the rule or mute
+/// counts as ended (`QuickRules::from_config`, `mute::resolve`), never as having no end. A text that
+/// was never a time is an error either way.
+fn expires(r: &mut Report<'_>, path: &str, text: &str, what: &str) {
+    use crate::Rfc3339Error::Form;
+    let Err(why) = crate::types::parse_rfc3339_parts(text) else {
+        return;
+    };
+    if why == Form {
+        r.err(
+            path,
+            format!("`{text}` isn't an RFC 3339 time like 2026-10-05T21:30:00Z"),
+        );
+    } else if r.files {
+        r.err(
+            path,
+            format!("`{text}` is {why}; use a time like 2026-10-05T21:30:00Z"),
+        );
+    } else {
+        r.warn(format!(
+            "{path}: `{text}` is {why}: the {what} counts as ended"
+        ));
     }
 }
 
@@ -1291,10 +1436,7 @@ fn cluster(cfg: &Config, r: &mut Report<'_>) {
     // REQ: CLU-003 (ADR-049) — the Git config source.
     if let Some(g) = &c.git {
         let repo = g.repo.as_str();
-        let local_http = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
-            .iter()
-            .any(|p| repo.starts_with(p));
-        if !repo.starts_with("https://") && !local_http {
+        if !repo.starts_with("https://") && !is_loopback_http(repo) {
             r.err(
                 "cluster.git.repo",
                 "must be an https:// URL (plain http only on this host, for testing)",
@@ -1312,6 +1454,12 @@ fn cluster(cfg: &Config, r: &mut Report<'_>) {
         }
         if g.poll_secs < 5 {
             r.err("cluster.git.poll_secs", "must be at least 5");
+        }
+        // REQ: CLU-003 (ADR-253) — a fetch may inflate 16 times `max_bytes` in all, so the
+        // setting has a ceiling: 64 MiB for one file is far beyond a settings file, and 16 times
+        // it (1 GiB) still fits an address space of 32 bits.
+        if g.max_bytes.bytes() > GIT_MAX_BYTES_CEILING {
+            r.err("cluster.git.max_bytes", "must be at most 64MiB");
         }
         if g.require_signed && g.allowed_signers_file.is_none() {
             r.err(
@@ -1414,6 +1562,16 @@ fn oidc(o: &crate::OidcConfig, r: &mut Report<'_>) {
     // nobody can sign in (the way back is a config edit and a restart).
     if o.disable_local_login && o.allowed_admin_networks.is_empty() {
         r.warn("auth.oidc.allowed_admin_networks: empty while disable_local_login is on, so nobody can sign in with a password if the provider is down");
+    }
+    // REQ: API-004 (issue #193, ADR-263) — `auto_start` is only a hint to the sign-in page, and a warning, never an
+    // error: with other than one provider, or with the password form open to everyone, the page is as without it.
+    if o.auto_start && o.provider.len() != 1 {
+        r.warn(format!(
+            "auth.oidc.auto_start: has no effect: it needs exactly one [[auth.oidc.provider]] (this configuration has {})",
+            o.provider.len()
+        ));
+    } else if o.auto_start && !o.disable_local_login {
+        r.warn("auth.oidc.auto_start: has no effect while disable_local_login is off: the sign-in page offers the password form to everyone, and auto_start never takes a form away");
     }
     let mut ids = HashSet::new();
     for (n, p) in o.provider.iter().enumerate() {
@@ -1862,6 +2020,36 @@ fn loop_tag(cfg: &Config, u: &crate::schema::Upstream, scheme: &str, p: &str, r:
     }
 }
 
+/// The reason for an upstream URL whose text before `://` is not a supported scheme.
+///
+/// REQ: API-002, UPS-011 (ADR-261) — the text is quoted only when it is a plain scheme name: a
+/// reader finds an address that starts with one, and does not find a text whose first part holds a
+/// login, a path or a query, so that is not quoted.
+fn unsupported_scheme(text: &str) -> String {
+    let schemes = UPSTREAM_SCHEMES.join(", ");
+    if crate::url_secrets::is_plain_scheme(text) {
+        format!("unsupported scheme `{text}://` (expected one of: {schemes})")
+    } else {
+        format!("unsupported scheme (expected one of: {schemes})")
+    }
+}
+
+/// REQ: UPS-006 (ADR-276) — `[[upstream]] max_backoff_secs` is from 10 to 300 seconds (the first
+/// wait of a benched upstream, and the longest wait there always was).
+fn max_backoff_secs(p: &str, secs: u32, r: &mut Report<'_>) {
+    use crate::schema::{
+        UPSTREAM_MAX_BACKOFF_SECS_MAX as MAX, UPSTREAM_MAX_BACKOFF_SECS_MIN as MIN,
+    };
+    if !(MIN..=MAX).contains(&secs) {
+        r.err(
+            format!("{p}.max_backoff_secs"),
+            format!(
+                "must be between {MIN} and {MAX} (seconds): the longest a benched upstream waits before it is checked again"
+            ),
+        );
+    }
+}
+
 /// Validates upstreams and returns the set of their names.
 fn upstreams<'c>(cfg: &'c Config, r: &mut Report<'_>) -> HashSet<&'c str> {
     let mut names = HashSet::new();
@@ -1937,13 +2125,7 @@ fn upstreams<'c>(cfg: &'c Config, r: &mut Report<'_>) -> HashSet<&'c str> {
                 }
                 stub_zone(u, &p, r);
             }
-            Some(s) => r.err(
-                format!("{p}.url"),
-                format!(
-                    "unsupported scheme `{s}://` (expected one of: {})",
-                    UPSTREAM_SCHEMES.join(", ")
-                ),
-            ),
+            Some(s) => r.err(format!("{p}.url"), unsupported_scheme(s)),
             None => r.err(
                 format!("{p}.url"),
                 "must include a scheme, e.g. `udp://9.9.9.9` or `https://dns.quad9.net/dns-query`",
@@ -1958,6 +2140,7 @@ fn upstreams<'c>(cfg: &'c Config, r: &mut Report<'_>) -> HashSet<&'c str> {
         if u.pool_size == 0 {
             r.err(format!("{p}.pool_size"), "must be at least 1");
         }
+        max_backoff_secs(&p, u.max_backoff_secs, r);
         if u.tls_insecure_skip_verify {
             r.warn(format!(
                 "{p}.tls_insecure_skip_verify: certificate verification is DISABLED for upstream `{}`",
@@ -1971,9 +2154,71 @@ fn upstreams<'c>(cfg: &'c Config, r: &mut Report<'_>) -> HashSet<&'c str> {
     names
 }
 
+/// REQ: UPS-013 (ADR-264) — a group's `backup` list: every name is an upstream, none repeats, none is
+/// also one of the group's own `members` (a backup that is a member would be asked as a member), a
+/// shared group names no `node_only` backup (other nodes wouldn't have it), and none sends clients'
+/// subnets (`ecs = "client"` would send them to a resolver that is asked only when the members
+/// are benched, and would put the whole group's answers on per-subnet cache keys for good).
+/// `parallel_fanout` counts `members` only (checked by the caller).
+fn backups(
+    by_name: &HashMap<&str, &crate::schema::Upstream>,
+    g: &crate::schema::UpstreamGroup,
+    upstreams: &HashSet<&str>,
+    p: &str,
+    r: &mut Report<'_>,
+) {
+    if g.backup.is_empty() {
+        return;
+    }
+    let members: HashSet<&str> = g.members.iter().map(SafeString::as_str).collect();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (j, b) in g.backup.iter().enumerate() {
+        let at = format!("{p}.backup[{j}]");
+        if !upstreams.contains(b.as_str()) {
+            r.err(at, format!("unknown upstream `{b}`"));
+            continue;
+        }
+        if !seen.insert(b.as_str()) {
+            r.err(at, format!("upstream `{b}` is listed twice"));
+        } else if members.contains(b.as_str()) {
+            r.err(
+                at,
+                format!(
+                    "upstream `{b}` is already a member of this group: a backup is asked only while every member is benched, so it can't be a member too"
+                ),
+            );
+        } else if let Some(u) = by_name.get(b.as_str()) {
+            if !g.node_only && u.node_only {
+                // REQ: CLU-006, FLT-017 — other nodes wouldn't have it.
+                r.err(
+                    at,
+                    format!("upstream `{b}` is node_only, so this group must be node_only too"),
+                );
+            } else if u.ecs.as_deref() == Some("client") {
+                r.err(
+                    at,
+                    format!(
+                        "upstream `{b}` has ecs = \"client\", which sends each client's subnet: it can't be a backup (use a fixed subnet or `strip`)"
+                    ),
+                );
+            }
+        }
+    }
+}
+
 /// Validates upstream groups and returns the set of their names.
 fn groups<'c>(cfg: &'c Config, upstreams: &HashSet<&str>, r: &mut Report<'_>) -> HashSet<&'c str> {
     let mut groups = HashSet::new();
+    // The upstreams by name (the first of a name), and the names a `node_only` upstream has. A group
+    // can list as many upstreams as there are, so each is looked up here, not searched for.
+    let mut by_name: HashMap<&str, &crate::schema::Upstream> = HashMap::new();
+    let mut local: HashSet<&str> = HashSet::new();
+    for u in &cfg.upstream {
+        by_name.entry(u.name.as_str()).or_insert(u);
+        if u.node_only {
+            local.insert(u.name.as_str());
+        }
+    }
     for (i, g) in cfg.upstream_group.iter().enumerate() {
         let p = format!("upstream_group[{i}]");
         if g.name.is_empty() {
@@ -1993,7 +2238,7 @@ fn groups<'c>(cfg: &'c Config, upstreams: &HashSet<&str>, r: &mut Report<'_>) ->
                     format!("{p}.members[{j}]"),
                     format!("unknown upstream `{m}`"),
                 );
-            } else if !g.node_only && cfg.upstream.iter().any(|u| u.name == *m && u.node_only) {
+            } else if !g.node_only && local.contains(m.as_str()) {
                 // REQ: CLU-006, FLT-017 — other nodes wouldn't have it.
                 r.err(
                     format!("{p}.members[{j}]"),
@@ -2009,6 +2254,7 @@ fn groups<'c>(cfg: &'c Config, upstreams: &HashSet<&str>, r: &mut Report<'_>) ->
                 "must be between 2 and the number of members for strategy `parallel`",
             );
         }
+        backups(&by_name, g, upstreams, &p, r);
     }
     if !cfg.upstream.is_empty() && !groups.contains("default") {
         r.warn(
@@ -2410,6 +2656,9 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
                 "`default` is what no other group places: it can't be limited to a site (a group with `nodes` and no `networks` is the default of its sites)",
             );
         }
+        // Whether an earlier group has a site of this one, asked once a group.
+        let here: HashSet<&str> = sites.iter().copied().collect();
+        let mut shares: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
         for (j, n) in g.networks.iter().enumerate() {
             let (_, listed) = networks.entry(n.to_string()).or_insert((*n, Vec::new()));
             // A network may be listed by more than one group only when each of them has site
@@ -2418,9 +2667,11 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
                 o == i
                     || g.nodes.is_empty()
                     || cfg.group[o].nodes.is_empty()
-                    || group_sites
-                        .get(o)
-                        .is_some_and(|theirs| theirs.iter().any(|s| sites.contains(s)))
+                    || *shares.entry(o).or_insert_with(|| {
+                        group_sites
+                            .get(o)
+                            .is_some_and(|theirs| theirs.iter().any(|s| here.contains(s)))
+                    })
             });
             if let Some(o) = clash {
                 r.err(
@@ -2527,13 +2778,14 @@ fn group_site_selectors<'a>(
     r: &mut Report<'_>,
 ) -> Vec<&'a str> {
     let mut sites: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for (j, s) in g.nodes.iter().enumerate() {
         match group_site(s.as_str()) {
             None => r.err(
                 format!("{p}.nodes[{j}]"),
                 format!("`{s}` isn't a selector: use `site:<name>`, the site's name without spaces at its ends"),
             ),
-            Some(site) if sites.contains(&site) => {
+            Some(site) if !seen.insert(site) => {
                 r.err(format!("{p}.nodes[{j}]"), format!("`{s}` is listed twice"));
             }
             Some(site) => sites.push(site),
@@ -2684,6 +2936,105 @@ fn client_id_name(p: &str, c: &crate::ClientConfig, all_ids: &[String], r: &mut 
              row of its own, as the network's hosts are; for a row of its own, give the client ID \
              a device entry without the network"
         ));
+    }
+}
+
+/// REQ: FLT-006 (ADR-238) — like a proxy's `trusted_proxies`: a listed address can name any
+/// client.
+fn ecs_forwarders(cfg: &Config, r: &mut Report<'_>) {
+    for (i, n) in cfg.clients.trust_edns_ecs_from.iter().enumerate() {
+        if n.prefix == 0 {
+            r.err(
+                format!("clients.trust_edns_ecs_from[{i}]"),
+                format!("`{n}` trusts every address: list only your forwarders"),
+            );
+        } else if wide(n) {
+            r.warn(format!(
+                "clients.trust_edns_ecs_from[{i}]: `{n}` is a network, not one forwarder: every machine in it can name any client; list only your forwarders"
+            ));
+        }
+    }
+}
+
+/// REQ: FLT-006, API-010, T8.2 (ADR-248) — the DHCP servers on other hosts whose pushed MACs may
+/// identify devices: each a name a push can use, none twice, at most [`crate::MAX_PUSH_SOURCES`].
+/// Like a router, a listed source says which hosts the admin trusts to bind a MAC to an address.
+fn dhcp_push_sources(cfg: &Config, r: &mut Report<'_>) {
+    let list = &cfg.clients.dhcp_push_sources;
+    if list.len() > crate::MAX_PUSH_SOURCES {
+        r.err(
+            "clients.dhcp_push_sources",
+            format!("at most {} sources", crate::MAX_PUSH_SOURCES),
+        );
+    }
+    let mut seen = HashSet::new();
+    for (i, s) in list.iter().enumerate() {
+        if !crate::valid_push_source(s) {
+            r.err(
+                format!("clients.dhcp_push_sources[{i}]"),
+                "1 to 64 of letters, digits, `.`, `_` and `-` (the `source` a push names)",
+            );
+        } else if !seen.insert(s.as_str()) {
+            r.err(
+                format!("clients.dhcp_push_sources[{i}]"),
+                format!("`{s}` is listed twice"),
+            );
+        }
+    }
+}
+
+/// REQ: FLT-006, API-010, T8.2 (ADR-267) — the lease files of a `dnsmasq` on this host: at most
+/// [`crate::MAX_DNSMASQ_LEASES`], each an absolute path to a file (not empty, not ending in `/`),
+/// each with a name a push could not use for another source (`file:<name>` is the key of its set,
+/// and a `:` never occurs in a push's `source`), no name or path twice. `identify` with
+/// `[clients] router_macs` off has no effect: said, not refused (the push's answer says the same).
+fn dnsmasq_leases(cfg: &Config, r: &mut Report<'_>) {
+    let list = &cfg.dnsmasq_leases;
+    if list.len() > crate::MAX_DNSMASQ_LEASES {
+        r.err(
+            "dnsmasq_leases",
+            format!("at most {} lease files", crate::MAX_DNSMASQ_LEASES),
+        );
+    }
+    let mut names = HashSet::new();
+    let mut paths = HashSet::new();
+    for (i, e) in list.iter().enumerate() {
+        let path = e.path.as_str();
+        if path.is_empty() {
+            r.err(
+                format!("dnsmasq_leases[{i}].path"),
+                "the path of dnsmasq's lease file (its `dhcp-leasefile`, `/tmp/dhcp.leases` on OpenWrt) is required",
+            );
+        } else if !path.starts_with('/') || path.ends_with('/') {
+            r.err(
+                format!("dnsmasq_leases[{i}].path"),
+                "an absolute path to a file (it starts with `/` and doesn't end with one)",
+            );
+        } else if !paths.insert(path) {
+            r.err(
+                format!("dnsmasq_leases[{i}].path"),
+                format!("`{path}` is listed twice"),
+            );
+        }
+        if !crate::valid_push_source(e.name.as_str()) {
+            r.err(
+                format!("dnsmasq_leases[{i}].name"),
+                "1 to 64 of letters, digits, `.`, `_` and `-`",
+            );
+        } else if !names.insert(e.name.as_str()) {
+            r.err(
+                format!("dnsmasq_leases[{i}].name"),
+                format!(
+                    "`{}` is used twice: give each lease file a name of its own",
+                    e.name
+                ),
+            );
+        }
+        if e.identify && !cfg.clients.router_macs {
+            r.warn(format!(
+                "dnsmasq_leases[{i}].identify: has no effect while `[clients] router_macs` is off: the file's host names name devices, its MAC addresses identify none"
+            ));
+        }
     }
 }
 

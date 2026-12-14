@@ -83,7 +83,7 @@
   <h2>Connect an assistant</h2>
   <ol class="steps">
     <li class="step"><h3>Make an agent token</h3>
-      <p>In <b>Settings → API tokens → for an AI agent</b>, or through the API from a signed-in session (the session cookie and <code>X-CSRF-Token</code>: a token can't create tokens). The default is read-only and leaves out the query log; add scopes only for what the agent should do.</p>
+      <p>In <b>Settings → API tokens</b>, pick <b>chosen permissions (an agent token)</b> as the kind and tick what it may do (the list comes from the server, grouped <b>Read</b>, <b>Change</b> and <b>Wide effect</b>), or use the API from a signed-in session (the session cookie and <code>X-CSRF-Token</code>: an API token can't make API tokens). The default is read-only and leaves out the query log; add permissions only for what you want the assistant to do. <code>GET /api/v1/tokens/scopes</code> lists every permission with what it allows and the role it needs.</p>
 <pre><code>POST /api/v1/tokens
 {"name": "assistant", "kind": "agent",
  "scopes": ["analytics:read", "config:read", "querylog:read"]}</code></pre></li>
@@ -171,7 +171,7 @@
           <tr><th scope="row"><code>vqlog</code></th><td>any count, top list, percentile, or time series (below)</td></tr>
           <tr><th scope="row"><code>cluster_status</code></th><td>members, roles, sync, versions, health</td></tr>
           <tr><th scope="row"><code>rollout_status</code></th><td>the change baking on the canary nodes, the guard's readings, the pin, and the versions kept</td></tr>
-          <tr><th scope="row"><code>get_config</code></th><td>a configuration section, without secrets</td></tr>
+          <tr><th scope="row"><code>get_config</code></th><td>a configuration section, without secrets; for groups, lists, and upstreams also where each entry comes from (<code>file</code>, <code>added</code>, <code>override</code>, <code>hidden</code>)</td></tr>
         </tbody>
       </table></div>
     </div>
@@ -186,17 +186,18 @@
           <tr><th scope="row"><code>plan_add_list</code>, <code>plan_update_group</code></th><td>filter lists and groups</td></tr>
           <tr><th scope="row"><code>plan_set_schedule</code></th><td>weekly schedules: a bedtime, extra lists, blocked services</td></tr>
           <tr><th scope="row"><code>plan_update_upstreams</code></th><td>upstream servers and strategies</td></tr>
+          <tr><th scope="row"><code>plan_remove_upstream</code>, <code>plan_remove_upstream_group</code>, <code>plan_remove_list</code>, <code>plan_remove_group</code>, <code>plan_remove_forward</code></th><td>remove what a plan can add: an entry made through the API or UI is deleted, an override goes back to the config file's entry, and an entry only a config file defines is hidden (the file is not edited)</td></tr>
           <tr><th scope="row"><code>plan_set_anomaly_mute</code>, <code>plan_remove_anomaly_mute</code></th><td>mute kinds of device anomaly for devices or groups (a TV's hourly sweep of local addresses, say, with a note and an end date), or take the mute away</td></tr>
           <tr><th scope="row"><code>plan_set_ratelimit</code></th><td>the per-client rate limit: queries per window, exempt addresses, how clients are grouped</td></tr>
           <tr><th scope="row"><code>plan_pin_version</code>, <code>plan_unpin</code></th><td>pin the cluster to a kept version, or unpin it (only where a person approves each plan)</td></tr>
           <tr><th scope="row"><code>apply_plan</code>, <code>discard_plan</code>, <code>list_plans</code></th><td>make, drop, or review planned changes</td></tr>
         </tbody>
       </table></div>
-      <p class="muted">Every plan tool takes <code>simulate</code> (<code>"24h"</code>, up to <code>"7d"</code>): the plan then shows what the change would have done to those queries. Plans only simulate when asked, unless an operator turns on simulating by default in Settings; no agent tool can turn that on.</p>
+      <p class="muted">Every plan tool takes <code>simulate</code> (<code>"24h"</code>, up to <code>"7d"</code>): the plan then shows what the change would have done to those queries. Plans only simulate when asked, unless an operator turns on simulating by default in Settings; no agent tool can turn that on. Queries that match no route use the upstream group <code>default</code>, so its removal is planned only where a person approves each plan.</p>
       <h3>Act at once (low risk, audited)</h3>
       <p class="muted"><code>pause_blocking</code> (1 to 60 minutes), <code>resume_blocking</code>, <code>flush_cache</code>, <code>acknowledge_anomalies</code> (marks findings as seen on every node, or takes it back), <code>start_maintenance</code> (up to 2 hours: a node steps out of the load balancer, keeps answering, and its alerts pause) and <code>end_maintenance</code>, and <code>annotate</code> (a note on every time chart, to say why you changed something). And three checks that change nothing: <code>check_upstream</code> and <code>check_list</code> try a server or a list from the node before a plan adds it, and <code>check_configured_list</code> tries a list that is already configured, on the node that downloads lists, and says what its refresh would do. Refreshing a list is an operator's button: agent tokens are refused.</p>
       <h3>Resources and prompts</h3>
-      <p class="muted">Resources an assistant can attach: <code>telltale://cluster/status</code>, <code>telltale://config</code> (no secrets), <code>telltale://reports/daily</code>. Ready-made prompts: <code>investigate_device</code>, <code>weekly_network_report</code>, <code>tune_blocklists</code>, <code>upstream_health_review</code>.</p>
+      <p class="muted">Resources an assistant can attach: <code>telltale://cluster/status</code>, <code>telltale://config</code> (no secrets: a header's value and an address's password and query values read <code>(hidden)</code>), <code>telltale://reports/daily</code>. Ready-made prompts: <code>investigate_device</code>, <code>weekly_network_report</code>, <code>tune_blocklists</code>, <code>upstream_health_review</code>.</p>
     </div>
   </div>
   <p class="muted">The catalog is committed in the repository (<a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/api/mcp-tools.json">mcp-tools.json</a>) and checked in CI with the official MCP SDK, so what you read here is what the server offers.</p>
@@ -219,7 +220,7 @@ from -180d | where status = blocked | bucket 1d | stats count</code></pre>
   <p class="eyebrow">Safe by design</p>
   <h2>Guardrails that are always on</h2>
   <div class="grid">
-    <div class="card"><h3>Least privilege</h3><p>Each token has scopes: <code>analytics:read</code>, <code>querylog:read</code>, <code>config:read</code>, one <code>config:write:…</code> per area, <code>ops:pause</code>, <code>ops:cache</code>, <code>ops:anomalies</code>, <code>ops:maintenance</code>, <code>ops:annotate</code>, <code>ops:drill</code> (failover drills, never granted by default). Simulating a change also needs <code>querylog:read</code>. A token can also be limited to one group of devices. <code>config:read</code> (a default scope) also lets an agent read a device's MAC address, in the device tools and explain.</p></div>
+    <div class="card"><h3>Least privilege</h3><p>Each token has scopes: <code>analytics:read</code>, <code>querylog:read</code>, <code>config:read</code>, one <code>config:write:…</code> per area, <code>ops:pause</code>, <code>ops:cache</code>, <code>ops:anomalies</code>, <code>ops:maintenance</code>, <code>ops:annotate</code>, <code>ops:drill</code> (failover drills, never granted by default), <code>dhcp:push</code> (the token for a DHCP server on another host: it pushes that server's leases and can do nothing else, and has no MCP tool). Simulating a change also needs <code>querylog:read</code>. A token can also be limited to one group of devices. <code>config:read</code> (a default scope) also lets an agent read a device's MAC address, in the device tools and explain.</p></div>
     <div class="card"><h3>Preview before change</h3><p>Every change is a plan with before and after, how many recent questions it would affect, and warnings. A plan made against an older configuration goes stale instead of overwriting newer work.</p></div>
     <div class="card"><h3>A person in the loop</h3><p>Turn on <code>[agents] require_approval</code>, and plans wait in the UI's <b>Agent changes</b> inbox. Agents can't approve anything, their own plans included.</p></div>
     <div class="card"><h3>Full audit</h3><p>Changes are recorded as <code>agent:&lt;token&gt; (owner: &lt;you&gt;)</code>, with the MCP client and the reason the agent gave. Every write needs a reason.</p></div>

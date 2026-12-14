@@ -15,6 +15,7 @@ use telltale_api::model::{
     TimeBucket, TopItem, TopKind, UpstreamInfo,
 };
 use telltale_api::problem::{Code, Problem};
+use telltale_api::secret_fields::Restored;
 use telltale_api::time::format_us;
 use telltale_api::{Backend, BoxFuture, ClientWrite, ManagedKind, ManagedWrite};
 use telltale_store::qlog;
@@ -1175,6 +1176,7 @@ impl ApiBackend {
         std::collections::HashMap<String, Vec<String>>,
     ) {
         let managed = managed_names(&self.src);
+        let inherited = self.src.managed_base.load().is_some();
         let state = self.src.pipeline.current();
         let clients = &state.policy.clients;
         // REQ: OBS-025 — what each named device looks like (its first address seen).
@@ -1190,7 +1192,7 @@ impl ApiBackend {
         let mut looked_up = std::collections::HashMap::new();
         let mut rows = Vec::with_capacity(cfg.client.len());
         for c in &cfg.client {
-            let mut info = client_info(c, &managed);
+            let mut info = client_info(c, &managed, inherited);
             // ADR-050 — a device without its own groups takes its network's.
             let (effective, from, by_site) = effective_groups(clients, c);
             info.effective_groups = effective;
@@ -1387,6 +1389,7 @@ impl ApiBackend {
         } else {
             None
         };
+        let upstreams = crate::rollups::upstream_names(&self.src.pipeline);
         let items = page
             .rows
             .iter()
@@ -1395,6 +1398,11 @@ impl ApiBackend {
                 let device = row_names
                     .as_ref()
                     .and_then(|n| n.name(r.client_ref, r.ts_us));
+                // REQ: OBS-001, OBS-003 (ADR-244) — resolve the winning upstream ID to its name.
+                let upstream = upstreams
+                    .get(usize::from(r.upstream))
+                    .filter(|s| !s.is_empty())
+                    .cloned();
                 QueryRow {
                     time: format_us(r.ts_us),
                     ts_unix_micros: r.ts_us,
@@ -1414,6 +1422,7 @@ impl ApiBackend {
                     proto: r.proto.label().to_owned(),
                     list,
                     rule,
+                    upstream,
                     total_ms: ms(u64::from(r.t_total_us)),
                     upstream_ms: ms(u64::from(r.t_upstream_us)),
                     response_bytes: r.resp_size,
@@ -1434,6 +1443,69 @@ impl ApiBackend {
             client_truncated: false,
             client_unresolved: false,
         })
+    }
+
+    /// REQ: FLT-013 (ADR-246, GitHub issue #152) — answer records currently known for an
+    /// explained query, from local records/zones or this node's cache (off the hot path).
+    fn explain_records(
+        &self,
+        name: &str,
+        qtype: u16,
+        outcome: crate::explain::Outcome,
+        groups: &[String],
+    ) -> Vec<telltale_api::model::AnswerRecord> {
+        use crate::explain::Outcome;
+        let Ok(n) = telltale_proto::NameBuf::from_presentation(name.trim()) else {
+            return Vec::new();
+        };
+        match outcome {
+            Outcome::Local => {
+                let mut qbuf = [0u8; 512];
+                let Ok(qlen) = telltale_proto::build_query(
+                    &mut qbuf,
+                    0,
+                    &n,
+                    qtype,
+                    telltale_proto::class::IN,
+                    false,
+                    None,
+                ) else {
+                    return Vec::new();
+                };
+                let Ok(q) = telltale_proto::parse_query(&qbuf[..qlen]) else {
+                    return Vec::new();
+                };
+                let cur = self.src.pipeline.current();
+                let mut out = [0u8; 4096];
+                if let Some(len) = cur.policy.local.answer(&q, &mut out, None) {
+                    return crate::records::decode_answers(&out[..len], 0);
+                }
+                if let Some(z) = cur.policy.zones.iter().find(|z| {
+                    q.qname.is_subdomain_of(&z.apex)
+                        && (z.groups.is_empty()
+                            || z.groups
+                                .iter()
+                                .any(|g| groups.iter().any(|cg| cg == g.as_ref())))
+                }) && let Some(len) = z.data.answer(&q, &mut out, None)
+                {
+                    return crate::records::decode_answers(&out[..len], 0);
+                }
+                Vec::new()
+            }
+            Outcome::Resolved | Outcome::Allowed => {
+                let now = std::time::Instant::now();
+                let entries = self.src.cache.inspect_with_wire(&n, now);
+                let chosen = entries
+                    .iter()
+                    .find(|(e, _)| e.qtype == qtype && !e.dnssec_ok && !e.checking_disabled)
+                    .or_else(|| entries.iter().find(|(e, _)| e.qtype == qtype));
+                match chosen {
+                    Some((e, wire)) => crate::records::decode_answers(wire, e.age_secs),
+                    None => Vec::new(),
+                }
+            }
+            Outcome::Refused | Outcome::Special | Outcome::Blocked => Vec::new(),
+        }
     }
 
     /// This node's query log plus the logs shipped to it, newest first, paged with a
@@ -1896,6 +1968,76 @@ impl Backend for ApiBackend {
         let bytes = bytes.map_err(|e| Problem::internal(format!("backup failed: {e}")))?;
         tracing::info!(bytes = bytes.len(), "backup downloaded through the API");
         Ok((name.display().to_string(), bytes))
+    }
+
+    // REQ: API-014, CLU-003 (ADR-268; GitHub issue #196) — the settings made by hand, as a file.
+    // It reads the rows this node stored (never the readers' view, whose `source` labels are wrong
+    // on a replica and on a primary promoted from one), sets aside every name the files or the
+    // inherited cluster version define, and changes nothing: it does not take `config_writes`.
+    fn settings_export(
+        &self,
+        kinds: &[String],
+    ) -> Result<telltale_api::model::SettingsExport, Problem> {
+        let kinds = crate::settings_file::select(kinds).map_err(Problem::invalid)?;
+        if let Some(refusal) = self.replica_refusal(|at| {
+            format!(
+                "export the settings on the primary ({at}): what a replica shows is the primary's, and it cannot tell which entries were made by hand"
+            )
+        }) {
+            return Err(refusal);
+        }
+        let Some(auth) = self.src.auth.get() else {
+            return Err(Problem::unavailable(
+                "this node has no settings database to export from",
+            ));
+        };
+        let stored = crate::managed::entries(auth.state());
+        let base = write_base(&self.src);
+        let now = self.now_unix_seconds();
+        // RFC 3339 to the second: the file says when it was made, not to the millisecond.
+        let created = {
+            let full = telltale_api::time::format_us(now.saturating_mul(1_000_000));
+            format!("{}Z", full.get(..19).unwrap_or(&full))
+        };
+        let file = crate::settings_file::build(&crate::settings_file::Input {
+            entries: &stored,
+            base: &base.base,
+            kinds: &kinds,
+            now: i64::try_from(now).unwrap_or(i64::MAX),
+            created,
+            from: crate::build_info::VERSION.to_owned(),
+            // The entries of the cluster version a promoted primary builds on are not rows here:
+            // the file says it does not hold them (`inherited_left_out`).
+            inherited: base.inherited,
+        });
+        let text = crate::settings_file::render(&file).map_err(Problem::invalid)?;
+        let counts = file.counts();
+        Ok(telltale_api::model::SettingsExport {
+            text,
+            kinds: file.telltale_settings.kinds,
+            exported: counts.exported,
+            left_out: counts.left_out,
+        })
+    }
+
+    // REQ: API-014, CLU-003 (ADR-268; GitHub issue #196) — reading a settings file back: a preview, or
+    // one change of every new entry. A replica (and a cluster whose configuration comes from Git)
+    // refuses as a configuration change does, in both modes; a pinned cluster refuses an apply
+    // (both in `import_refusal`, which a test calls on a real replica and a real pinned primary).
+    fn settings_import(
+        &self,
+        req: telltale_api::model::SettingsImportRequest,
+    ) -> BoxFuture<Result<telltale_api::model::SettingsImport, Problem>> {
+        if let Some(p) = self.import_refusal(req.apply) {
+            return Box::pin(async move { Err(p) });
+        }
+        let now = self.now_unix_seconds();
+        Box::pin(settings_import::run(
+            Arc::clone(&self.src),
+            req,
+            now,
+            settings_import::BUDGET,
+        ))
     }
 
     // REQ: OPS-011 (ADR-156) — a support package, and its map for one download.
@@ -2486,12 +2628,22 @@ impl Backend for ApiBackend {
             filter,
             move |t| {
                 let e = &t.ev;
+                let cur = src.pipeline.current();
                 let (list, rule) = rule_labels(
                     e.rule,
                     &lists,
-                    &src.pipeline.current().policy.quick,
+                    &cur.policy.quick,
                     &src.pipeline.schedules.load().names,
                 );
+                let upstream = (e.upstream != 0)
+                    .then(|| {
+                        cur.router
+                            .upstreams()
+                            .iter()
+                            .find(|u| u.id == e.upstream)
+                            .map(|u| u.name.clone())
+                    })
+                    .flatten();
                 QueryRow {
                     time: format_us(e.ts_us),
                     ts_unix_micros: e.ts_us,
@@ -2506,6 +2658,7 @@ impl Backend for ApiBackend {
                     proto: e.proto.label().to_owned(),
                     list,
                     rule,
+                    upstream,
                     total_ms: ms(u64::from(e.t_total_us)),
                     upstream_ms: ms(u64::from(e.t_upstream_us)),
                     response_bytes: e.resp_size,
@@ -2614,6 +2767,9 @@ impl Backend for ApiBackend {
         // the node's own knowledge of the client's MAC isn't shown, as the identity's `recognition`
         // isn't; a MAC the caller gave is theirs and comes back.
         let hide_mac = mac.is_none() && cfg.telemetry.qlog.privacy_level >= 2;
+        // REQ: FLT-013 (ADR-246, GitHub issue #152) — live answer records from local data or
+        // this node's cache.
+        let records = self.explain_records(&e.name, e.qtype, e.outcome, &e.client.groups);
         Ok(Explanation {
             name: e.name,
             qtype: qtype_name(e.qtype),
@@ -2679,6 +2835,7 @@ impl Backend for ApiBackend {
                 // REQ: API-011 (ADR-199)
                 source: r.source.to_owned(),
             }),
+            records,
             notes: e.notes,
         })
     }
@@ -3403,6 +3560,9 @@ impl Backend for ApiBackend {
                     _ => None,
                 });
         let probes = self.src.probes.results();
+        // REQ: OBS-015 (ADR-280) — the flag the load and the reload of the running node keep; this
+        // read never sets or clears it.
+        let stored_refused = self.src.stored_refused();
         let mut reasons = crate::health::local_reasons(&crate::health::Local {
             // REQ: OPS-010 — a node in maintenance still serves.
             serving: self.src.readiness.serving(),
@@ -3417,8 +3577,15 @@ impl Backend for ApiBackend {
                 let k = &self.src.pipeline.kube;
                 k.stale(now).then(|| k.age_s(now).unwrap_or(0))
             },
+            // REQ: FLT-017 (ADR-249) — turned ready without the cluster's workload table.
+            kubernetes_missing_s: self.src.pipeline.kube.missing_s(crate::kubernetes::now_s()),
             // REQ: OBS-040 (ADR-225) — its history store failing.
             history: crate::rollup_errors::unavailable_now(),
+            // REQ: UPS-007, OBS-015 (ADR-273) — no upstream for the queries no route matches.
+            unrouted_without_upstream: crate::health::lacks_unrouted_upstream(
+                &self.src.pipeline.current().router,
+            ),
+            stored_refused: stored_refused.as_deref(),
         });
         // REQ: FLT-005, CLU-002 (ADR-220) — its groups follow another site than `[cluster] site` says.
         reasons.extend(crate::site_scope::reasons(
@@ -3528,6 +3695,43 @@ impl Backend for ApiBackend {
         Box::pin(async move { r })
     }
 
+    // REQ: UPS-014 (ADR-277) — the failover test of an upstream group on this node (a cluster
+    // routes the call to the node it is for first).
+    fn failover_test_start(
+        &self,
+        node: &str,
+        w: telltale_api::FailoverTestWrite,
+    ) -> telltale_api::BoxFuture<Result<telltale_api::model::FailoverTestStart, Problem>> {
+        let src = Arc::clone(&self.src);
+        if let Err(p) = local_node(&src, node) {
+            return Box::pin(async move { Err(p) });
+        }
+        Box::pin(async move { crate::failover_test::apply(src, w, None).await })
+    }
+
+    fn failover_test_end(
+        &self,
+        node: &str,
+        by: String,
+    ) -> telltale_api::BoxFuture<Result<telltale_api::model::FailoverTestResult, Problem>> {
+        let src = Arc::clone(&self.src);
+        if let Err(p) = local_node(&src, node) {
+            return Box::pin(async move { Err(p) });
+        }
+        Box::pin(async move { crate::failover_test::end_now(src, by, None).await })
+    }
+
+    fn failover_test_status(
+        &self,
+        node: &str,
+    ) -> telltale_api::BoxFuture<Result<telltale_api::model::FailoverTestState, Problem>> {
+        let src = Arc::clone(&self.src);
+        if let Err(p) = local_node(&src, node) {
+            return Box::pin(async move { Err(p) });
+        }
+        Box::pin(async move { Ok(crate::failover_test::status(&src).await) })
+    }
+
     fn drills(
         &self,
         limit: usize,
@@ -3622,6 +3826,54 @@ impl Backend for ApiBackend {
         v
     }
 
+    // REQ: T8.2, API-010, FLT-006 (ADR-248) — a DHCP server on another host pushes its leases.
+    fn dhcp_leases_push(
+        &self,
+        push: telltale_api::model::DhcpLeasePush,
+    ) -> Result<telltale_api::model::DhcpLeasePushed, Problem> {
+        use crate::routers::{Refused, check_push, pushed::MAX_ENTRIES, pushed::MAX_SOURCES};
+        if !telltale_config::valid_push_source(&push.source) {
+            return Err(Problem::invalid(
+                "`source`: 1 to 64 of letters, digits, `.`, `_`, `-`",
+            ));
+        }
+        let now = std::time::Instant::now();
+        let checked = check_push(&push.leases, self.now_unix_seconds(), now)?;
+        let accepted = checked.rows.len();
+        let changed = self
+            .src
+            .pipeline
+            .pushed_leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(&push.source, checked.rows, now)
+            .map_err(|why| match why {
+                Refused::Sources => Problem::invalid(format!(
+                    "`source`: at most {MAX_SOURCES} sources hold leases at once; push an empty list for one of them first"
+                )),
+                Refused::Entries { elsewhere } => Problem::invalid(format!(
+                    "`leases`: at most {MAX_ENTRIES} entries across all sources ({elsewhere} are held by the other sources)"
+                )),
+                // `valid_push_source` refuses a `:` above, so this is not reachable from a push.
+                Refused::Reserved => {
+                    Problem::invalid("`source`: 1 to 64 of letters, digits, `.`, `_`, `-`")
+                }
+            })?;
+        // REQ: API-010, FLT-006 (ADR-248) — what will really happen: a listed source's MACs
+        // identify devices only while `[clients] router_macs` is on.
+        let config = self.src.config.load();
+        let identifies =
+            config.clients.router_macs && config.clients.dhcp_push_sources.contains(&push.source);
+        Ok(telltale_api::model::DhcpLeasePushed {
+            source: push.source,
+            accepted,
+            skipped_expired: checked.skipped_expired,
+            skipped_unusable: checked.skipped_unusable,
+            identifies,
+            changed,
+        })
+    }
+
     // REQ: OBS-010 (T9.6) — what the alert task last saw and sent.
     fn alerts_status(&self) -> telltale_api::model::AlertsStatus {
         self.src
@@ -3684,7 +3936,30 @@ impl Backend for ApiBackend {
         by_admin: bool,
     ) -> telltale_api::BoxFuture<Result<telltale_api::model::CheckResult, Problem>> {
         let cfg = self.src.config.load_full();
-        Box::pin(async move { crate::checks::upstream(&cfg, body, by_admin).await })
+        // REQ: API-002, FLT-004 (ADR-261) — the editor sends the definition it read, with `(hidden)`
+        // for its credentials: the check uses the ones in effect under that name.
+        let (restored_body, restored) = match restore_for_check(ManagedKind::Upstream, &cfg, &body)
+        {
+            Ok(b) => b,
+            Err(e) => return Box::pin(async move { Err(e) }),
+        };
+        // What the check says about a definition that does not build is said of the one as it was
+        // written (with the marker), when stored values were put back into the one it builds.
+        let written = (!restored.is_empty()).then_some(body);
+        Box::pin(async move {
+            // What the check says about an address it was given quotes the address as it is: the
+            // stored values it was given are not repeated to the caller.
+            match crate::checks::upstream(&cfg, restored_body, written, by_admin).await {
+                Ok(mut r) => {
+                    restored.scrub_check(&mut r);
+                    Ok(r)
+                }
+                Err(mut p) => {
+                    restored.scrub_problem(&mut p);
+                    Err(p)
+                }
+            }
+        })
     }
 
     // REQ: API-002 (T9.12) — a draft list downloaded (or its rules taken) and parsed.
@@ -3693,7 +3968,23 @@ impl Backend for ApiBackend {
         body: serde_json::Value,
     ) -> telltale_api::BoxFuture<Result<telltale_api::model::CheckResult, Problem>> {
         let cfg = self.src.config.load_full();
-        Box::pin(async move { crate::checks::list(&cfg, body).await })
+        // REQ: API-002, FLT-004 (ADR-261) — as for an upstream, above.
+        let (body, restored) = match restore_for_check(ManagedKind::List, &cfg, &body) {
+            Ok(b) => b,
+            Err(e) => return Box::pin(async move { Err(e) }),
+        };
+        Box::pin(async move {
+            match crate::checks::list(&cfg, body).await {
+                Ok(mut r) => {
+                    restored.scrub_check(&mut r);
+                    Ok(r)
+                }
+                Err(mut p) => {
+                    restored.scrub_problem(&mut p);
+                    Err(p)
+                }
+            }
+        })
     }
 
     // REQ: FLT-004, API-002 (ADR-206) — Check now and Refresh now, with this node's fetcher.
@@ -3724,9 +4015,11 @@ impl Backend for ApiBackend {
             }
         }
         Box::pin(async move {
-            let current = src.config.load_full();
-            let candidate = telltale_config::shared::with_shared(&src.file_config.load(), &config)
-                .map_err(|errs| {
+            // REQ: UPS-011 (ADR-251) — this node replays the candidate as it would run it (plugin
+            // upstreams left out or not); the peers are sent the shared parts as the cluster holds
+            // them, as the dry-run path does.
+            let (current, candidate, peers) =
+                crate::simulate::for_post(&src, &config).map_err(|errs| {
                     Problem::new(
                         Code::InvalidConfig,
                         errs.iter()
@@ -3743,7 +4036,7 @@ impl Backend for ApiBackend {
             {
                 return Err(crate::simulate::local_name_refused(&field));
             }
-            crate::simulate::simulate(&src, current, Arc::new(candidate), &opts)
+            crate::simulate::simulate_with(&src, current, Arc::new(candidate), Some(peers), &opts)
                 .await
                 .map(Option::unwrap_or_default)
         })
@@ -4169,6 +4462,21 @@ impl Backend for ApiBackend {
                 credentials: None,
             });
         }
+        // REQ: OPS-004, FLT-004 (ADR-240) — `[outbound]` proxy (credentials always redacted).
+        if want("outbound_proxy") {
+            out.push(telltale_api::model::ConfigEntry {
+                kind: "outbound_proxy".to_owned(),
+                name: "default".to_owned(),
+                source: if e.outbound_proxy.is_some() {
+                    "override"
+                } else {
+                    "file"
+                }
+                .to_owned(),
+                definition: Some(redacted_outbound_json(&cfg.outbound)),
+                credentials: None,
+            });
+        }
         // REQ: OBS-024 (T13.1) — likewise, the simulation settings.
         if want("simulate") {
             out.push(telltale_api::model::ConfigEntry {
@@ -4181,6 +4489,21 @@ impl Backend for ApiBackend {
                 }
                 .to_owned(),
                 definition: serde_json::to_value(&cfg.simulate).ok(),
+                credentials: None,
+            });
+        }
+        // REQ: API-015 (T48.1) — likewise, device names from reverse DNS.
+        if want("reverse_dns") {
+            out.push(telltale_api::model::ConfigEntry {
+                kind: "reverse_dns".to_owned(),
+                name: "default".to_owned(),
+                source: if e.reverse_dns.is_some() {
+                    "override"
+                } else {
+                    "file"
+                }
+                .to_owned(),
+                definition: serde_json::to_value(&cfg.reverse_dns).ok(),
                 credentials: None,
             });
         }
@@ -4242,6 +4565,7 @@ impl Backend for ApiBackend {
             Arc::clone(&self.src.update),
             cfg.updates.check,
             cfg.updates.index_url.as_ref().map(ToString::to_string),
+            cfg.outbound.proxy.as_ref().map(ToString::to_string),
         );
         Box::pin(async move { Ok(fut.await) })
     }
@@ -4380,9 +4704,9 @@ impl Backend for ApiBackend {
         Ok(self
             .src
             .cache
-            .inspect(&n, now)
+            .inspect_with_wire(&n, now)
             .into_iter()
-            .map(|e| telltale_api::model::CacheEntry {
+            .map(|(e, wire)| telltale_api::model::CacheEntry {
                 node: None,
                 qtype: qtype_name(e.qtype),
                 rcode: rcode_name(e.rcode),
@@ -4394,6 +4718,8 @@ impl Backend for ApiBackend {
                 age_seconds: u64::from(e.age_secs),
                 bytes: e.bytes as u64,
                 hits: e.hits,
+                // REQ: DNS-006 (ADR-246, GitHub issue #152) — decode cached answer RRs off the hot path.
+                records: crate::records::decode_answers(&wire, e.age_secs),
             })
             .collect())
     }
@@ -4422,19 +4748,25 @@ impl Backend for ApiBackend {
     // REQ: FLT-005 (T6.12) — quick rules in effect, with how long each has left.
     fn rules(&self) -> Vec<telltale_api::model::RuleInfo> {
         let cfg = self.src.config.load();
-        // REQ: CLU-003 (GitHub issue #113) — on a primary promoted from replica, the rules of the
-        // version it builds on are that version's (`file`), not the API's: not offered for editing,
-        // and left alone by the expiry sweep.
+        // REQ: CLU-003 (ADR-243; GitHub issue #164) — on a primary promoted from replica, rules
+        // inherited from the cluster version can be edited, deleted, and expired via the API
+        // (`source = "api"`). On a standalone node or first primary, rules from the config files
+        // stay `file`.
+        let inherited = self.src.managed_base.load().is_some();
         let file = managed_base(&self.src);
         let now = unix_now_secs();
         let mut out: Vec<telltale_api::model::RuleInfo> = cfg
             .rule
             .iter()
             .map(|r| {
+                // REQ: FLT-005 (GitHub issue #200) — an `expires` that is not a time that exists
+                // (stored before the calendar was checked) has ended: listed as ended (0) with the
+                // stored text, never as a rule with no end. The sweep below does not delete it (see
+                // `due_for_sweep`): a person removes it.
                 let at = r
                     .expires
                     .as_deref()
-                    .and_then(telltale_config::parse_rfc3339);
+                    .map(|e| telltale_config::parse_rfc3339(e).unwrap_or(0));
                 telltale_api::model::RuleInfo {
                     id: r.id.to_string(),
                     action: if r.action == telltale_config::RuleAction::Allow {
@@ -4451,7 +4783,7 @@ impl Backend for ApiBackend {
                     note: r.note.as_ref().map(ToString::to_string),
                     created_by: r.created_by.as_ref().map(ToString::to_string),
                     created: r.created.as_ref().map(ToString::to_string),
-                    source: if file.rule.iter().any(|f| f.id == r.id) {
+                    source: if !inherited && file.rule.iter().any(|f| f.id == r.id) {
                         "file"
                     } else {
                         "api"
@@ -4498,6 +4830,7 @@ impl Backend for ApiBackend {
     }
 
     // REQ: API-002, API-010 — devices named through the API (ADR-040).
+    #[allow(clippy::too_many_lines)] // one device write: plan, dry-run/simulate, persist, reload
     fn write_client(&self, w: ClientWrite) -> BoxFuture<Result<ClientChange, Problem>> {
         if let Some(p) = self.replica_read_only() {
             return Box::pin(async move { Err(p) });
@@ -4538,7 +4871,7 @@ impl Backend for ApiBackend {
                 after: plan
                     .after
                     .as_ref()
-                    .map(|c| client_info(c, &[c.name.to_string()])),
+                    .map(|c| client_info(c, &[c.name.to_string()], false)),
                 recent_queries: plan.recent_queries,
                 impact: plan.impact.clone(),
                 warnings: plan.warnings.clone(),
@@ -4566,7 +4899,12 @@ impl Backend for ApiBackend {
                 return Ok(out);
             }
             let stored = {
-                let (state, w, after) = (Arc::clone(&state), w.clone(), plan.after.clone());
+                let (state, w, after, hide_from) = (
+                    Arc::clone(&state),
+                    w.clone(),
+                    plan.after.clone(),
+                    plan.hide_from,
+                );
                 tokio::task::spawn_blocking(move || {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -4574,17 +4912,47 @@ impl Backend for ApiBackend {
                     match &after {
                         Some(c) => {
                             let body = serde_json::to_string(c).unwrap_or_default();
-                            let from = (c.name.as_str() != w.name).then_some(w.name.as_str());
-                            state.put_managed(
-                                crate::managed::CLIENT,
-                                c.name.as_str(),
-                                &body,
-                                from,
-                                w.expect,
-                                now,
-                                &w.by,
-                            )
+                            if hide_from && c.name.as_str() != w.name {
+                                state.put_managed(
+                                    crate::managed::CLIENT,
+                                    &w.name,
+                                    crate::managed::HIDDEN,
+                                    None,
+                                    w.expect,
+                                    now,
+                                    &w.by,
+                                )?;
+                                state.put_managed(
+                                    crate::managed::CLIENT,
+                                    c.name.as_str(),
+                                    &body,
+                                    None,
+                                    None,
+                                    now,
+                                    &w.by,
+                                )
+                            } else {
+                                let from = (c.name.as_str() != w.name).then_some(w.name.as_str());
+                                state.put_managed(
+                                    crate::managed::CLIENT,
+                                    c.name.as_str(),
+                                    &body,
+                                    from,
+                                    w.expect,
+                                    now,
+                                    &w.by,
+                                )
+                            }
                         }
+                        None if hide_from => state.put_managed(
+                            crate::managed::CLIENT,
+                            &w.name,
+                            crate::managed::HIDDEN,
+                            None,
+                            w.expect,
+                            now,
+                            &w.by,
+                        ),
                         None => state.delete_managed(crate::managed::CLIENT, &w.name, w.expect),
                     }
                 })
@@ -4627,6 +4995,12 @@ impl Backend for ApiBackend {
                         .filter(|g| g.members.iter().any(|m| **m == *u.name))
                         .map(|g| g.name.to_string())
                         .collect(),
+                    backup_groups: cfg
+                        .upstream_group
+                        .iter()
+                        .filter(|g| g.backup.iter().any(|m| **m == *u.name))
+                        .map(|g| g.name.to_string())
+                        .collect(),
                     breaker: match h.breaker {
                         Breaker::Closed => "closed",
                         Breaker::HalfOpen => "half_open",
@@ -4665,21 +5039,30 @@ fn failure_kinds(counts: [u64; telltale_upstream::health::FAILURE_KINDS]) -> Fai
     k
 }
 
-/// Names of the devices stored through the API.
+/// Names of the devices stored through the API (excluding `{"hidden":true}` tombstones).
 fn managed_names(src: &Sources) -> Vec<String> {
     src.auth
         .get()
         .and_then(|a| a.state().managed(crate::managed::CLIENT).ok())
-        .map(|m| m.into_iter().map(|e| e.name).collect())
+        .map(|m| {
+            m.into_iter()
+                .filter(|e| !is_hidden_body(&e.body))
+                .map(|e| e.name)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
-fn client_info(c: &telltale_config::ClientConfig, managed: &[String]) -> ClientInfo {
+fn client_info(
+    c: &telltale_config::ClientConfig,
+    managed: &[String],
+    inherited: bool,
+) -> ClientInfo {
     ClientInfo {
         name: c.name.to_string(),
         matches: c.match_keys.iter().map(ToString::to_string).collect(),
         groups: c.groups.iter().map(ToString::to_string).collect(),
-        source: if managed.iter().any(|m| m == c.name.as_str()) {
+        source: if inherited || managed.iter().any(|m| m == c.name.as_str()) {
             "api".to_owned()
         } else {
             "file".to_owned()
@@ -4893,7 +5276,7 @@ fn device_in_group(
     c: &telltale_config::ClientConfig,
     group: &str,
 ) -> bool {
-    let mut info = client_info(c, &[]);
+    let mut info = client_info(c, &[], false);
     let (effective, _, by_site) = effective_groups(clients, c);
     info.effective_groups = effective;
     info.groups_by_site = by_site;
@@ -4975,6 +5358,9 @@ struct ClientPlan {
     before: Option<ClientInfo>,
     /// `None` deletes.
     after: Option<telltale_config::ClientConfig>,
+    /// REQ: CLU-003 (ADR-243) — write `{"hidden":true}` for `w.name` when deleting or renaming a
+    /// device inherited from the cluster version on a promoted primary.
+    hide_from: bool,
     recent_queries: u64,
     impact: String,
     warnings: Vec<String>,
@@ -5083,14 +5469,16 @@ fn write_base(src: &Sources) -> WriteBase {
     }
 }
 
-/// REQ: OBS-024, API-002 (GitHub issue #113) — what a dry run's simulation compares a change with,
-/// for a device change as for any other kind: what the stored entries make on the base the change
-/// was planned on, or, while they don't apply, the base alone (what is in effect then).
+/// REQ: OBS-024, API-002 (GitHub issue #113, ADR-243) — what a dry run's simulation compares a
+/// change with, for a device change as for any other kind: what the stored entries make on the
+/// base the change was planned on, or, while they don't apply, the base alone (what is in effect
+/// then).
 fn dry_run_baseline(
     base: &Arc<telltale_config::Config>,
     state: &telltale_store::state::State,
+    inherited: bool,
 ) -> Arc<telltale_config::Config> {
-    match crate::managed::merge(base, &crate::managed::entries(state)) {
+    match crate::managed::merge_with(base, &crate::managed::entries(state), inherited) {
         Ok(c) => Arc::new(c),
         Err(_) => Arc::clone(base),
     }
@@ -5116,10 +5504,13 @@ fn defined_in_base(name: &str, inherited: bool) -> Problem {
     }
 }
 
-/// REQ: API-010 (GitHub issue #113) — the device of `base` that already holds one of `c`'s match
-/// keys, and that key as `c` writes it.
+/// REQ: API-010 (GitHub issue #113, ADR-243) — the untouched device of `base` that already holds
+/// one of `c`'s match keys, and that key as `c` writes it. When `inherited` is true, base devices
+/// overridden or hidden in `entries` are skipped because they are no longer in effect.
 fn base_holder<'a>(
     base: &'a telltale_config::Config,
+    entries: &crate::managed::Entries,
+    inherited: bool,
     c: &telltale_config::ClientConfig,
 ) -> Option<(String, &'a str)> {
     use telltale_config::MatchKey;
@@ -5129,6 +5520,9 @@ fn base_holder<'a>(
         .filter_map(|k| MatchKey::parse(k).ok().map(|p| (k.as_str(), p)))
         .collect();
     base.client.iter().find_map(|b| {
+        if inherited && entries.clients.iter().any(|(n, _)| n == b.name.as_str()) {
+            return None;
+        }
         b.match_keys
             .iter()
             .filter_map(|k| MatchKey::parse(k).ok())
@@ -5154,6 +5548,7 @@ struct DeviceRefused<'a> {
 /// hint says that, not where the groups are.
 fn device_refusal(
     base: &telltale_config::Config,
+    entries: &crate::managed::Entries,
     inherited: bool,
     after: Option<&telltale_config::ClientConfig>,
     errs: &[String],
@@ -5168,7 +5563,7 @@ fn device_refusal(
             crate::managed::quoted(why.named)
         )
     };
-    if let Some((key, holder)) = after.and_then(|c| base_holder(base, c)) {
+    if let Some((key, holder)) = after.and_then(|c| base_holder(base, entries, inherited, c)) {
         let from = if inherited {
             "in the cluster version this node builds on (the one it last applied as a replica)"
         } else {
@@ -5199,27 +5594,44 @@ fn device_refusal(
     }
 }
 
+fn is_hidden_body(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("hidden").and_then(serde_json::Value::as_bool))
+        == Some(true)
+}
+
 /// The stored devices as a write leaves them: the row `from`, and the one `after` is stored as,
-/// replaced by `after`, in the store's order (by name), as a reload reads them back.
+/// replaced by `after` (and `from` marked hidden when `hide_from` is true), in the store's order
+/// (by name), as a reload reads them back.
 fn with_device_change(
     rows: &[telltale_store::state::Managed],
     from: &str,
     after: Option<&telltale_config::ClientConfig>,
-) -> Vec<telltale_config::ClientConfig> {
-    let mut kept: Vec<(&str, telltale_config::ClientConfig)> = rows
+    hide_from: bool,
+) -> Vec<(String, crate::managed::Ovr<telltale_config::ClientConfig>)> {
+    use crate::managed::Ovr;
+    let mut kept: Vec<(String, Ovr<telltale_config::ClientConfig>)> = rows
         .iter()
         .filter(|m| m.name != from && after.is_none_or(|c| m.name != c.name.as_str()))
         .filter_map(|m| {
-            serde_json::from_str(&m.body)
-                .ok()
-                .map(|c| (m.name.as_str(), c))
+            if is_hidden_body(&m.body) {
+                Some((m.name.clone(), Ovr::Hidden))
+            } else {
+                serde_json::from_str(&m.body)
+                    .ok()
+                    .map(|c| (m.name.clone(), Ovr::Set(c)))
+            }
         })
         .collect();
-    if let Some(c) = after {
-        kept.push((c.name.as_str(), c.clone()));
-        kept.sort_by(|a, b| a.0.cmp(b.0));
+    if hide_from {
+        kept.push((from.to_owned(), Ovr::Hidden));
     }
-    kept.into_iter().map(|(_, c)| c).collect()
+    if let Some(c) = after {
+        kept.push((c.name.to_string(), Ovr::Set(c.clone())));
+    }
+    kept.sort_by(|a, b| a.0.cmp(&b.0));
+    kept
 }
 
 /// What a device write leaves: the configuration (for `simulate`), its warnings, and whether the
@@ -5238,6 +5650,7 @@ struct DeviceCandidate {
 /// and such rows must be removable one at a time, so the delete is accepted even when they still
 /// don't apply after it, with warnings that say why. Without a base (the files couldn't be read
 /// at start-up), the running configuration `cfg` with the change, as before.
+#[allow(clippy::too_many_arguments)]
 fn device_candidate(
     state: &telltale_store::state::State,
     rows: &[telltale_store::state::Managed],
@@ -5246,6 +5659,7 @@ fn device_candidate(
     inherited: bool,
     from: &str,
     after: Option<&telltale_config::ClientConfig>,
+    hide_from: bool,
 ) -> Result<DeviceCandidate, Problem> {
     let Some(base) = base else {
         let mut candidate = cfg.clone();
@@ -5273,8 +5687,11 @@ fn device_candidate(
         });
     };
     let mut entries = crate::managed::entries(state);
-    let now = std::mem::replace(&mut entries.clients, with_device_change(rows, from, after));
-    match crate::managed::merge(base, &entries) {
+    let now = std::mem::replace(
+        &mut entries.clients,
+        with_device_change(rows, from, after, hide_from),
+    );
+    match crate::managed::merge_with(base, &entries, inherited) {
         Ok(merged) => Ok(DeviceCandidate {
             warnings: telltale_config::validate_config(&merged).unwrap_or_default(),
             config: merged,
@@ -5283,12 +5700,17 @@ fn device_candidate(
         Err(errs) => {
             // REQ: API-010 (ADR-191; GitHub issue #113) — the stored devices the reasons name, by
             // name, for the refusal (the changed one is the change's own).
-            let mut named = crate::managed::stored_devices_named(base, &entries, &errs);
+            let mut named =
+                crate::managed::stored_devices_named_with(base, &entries, &errs, inherited);
             named.retain(|n| after.is_none_or(|c| c.name.as_str() != n));
-            let deletes_a_row = after.is_none() && rows.iter().any(|m| m.name == from);
+            let deletes_a_row = after.is_none()
+                && rows
+                    .iter()
+                    .any(|m| m.name == from && !is_hidden_body(&m.body));
+            let after_entries = entries.clone();
             entries.clients = now;
-            let applied_before = crate::managed::merge(base, &entries).is_ok();
-            if deletes_a_row && !applied_before {
+            let applied_before = crate::managed::merge_with(base, &entries, inherited).is_ok();
+            if deletes_a_row && !applied_before && !hide_from {
                 return Ok(DeviceCandidate {
                     config: base.clone(),
                     // REQ: AGT-004 (ADR-191) — the node that answers cuts this warning back to its
@@ -5303,6 +5725,7 @@ fn device_candidate(
             }
             Err(device_refusal(
                 base,
+                &after_entries,
                 inherited,
                 after,
                 &errs,
@@ -5315,9 +5738,10 @@ fn device_candidate(
     }
 }
 
-/// REQ: API-010 (GitHub issue #113) — what deleting the stored device `name` does when it isn't
-/// in effect: `base` has a device of its name, or the stored entries don't apply (`applies`: they
-/// do once it's gone). `None`: it is in effect, and the usual sentence says what deleting it does.
+/// REQ: API-010 (GitHub issue #113, ADR-243) — what deleting the stored device `name` does when it
+/// isn't in effect: on a node whose base is its own files (`!inherited`), `base` has a device of
+/// its name; or the stored entries don't apply (`applies`: they do once it's gone). `None`: it is
+/// in effect, and the usual sentence says what deleting it does.
 fn unused_device_impact(
     state: &telltale_store::state::State,
     base: &telltale_config::Config,
@@ -5325,17 +5749,12 @@ fn unused_device_impact(
     name: &str,
     applies: bool,
 ) -> Option<String> {
-    if base.client.iter().any(|c| c.name.as_str() == name) {
-        let from = if inherited {
-            "the cluster version this node builds on"
-        } else {
-            "the config files"
-        };
+    if !inherited && base.client.iter().any(|c| c.name.as_str() == name) {
         return Some(format!(
-            "Removes the stored `{name}`, which isn't in effect: the device of that name in {from} is, and stays."
+            "Removes the stored `{name}`, which isn't in effect: the device of that name in the config files is, and stays."
         ));
     }
-    if crate::managed::merge(base, &crate::managed::entries(state)).is_ok() {
+    if crate::managed::merge_with(base, &crate::managed::entries(state), inherited).is_ok() {
         return None;
     }
     Some(if applies {
@@ -5352,11 +5771,12 @@ fn unused_device_impact(
     })
 }
 
-/// Checks a device write against the merge a reload applies (ADR-040, ADR-051): what it merges the
-/// stored devices onto (the config files, or on a primary promoted from replica the files plus the
-/// cluster version it builds on) wins, names are unique, and that base plus every stored entry
-/// with this change must validate. While the files couldn't be read at start-up (ADR-179), the
-/// running configuration stands in for them, as before.
+/// Checks a device write against the merge a reload applies (ADR-040, ADR-051, ADR-243): on a
+/// node's own files, files win; on a primary promoted from replica, inherited devices from the
+/// cluster version may be edited, renamed, or deleted via `state.db` overrides/tombstones. Names
+/// are unique, and the base plus every stored entry with this change must validate. While the
+/// files couldn't be read at start-up (ADR-179), the running configuration stands in for them.
+#[allow(clippy::too_many_lines)] // handles both file-owned and inherited device rules
 fn plan_client(
     src: &Sources,
     state: &telltale_store::state::State,
@@ -5365,7 +5785,11 @@ fn plan_client(
     let rows = state
         .managed(crate::managed::CLIENT)
         .map_err(|e| Problem::internal(e.to_string()))?;
-    let managed: Vec<String> = rows.iter().map(|m| m.name.clone()).collect();
+    let managed: Vec<String> = rows
+        .iter()
+        .filter(|m| !is_hidden_body(&m.body))
+        .map(|m| m.name.clone())
+        .collect();
     let cfg = src.config.load_full();
     // REQ: API-010, CLU-003 (ADR-191; GitHub issue #113) — what the reload merges the stored
     // devices onto, read now (this runs on a blocking thread).
@@ -5374,40 +5798,59 @@ fn plan_client(
         .then(|| Arc::clone(&written_on.base));
     let inherited = written_on.inherited;
     let is_managed = |n: &str| managed.iter().any(|m| m == n);
-    let in_files = |n: &str| match &base {
+    let is_hidden = |n: &str| rows.iter().any(|m| m.name == n && is_hidden_body(&m.body));
+    let in_base = |n: &str| match &base {
         Some(b) => b.client.iter().any(|c| c.name.as_str() == n),
         None => cfg.client.iter().any(|c| c.name.as_str() == n) && !is_managed(n),
     };
-    // A stored device with a name the base has isn't in effect (the base's is): the stored one can
-    // still be deleted, or renamed to another name, as before (the merge then decides).
+    let active_name = |n: &str| {
+        if inherited {
+            (in_base(n) && !is_hidden(n)) || is_managed(n)
+        } else {
+            in_base(n) || is_managed(n)
+        }
+    };
+    // On a node's own files (`!inherited`), a stored device with a name the files have isn't in
+    // effect (the files' is): the stored one can still be deleted or renamed to another name.
+    // On a promoted primary (`inherited`), devices of the inherited cluster version can be edited,
+    // renamed, or deleted directly (ADR-243).
     let removes_a_row = w.input.is_none() && is_managed(&w.name);
     let new_name = w
         .input
         .as_ref()
         .map(|i| i.name.as_deref().unwrap_or(&w.name).trim());
     let leaves_its_name = is_managed(&w.name) && new_name != Some(w.name.as_str());
-    if in_files(&w.name) && !leaves_its_name {
-        return Err(defined_in_base(&w.name, inherited));
+    if !inherited && in_base(&w.name) && !leaves_its_name {
+        return Err(defined_in_base(&w.name, false));
     }
     // REQ: API-010 (ADR-191; GitHub issue #113) — what a delete removes is the stored row: `before`
     // (and so the audit entry) is that row when the configuration in effect has no device of its
-    // name, or when a device of the base hides it (the base's device, in effect, stays).
+    // name, or (on a node's own files) when a device of the files hides it.
     let stored_row = || {
         rows.iter()
-            .find(|m| m.name == w.name)
+            .find(|m| m.name == w.name && !is_hidden_body(&m.body))
             .and_then(|m| serde_json::from_str::<telltale_config::ClientConfig>(&m.body).ok())
-            .map(|c| client_info(&c, &managed))
+            .map(|c| client_info(&c, &managed, inherited))
     };
-    let before = if removes_a_row && in_files(&w.name) {
+    let before = if !inherited && removes_a_row && in_base(&w.name) {
         stored_row()
     } else {
         cfg.client
             .iter()
             .find(|c| c.name.as_str() == w.name)
-            .map(|c| client_info(c, &managed))
+            .map(|c| client_info(c, &managed, inherited))
+            .or_else(|| {
+                if inherited && !is_hidden(&w.name) {
+                    base.as_deref()
+                        .and_then(|b| b.client.iter().find(|c| c.name.as_str() == w.name))
+                        .map(|c| client_info(c, &managed, true))
+                } else {
+                    None
+                }
+            })
             .or_else(|| if removes_a_row { stored_row() } else { None })
     };
-    let after = match &w.input {
+    let (after, hide_from) = match &w.input {
         None => {
             if before.is_none() && !removes_a_row {
                 return Err(Problem::not_found(format!(
@@ -5415,11 +5858,12 @@ fn plan_client(
                     w.name
                 )));
             }
-            None
+            let hide = inherited && in_base(&w.name);
+            (None, hide)
         }
         Some(input) => {
             let name = input.name.as_deref().unwrap_or(&w.name).trim().to_owned();
-            if name != w.name && (in_files(&name) || is_managed(&name)) {
+            if name != w.name && active_name(&name) {
                 return Err(Problem::new(
                     Code::Conflict,
                     format!("there is already a device named `{name}`"),
@@ -5434,7 +5878,8 @@ fn plan_client(
             let json = serde_json::json!({ "name": name, "match": input.matches, "groups": groups, "kind": input.kind });
             let c: telltale_config::ClientConfig = serde_json::from_value(json)
                 .map_err(|e| Problem::new(Code::InvalidConfig, format!("device: {e}")))?;
-            Some(c)
+            let hide = inherited && name != w.name && in_base(&w.name);
+            (Some(c), hide)
         }
     };
     let planned = device_candidate(
@@ -5445,12 +5890,14 @@ fn plan_client(
         inherited,
         &w.name,
         after.as_ref(),
+        hide_from,
     )?;
     let (mut recent_queries, mut impact) =
         client_impact(src, &w.name, before.as_ref(), after.as_ref());
     // REQ: AGT-002, API-010 (ADR-191; GitHub issue #113) — a stored device that isn't in effect
     // labels no query: deleting it relabels none (not its addresses', nor the base device's).
     if removes_a_row
+        && !hide_from
         && let Some(b) = &base
         && let Some(i) = unused_device_impact(state, b, inherited, &w.name, planned.applies)
     {
@@ -5460,13 +5907,14 @@ fn plan_client(
     Ok(ClientPlan {
         before,
         after,
+        hide_from,
         recent_queries,
         impact,
         warnings: planned.warnings,
         candidate: Arc::new(planned.config),
         // REQ: OBS-024 (GitHub issue #113) — read only by a dry run's simulation.
         baseline: if w.dry_run && w.simulate.is_some() {
-            dry_run_baseline(&written_on.base, state)
+            dry_run_baseline(&written_on.base, state, inherited)
         } else {
             cfg
         },
@@ -5490,10 +5938,12 @@ fn kind_name(k: ManagedKind) -> &'static str {
         ManagedKind::RateLimit => crate::managed::RATELIMIT,
         ManagedKind::Exclusions => crate::managed::EXCLUSIONS,
         ManagedKind::Simulate => crate::managed::SIMULATE,
+        ManagedKind::ReverseDns => crate::managed::REVERSE_DNS,
         ManagedKind::Rollout => crate::managed::ROLLOUT,
         ManagedKind::KubernetesMap => crate::managed::KUBERNETES_MAP,
         ManagedKind::Router => crate::managed::ROUTER,
         ManagedKind::ListenInterfaces => crate::managed::LISTEN_INTERFACES,
+        ManagedKind::OutboundProxy => crate::managed::OUTBOUND_PROXY,
     }
 }
 
@@ -5507,7 +5957,7 @@ fn unix_now_secs() -> i64 {
 /// expiry has passed, and audit-logs each as `rule.expire`. Only a standalone node or the
 /// primary does this (replicas receive the deletion with the next version, and stop applying
 /// an expired rule on their own anyway). Rules from the config files are left alone: they
-/// simply stop applying.
+/// simply stop applying. So is a rule whose stored end cannot be read (see [`due_for_sweep`]).
 pub(crate) fn spawn_rule_sweep(
     src: Arc<Sources>,
     auth: Arc<telltale_api::auth::Auth>,
@@ -5525,10 +5975,7 @@ pub(crate) fn spawn_rule_sweep(
             if src.cluster.as_ref().is_some_and(|c| !c.is_primary()) {
                 continue;
             }
-            let expired = backend
-                .rules()
-                .into_iter()
-                .filter(|r| r.source == "api" && r.expires_in_seconds == Some(0));
+            let expired = backend.rules().into_iter().filter(due_for_sweep);
             for r in expired {
                 let w = ManagedWrite {
                     kind: ManagedKind::Rule,
@@ -5553,6 +6000,19 @@ pub(crate) fn spawn_rule_sweep(
             }
         }
     });
+}
+
+/// REQ: FLT-005 (T6.12, ADR-067; GitHub issue #200) — whether the sweep deletes this rule: made
+/// through the API, with an end that has PASSED. A rule whose stored `expires` is no time that
+/// exists is listed as ended (`rules()`, 0: it never applies, and the page offers Remove), but its
+/// end has not passed, and nobody knows when it was meant to: the sweep leaves it for a person to
+/// fix or remove, never deletes, silently and for good, a block or allow rule that was in force.
+fn due_for_sweep(r: &telltale_api::model::RuleInfo) -> bool {
+    r.source == "api"
+        && r.expires_in_seconds == Some(0)
+        && r.expires
+            .as_deref()
+            .is_some_and(|e| telltale_config::parse_rfc3339(e).is_some())
 }
 
 /// REQ: FLT-005 (T6.12, ADR-067) — a rule body as stored: validated shape, the expiry as an
@@ -5586,8 +6046,10 @@ fn rule_of(
             return Err(Problem::invalid("give `expires` or `forMinutes`, not both"));
         }
         (Some(e), None) => {
-            let at = telltale_config::parse_rfc3339(e).ok_or_else(|| {
-                Problem::invalid(format!("`expires`: `{e}` isn't an RFC 3339 time"))
+            // REQ: FLT-005 (issue #200) — a time that has to exist: a day the month has, a UTC
+            // offset up to 23:59; the reason is said.
+            let (at, _) = telltale_config::parse_rfc3339_parts(e).map_err(|why| {
+                Problem::invalid(format!("`expires`: `{e}` is {why}"))
                     .hint("For example 2026-10-05T21:30:00Z, or use forMinutes.")
             })?;
             if at <= now {
@@ -5680,11 +6142,19 @@ fn rule_device_hint(
     src: &Sources,
     file: &telltale_config::Config,
     entries: &crate::managed::Entries,
+    inherited: bool,
     rule: &serde_json::Value,
     refusal: Problem,
 ) -> Problem {
-    let clients: Vec<&telltale_config::ClientConfig> =
-        file.client.iter().chain(&entries.clients).collect();
+    let clients: Vec<&telltale_config::ClientConfig> = file
+        .client
+        .iter()
+        .filter(|c| !inherited || !entries.clients.iter().any(|(n, _)| n == c.name.as_str()))
+        .chain(entries.clients.iter().filter_map(|(_, o)| match o {
+            crate::managed::Ovr::Set(c) => Some(c),
+            crate::managed::Ovr::Hidden => None,
+        }))
+        .collect();
     let known: std::collections::HashSet<String> = clients
         .iter()
         .map(|c| c.name.as_str().to_ascii_lowercase())
@@ -5947,6 +6417,8 @@ struct ManagedPlan {
     /// REQ: OBS-024, CLU-003 (ADR-191) — the base the change was planned on, which a dry run's
     /// simulation compares with.
     base: Arc<telltale_config::Config>,
+    /// REQ: CLU-003 (ADR-243) — whether `base` is an inherited cluster version.
+    inherited: bool,
 }
 
 /// Parses a records body into stored form.
@@ -6023,6 +6495,35 @@ fn forward_of(v: &serde_json::Value, name: &str) -> Result<crate::managed::Forwa
     })
 }
 
+/// REQ: API-015 (T48.1) — what setting (`set`) or reverting `[reverse_dns]` does, and which
+/// addresses `cfg`, the configuration it leads to, looks up.
+fn reverse_dns_impact(cfg: &telltale_config::Config, set: bool) -> String {
+    let r = &cfg.reverse_dns;
+    let when = if set {
+        "Applies on every node at once."
+    } else {
+        "The config file's reverse-DNS settings (or the default: off) apply again."
+    };
+    let which = if !r.enabled {
+        "No address is looked up: it's off.".to_owned()
+    } else if cfg.telemetry.qlog.privacy_level >= 2 {
+        "No address is looked up while the query log's privacy level hides clients (2 or higher)."
+            .to_owned()
+    } else if r.networks.is_empty() {
+        "No address is looked up until networks lists some (0.0.0.0/0 and ::/0 cover every address).".to_owned()
+    } else {
+        let mut shown: Vec<String> = r.networks.iter().take(5).map(ToString::to_string).collect();
+        if r.networks.len() > 5 {
+            shown.push(format!("{} more", r.networks.len() - 5));
+        }
+        format!(
+            "Devices without another name are named from reverse DNS as they are shown, if their address is in {} (never ::, 0.0.0.0 or a multicast address); no other address is looked up. Each lookup is a PTR question for the address: a local name or a route for its reverse zone answers it, otherwise it goes to the default upstreams (a private address is answered only by a local name or a route while [special] private_ptr_nxdomain is on).",
+            shown.join(", ")
+        )
+    };
+    format!("{when} {which} DNS answers don't change.")
+}
+
 /// AGT-002 impact of a local-name or forward change: recent queries for the name (or names
 /// under the domain), and a sentence.
 fn managed_impact(src: &Sources, kind: ManagedKind, name: &str, setting: bool) -> (u64, String) {
@@ -6052,7 +6553,9 @@ fn managed_impact(src: &Sources, kind: ManagedKind, name: &str, setting: bool) -
         (ManagedKind::Forward, false) => format!(
             "Names under `{name}` go back to the default upstreams; {recent_queries} queries for them in the last two hours (at least)."
         ),
-        (ManagedKind::Rule, _) => String::new(), // rule_impact says it better
+        // `rule_impact` says it better; for reverse DNS, `plan_singleton`, which knows the networks
+        // (REQ: API-015, `reverse_dns_impact`).
+        (ManagedKind::Rule | ManagedKind::ReverseDns, _) => String::new(),
         (ManagedKind::Upstream | ManagedKind::UpstreamGroup, _) => {
             "Applies on the next query; answers already cached stay until they expire.".into()
         }
@@ -6111,6 +6614,12 @@ fn managed_impact(src: &Sources, kind: ManagedKind, name: &str, setting: bool) -
         (ManagedKind::ListenInterfaces, false) => {
             "This node's config file [[listen]] settings (or all interfaces by default) apply again right away.".into()
         }
+        (ManagedKind::OutboundProxy, true) => {
+            "Applies to update checks and URL blocklist downloads right away on every node, with no restart. DNS answers aren't affected.".into()
+        }
+        (ManagedKind::OutboundProxy, false) => {
+            "The config file's [outbound] proxy (or direct connections by default) applies again right away.".into()
+        }
         (ManagedKind::KubernetesMap, true) => {
             "The workloads it matches use the group from their next query, and on the other nodes within a few seconds (a pod or namespace label still wins).".into()
         }
@@ -6121,21 +6630,110 @@ fn managed_impact(src: &Sources, kind: ManagedKind, name: &str, setting: bool) -
     (recent_queries, impact)
 }
 
-/// Checks a local-name, forward, or quick-rule write (ADR-042): files win, and the files plus
-/// every API entry with this change must validate, record values included.
-#[allow(clippy::too_many_lines)] // one branch per kind of entry
+/// REQ: API-011, CLU-003 (ADR-243) — extracts an inherited local name's records from `file`.
+fn base_record(
+    file: &telltale_config::Config,
+    name: &str,
+) -> Option<Vec<crate::managed::RecordValue>> {
+    let recs: Vec<crate::managed::RecordValue> = file
+        .record
+        .iter()
+        .filter(|r| r.name.eq_ignore_ascii_case(name))
+        .map(|r| crate::managed::RecordValue {
+            rtype: r.rtype.to_ascii_uppercase(),
+            value: r.value.to_string(),
+            ttl: r.ttl,
+        })
+        .collect();
+    (!recs.is_empty()).then_some(recs)
+}
+
+/// REQ: API-011, CLU-003 (ADR-243) — extracts an inherited plain forwarded domain from `file`.
+fn base_forward(file: &telltale_config::Config, domain: &str) -> Option<crate::managed::Forward> {
+    let route = file.route.iter().find(|r| {
+        r.match_group.is_empty()
+            && r.match_qtype.is_empty()
+            && r.match_suffix
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(domain))
+    })?;
+    let servers_of = |name: &str| {
+        file.upstream
+            .iter()
+            .find(|u| u.name.as_str() == name)
+            .map(|u| {
+                if u.recursive.stub_zone.is_some() {
+                    let a = &u.recursive.stub_servers;
+                    (a.iter().map(ToString::to_string).collect(), true)
+                } else {
+                    (vec![u.url.to_string()], false)
+                }
+            })
+    };
+    let members: Vec<(Vec<String>, bool)> = file
+        .upstream_group
+        .iter()
+        .find(|g| g.name == route.upstream_group)
+        .map(|g| g.members.iter().filter_map(|m| servers_of(m)).collect())
+        .unwrap_or_default();
+    let stub = !members.is_empty() && members.iter().all(|(_, s)| *s);
+    let servers: Vec<String> = members.into_iter().flat_map(|(v, _)| v).collect();
+    Some(crate::managed::Forward { servers, stub })
+}
+
+/// REQ: FLT-005, CLU-003 (ADR-243) — extracts an inherited quick rule from `file`.
+fn base_rule(file: &telltale_config::Config, id: &str) -> Option<telltale_config::RuleConfig> {
+    file.rule
+        .iter()
+        .find(|r| r.id.eq_ignore_ascii_case(id))
+        .cloned()
+}
+
+/// [`plan_managed_with`], with what it says (its refusal, a plan's warnings and impact) freed of the
+/// stored values a restore put into the definition: the caller wrote `(hidden)`, and is told no
+/// more about the stored value than a read tells.
+///
+/// REQ: API-002, FLT-004 (ADR-261).
 fn plan_managed(
     src: &Sources,
     state: &telltale_store::state::State,
     w: &ManagedWrite,
 ) -> Result<ManagedPlan, Problem> {
+    let mut restored = Restored::default();
+    match plan_managed_with(src, state, w, &mut restored) {
+        Ok(mut plan) => {
+            // One work bound for the impact and every warning of the answer.
+            restored.scrub_texts(std::iter::once(&mut plan.impact).chain(plan.warnings.iter_mut()));
+            Ok(plan)
+        }
+        Err(mut problem) => {
+            restored.scrub_problem(&mut problem);
+            Err(problem)
+        }
+    }
+}
+
+/// Checks a local-name, forward, or quick-rule write (ADR-042, ADR-243): on a node's own files,
+/// files win; on a primary promoted from replica, inherited entries from the cluster version may
+/// be edited or deleted via `state.db` overrides/tombstones. The merged config must validate.
+/// What a restore put back is added to `restored`.
+#[allow(clippy::too_many_lines)] // one branch per kind of entry
+fn plan_managed_with(
+    src: &Sources,
+    state: &telltale_store::state::State,
+    w: &ManagedWrite,
+    restored: &mut Restored,
+) -> Result<ManagedPlan, Problem> {
+    use crate::managed::Ovr;
     if matches!(
         w.kind,
         ManagedKind::RateLimit
             | ManagedKind::Exclusions
             | ManagedKind::Simulate
+            | ManagedKind::ReverseDns
             | ManagedKind::Rollout
             | ManagedKind::ListenInterfaces
+            | ManagedKind::OutboundProxy
     ) {
         return plan_singleton(src, state, w);
     }
@@ -6152,17 +6750,18 @@ fn plan_managed(
             | ManagedKind::KubernetesMap
             | ManagedKind::Router
     ) {
-        return plan_override(src, state, w);
+        return plan_override(src, state, w, restored);
     }
     let name = norm(&w.name);
     if name.is_empty() {
         return Err(Problem::invalid("the name is empty"));
     }
-    // REQ: API-002, CLU-003 (ADR-191; GitHub issue #113) — what the reload merges the entries onto,
-    // read now: the config files, or on a primary promoted from replica the files plus the version
-    // it builds on.
+    // REQ: API-002, CLU-003 (ADR-191, ADR-243) — what the reload merges the entries onto, read
+    // now: the config files, or on a primary promoted from replica the files plus the version it
+    // builds on.
     let written_on = write_base(src);
     let file = Arc::clone(&written_on.base);
+    let inherited = written_on.inherited;
     let defines = |cfg: &telltale_config::Config| match w.kind {
         ManagedKind::Record => cfg
             .record
@@ -6175,38 +6774,45 @@ fn plan_managed(
         ManagedKind::Rule => cfg.rule.iter().any(|r| r.id.eq_ignore_ascii_case(&name)),
         _ => false,
     };
-    if defines(&file) {
-        // REQ: CLU-003 (GitHub issue #113) — on a primary promoted from replica, an entry of the
-        // version it builds on that its own files don't define says where it comes from.
-        if written_on.inherited && !defines(&written_on.own) {
-            return Err(Problem::new(
-                Code::Conflict,
-                format!(
-                    "`{name}` is in the cluster version this node builds on as primary (the one it last applied as a replica)"
-                ),
-            )
-            .hint("The entries of that version can't be changed through the API on this node."));
-        }
+    if !inherited && defines(&file) {
         return Err(Problem::new(
             Code::Conflict,
             format!("`{name}` is defined in the config files"),
         )
         .hint("Change it in the config file."));
     }
+    if inherited
+        && w.kind == ManagedKind::Forward
+        && crate::managed::has_non_plain_route(&file, &name)
+    {
+        return Err(Problem::new(
+            Code::Conflict,
+            format!(
+                "`{name}` is used by a per-group or per-type route in the cluster version this node builds on"
+            ),
+        )
+        .hint("Per-group and per-type routes can't be changed through /api/v1/forwards."));
+    }
+    let in_base = inherited && defines(&file);
     let mut entries = crate::managed::entries(state);
     let (before, after) = match w.kind {
         ManagedKind::Record => {
-            let before = entries
-                .records
-                .iter()
-                .find(|(n, _)| *n == name)
-                .map(|(_, r)| r.clone());
+            let before = match entries.records.iter().find(|(n, _)| *n == name) {
+                Some((_, Ovr::Set(r))) => Some(r.clone()),
+                None if in_base => base_record(&file, &name),
+                Some((_, Ovr::Hidden)) | None => None,
+            };
             entries.records.retain(|(n, _)| *n != name);
             let after = match &w.body {
-                None => None,
+                None => {
+                    if in_base {
+                        entries.records.push((name.clone(), Ovr::Hidden));
+                    }
+                    None
+                }
                 Some(v) => {
                     let recs = record_values(v, &name)?;
-                    entries.records.push((name.clone(), recs.clone()));
+                    entries.records.push((name.clone(), Ovr::Set(recs.clone())));
                     Some(recs)
                 }
             };
@@ -6216,17 +6822,28 @@ fn plan_managed(
             )
         }
         ManagedKind::Forward => {
-            let before = entries
-                .forwards
-                .iter()
-                .find(|(n, _)| *n == name)
-                .map(|(_, f)| f.clone());
+            let before = match entries.forwards.iter().find(|(n, _)| *n == name) {
+                Some((_, Ovr::Set(f))) => Some(f.clone()),
+                None if in_base => base_forward(&file, &name),
+                Some((_, Ovr::Hidden)) | None => None,
+            };
             entries.forwards.retain(|(n, _)| *n != name);
             let after = match &w.body {
-                None => None,
+                None => {
+                    if in_base {
+                        entries.forwards.push((name.clone(), Ovr::Hidden));
+                    }
+                    None
+                }
                 Some(v) => {
-                    let f = forward_of(v, &name)?;
-                    entries.forwards.push((name.clone(), f.clone()));
+                    // REQ: API-002, FLT-004 (ADR-261) — a server a client read as `(hidden)`
+                    // keeps the stored one (the one for the same address, when there is exactly
+                    // one); the servers are checked as written first.
+                    let stored = before.as_ref().map(|b| forward_json(&name, b));
+                    let (v, put_back) = restore_credentials(w.kind, &name, v, stored.as_ref())?;
+                    restored.merge(put_back);
+                    let f = forward_of(&v, &name)?;
+                    entries.forwards.push((name.clone(), Ovr::Set(f.clone())));
                     Some(f)
                 }
             };
@@ -6236,17 +6853,28 @@ fn plan_managed(
             )
         }
         ManagedKind::Rule => {
-            let before = entries
+            let before = match entries
                 .rules
                 .iter()
-                .find(|r| r.id.as_str() == name)
-                .cloned();
-            entries.rules.retain(|r| r.id.as_str() != name);
+                .find(|(n, _)| n.eq_ignore_ascii_case(&name))
+            {
+                Some((_, Ovr::Set(r))) => Some(r.clone()),
+                None if in_base => base_rule(&file, &name),
+                Some((_, Ovr::Hidden)) | None => None,
+            };
+            entries
+                .rules
+                .retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
             let after = match &w.body {
-                None => None,
+                None => {
+                    if in_base {
+                        entries.rules.push((name.clone(), Ovr::Hidden));
+                    }
+                    None
+                }
                 Some(v) => {
                     let r = rule_of(v, &name, &w.by, before.as_ref())?;
-                    entries.rules.push(r.clone());
+                    entries.rules.push((name.clone(), Ovr::Set(r.clone())));
                     Some(r)
                 }
             };
@@ -6262,18 +6890,19 @@ fn plan_managed(
             "`{name}` wasn't created through the API"
         )));
     }
-    let merged = crate::managed::merge(&file, &entries).map_err(|errs| {
+    let merged = crate::managed::merge_with(&file, &entries, inherited).map_err(|errs| {
         let refusal = Problem::new(Code::InvalidConfig, errs.join("; "));
         match (w.kind, after.as_ref()) {
             // REQ: FLT-005 (GitHub issue #73) — a device a rule can't name says what to do.
             (ManagedKind::Rule, Some(rule)) => {
-                rule_device_hint(src, &file, &entries, rule, refusal)
+                rule_device_hint(src, &file, &entries, inherited, rule, refusal)
             }
             _ => refusal,
         }
     })?;
     let warnings = telltale_config::validate_config(&merged).unwrap_or_default();
     let body = match (w.kind, &after) {
+        (_, None) if in_base => Some(crate::managed::HIDDEN.to_owned()),
         (_, None) => None,
         (ManagedKind::Record, Some(a)) => Some(a["records"].to_string()),
         (ManagedKind::Forward, Some(a)) => {
@@ -6291,9 +6920,11 @@ fn plan_managed(
             .as_ref()
             .or(before.as_ref())
             .and_then(|v| serde_json::from_value::<telltale_config::RuleConfig>(v.clone()).ok());
-        rule.map_or((0, String::new()), |r| rule_impact(src, &r, body.is_some()))
+        rule.map_or((0, String::new()), |r| {
+            rule_impact(src, &r, after.is_some())
+        })
     } else {
-        managed_impact(src, w.kind, &name, body.is_some())
+        managed_impact(src, w.kind, &name, after.is_some())
     };
     Ok(ManagedPlan {
         name,
@@ -6306,6 +6937,7 @@ fn plan_managed(
         also: Vec::new(),
         candidate: merged,
         base: written_on.base,
+        inherited,
     })
 }
 
@@ -6319,15 +6951,25 @@ struct SingletonChange {
     merged: telltale_config::Config,
 }
 
+/// REQ: OPS-004, FLT-004 (ADR-240) — `[outbound]` as JSON with any `user:password@` credentials
+/// stripped so secrets never leave the node via API responses, diffs, audit logs, or the UI.
+fn redacted_outbound_json(o: &telltale_config::OutboundConfig) -> serde_json::Value {
+    let mut v = serde_json::to_value(o).unwrap_or_default();
+    telltale_api::redact_outbound_value(&mut v);
+    v
+}
+
 /// The section a one-of kind replaces, as JSON.
 fn singleton_section(kind: ManagedKind, cfg: &telltale_config::Config) -> serde_json::Value {
     match kind {
         ManagedKind::Exclusions => serde_json::to_value(&cfg.exclusions),
         ManagedKind::Simulate => serde_json::to_value(&cfg.simulate),
+        ManagedKind::ReverseDns => serde_json::to_value(&cfg.reverse_dns),
         ManagedKind::Rollout => serde_json::to_value(&cfg.cluster.rollout),
         ManagedKind::ListenInterfaces => {
             serde_json::to_value(crate::managed::effective_listen_interfaces(cfg))
         }
+        ManagedKind::OutboundProxy => return redacted_outbound_json(&cfg.outbound),
         _ => serde_json::to_value(&cfg.ratelimit),
     }
     .unwrap_or_default()
@@ -6338,8 +6980,10 @@ fn singleton_noun(kind: ManagedKind) -> &'static str {
     match kind {
         ManagedKind::Exclusions => "exclusions",
         ManagedKind::Simulate => "simulation settings",
+        ManagedKind::ReverseDns => "reverse-DNS settings",
         ManagedKind::Rollout => "rollout settings",
         ManagedKind::ListenInterfaces => "listening interfaces",
+        ManagedKind::OutboundProxy => "outbound proxy",
         _ => "rate limit",
     }
 }
@@ -6361,6 +7005,12 @@ fn singleton_store(
         let x: telltale_config::SimulateConfig = serde_json::from_value(v.clone()).map_err(bad)?;
         let text = serde_json::to_string(&x).unwrap_or_default();
         entries.simulate = Some(x);
+        text
+    } else if kind == ManagedKind::ReverseDns {
+        let x: telltale_config::ReverseDnsConfig =
+            serde_json::from_value(v.clone()).map_err(bad)?;
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.reverse_dns = Some(x);
         text
     } else if kind == ManagedKind::Rollout {
         let x: telltale_config::RolloutConfig = serde_json::from_value(v.clone()).map_err(bad)?;
@@ -6403,6 +7053,19 @@ fn singleton_store(
         let text = serde_json::to_string(&x).unwrap_or_default();
         entries.listen_interfaces = Some(x);
         text
+    } else if kind == ManagedKind::OutboundProxy {
+        let mut normalized = v.clone();
+        if let Some(o) = normalized.as_object_mut()
+            && o.get("proxy")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s.trim().is_empty())
+        {
+            o.remove("proxy");
+        }
+        let x: telltale_config::OutboundConfig = serde_json::from_value(normalized).map_err(bad)?;
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.outbound_proxy = Some(x);
+        text
     } else {
         let r: telltale_config::RateLimitConfig = serde_json::from_value(v.clone()).map_err(bad)?;
         let text = serde_json::to_string(&r).unwrap_or_default();
@@ -6415,13 +7078,25 @@ fn singleton_store(
 /// the exclusions): `PUT` (`body` set) stores a whole section (fields left out take the
 /// defaults), `DELETE` removes it so the files' applies again. The merged configuration must
 /// validate.
+#[cfg(test)]
 fn singleton_change(
     kind: ManagedKind,
     file: &telltale_config::Config,
     entries: &mut crate::managed::Entries,
     body: Option<&serde_json::Value>,
 ) -> Result<SingletonChange, Problem> {
-    let before_cfg = crate::managed::merge(file, entries).unwrap_or_else(|_| file.clone());
+    singleton_change_with(kind, file, entries, body, false)
+}
+
+fn singleton_change_with(
+    kind: ManagedKind,
+    file: &telltale_config::Config,
+    entries: &mut crate::managed::Entries,
+    body: Option<&serde_json::Value>,
+    override_base: bool,
+) -> Result<SingletonChange, Problem> {
+    let before_cfg =
+        crate::managed::merge_with(file, entries, override_base).unwrap_or_else(|_| file.clone());
     let before = singleton_section(kind, &before_cfg);
     let stored = if let Some(v) = body {
         Some(singleton_store(kind, entries, v)?)
@@ -6429,8 +7104,10 @@ fn singleton_change(
         let had = match kind {
             ManagedKind::Exclusions => entries.exclusions.take().is_some(),
             ManagedKind::Simulate => entries.simulate.take().is_some(),
+            ManagedKind::ReverseDns => entries.reverse_dns.take().is_some(),
             ManagedKind::Rollout => entries.rollout.take().is_some(),
             ManagedKind::ListenInterfaces => entries.listen_interfaces.take().is_some(),
+            ManagedKind::OutboundProxy => entries.outbound_proxy.take().is_some(),
             _ => entries.ratelimit.take().is_some(),
         };
         if !had {
@@ -6441,11 +7118,17 @@ fn singleton_change(
                 ManagedKind::Simulate => {
                     "the simulation settings weren't changed through the API or UI: the config file's are in effect"
                 }
+                ManagedKind::ReverseDns => {
+                    "the reverse-DNS settings weren't changed through the API or UI: the config file's are in effect"
+                }
                 ManagedKind::Rollout => {
                     "the rollout settings weren't changed through the API or UI: the config file's are in effect"
                 }
                 ManagedKind::ListenInterfaces => {
                     "listening interfaces weren't changed through the API or UI: the config file's [[listen]] entries are in effect"
+                }
+                ManagedKind::OutboundProxy => {
+                    "the outbound proxy wasn't changed through the API or UI: the config file's [outbound] setting is in effect"
                 }
                 _ => {
                     "the rate limit wasn't changed through the API or UI: the config file's is in effect"
@@ -6485,7 +7168,7 @@ fn singleton_change(
         })?;
         cfg
     } else {
-        crate::managed::merge(file, entries)
+        crate::managed::merge_with(file, entries, override_base)
             .map_err(|errs| Problem::new(Code::InvalidConfig, errs.join("; ")))?
     };
     let after = singleton_section(kind, &merged);
@@ -6511,14 +7194,15 @@ fn plan_singleton(
     }
     // REQ: DNS-001 (ADR-236) — `ListenInterfaces` is node-local: plan against this node's own
     // `[[listen]]` entries (never merging unrelated/stale shared rows from `state.db` on a replica).
-    let file = if w.kind == ManagedKind::ListenInterfaces {
+    let written_on = write_base(src);
+    let (file, inherited) = if w.kind == ManagedKind::ListenInterfaces {
         let mut base = src.config.load().as_ref().clone();
-        base.listen.clone_from(&write_base(src).own.listen);
-        Arc::new(base)
+        base.listen.clone_from(&written_on.own.listen);
+        (Arc::new(base), false)
     } else {
-        // REQ: API-002, CLU-003 (ADR-191; GitHub issue #113) — onto what the reload merges the
-        // entries onto, read now.
-        write_base(src).base
+        // REQ: API-002, CLU-003 (ADR-191, ADR-243) — onto what the reload merges the entries onto,
+        // read now.
+        (written_on.base, written_on.inherited)
     };
     let mut entries = if w.kind == ManagedKind::ListenInterfaces {
         crate::managed::Entries {
@@ -6528,9 +7212,13 @@ fn plan_singleton(
     } else {
         crate::managed::entries(state)
     };
-    let change = singleton_change(w.kind, &file, &mut entries, w.body.as_ref())?;
+    let change = singleton_change_with(w.kind, &file, &mut entries, w.body.as_ref(), inherited)?;
     let warnings = telltale_config::validate_config(&change.merged).unwrap_or_default();
-    let (recent_queries, impact) = managed_impact(src, w.kind, "default", change.body.is_some());
+    let (recent_queries, mut impact) =
+        managed_impact(src, w.kind, "default", change.body.is_some());
+    if w.kind == ManagedKind::ReverseDns {
+        impact = reverse_dns_impact(&change.merged, change.body.is_some());
+    }
     Ok(ManagedPlan {
         name: "default".to_owned(),
         before: Some(change.before),
@@ -6542,7 +7230,27 @@ fn plan_singleton(
         also: Vec::new(),
         candidate: change.merged,
         base: file,
+        inherited,
     })
+}
+
+/// REQ: OBS-038, FLT-005 (GitHub issue #200) — the end of a mute being written has to be a time
+/// that exists (a day the month has, a UTC offset up to 23:59). The merged configuration only
+/// warns about such an end in an entry stored earlier, and counts the mute as ended; a mute made
+/// now is refused with the reason.
+fn mute_expiry(body: Option<&serde_json::Value>) -> Result<(), Problem> {
+    let Some(e) = body
+        .and_then(|b| b.get("expires"))
+        .and_then(serde_json::Value::as_str)
+    else {
+        return Ok(());
+    };
+    telltale_config::parse_rfc3339_parts(e)
+        .map(|_| ())
+        .map_err(|why| {
+            Problem::invalid(format!("`expires`: `{e}` is {why}"))
+                .hint("For example 2026-12-31T00:00:00Z.")
+        })
 }
 
 /// ADR-069 — one kind's change: returns (the entry before, the body to store).
@@ -6680,6 +7388,64 @@ fn with_cascade(impact: String, groups: &[String]) -> String {
     )
 }
 
+/// REQ: API-016, API-002 (ADR-271, ADR-069) — which of the four things a DELETE of an entry did,
+/// in one sentence after the impact: what the API or UI stored is deleted (`after` is empty); an
+/// override is removed and the config file's entry applies again (`before` and `after`); an entry
+/// only the files define is hidden and the files are not changed (`hidden`); a hidden entry is
+/// brought back (`after` without a `before`). The same removal planned twice undoes itself, so the
+/// plan says which of them it is.
+fn with_remove_effect(impact: &str, hidden: bool, had_before: bool, has_after: bool) -> String {
+    let effect = match (hidden, had_before, has_after) {
+        (true, ..) => {
+            "The config file is not changed: the entry is hidden for the whole cluster, and removing it again brings it back."
+        }
+        // Nothing takes its place: an entry made through the API or UI is deleted, and so is a
+        // marker that hides a name no config file defines any more. The sentence claims only what
+        // both have in common.
+        (false, _, false) => "What was stored through the API or UI under this name is removed.",
+        (false, true, true) => {
+            "The change made through the API or UI is removed: the config file's definition applies again."
+        }
+        (false, false, true) => "It was hidden: the config file's definition applies again.",
+    };
+    if impact.is_empty() {
+        effect.to_owned()
+    } else {
+        format!("{impact} {effect}")
+    }
+}
+
+/// REQ: UPS-013, CLU-010 (ADR-264) — whether the group `name` goes to the other nodes with a
+/// `backup` (a node-only group stays on this node, so an older node never reads it).
+fn shares_backup(groups: &[telltale_config::UpstreamGroup], name: &str) -> bool {
+    groups
+        .iter()
+        .any(|g| g.name.as_str() == name && !g.backup.is_empty() && !g.node_only)
+}
+
+/// REQ: UPS-006, CLU-010 (ADR-276) — whether the upstream `name` goes to the other nodes with a
+/// `max_backoff_secs` that isn't the default (a node-only upstream stays on this node, so an older
+/// node never reads it; at the default the key isn't written, so an older node reads the same).
+fn shares_max_backoff(upstreams: &[telltale_config::Upstream], name: &str) -> bool {
+    upstreams.iter().any(|u| {
+        u.name.as_str() == name
+            && !u.node_only
+            && u.max_backoff_secs != telltale_config::UPSTREAM_MAX_BACKOFF_SECS_MAX
+    })
+}
+
+/// REQ: OBS-010, CLU-010 (ADR-278) — the kind the alert rule `name` watches, when it is one an earlier
+/// version doesn't know (`group_on_backup`, `upstream_group_down`); `None` for every other kind and
+/// when there is no such rule.
+fn newer_alert_kind(rules: &[telltale_config::AlertRule], name: &str) -> Option<&'static str> {
+    use telltale_config::AlertWhen;
+    match rules.iter().find(|r| r.name.as_str() == name)?.when {
+        AlertWhen::GroupOnBackup => Some("group_on_backup"),
+        AlertWhen::UpstreamGroupDown => Some("upstream_group_down"),
+        _ => None,
+    }
+}
+
 /// What a change stores besides its own entry: (kind, name, body).
 type AlsoStored = Vec<(&'static str, String, Option<String>)>;
 
@@ -6698,10 +7464,10 @@ fn upstream_cascade(
     // an upstream that the merge leaves out (REQ: UPS-011, ADR-180), and loses it here too.
     let mut defined = file.upstream_group.clone();
     crate::managed::apply_ovr(&mut defined, &entries.upstream_groups);
-    for g in defined
-        .iter()
-        .filter(|g| g.members.iter().any(|m| m.as_str() == name))
-    {
+    // REQ: UPS-013 (ADR-264) — a group that names it as a backup loses it from `backup` too.
+    for g in defined.iter().filter(|g| {
+        g.members.iter().any(|m| m.as_str() == name) || g.backup.iter().any(|m| m.as_str() == name)
+    }) {
         let members: Vec<_> = g
             .members
             .iter()
@@ -6723,6 +7489,7 @@ fn upstream_cascade(
         }
         let mut trimmed = g.clone();
         trimmed.members = members;
+        trimmed.backup.retain(|m| m.as_str() != name);
         let mut body = serde_json::to_value(&trimmed).unwrap_or_default();
         if let Some(o) = body.as_object_mut() {
             o.remove("name");
@@ -6741,9 +7508,24 @@ fn upstream_cascade(
     Ok((also, groups))
 }
 
+/// REQ: UPS-007 (ADR-273) — whether `cfg` has an upstream group `default` that the cluster shares
+/// (one marked `node_only` stays on its node).
+fn has_shared_default(cfg: &telltale_config::Config) -> bool {
+    use crate::managed::Named;
+    cfg.upstream_group
+        .iter()
+        .any(|g| g.name() == "default" && !g.node_only)
+}
+
 /// REQ: UPS-007 (T9.25) — an upstream group a client group or a route still sends questions to
 /// can't be removed (sending them to `default` instead could quietly drop, say, a family
 /// resolver). Reverting an override of the files' entry keeps the group, so that's fine.
+///
+/// REQ: UPS-007, API-002 (ADR-273) — the group `default` takes the queries no route matches, so a
+/// removal of it is refused, a dry run too, whether it would hide the files' (or the cluster
+/// version's) group or delete one the API made. The merged configuration already refuses a group
+/// with no member; this is the group itself. A name no configuration has (a hiding left over) is
+/// nothing to keep.
 fn upstream_group_in_use(
     name: &str,
     file: &telltale_config::Config,
@@ -6755,6 +7537,13 @@ fn upstream_group_in_use(
         && file.upstream_group.iter().any(|g| g.name() == name)
     {
         return Ok(());
+    }
+    if name == "default" && before_cfg.upstream_group.iter().any(|g| g.name() == name) {
+        return Err(Problem::new(
+            Code::InvalidConfig,
+            "the upstream group `default` takes the queries no route matches, so it can't be removed: change its members instead",
+        )
+        .hint("Edit the group's members (Upstream groups → Edit), or its strategy."));
     }
     let groups: Vec<_> = before_cfg
         .group
@@ -6839,6 +7628,100 @@ pub(crate) fn plugin_refused(field: &str) -> Problem {
     .hint("Plugin upstreams (`exec://`, `unix://`) are defined in the config file.")
 }
 
+/// REQ: API-002, FLT-004 (ADR-261) — an upstream's or a list's body as its type reads it (`name`
+/// set, defaults filled in), so that what a client wrote and what is stored are compared in one
+/// form; a forward's body, once its servers have been checked. This is the check of what was
+/// submitted, made before any stored value is put into it: what it refuses, it refuses for the
+/// writer's own text.
+fn shape_checked(
+    kind: ManagedKind,
+    name: &str,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value, Problem> {
+    fn typed<T: serde::de::DeserializeOwned + Serialize>(
+        name: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, Problem> {
+        let mut v = body.clone();
+        let Some(o) = v.as_object_mut() else {
+            return Err(Problem::invalid("the body must be an object"));
+        };
+        // A pre-save check's body may come without a name: it has nothing stored under one.
+        let name = if name.is_empty() { "draft" } else { name };
+        o.insert("name".into(), serde_json::Value::String(name.to_owned()));
+        let t: T = serde_json::from_value(v)
+            .map_err(|e| Problem::new(Code::InvalidConfig, e.to_string()))?;
+        serde_json::to_value(&t).map_err(|e| Problem::internal(e.to_string()))
+    }
+    match kind {
+        ManagedKind::Forward => {
+            forward_of(body, name)?;
+            Ok(body.clone())
+        }
+        ManagedKind::Upstream => typed::<telltale_config::Upstream>(name, body),
+        ManagedKind::List => typed::<telltale_config::FilterList>(name, body),
+        ManagedKind::AlertDestination => typed::<telltale_config::AlertDestination>(name, body),
+        _ => Ok(body.clone()),
+    }
+}
+
+/// REQ: API-002, FLT-004 (ADR-261) — a body for an upstream, a list or a forwarded domain with the
+/// stored values put back where it carries `(hidden)`, as what a client read and wrote back says
+/// "keep that"; and what was put back, so that what is said of the request can be freed of it
+/// ([`Restored::scrub`]). `stored` is the definition in effect under that name now. The submitted
+/// shape is checked first. Refused (422) when a `(hidden)` has no stored value to take its place
+/// (a new name, another header or query name, another address) or the definition no longer goes
+/// where the stored one did (another resolver, proxy, relay, certificate or pin). A body without
+/// one is returned as it is.
+fn restore_credentials(
+    kind: ManagedKind,
+    name: &str,
+    body: &serde_json::Value,
+    stored: Option<&serde_json::Value>,
+) -> Result<(serde_json::Value, Restored), Problem> {
+    let Some(k) = kind.credential_kind() else {
+        return Ok((body.clone(), Restored::default()));
+    };
+    if !telltale_api::secret_fields::has_marker(k, body) {
+        return Ok((body.clone(), Restored::default()));
+    }
+    let mut body = shape_checked(kind, name, body)?;
+    let restored = telltale_api::secret_fields::restore_hidden(k, &mut body, stored).map_err(|why| {
+        Problem::new(Code::InvalidConfig, why).hint(
+            "Write the value you want, or leave the field out. To change another field and keep this one, write the definition back as it was read.",
+        )
+    })?;
+    Ok((body, restored))
+}
+
+/// REQ: API-002, FLT-004 (ADR-261) — a pre-save check's body with `(hidden)` replaced by the value
+/// in effect under the body's `name` (the editor sends the definition it read), as a write does, and
+/// what was put back. A body without the marker is returned as it is, whatever its name.
+fn restore_for_check(
+    kind: ManagedKind,
+    cfg: &telltale_config::Config,
+    body: &serde_json::Value,
+) -> Result<(serde_json::Value, Restored), Problem> {
+    use crate::managed::Named;
+    let name = body
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let stored = match kind {
+        ManagedKind::Upstream => cfg
+            .upstream
+            .iter()
+            .find(|u| u.name() == name)
+            .and_then(|u| serde_json::to_value(u).ok()),
+        _ => cfg
+            .list
+            .iter()
+            .find(|l| l.name() == name)
+            .and_then(|l| serde_json::to_value(l).ok()),
+    };
+    restore_credentials(kind, name, body, stored.as_ref())
+}
+
 /// REQ: UPS-011, API-002 (ADR-180) — the plugin field of an upstream's body (JSON), if any.
 fn plugin_field_of(body: &serde_json::Value) -> Option<&'static str> {
     crate::managed::plugin_field(
@@ -6880,10 +7763,11 @@ fn local_file_guard(w: &ManagedWrite, current: Option<&str>) -> Result<(), Probl
 }
 
 /// REQ: OBS-010, API-002 (ADR-179) — the credential-file fields an alert destination (as JSON)
-/// names. (`pub(crate)` for `alerts`' test that every such field is guarded everywhere.)
+/// names, in the order `telltale_config::alert_fields::ALERT_FIELDS` declares them (the one list of
+/// which fields of a destination name one). (`pub(crate)` for `alerts`' test that every such field
+/// is guarded everywhere.)
 pub(crate) fn credential_fields(d: &serde_json::Value) -> Vec<&'static str> {
-    ["token_file", "password_file", "bot_token_file"]
-        .into_iter()
+    telltale_config::alert_fields::credential_file_names()
         .filter(|f| d.get(*f).is_some_and(|v| !v.is_null()))
         .collect()
 }
@@ -6951,14 +7835,8 @@ pub(crate) fn credential_place(
     d: &telltale_config::AlertDestination,
     data_dir: &str,
 ) -> Result<(), Problem> {
-    for (field, path) in [
-        ("bot_token_file", &d.bot_token_file),
-        ("token_file", &d.token_file),
-        ("password_file", &d.password_file),
-    ] {
-        if let Some(p) = path
-            && !crate::secret_path::allowed(p.as_str(), data_dir)
-        {
+    for (field, p) in d.credential_files() {
+        if !crate::secret_path::allowed(p.as_str(), data_dir) {
             return Err(Problem::new(
                 Code::InvalidConfig,
                 format!("`{field}`: use {}", crate::secret_path::places()),
@@ -6985,24 +7863,31 @@ fn left_out_guard(
             _ => None,
         }
     }
-    let named: Option<Vec<String>> = match kind {
-        ManagedKind::UpstreamGroup => set(&entries.upstream_groups, name)
-            .map(|g| g.members.iter().map(ToString::to_string).collect()),
+    // What the entry names, with the key that names it.
+    let named: Option<Vec<(String, &'static str)>> = match kind {
+        // REQ: UPS-013 (ADR-264) — a backup is guarded like a member.
+        ManagedKind::UpstreamGroup => set(&entries.upstream_groups, name).map(|g| {
+            g.members
+                .iter()
+                .map(|m| (m.to_string(), "members"))
+                .chain(g.backup.iter().map(|b| (b.to_string(), "backup")))
+                .collect()
+        }),
         ManagedKind::Group => set(&entries.groups, name)
             .and_then(|g| g.upstreams.as_ref())
-            .map(|u| vec![u.to_string()]),
+            .map(|u| vec![(u.to_string(), "upstreams")]),
         _ => None,
     };
     let Some(named) = named else {
         return Ok(());
     };
     let out = crate::managed::left_out_names(file, entries);
-    let (field, list, what) = if kind == ManagedKind::UpstreamGroup {
-        ("members", &out.upstreams, "upstream")
+    let (list, what) = if kind == ManagedKind::UpstreamGroup {
+        (&out.upstreams, "upstream")
     } else {
-        ("upstreams", &out.groups, "upstream group")
+        (&out.groups, "upstream group")
     };
-    if let Some(n) = named.iter().find(|n| list.contains(*n)) {
+    if let Some((n, field)) = named.iter().find(|(n, _)| list.contains(n)) {
         return Err(Problem::new(
             Code::InvalidConfig,
             format!(
@@ -7023,6 +7908,7 @@ fn plan_override(
     src: &Sources,
     state: &telltale_store::state::State,
     w: &ManagedWrite,
+    restored: &mut Restored,
 ) -> Result<ManagedPlan, Problem> {
     use crate::managed::Named;
     let name = w.name.trim().to_owned();
@@ -7039,9 +7925,9 @@ fn plan_override(
     let file = Arc::clone(&written_on.base);
     let mut entries = crate::managed::entries(state);
     let own_cfg = crate::managed::merge(&own, &entries).unwrap_or_else(|_| (*own).clone());
-    let base_cfg = written_on
-        .inherited
-        .then(|| crate::managed::merge(&file, &entries).unwrap_or_else(|_| (*file).clone()));
+    let base_cfg = written_on.inherited.then(|| {
+        crate::managed::merge_with(&file, &entries, true).unwrap_or_else(|_| (*file).clone())
+    });
     let before_cfg = base_cfg.as_ref().unwrap_or(&own_cfg);
     // REQ: API-002, T8.2 (ADR-181) — routers are an administrator's (checked again here, where
     // every write is planned; `do_write_managed` checks before a body's keys are looked at).
@@ -7105,10 +7991,40 @@ fn plan_override(
         upstream_group_in_use(&name, &file, &entries, before_cfg)?;
     }
 
+    // REQ: API-002, FLT-004 (ADR-261) — what a client read of an upstream or a list shows `(hidden)`
+    // for its credentials: written back, it keeps the ones in effect under this name. After the
+    // plugin check above, so a plugin's arguments are refused as before; for a dry run too.
+    let stored_def = match w.kind {
+        ManagedKind::Upstream => before_cfg
+            .upstream
+            .iter()
+            .find(|u| u.name() == name)
+            .and_then(|u| serde_json::to_value(u).ok()),
+        ManagedKind::List => before_cfg
+            .list
+            .iter()
+            .find(|l| l.name() == name)
+            .and_then(|l| serde_json::to_value(l).ok()),
+        ManagedKind::AlertDestination => before_cfg
+            .alerts
+            .destination
+            .iter()
+            .find(|d| d.name() == name)
+            .and_then(|d| serde_json::to_value(d).ok()),
+        _ => None,
+    };
+    let kept_body = match (w.kind, w.body.as_ref()) {
+        (ManagedKind::Upstream | ManagedKind::List | ManagedKind::AlertDestination, Some(body)) => {
+            let (body, put_back) = restore_credentials(w.kind, &name, body, stored_def.as_ref())?;
+            restored.merge(put_back);
+            Some(body)
+        }
+        _ => None,
+    };
     let (before, body) = match w.kind {
         ManagedKind::Upstream => override_step(
             &name,
-            w.body.as_ref(),
+            kept_body.as_ref(),
             file.upstream.iter().any(|u| u.name() == name),
             before_cfg.upstream.iter().find(|u| u.name() == name),
             &mut entries.upstreams,
@@ -7122,14 +8038,14 @@ fn plan_override(
         )?,
         ManagedKind::List => override_step(
             &name,
-            w.body.as_ref(),
+            kept_body.as_ref(),
             file.list.iter().any(|u| u.name() == name),
             before_cfg.list.iter().find(|u| u.name() == name),
             &mut entries.lists,
         )?,
         ManagedKind::AlertDestination => override_step(
             &name,
-            w.body.as_ref(),
+            kept_body.as_ref(),
             file.alerts.destination.iter().any(|u| u.name() == name),
             before_cfg
                 .alerts
@@ -7160,13 +8076,16 @@ fn plan_override(
             before_cfg.router.iter().find(|u| u.name() == name),
             &mut entries.routers,
         )?,
-        ManagedKind::AnomalyMute => override_step(
-            &name,
-            w.body.as_ref(),
-            file.anomaly_mute.iter().any(|u| u.name() == name),
-            before_cfg.anomaly_mute.iter().find(|u| u.name() == name),
-            &mut entries.anomaly_mutes,
-        )?,
+        ManagedKind::AnomalyMute => {
+            mute_expiry(w.body.as_ref())?;
+            override_step(
+                &name,
+                w.body.as_ref(),
+                file.anomaly_mute.iter().any(|u| u.name() == name),
+                before_cfg.anomaly_mute.iter().find(|u| u.name() == name),
+                &mut entries.anomaly_mutes,
+            )?
+        }
         ManagedKind::KubernetesMap => {
             kubernetes_map_step(&name, w.body.as_ref(), &file, before_cfg, &mut entries)?
         }
@@ -7188,16 +8107,31 @@ fn plan_override(
     }
     // REQ: UPS-011, API-002 (ADR-180) — the node's own files say which plugin upstreams exist.
     left_out_guard(w.kind, &name, &own, &entries)?;
-    let merged = crate::managed::merge(&file, &entries).map_err(|errs| {
-        // REQ: API-002, T8.2 (ADR-181) — correctness R4: a router written here names no key
-        // file; a missing key is said as what to paste.
-        let errs = if w.kind == ManagedKind::Router {
-            crate::router_secrets::paste_wording(errs)
-        } else {
-            errs
-        };
-        Problem::new(Code::InvalidConfig, errs.join("; "))
-    })?;
+    let merged =
+        crate::managed::merge_with(&file, &entries, written_on.inherited).map_err(|errs| {
+            // REQ: API-002, T8.2 (ADR-181) — correctness R4: a router written here names no key
+            // file; a missing key is said as what to paste.
+            let errs = if w.kind == ManagedKind::Router {
+                crate::router_secrets::paste_wording(errs)
+            } else {
+                errs
+            };
+            Problem::new(Code::InvalidConfig, errs.join("; "))
+        })?;
+    // REQ: UPS-007, API-002 (ADR-273) — a shared `default` is not kept on one node only. A `default`
+    // the config file itself keeps on one node (none shared before the write) is edited as before,
+    // and a DELETE that reverts to the files' entry is not a write of one.
+    if w.kind == ManagedKind::UpstreamGroup
+        && w.body.is_some()
+        && has_shared_default(before_cfg)
+        && !has_shared_default(&merged)
+    {
+        return Err(Problem::new(
+            Code::InvalidConfig,
+            "the upstream group `default` takes the queries no route matches on every node, so it can't be kept on one node only",
+        )
+        .hint("Leave `node_only` off for `default`."));
+    }
     let after = match w.kind {
         ManagedKind::Upstream => named_json(&merged.upstream, &name),
         ManagedKind::UpstreamGroup => named_json(&merged.upstream_group, &name),
@@ -7239,8 +8173,56 @@ fn plan_override(
             warnings.push(n);
         }
     }
-    let (recent_queries, impact) = managed_impact(src, w.kind, &name, w.body.is_some());
+    // REQ: UPS-013, CLU-010 (ADR-264) — a group that sets `backup` is refused by a member on an
+    // earlier version, which stops following the shared configuration (it keeps serving its last
+    // version): the write says which. Every way of writing a group (the web UI, the API, an agent's
+    // plan with its dry run) is planned here, so all say it.
+    if w.kind == ManagedKind::UpstreamGroup
+        && w.body.is_some()
+        && let Some(n) =
+            crate::site_scope::backup_warning(src, shares_backup(&merged.upstream_group, &name))
+    {
+        warnings.push(n);
+    }
+    // REQ: UPS-006, CLU-010 (ADR-276) — an upstream that sets `max_backoff_secs` and is shared is
+    // refused by a member on an earlier version the same way (it is worse for a stored upstream
+    // there: see the docs), and warned about at the same step, so the web UI, the API, a plan made
+    // with the agent tools (and its dry run) and a settings file's import all say it.
+    if w.kind == ManagedKind::Upstream
+        && w.body.is_some()
+        && let Some(n) = crate::site_scope::key_warning(
+            src,
+            "max_backoff_secs",
+            shares_max_backoff(&merged.upstream, &name),
+        )
+    {
+        warnings.push(n);
+    }
+    // REQ: OBS-010, CLU-010 (ADR-278) — an alert rule that watches `group_on_backup` or
+    // `upstream_group_down` is refused by a member on an earlier version, which stops following the
+    // shared configuration (it keeps serving its last version): the write says which, whatever way it
+    // came, as a write that sets `backup` does.
+    if w.kind == ManagedKind::AlertRule
+        && w.body.is_some()
+        && let Some(n) =
+            crate::site_scope::alert_kind_warning(src, newer_alert_kind(&merged.alerts.rule, &name))
+    {
+        warnings.push(n);
+    }
+    // REQ: API-016 (ADR-271) — the sentence follows the result: a DELETE that puts the files' entry
+    // back (an override reverted, a hidden entry brought back) is a setting, not a removal.
+    let (recent_queries, impact) = managed_impact(src, w.kind, &name, after.is_some());
     let impact = with_cascade(impact, &also_groups);
+    let impact = if w.body.is_none() {
+        with_remove_effect(
+            &impact,
+            body.as_deref() == Some(crate::managed::HIDDEN),
+            before.is_some(),
+            after.is_some(),
+        )
+    } else {
+        impact
+    };
     Ok(ManagedPlan {
         name,
         before,
@@ -7252,6 +8234,7 @@ fn plan_override(
         also,
         candidate: merged,
         base: written_on.base,
+        inherited: written_on.inherited,
     })
 }
 
@@ -7463,7 +8446,6 @@ impl ApiBackend {
     /// REQ: CLU-003 — a replica that follows the primary takes configuration only from it;
     /// writes go to the primary (forwarded automatically once T5.7 lands).
     fn replica_read_only(&self) -> Option<Problem> {
-        let cfg = self.src.config.load_full();
         // ADR-048 — under a GitOps authority, configuration changes go to Git on every node.
         if let Some(c) = &self.src.cluster
             && c.identity.reload().meta.config_authority == "gitops"
@@ -7476,6 +8458,32 @@ impl ApiBackend {
                 .hint("change it in the Git repository; every node follows within seconds of the primary applying it"),
             );
         }
+        self.replica_refusal(|at| {
+            format!("make this change on the primary ({at}); it reaches every node within seconds")
+        })
+    }
+
+    /// REQ: API-014, CLU-003, CLU-013 (ADR-268) — why this node does not take a settings import now,
+    /// or `None`: the refusals of a configuration change, in the order a change checks them. A
+    /// replica (and a cluster whose configuration authority is Git) refuses a preview as it refuses
+    /// an apply; a pinned cluster refuses only an apply (a preview changes nothing, and still says
+    /// what an import would do). One function, so the preview and the apply cannot differ.
+    pub(crate) fn import_refusal(&self, apply: bool) -> Option<Problem> {
+        if let Some(p) = self.replica_read_only() {
+            return Some(p);
+        }
+        if apply {
+            return crate::rollout::surface::pinned_problem(&self.src);
+        }
+        None
+    }
+
+    /// REQ: CLU-003, API-014 — the refusal of a replica that follows the primary (`None` on any
+    /// other node), whose `hint` says what to do at the primary `at`. The check of the cluster's
+    /// configuration authority is `replica_read_only`'s alone: it concerns changes, and an export
+    /// is not one.
+    fn replica_refusal(&self, hint: impl FnOnce(&str) -> String) -> Option<Problem> {
+        let cfg = self.src.config.load_full();
         let m = crate::replication::applied(&cfg)?;
         let at = self
             .src
@@ -7488,9 +8496,7 @@ impl ApiBackend {
                 telltale_api::problem::Code::Conflict,
                 "this node is a cluster replica: its configuration comes from the primary",
             )
-            .hint(format!(
-                "make this change on the primary ({at}); it reaches every node within seconds"
-            )),
+            .hint(hint(&at)),
         )
     }
 
@@ -7499,12 +8505,18 @@ impl ApiBackend {
             .auth
             .get()
             .and_then(|a| a.state().managed(kind).ok())
-            .map(|m| m.into_iter().map(|e| e.name).collect())
+            .map(|m| {
+                m.into_iter()
+                    .filter(|e| !is_hidden_body(&e.body))
+                    .map(|e| e.name)
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
     pub(crate) fn list_local_names(&self) -> Vec<LocalName> {
         let api = self.managed_names_of(crate::managed::RECORD);
+        let inherited = self.src.managed_base.load().is_some();
         let cfg = self.src.config.load();
         let mut out: Vec<LocalName> = Vec::new();
         for r in &cfg.record {
@@ -7521,7 +8533,7 @@ impl ApiBackend {
                 None => out.push(LocalName {
                     name: r.name.to_ascii_lowercase(),
                     records: vec![rec],
-                    source: if api.iter().any(|a| a.eq_ignore_ascii_case(&r.name)) {
+                    source: if inherited || api.iter().any(|a| a.eq_ignore_ascii_case(&r.name)) {
                         "api".into()
                     } else {
                         "file".into()
@@ -7534,6 +8546,7 @@ impl ApiBackend {
 
     pub(crate) fn list_forwards(&self) -> Vec<ForwardInfo> {
         let api = self.managed_names_of(crate::managed::FORWARD);
+        let inherited = self.src.managed_base.load().is_some();
         let cfg = self.src.config.load();
         // A member's servers: its URL, or (REQ: DNS-022) a stub zone's addresses.
         let servers_of = |name: &str| {
@@ -7563,11 +8576,13 @@ impl ApiBackend {
             let stub = !members.is_empty() && members.iter().all(|(_, s)| *s);
             let servers: Vec<String> = members.into_iter().flat_map(|(v, _)| v).collect();
             for d in &r.match_suffix {
+                let editable = (inherited && !crate::managed::has_non_plain_route(&cfg, d))
+                    || api.iter().any(|a| a.eq_ignore_ascii_case(d));
                 out.push(ForwardInfo {
                     domain: d.to_ascii_lowercase(),
                     servers: servers.clone(),
                     stub,
-                    source: if api.iter().any(|a| a.eq_ignore_ascii_case(d)) {
+                    source: if editable {
                         "api".into()
                     } else {
                         "file".into()
@@ -7642,7 +8657,22 @@ async fn run_managed_write(
         if w.kind == ManagedKind::ListenInterfaces {
             listen_interfaces_in_git(w.body.is_some(), &plan.candidate.listen)
         } else {
-            keep_in_git(w.kind, &plan.name, w.body.as_ref(), plan.after.as_ref())
+            // REQ: API-002, FLT-004 (ADR-261) — the answer is read by whoever may write here: what
+            // it says to add to Git keeps the credentials of an upstream, a list or a forward out
+            // (as ADR-240 does for the proxy): the file in Git holds them, not this text.
+            let hide = |v: &serde_json::Value| {
+                let mut v = v.clone();
+                if let Some(k) = w.kind.credential_kind() {
+                    telltale_api::secret_fields::hide_credentials(k, &mut v);
+                }
+                v
+            };
+            keep_in_git(
+                w.kind,
+                &plan.name,
+                w.body.as_ref().map(hide).as_ref(),
+                plan.after.as_ref().map(hide).as_ref(),
+            )
         }
     });
     let change = |applied, version| ConfigChange {
@@ -7668,9 +8698,16 @@ async fn run_managed_write(
         // Other writes needn't wait for the replay.
         drop(one_at_a_time);
         if let Some(opts) = &w.simulate {
-            out.simulation =
-                dry_run_simulation(&src, &state, &plan.base, &plan.candidate, opts, w.by_admin)
-                    .await?;
+            out.simulation = dry_run_simulation(
+                &src,
+                &state,
+                &plan.base,
+                plan.inherited,
+                &plan.candidate,
+                opts,
+                w.by_admin,
+            )
+            .await?;
         }
         return Ok(out);
     }
@@ -7761,13 +8798,14 @@ async fn dry_run_simulation(
     src: &Arc<Sources>,
     state: &telltale_store::state::State,
     base: &Arc<telltale_config::Config>,
+    inherited: bool,
     candidate: &telltale_config::Config,
     opts: &telltale_api::SimulateOpts,
     by_admin: bool,
 ) -> Result<Option<telltale_api::model::Simulation>, Problem> {
-    // REQ: API-002, CLU-003 (GitHub issue #113) — on the base the candidate was merged onto (the
-    // base alone while the stored entries don't apply: what is in effect then).
-    let baseline = dry_run_baseline(base, state);
+    // REQ: API-002, CLU-003 (GitHub issue #113, ADR-243) — on the base the candidate was merged
+    // onto (the base alone while the stored entries don't apply: what is in effect then).
+    let baseline = dry_run_baseline(base, state, inherited);
     let candidate = Arc::new(candidate.clone());
     // REQ: OBS-024 (ADR-180) — the rule of `POST /api/v1/simulate`, before anything is read:
     // here the plan still answers, and its simulation says it wasn't run.
@@ -7890,10 +8928,12 @@ fn keep_in_git(
         ManagedKind::RateLimit => "ratelimit",
         ManagedKind::Exclusions => "exclusions",
         ManagedKind::Simulate => "simulate",
+        ManagedKind::ReverseDns => "reverse_dns",
         ManagedKind::Rollout => "cluster.rollout",
         ManagedKind::KubernetesMap => "kubernetes.map",
         ManagedKind::Router => "router",
         ManagedKind::ListenInterfaces => "listen",
+        ManagedKind::OutboundProxy => "outbound",
     };
     let head = "# Add to the configuration in Git (with the Helm chart: under `config:`).\n";
     // REQ: FLT-017 — a map rule: `[[kubernetes.map]]`, or a label on the namespace or pod.
@@ -7952,7 +8992,9 @@ fn keep_in_git(
         ManagedKind::RateLimit
             | ManagedKind::Exclusions
             | ManagedKind::Simulate
+            | ManagedKind::ReverseDns
             | ManagedKind::Rollout
+            | ManagedKind::OutboundProxy
     ) {
         return singleton_in_git(head, section, body.is_some(), after);
     }
@@ -8530,6 +9572,61 @@ upstreams = "family"
             .push(("family".into(), crate::managed::Ovr::Set(g.clone())));
         assert!(upstream_group_in_use("family", &c, &overridden, &c).is_ok());
     }
+
+    /// REQ: UPS-007, API-002 (ADR-273) — the group `default` takes the queries no route matches:
+    /// it can't be removed while it is in effect, whether or not a route or a client group names
+    /// it; reverting an override of the files' entry keeps it, and a name no configuration has
+    /// (a hiding left over) is not a group to keep.
+    #[test]
+    fn ups_007_default_upstream_group_is_not_removed() {
+        let c = cfg(r#"[[upstream]]
+name = "a"
+url = "udp://127.0.0.1:9"
+[[upstream_group]]
+name = "default"
+members = ["a"]
+[[upstream_group]]
+name = "spare"
+members = ["a"]
+"#);
+        let none = crate::managed::Entries::default();
+        let err = upstream_group_in_use("default", &c, &none, &c).unwrap_err();
+        assert_eq!(err.status, 422);
+        let text = format!("{} | {:?}", err.detail, err.hint);
+        assert!(
+            text.contains("upstream group `default` takes the queries no route matches")
+                && text.contains("can't be removed")
+                && text.contains("change its members instead")
+                && text.contains("Edit the group's members"),
+            "{text}"
+        );
+        assert!(upstream_group_in_use("spare", &c, &none, &c).is_ok());
+        // An entry the API made, in effect, with the files having none.
+        let without = cfg(r#"[[upstream]]
+name = "a"
+url = "udp://127.0.0.1:9"
+[[upstream_group]]
+name = "spare"
+members = ["a"]
+"#);
+        let mut made = crate::managed::Entries::default();
+        let g = c
+            .upstream_group
+            .iter()
+            .find(|g| g.name.as_str() == "default")
+            .unwrap();
+        made.upstream_groups
+            .push(("default".into(), crate::managed::Ovr::Set(g.clone())));
+        assert!(upstream_group_in_use("default", &without, &made, &c).is_err());
+        // Reverting an override of the files' `default` keeps the group.
+        assert!(upstream_group_in_use("default", &c, &made, &c).is_ok());
+        // A hiding left over, with no `default` in effect: nothing to keep.
+        let mut hidden = crate::managed::Entries::default();
+        hidden
+            .upstream_groups
+            .push(("default".into(), crate::managed::Ovr::Hidden));
+        assert!(upstream_group_in_use("default", &without, &hidden, &without).is_ok());
+    }
 }
 
 #[cfg(test)]
@@ -8672,6 +9769,81 @@ mod ratelimit_tests {
         let back = singleton_change(ManagedKind::ListenInterfaces, &f, &mut entries, None).unwrap();
         assert_eq!(back.after, serde_json::json!({ "interfaces": [] }));
         assert!(entries.listen_interfaces.is_none());
+    }
+
+    /// REQ: OPS-004, FLT-004, API-002 (ADR-240) — `[outbound] proxy` can be overridden through the
+    /// API/UI, credentials are stored for runtime fetches but redacted in `before`/`after`/TOML,
+    /// submitting the redacted placeholder (`***@`) is rejected, and DELETE reverts to the file.
+    #[test]
+    fn ops_004_outbound_proxy_managed_override_redacts_credentials_and_git_toml() {
+        let f = file("[outbound]\nproxy = \"http://file.example:3128\"\n");
+        let mut entries = crate::managed::Entries::default();
+
+        // Nothing stored yet -> 404 on DELETE.
+        let err = singleton_change(ManagedKind::OutboundProxy, &f, &mut entries, None).unwrap_err();
+        assert_eq!(err.status, 404);
+
+        // PUT with credentials stores real credentials in merged config, but redacts API output.
+        let put = singleton_change(
+            ManagedKind::OutboundProxy,
+            &f,
+            &mut entries,
+            Some(&serde_json::json!({ "proxy": "http://alice:s3cret@proxy.example:3128" })),
+        )
+        .unwrap();
+        assert_eq!(
+            put.merged.outbound.proxy.as_deref(),
+            Some("http://alice:s3cret@proxy.example:3128")
+        );
+        assert_eq!(
+            put.before,
+            serde_json::json!({ "proxy": "http://file.example:3128" })
+        );
+        assert_eq!(
+            put.after,
+            serde_json::json!({ "proxy": "http://***@proxy.example:3128" })
+        );
+        let toml_text = keep_in_git(
+            ManagedKind::OutboundProxy,
+            "default",
+            Some(&serde_json::json!({ "proxy": "http://alice:s3cret@proxy.example:3128" })),
+            Some(&put.after),
+        );
+        assert!(toml_text.contains("[outbound]"), "{toml_text}");
+        assert!(
+            toml_text.contains("http://***@proxy.example:3128"),
+            "{toml_text}"
+        );
+        assert!(!toml_text.contains("s3cret"), "{toml_text}");
+
+        // Submitting the redacted placeholder unchanged fails validation instead of overwriting.
+        let err = singleton_change(
+            ManagedKind::OutboundProxy,
+            &f,
+            &mut entries,
+            Some(&serde_json::json!({ "proxy": "http://***@proxy.example:3128" })),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, Code::InvalidConfig);
+
+        // Clearing proxy (`""` or `{}`) overrides to direct connections (`None`).
+        let cleared = singleton_change(
+            ManagedKind::OutboundProxy,
+            &f,
+            &mut entries,
+            Some(&serde_json::json!({ "proxy": "" })),
+        )
+        .unwrap();
+        assert_eq!(cleared.merged.outbound.proxy, None);
+        assert_eq!(cleared.after, serde_json::json!({}));
+
+        // DELETE restores the file's `[outbound] proxy`.
+        let back = singleton_change(ManagedKind::OutboundProxy, &f, &mut entries, None).unwrap();
+        assert_eq!(
+            back.merged.outbound.proxy.as_deref(),
+            Some("http://file.example:3128")
+        );
+        assert!(entries.outbound_proxy.is_none());
     }
 
     /// REQ: DNS-014 (review 01 q1) — a write replaces the files' `[ratelimit]` as a whole (fields
@@ -8822,6 +9994,58 @@ mod ratelimit_tests {
         assert_eq!(
             parsed["exclusions"]["names"].as_array().map(Vec::len),
             Some(1)
+        );
+    }
+
+    /// REQ: API-015 (T48.1) — names from reverse DNS are turned on, limited and reverted like the
+    /// exclusions: a bad network is refused, and what to keep in Git is one `[reverse_dns]` table.
+    #[test]
+    fn api_015_reverse_dns_override_and_revert() {
+        let f = file("[reverse_dns]\nnetworks = [\"10.20.0.0/16\"]\n");
+        let mut entries = crate::managed::Entries::default();
+        assert_eq!(
+            singleton_change(ManagedKind::ReverseDns, &f, &mut entries, None)
+                .unwrap_err()
+                .status,
+            404
+        );
+        let on = singleton_change(
+            ManagedKind::ReverseDns,
+            &f,
+            &mut entries,
+            Some(&serde_json::json!({ "enabled": true, "networks": ["10.20.0.0/16", "fd00::/8"] })),
+        )
+        .unwrap();
+        assert_eq!(on.before["enabled"], false);
+        assert!(on.merged.reverse_dns.covers("fd00::5".parse().unwrap()));
+        assert!(!on.merged.reverse_dns.covers("192.168.1.5".parse().unwrap()));
+        // The plan says which addresses are looked up.
+        let said = reverse_dns_impact(&on.merged, true);
+        assert!(said.contains("10.20.0.0/16, fd00::/8"), "{said}");
+        // ...and what a lookup is and where it goes.
+        assert!(said.contains("PTR question"), "{said}");
+        assert!(said.contains("default upstreams"), "{said}");
+        let mut none = on.merged.clone();
+        none.reverse_dns.networks.clear();
+        assert!(reverse_dns_impact(&none, true).contains("No address"));
+        let mut hidden = on.merged.clone();
+        hidden.telemetry.qlog.privacy_level = 2;
+        assert!(reverse_dns_impact(&hidden, true).contains("privacy level"));
+        let bad = serde_json::json!({ "enabled": true, "networks": ["10.300.0.0/16"] });
+        assert!(singleton_change(ManagedKind::ReverseDns, &f, &mut entries, Some(&bad)).is_err());
+        let back = singleton_change(ManagedKind::ReverseDns, &f, &mut entries, None).unwrap();
+        assert_eq!(back.after["enabled"], false);
+        let toml = keep_in_git(
+            ManagedKind::ReverseDns,
+            "default",
+            Some(&on.after),
+            Some(&on.after),
+        );
+        let parsed: toml::Table = toml::from_str(&toml).unwrap();
+        assert_eq!(parsed["reverse_dns"]["enabled"].as_bool(), Some(true));
+        assert_eq!(
+            parsed["reverse_dns"]["networks"].as_array().map(Vec::len),
+            Some(2)
         );
     }
 }
@@ -9027,6 +10251,34 @@ mod rule_edit_tests {
         assert_eq!(maker(&taken), Some("bob"));
         assert!(taken.created.is_some());
     }
+
+    /// REQ: FLT-005 (GitHub issue #200) — a rule's `expires` that names a day the calendar does not
+    /// have, or a UTC offset past 23:59, is refused when the rule is made or edited, with the
+    /// field named and the reason said; a real date in the future is stored as it was written.
+    #[test]
+    fn flt_005_a_rule_expiry_that_does_not_exist_is_refused() {
+        let body = |at: &str| serde_json::json!({ "action": "block", "domain": "game.example.com", "expires": at });
+        for (bad, said) in [
+            ("2099-02-31T00:00:00Z", "exist"),
+            ("2099-02-29T00:00:00Z", "exist"),
+            ("2099-04-31T12:00:00+01:00", "exist"),
+            ("2099-10-05T21:30:00+99:99", "offset"),
+        ] {
+            let p = rule_of(&body(bad), "r-1", "alice", None).unwrap_err();
+            assert!(
+                p.detail.contains("`expires`") && p.detail.contains(bad) && p.detail.contains(said),
+                "{bad}: {}",
+                p.detail
+            );
+        }
+        let ok = rule_of(&body("2096-02-29T00:00:00Z"), "r-1", "alice", None).unwrap();
+        assert_eq!(
+            ok.expires.as_ref().map(telltale_config::SafeString::as_str),
+            Some("2096-02-29T00:00:00Z")
+        );
+        let nonsense = rule_of(&body("tomorrow"), "r-1", "alice", None).unwrap_err();
+        assert!(nonsense.detail.contains("RFC 3339"), "{}", nonsense.detail);
+    }
 }
 
 // REQ: OBS-010, API-002 (ADR-179) — credential files on alert destinations made through the API.
@@ -9082,6 +10334,22 @@ mod device_queries_tests;
 #[path = "api_backend_managed_base_tests.rs"]
 mod managed_base_tests;
 
+// REQ: API-014, CLU-003 (ADR-268; GitHub issue #196) — the settings export reads the entries
+// stored on this node, with what the files define set aside, on a primary and never on a replica.
+#[cfg(test)]
+#[path = "api_backend_settings_export_tests.rs"]
+mod settings_export_tests;
+
+// REQ: API-014, CLU-003 (ADR-268; GitHub issue #196) — reading a settings file back: it plans each
+// entry with the planner of its kind, on a copy of the stored rows, and stores them in one change.
+#[path = "settings_import.rs"]
+mod settings_import;
+
+// REQ: API-014, CLU-003 (ADR-268) — the import's outcomes, its apply, and the rules it keeps.
+#[cfg(test)]
+#[path = "api_backend_settings_import_tests.rs"]
+mod settings_import_tests;
+
 // REQ: OBS-001, OBS-003, API-010 (ADR-218) — devices recognized by client ID in the per-device
 // analytics, by their names.
 #[cfg(test)]
@@ -9109,3 +10377,20 @@ mod site_write_tests;
 #[cfg(test)]
 #[path = "api_backend_client_rows_tests.rs"]
 mod client_rows_tests;
+
+// REQ: T8.2 (issue 150) — what a node accepts when a DHCP server pushes its leases.
+#[cfg(test)]
+#[path = "api_backend_dhcp_push_tests.rs"]
+mod dhcp_push_tests;
+
+// REQ: API-002, FLT-004, UPS-011 (ADR-261) — credentials in an upstream's, a list's or a forwarded
+// domain's definition are not shown back, and a definition written back keeps them.
+#[cfg(test)]
+#[path = "api_backend_credentials_tests.rs"]
+mod credentials_tests;
+
+// REQ: UPS-014 (ADR-277) — the failover test of an upstream group through the real routes: who may
+// start and end it, what each refusal says, and the audit log's entries.
+#[cfg(test)]
+#[path = "api_backend_failover_test_tests.rs"]
+mod failover_test_tests;

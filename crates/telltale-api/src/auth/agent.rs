@@ -10,49 +10,84 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use axum::http::Method;
+use serde::Serialize;
+use utoipa::ToSchema;
 
 use super::{Principal, Role};
 use crate::problem::{Code, Problem};
 
-/// Every scope an agent token can hold, with what it allows.
-pub const SCOPES: &[(&str, &str)] = &[
+/// REQ: AGT-004, API-003 (ADR-279) — how the permission picker groups a permission: what only
+/// reads (`read`), what changes something (`change`), or what has a wide effect (`wide`: it
+/// needs the admin role, or it is never a default). Every entry of the list of permissions names
+/// one, so a permission cannot be added without choosing; `GET /api/v1/tokens/scopes` says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ScopeGroup {
+    Read,
+    Change,
+    Wide,
+}
+
+type G = ScopeGroup;
+
+/// Every permission an agent token can hold (the API calls them `scopes`): its id, what it allows
+/// (one line, in English: the picker shows it as it is, so it says everything the routes behind it
+/// show or do), and its group. `GET /api/v1/tokens/scopes` lists these in this order.
+pub const SCOPES: &[(&str, &str, ScopeGroup)] = &[
     (
         "analytics:read",
-        "statistics, top lists, latency, anomalies, explain, cluster status",
+        "statistics, top lists, heatmaps and flows (also per device, with the names it asks most, how its queries are spaced and which nodes it asks), latency, service levels and who spent the error budget; health, cluster status, a comparison of the nodes, the staged rollout and the kept versions, each node's version and update state, node information, network interfaces and addresses, probes of the DNS listeners; whether blocking is paused; the cache's busiest names and counters, and what it holds for any named domain on every node; anomalies, new domains, names that look wrongly blocked, what the shadow lists would block, upstream answer checks, explain; what each device looks like, and a device's identity evidence (the names and domains it looked up); drill and failover test results, running and past; change markers",
+        G::Read,
     ),
     (
         "querylog:read",
-        "the query log and live tail (who asked for what)",
+        "the query log and live tail (who asked for what, when, and the answer), analytics over it (vqlog), a device's day timeline, a recent query in each latency bucket, and change simulations that replay logged queries",
+        G::Read,
     ),
     (
         "config:read",
-        "lists, groups, devices, upstreams, local names, forwarded domains",
+        "lists, groups, devices and how they are recognized (addresses, MACs, client IDs), upstreams, local names and zones, forwarded domains, quick rules, alerts and their destinations, the services catalogue, and the settings export (which also needs the operator role and no group restriction)",
+        G::Read,
     ),
     (
         "config:write:clients",
         "create, rename, regroup, and delete devices",
+        G::Change,
     ),
     (
         "config:write:records",
         "add, change, and remove local names",
+        G::Change,
     ),
-    ("config:write:forwards", "send domains to other servers"),
+    (
+        "config:write:forwards",
+        "add, change, and remove forwarded domains (a domain's names go to other servers)",
+        G::Change,
+    ),
     (
         "config:write:rules",
-        "allow or block a domain for some devices or groups (quick rules)",
+        "add, change, and remove quick rules: allow or block a domain for some devices, some groups, or everyone",
+        G::Change,
     ),
     (
         "config:write:upstreams",
-        "add, change, and remove upstreams and upstream groups",
+        "add, change, and remove upstreams and upstream groups, and check an upstream before saving it",
+        G::Change,
     ),
-    ("config:write:lists", "add, change, and remove filter lists"),
+    (
+        "config:write:lists",
+        "add, change, and remove filter lists, and check a list without changing it (Refresh now is not included)",
+        G::Change,
+    ),
     (
         "config:write:alerts",
         "add, change, test, and remove alert destinations and rules",
+        G::Change,
     ),
     (
         "config:write:groups",
-        "add, change, and remove client groups",
+        "add, change, and remove client groups and their schedules",
+        G::Change,
     ),
     // REQ: T8.2, API-002 (ADR-181) — no scope for routers: they hold credentials and say where
     // they're sent, so only an administrator's own sign-in or admin API token writes one (as for
@@ -60,44 +95,79 @@ pub const SCOPES: &[(&str, &str)] = &[
     (
         "config:write:ratelimit",
         "change the per-client rate limit, or go back to the config file's",
+        G::Change,
     ),
     (
         "config:write:anomalies",
-        "mute kinds of device anomaly for devices or groups (they stop counting in the badge and alerts)",
+        "add and remove mutes of kinds of device anomaly for devices or groups (a muted anomaly stops counting in the badge and alerts)",
+        G::Change,
     ),
     (
         "config:write:exclusions",
         "change which names and devices are kept out of the query log and analytics",
+        G::Change,
     ),
     (
         "config:write:simulate",
         "change the change-simulation settings (on/off, bounds, plans simulating by default)",
+        G::Change,
     ),
-    ("ops:pause", "pause and resume blocking"),
-    ("ops:cache", "flush the cache"),
+    // REQ: API-015 (T48.1)
+    (
+        "config:write:reverse_dns",
+        "turn device names from reverse DNS on or off, and choose which networks are looked up",
+        G::Change,
+    ),
+    // REQ: T8.2, API-010, AGT-004 (ADR-248) — the credential of a DHCP host: one route, nothing else.
+    (
+        "dhcp:push",
+        "push the leases of a DHCP server on another host (POST /api/v1/dhcp/leases), and nothing else; never a default permission",
+        G::Wide,
+    ),
+    (
+        "ops:pause",
+        "pause blocking for everyone or for one group (at most 60 minutes), and resume it",
+        G::Change,
+    ),
+    (
+        "ops:cache",
+        "flush the cache: one name, a subtree, or everything",
+        G::Change,
+    ),
     (
         "ops:anomalies",
         "acknowledge device anomalies (and take it back)",
+        G::Change,
     ),
     (
         "ops:maintenance",
-        "start and end node maintenance (at most two hours)",
+        "start and end node maintenance (at most two hours): the node reports not ready, so balancers stop sending it queries, and keeps answering what still arrives; its alerts and health conditions are left out and it does not stand in elections; a primary under automatic failover hands its role over first (by default; configuration changes pause for about 30 seconds)",
+        G::Change,
     ),
     (
         "ops:annotate",
         "leave notes on the time charts (change markers)",
+        G::Change,
     ),
     (
         "ops:drill",
-        "start and end failover drills (a node stops answering chosen devices for up to five minutes)",
+        "start and end failover drills: a node stops answering all devices, the chosen devices or a group for up to five minutes, and counts as in maintenance (not ready, alerts muted); never a default permission",
+        G::Wide,
+    ),
+    (
+        "ops:failover_test",
+        "start and end a failover test of an upstream group: for up to five minutes the group asks its backups first (its regular upstreams only when a backup is slow or fails), and the node probes each backup, or runs only those probes (admin only; never a default permission)",
+        G::Wide,
     ),
     (
         "cluster:admin",
-        "promote a node to primary; change the staged-rollout settings; promote or abort a rollout; pin and unpin the cluster",
+        "promote a node to primary; remove a node from the cluster; change the staged-rollout settings; promote or abort a rollout; pin and unpin the cluster",
+        G::Wide,
     ),
     (
         "cluster:upgrade",
         "ask native nodes to install a newer TelltaleDNS release or edge build (their update service verifies and installs it, then restarts them)",
+        G::Wide,
     ),
 ];
 
@@ -108,19 +178,24 @@ pub const DEFAULT_SCOPES: &[&str] = &["analytics:read", "config:read"];
 /// token for MCP may not: they are neither advertised (`scopes_supported`) nor taken from an
 /// identity provider's token. `cluster:upgrade` makes a root service install a build on the
 /// native nodes; it is for a token an admin made for that job (the chart's upgrade hook), not
-/// for an assistant signed in through a provider.
-pub const NOT_FOR_OAUTH: &[&str] = &["cluster:upgrade"];
+/// for an assistant signed in through a provider. `dhcp:push` (ADR-248) is the credential of a
+/// DHCP host that pushes its leases: machine ingest, no assistant's business either.
+pub const NOT_FOR_OAUTH: &[&str] = &["cluster:upgrade", "dhcp:push"];
 
 /// REQ: AGT-008 (ADR-182) — whether an OAuth access token for MCP may carry `scope`.
 pub fn oauth_scope(scope: &str) -> bool {
     !NOT_FOR_OAUTH.contains(&scope)
 }
 
-/// The role a scope needs from the token's owner (a token never exceeds its owner).
-fn scope_role(scope: &str) -> Role {
-    if scope == "cluster:admin" || scope == "cluster:upgrade" {
+/// The role a permission needs from the API token's owner (an API token never exceeds its owner).
+pub(crate) fn scope_role(scope: &str) -> Role {
+    // REQ: UPS-014 (ADR-277) — a failover test moves what a group asks first on a node: an admin's.
+    if scope == "cluster:admin" || scope == "cluster:upgrade" || scope == "ops:failover_test" {
         Role::Admin
-    } else if scope.starts_with("config:write:") || scope.starts_with("ops:") {
+    } else if scope.starts_with("config:write:")
+        || scope.starts_with("ops:")
+        || scope == "dhcp:push"
+    {
         Role::Operator
     } else {
         Role::Viewer
@@ -136,13 +211,13 @@ pub fn parse_scopes(list: &[String]) -> Result<BTreeSet<String>, Problem> {
             out.extend(
                 SCOPES
                     .iter()
-                    .filter(|(n, _)| n.starts_with("config:write:"))
-                    .map(|(n, _)| (*n).to_owned()),
+                    .filter(|(n, ..)| n.starts_with("config:write:"))
+                    .map(|(n, ..)| (*n).to_owned()),
             );
-        } else if SCOPES.iter().any(|(n, _)| *n == s) {
+        } else if SCOPES.iter().any(|(n, ..)| *n == s) {
             out.insert(s.to_owned());
         } else {
-            let known: Vec<&str> = SCOPES.iter().map(|(n, _)| *n).collect();
+            let known: Vec<&str> = SCOPES.iter().map(|(n, ..)| *n).collect();
             return Err(Problem::invalid(format!("unknown scope `{s}`"))
                 .hint(format!("Scopes: {}.", known.join(", "))));
         }
@@ -212,6 +287,7 @@ pub fn required(method: &Method, path: &str) -> Need {
                 return Need::Scope("querylog:read");
             }
             "/api/v1/lists"
+            | "/api/v1/presets/lists"
             | "/api/v1/services"
             | "/api/v1/groups"
             | "/api/v1/clients"
@@ -221,7 +297,11 @@ pub fn required(method: &Method, path: &str) -> Need {
             | "/api/v1/alerts"
             | "/api/v1/forwards"
             | "/api/v1/rules"
-            | "/api/v1/config/entries" => {
+            | "/api/v1/config/entries"
+            // REQ: API-014 (ADR-268) — the settings made by hand, as a file: the same reading as
+            // the entries above, but the route itself needs the operator role (and no group
+            // restriction: `group_aware` doesn't list it).
+            | "/api/v1/settings/export" => {
                 return Need::Scope("config:read");
             }
             // REQ: OBS-034 — a device's names bin by bin reads like its query log.
@@ -282,8 +362,16 @@ pub fn required(method: &Method, path: &str) -> Need {
         if under("/api/v1/simulate-settings") {
             return Need::Scope("config:write:simulate");
         }
+        // REQ: API-015 (T48.1)
+        if under("/api/v1/reverse-dns") {
+            return Need::Scope("config:write:reverse_dns");
+        }
         // REQ: DNS-001 (ADR-236) — binding DNS listeners to host interfaces is admin-only, not for agents.
         if under("/api/v1/listen-interfaces") {
+            return Need::Forbidden;
+        }
+        // REQ: OPS-004, FLT-004 (ADR-240) — outbound proxy carries update/list traffic and credentials: admin-only.
+        if under("/api/v1/outbound-proxy") {
             return Need::Forbidden;
         }
         // REQ: CLU-013 (T13.2) — what every node serves.
@@ -332,6 +420,8 @@ fn analytics_extra(p: &str) -> bool {
         || p.strip_prefix("/api/v1/drills/")
             .is_some_and(|id| !id.is_empty() && !id.contains('/'))
         || drill_path(p)
+        // REQ: UPS-014 (ADR-277) — the running failover test and the last results.
+        || failover_test_path(p)
         || p == "/api/v1/clients/affinity"
         // REQ: OPS-014 — a node's version and update state.
         || update_path(p)
@@ -341,6 +431,13 @@ fn analytics_extra(p: &str) -> bool {
 fn update_path(p: &str) -> bool {
     p.strip_prefix("/api/v1/nodes/")
         .and_then(|r| r.strip_suffix("/update"))
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
+/// REQ: UPS-014 (ADR-277) — `/api/v1/nodes/{id}/failover-test`.
+fn failover_test_path(p: &str) -> bool {
+    p.strip_prefix("/api/v1/nodes/")
+        .and_then(|r| r.strip_suffix("/failover-test"))
         .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 
@@ -375,6 +472,10 @@ fn delete_need(p: &str) -> Option<Need> {
     if drill_path(p) {
         return Some(Need::Scope("ops:drill"));
     }
+    // REQ: UPS-014 (ADR-277) — ending a failover test early.
+    if failover_test_path(p) {
+        return Some(Need::Scope("ops:failover_test"));
+    }
     // REQ: OPS-010 — ending maintenance (starting it is a POST).
     maintenance_path(p).then_some(Need::Scope("ops:maintenance"))
 }
@@ -395,6 +496,8 @@ fn post_need(p: &str) -> Option<Need> {
         _ if update_path(p) => Need::Scope("cluster:upgrade"),
         // REQ: CLU-014 — a drill (at most five minutes; never in the default scopes).
         _ if drill_path(p) => Need::Scope("ops:drill"),
+        // REQ: UPS-014 (ADR-277) — a failover test (at most five minutes; admin; never a default).
+        _ if failover_test_path(p) => Need::Scope("ops:failover_test"),
         _ if p.starts_with("/api/v1/alerts/destinations/") && p.ends_with("/test") => {
             Need::Scope("config:write:alerts")
         }
@@ -416,6 +519,8 @@ fn post_need(p: &str) -> Option<Need> {
         "/api/v1/analytics/anomalies/acknowledge" | "/api/v1/analytics/anomalies/unacknowledge" => {
             Need::Scope("ops:anomalies")
         }
+        // REQ: T8.2, API-010 (ADR-248) — a DHCP host's own scope: this route and no other.
+        "/api/v1/dhcp/leases" => Need::Scope("dhcp:push"),
         "/api/v1/cluster/promote" => Need::Scope("cluster:admin"),
         // REQ: OBS-033 — a note on the time charts is an immediate, append-only op.
         "/api/v1/annotations" => Need::Scope("ops:annotate"),
@@ -663,6 +768,8 @@ mod tests {
             (Method::GET, "/api/v1/users"),
             (Method::POST, "/api/v1/tokens"),
             (Method::GET, "/api/v1/tokens"),
+            // REQ: AGT-004, API-003 (ADR-279) — the permission catalogue is for people.
+            (Method::GET, "/api/v1/tokens/scopes"),
             (Method::GET, "/api/v1/backup"),
             // REQ: OPS-011 (ADR-156) — a support package reads logs and state: for people.
             (Method::POST, "/api/v1/system/support-package"),
@@ -695,6 +802,151 @@ mod tests {
             Scope("config:write:rules")
         );
         assert_eq!(required(&Method::PUT, "/api/v1/rules"), Forbidden);
+    }
+
+    /// REQ: API-014, AGT-004 (ADR-268) — the settings export is read with `config:read` and no
+    /// other scope, by GET only; nothing else on the path is mapped (so the narrow scopes, the lease
+    /// push and the upgrade, don't reach it), and a token restricted to a group is refused.
+    #[test]
+    fn api_014_the_settings_export_needs_config_read_and_a_get() {
+        use Need::{Forbidden, Scope};
+        assert_eq!(
+            required(&Method::GET, "/api/v1/settings/export"),
+            Scope("config:read")
+        );
+        assert_eq!(
+            required(&Method::GET, "/api/v1/settings/export/"),
+            Scope("config:read")
+        );
+        for m in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
+            assert_eq!(required(&m, "/api/v1/settings/export"), Forbidden, "{m}");
+        }
+        for p in [
+            "/api/v1/settings",
+            "/api/v1/settings/import",
+            "/api/v1/settings/export/all",
+        ] {
+            assert_eq!(required(&Method::GET, p), Forbidden, "{p}");
+            assert_eq!(required(&Method::POST, p), Forbidden, "{p}");
+        }
+        assert!(
+            !group_aware(&Method::GET, "/api/v1/settings/export"),
+            "a token restricted to a group can't export every device"
+        );
+    }
+
+    /// REQ: T8.2, API-010, AGT-004 (ADR-248) — the lease push has a scope of its own, `dhcp:push`:
+    /// an operator-level scope (a viewer can't make the token), not part of `config:write:*`, not
+    /// a default, and not for an OAuth sign-in for MCP. Reading the leases maps to nothing.
+    #[test]
+    fn agt_004_the_lease_push_needs_its_own_scope() {
+        assert_eq!(
+            required(&Method::POST, "/api/v1/dhcp/leases"),
+            Need::Scope("dhcp:push")
+        );
+        assert_eq!(
+            required(&Method::POST, "/api/v1/dhcp/leases/"),
+            Need::Scope("dhcp:push")
+        );
+        // (Reading the leases isn't mapped either, today.)
+        for m in [Method::GET, Method::PUT, Method::DELETE, Method::PATCH] {
+            assert_eq!(required(&m, "/api/v1/dhcp/leases"), Need::Forbidden, "{m}");
+        }
+        let scopes = parse_scopes(&["dhcp:push".into()]).unwrap();
+        assert_eq!(implied_role(&scopes), Role::Operator);
+        assert!(!DEFAULT_SCOPES.contains(&"dhcp:push"));
+        assert!(
+            !parse_scopes(&["config:write:*".into()])
+                .unwrap()
+                .contains("dhcp:push"),
+            "config:write:* is the write areas, not the push"
+        );
+        assert!(!oauth_scope("dhcp:push"));
+        assert!(SCOPES.iter().any(|(n, ..)| *n == "dhcp:push"));
+    }
+
+    /// REQ: T8.2, API-010, AGT-004 (ADR-248) — each way in is refused: another scope, a switched-off
+    /// agent policy, a token restricted to a group, a push with no reason.
+    #[test]
+    fn agt_004_the_lease_push_is_refused_without_the_scope_or_a_reason() {
+        let policy = Policy::default();
+        let push = |g: &super::super::AgentGrant, why: Option<&str>| {
+            check(
+                &policy,
+                g,
+                "tok",
+                &Method::POST,
+                "/api/v1/dhcp/leases",
+                why,
+                None,
+            )
+        };
+        assert!(push(&grant(&["dhcp:push"], None), Some("lease event")).is_ok());
+        let other = grant(
+            &[
+                "analytics:read",
+                "config:read",
+                "config:write:clients",
+                "ops:cache",
+                "cluster:admin",
+                "cluster:upgrade",
+            ],
+            None,
+        );
+        let e = push(&other, Some("lease event")).unwrap_err();
+        assert!(format!("{e:?}").contains("dhcp:push"), "{e:?}");
+        let e = push(&grant(&["dhcp:push"], Some("kids")), Some("lease event")).unwrap_err();
+        assert!(format!("{e:?}").contains("restricted to group"), "{e:?}");
+        let e = push(&grant(&["dhcp:push"], None), None).unwrap_err();
+        assert!(format!("{e:?}").contains("say why"), "{e:?}");
+        let e = push(&grant(&["dhcp:push"], None), Some("  ")).unwrap_err();
+        assert!(format!("{e:?}").contains("say why"), "{e:?}");
+        policy.set(false, 120);
+        let e = push(&grant(&["dhcp:push"], None), Some("lease event")).unwrap_err();
+        assert!(format!("{e:?}").contains("switched off"), "{e:?}");
+    }
+
+    /// REQ: T8.2, API-010, AGT-004 (ADR-248) — a token that holds only `dhcp:push` is refused on
+    /// every other route of the API: the whole OpenAPI document is walked (every path and method),
+    /// with each parameter filled in, and the push is the only route that takes it (besides the
+    /// two that every agent may read, who it is). Neither MCP tool nor REST call behind one needs it.
+    #[test]
+    fn agt_004_the_dhcp_push_scope_allows_nothing_else() {
+        use utoipa::OpenApi;
+        let doc = serde_json::to_value(crate::ApiDoc::openapi()).unwrap();
+        let g = grant(&["dhcp:push"], None);
+        let policy = Policy::default();
+        let (mut walked, mut allowed) = (0, Vec::new());
+        for (path, item) in doc["paths"].as_object().unwrap() {
+            let concrete = path
+                .split('/')
+                .map(|seg| if seg.starts_with('{') { "x" } else { seg })
+                .collect::<Vec<_>>()
+                .join("/");
+            for verb in item.as_object().unwrap().keys() {
+                let method = match verb.as_str() {
+                    "get" => Method::GET,
+                    "head" => Method::HEAD,
+                    "post" => Method::POST,
+                    "put" => Method::PUT,
+                    "delete" => Method::DELETE,
+                    "patch" => Method::PATCH,
+                    _ => continue,
+                };
+                walked += 1;
+                if required(&method, &concrete) == Need::Any {
+                    continue;
+                }
+                if check(&policy, &g, "tok", &method, &concrete, Some("why"), None).is_ok() {
+                    allowed.push(format!("{method} {path}"));
+                }
+            }
+        }
+        assert!(walked > 150, "the document lists the routes: {walked}");
+        assert_eq!(allowed, ["POST /api/v1/dhcp/leases"]);
+        // And the MCP endpoint itself is open to any agent, but no tool's REST call is: a tool
+        // reads or plans through the paths above, none of which the scope allows.
+        assert_eq!(required(&Method::POST, "/mcp"), Need::Any);
     }
 
     /// REQ: AGT-004 (T6.13) — looking at the cache is analytics; flushing needs `ops:cache`.
@@ -860,6 +1112,22 @@ mod tests {
         );
     }
 
+    /// REQ: API-015 — the reverse-DNS settings need their own write scope, an operator's.
+    #[test]
+    fn api_015_reverse_dns_routes_need_their_scope() {
+        for m in [Method::PUT, Method::DELETE] {
+            assert_eq!(
+                required(&m, "/api/v1/reverse-dns/default"),
+                Need::Scope("config:write:reverse_dns"),
+                "{m}"
+            );
+        }
+        assert_eq!(
+            implied_role(&parse_scopes(&["config:write:reverse_dns".into()]).unwrap()),
+            Role::Operator
+        );
+    }
+
     /// REQ: OBS-024 — the simulation settings need their own write scope; a simulation needs
     /// the query log.
     #[test]
@@ -921,7 +1189,7 @@ mod tests {
                 .iter()
                 .any(|s| s.contains("router"))
         );
-        assert!(!SCOPES.iter().any(|(n, _)| n.contains("router")));
+        assert!(!SCOPES.iter().any(|(n, ..)| n.contains("router")));
         // Reading the configuration (routers included, redacted) is `config:read` as before.
         assert_eq!(
             required(&Method::GET, "/api/v1/config/entries"),
@@ -955,8 +1223,8 @@ mod tests {
         let s = parse_scopes(&["config:write:*".into(), "analytics:read".into()]).unwrap();
         assert_eq!(
             s.len(),
-            13,
-            "twelve write areas (clients, records, forwards, rules, upstreams, lists, groups, alerts, ratelimit, anomalies, exclusions, simulate; not routers) + analytics"
+            14,
+            "thirteen write areas (clients, records, forwards, rules, upstreams, lists, groups, alerts, ratelimit, anomalies, exclusions, simulate, reverse_dns; not routers) + analytics"
         );
         assert!(s.contains("config:write:upstreams") && s.contains("config:write:lists"));
         assert!(s.contains("config:write:rules"));
@@ -967,6 +1235,37 @@ mod tests {
         );
         assert!(parse_scopes(&["root".into()]).is_err());
         assert!(parse_scopes(&[]).is_err());
+    }
+
+    // REQ: UPS-014 (ADR-277) — the permission to start and end a failover test needs an admin
+    // owner, is in no default set and not in `config:write:*`, and the three routes of the test
+    // ask for it (the read one for `analytics:read`, as a drill's does).
+    #[test]
+    fn ups_014_the_failover_test_permission_is_an_admins_and_the_routes_ask_for_it() {
+        let s = parse_scopes(&["ops:failover_test".into()]).unwrap();
+        assert_eq!(implied_role(&s), Role::Admin);
+        let drill = parse_scopes(&["ops:drill".into()]).unwrap();
+        assert_eq!(implied_role(&drill), Role::Operator);
+        assert!(!DEFAULT_SCOPES.contains(&"ops:failover_test"));
+        let all_writes = parse_scopes(&["config:write:*".into()]).unwrap();
+        assert!(!all_writes.contains("ops:failover_test"));
+        let path = "/api/v1/nodes/pi/failover-test";
+        assert_eq!(
+            required(&Method::POST, path),
+            Need::Scope("ops:failover_test")
+        );
+        assert_eq!(
+            required(&Method::DELETE, path),
+            Need::Scope("ops:failover_test")
+        );
+        assert_eq!(required(&Method::GET, path), Need::Scope("analytics:read"));
+        for other in [
+            "/api/v1/nodes/failover-test",
+            "/api/v1/nodes/a/b/failover-test",
+            "/api/v1/nodes//failover-test",
+        ] {
+            assert_eq!(required(&Method::POST, other), Need::Forbidden, "{other}");
+        }
     }
 
     // REQ: DNS-001 (ADR-236) — agents may read `/system/interfaces` with `analytics:read`, and may
@@ -983,6 +1282,19 @@ mod tests {
         );
         assert_eq!(
             required(&Method::DELETE, "/api/v1/listen-interfaces/default"),
+            Need::Forbidden
+        );
+    }
+
+    // REQ: OPS-004, FLT-004 (ADR-240) — agents may never change `/outbound-proxy/*`.
+    #[test]
+    fn ops_004_agent_scope_for_outbound_proxy() {
+        assert_eq!(
+            required(&Method::PUT, "/api/v1/outbound-proxy/default"),
+            Need::Forbidden
+        );
+        assert_eq!(
+            required(&Method::DELETE, "/api/v1/outbound-proxy/default"),
             Need::Forbidden
         );
     }

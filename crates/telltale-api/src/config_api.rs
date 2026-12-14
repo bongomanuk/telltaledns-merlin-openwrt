@@ -157,6 +157,11 @@ pub(crate) fn routes(backend: Arc<dyn Backend>, auth: Arc<Auth>) -> Router {
             "/api/v1/simulate-settings/default",
             put(put_simulate_settings).delete(delete_simulate_settings),
         )
+        // REQ: API-015 (T48.1)
+        .route(
+            "/api/v1/reverse-dns/default",
+            put(put_reverse_dns).delete(delete_reverse_dns),
+        )
         .with_state((backend, auth))
 }
 
@@ -168,7 +173,10 @@ pub(crate) fn routes(backend: Arc<dyn Backend>, auth: Arc<Auth>) -> Router {
 /// configuration is checked before anything is stored. On a node whose configuration comes from
 /// Git, the response's `toml` says what to add to the repository to keep the change. Plugin
 /// upstreams (`exec://`, `unix://`, and `args`) are defined in the config file: such a body is
-/// refused for everyone, an administrator included (422, ADR-180).
+/// refused for everyone, an administrator included (422, ADR-180). `max_backoff_secs` (10 to 300,
+/// default 300) is the longest, in seconds, that a benched upstream waits before it is checked
+/// again; set it only once every node runs a version that has it (the response's warnings name the
+/// nodes that don't).
 #[utoipa::path(put, path = "/api/v1/upstreams/{name}", tag = "config",
     params(("name" = String, Path, description = "The name."), DryRun),
     request_body = Object,
@@ -244,7 +252,11 @@ pub(crate) async fn delete_upstream(
 /// Add or change an upstream group (ADR-069).
 ///
 /// The body has the same fields as `[[upstream_group]]` in `telltale.toml` (the name comes from the path),
-/// e.g. `{"members": ["quad9", "cloudflare"], "strategy": "fastest"}`. A name the config files use is overridden: this definition replaces theirs
+/// e.g. `{"members": ["quad9", "cloudflare"], "strategy": "fastest"}`. `backup` lists upstreams
+/// asked, in that order, only while no member has a closed circuit breaker: no backup gets a name
+/// while a regular member's breaker is closed, except while an admin has this group ask its
+/// backups first for a failover test (ADR-277). A write that sets it warns about the nodes that run
+/// an earlier version, which refuse it. A name the config files use is overridden: this definition replaces theirs
 /// until it's deleted again (`GET /api/v1/config/overrides` lists such changes). The whole
 /// configuration is checked before anything is stored. On a node whose configuration comes from
 /// Git, the response's `toml` says what to add to the repository to keep the change.
@@ -589,10 +601,13 @@ pub(crate) async fn cluster_promote(
 /// `telltale backup restore FILE` on the new machine.
 ///
 /// The file holds password hashes: keep it private. Admin only; audited as `backup.create`.
+/// Needs a signed-in session: API tokens and Basic credentials get 403 (for scripts and cron, run
+/// `telltale backup create` on the node).
 #[utoipa::path(get, path = "/api/v1/backup", tag = "system",
     responses(
         (status = 200, content_type = "application/octet-stream", body = Vec<u8>,
             description = "The backup, as an attachment named `telltale-<node>-<time>.ttbk`."),
+        (status = 403, body = Problem, description = "Signed in, but not allowed to do this (role, token scope, or agent restriction)."),
         (status = 503, body = Problem, description = "Backups aren't available on this node."),
     ))]
 pub(crate) async fn backup_download(
@@ -604,6 +619,11 @@ pub(crate) async fn backup_download(
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
+    // REQ: API-003, API-007 (T38.7, ADR-256) — a backup holds the user database, so it is
+    // downloaded from a signed-in session, like the account changes.
+    if let Err(e) = Auth::require_session_for_backup(&p) {
+        return e.into_response();
+    }
     let actor = auth.actor(&p, remote(&auth, &ext, &headers), reason(&headers));
     let b2 = Arc::clone(&backend);
     let result = tokio::task::spawn_blocking(move || b2.backup())
@@ -876,8 +896,10 @@ pub(crate) async fn delete_alert_destination(
 ///
 /// The body has the same fields as `[[alerts.rule]]` (the name comes from the path):
 /// `{"when": "upstream_down", "for_secs": 60, "to": ["phone"]}`. `when` is one of
-/// `upstream_down`, `node_down`, `list_failing`, `anomaly`, `servfail_rate`,
-/// `update_available`, `sync_lag`, `new_device`, `disk_full`, `plan_pending`.
+/// `upstream_down`, `group_on_backup`, `upstream_group_down`, `node_down`, `list_failing`,
+/// `list_stale`, `anomaly`, `servfail_rate`, `update_available`, `sync_lag`, `new_device`,
+/// `disk_full`, `plan_pending`, `slo_burn`, `probe_failing`, `cert_expiring`, `maintenance`,
+/// `rollout_failed`, `cluster_pinned`, `chatty_loop`, `drill_report`.
 #[utoipa::path(put, path = "/api/v1/alerts/rules/{name}", tag = "config",
     params(("name" = String, Path, description = "The name."), DryRun),
     request_body = Object,
@@ -947,12 +969,22 @@ pub(crate) async fn delete_alert_rule(
     .await
 }
 
+/// What an agent is told when a test send failed (ADR-255): not why. The audit log has why.
+const AGENT_ALERT_TEST_ERROR: &str =
+    "the test message wasn't delivered (an operator can see why in the UI)";
+
+/// What an agent is told of a failed delivery in `GET /api/v1/alerts` (ADR-255): not why.
+pub(crate) const AGENT_ALERT_DELIVERY_ERROR: &str =
+    "the last message wasn't delivered (an operator can see why in the UI)";
+
 /// Send a test alert to one destination (OBS-010, T9.6).
 ///
 /// Sends a message marked as a test, from this node, and answers with what happened: `ok`, or
 /// the destination's error (a wrong password, an unreachable server). Nothing is stored, but
-/// the test is audited. Needs the operator role. When the private CA file (`tls_ca`) can't be
-/// used, only an administrator is told why; anyone else gets that it couldn't be (ADR-180).
+/// the test is audited. Needs the operator role (agents: `config:write:alerts`). An agent is
+/// told only that the message wasn't delivered, not why (ADR-255); the audit log keeps the
+/// reason. When the private CA file (`tls_ca`) can't be used, only an administrator is told why;
+/// anyone else gets that it couldn't be (ADR-180).
 #[utoipa::path(post, path = "/api/v1/alerts/destinations/{name}/test", tag = "config",
     params(("name" = String, Path, description = "The destination.")),
     responses(
@@ -966,7 +998,12 @@ pub(crate) async fn test_alert_destination(
     ext: axum::http::Extensions,
 ) -> Result<Json<crate::model::AlertTest>, Problem> {
     let p = principal(&ext)?;
-    let r = backend.alert_test(&name, by_admin(&p)).await?;
+    let mut r = backend.alert_test(&name, by_admin(&p)).await?;
+    // REQ: API-002, OBS-010 (ADR-261) — the error can quote the address the message was sent to: its
+    // credentials (a token in the query, a login) are not repeated, to the caller or in the log.
+    if let Some(e) = r.error.as_mut() {
+        *e = crate::secret_fields::hide_urls_in_text(e);
+    }
     let actor = auth.actor(&p, remote(&auth, &ext, &headers), reason(&headers));
     auth.record(
         &actor,
@@ -974,6 +1011,12 @@ pub(crate) async fn test_alert_destination(
         &name,
         &serde_json::json!({ "ok": r.ok, "error": r.error }),
     );
+    // REQ: AGT-009, OBS-010 (ADR-255) — why a send failed (refused, timed out, a TLS or HTTP
+    // error, what a server said) tells open from closed ports and services: an agent learns only
+    // that it wasn't delivered. The audit log above keeps the reason.
+    if p.agent.is_some() && !r.ok {
+        r.error = Some(AGENT_ALERT_TEST_ERROR.to_owned());
+    }
     Ok(Json(r))
 }
 
@@ -1796,6 +1839,90 @@ pub(crate) async fn delete_listen_interfaces(
     .await
 }
 
+/// REQ: OPS-004, FLT-004 (ADR-240) — `[outbound] proxy`, admin-only (merged with `require_admin`).
+pub(crate) fn outbound_proxy_routes(backend: Arc<dyn Backend>, auth: Arc<Auth>) -> Router {
+    Router::new()
+        .route(
+            "/api/v1/outbound-proxy/default",
+            axum::routing::put(put_outbound_proxy).delete(delete_outbound_proxy),
+        )
+        .with_state((backend, auth))
+}
+
+/// Set the outbound HTTP/SOCKS5 proxy used for update checks and URL blocklist downloads.
+///
+/// The body holds `{ "proxy": "http://proxy.example:3128" }` (or `{}` to connect directly).
+/// Supports `http://` (HTTP CONNECT) and `socks5://` / `socks5h://`, with optional `user:password@`
+/// credentials sent verbatim. Credentials are never logged, shown in the UI, or echoed back in API
+/// responses or diffs. Applies live on every cluster node without a restart. Admins only.
+#[utoipa::path(put, path = "/api/v1/outbound-proxy/default", tag = "system",
+    params(DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "The proxy URL is malformed or uses an unsupported scheme."),
+        (status = 409, body = Problem, description = "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once (`Retry-After`: retry shortly)."),
+    ))]
+pub(crate) async fn put_outbound_proxy(
+    State((backend, auth)): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    let input = match body(b) {
+        Ok(i) => i,
+        Err(p) => return p.into_response(),
+    };
+    let mut redacted = input.clone();
+    crate::redact_outbound_value(&mut redacted);
+    let request = format!("PUT /outbound-proxy/default {}", json_of(&redacted));
+    write(
+        backend,
+        auth,
+        headers,
+        ext,
+        dry(&q),
+        request,
+        "default".to_owned(),
+        Op::Managed(ManagedKind::OutboundProxy, Some(input)),
+    )
+    .await
+}
+
+/// Go back to the config file's `[outbound] proxy` setting.
+///
+/// Removes what the API or UI stored, so `[outbound] proxy` in the config files (or direct
+/// connections by default) applies again. 404 when nothing was stored.
+#[utoipa::path(delete, path = "/api/v1/outbound-proxy/default", tag = "system",
+    params(DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "The result."),
+        (status = 404, body = Problem, description = "Nothing was changed through the API: the file's outbound proxy setting is in effect already."),
+        (status = 409, body = Problem, description = "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once (`Retry-After`: retry shortly)."),
+    ))]
+pub(crate) async fn delete_outbound_proxy(
+    State((backend, auth)): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    write(
+        backend,
+        auth,
+        headers,
+        ext,
+        dry(&q),
+        "DELETE /outbound-proxy/default".to_owned(),
+        "default".to_owned(),
+        Op::Managed(ManagedKind::OutboundProxy, None),
+    )
+    .await
+}
+
 /// REQ: CLU-013 — `[cluster.rollout]`, for admins (merged with `require_admin`).
 pub(crate) fn rollout_settings_routes(backend: Arc<dyn Backend>, auth: Arc<Auth>) -> Router {
     Router::new()
@@ -1952,6 +2079,81 @@ pub(crate) async fn delete_simulate_settings(
     .await
 }
 
+/// Name devices by reverse DNS (API-015).
+///
+/// The body has the same fields as `[reverse_dns]` in `telltale.toml`: `enabled` (look up the
+/// reverse-DNS name of devices that have no other name; off by default) and `networks` (only
+/// addresses in these networks are looked up, e.g. `["10.20.0.0/16"]`; empty: none; `0.0.0.0/0`
+/// and `::/0`: every address). Nothing is looked up while the query log hides clients. Names are
+/// asked the way a client's PTR query is answered: local names and zones, then the
+/// routes (forwarded domains, stub zones), then the upstreams. It replaces the whole section
+/// until it's deleted again, on every node of a cluster.
+#[utoipa::path(put, path = "/api/v1/reverse-dns/default", tag = "config",
+    params(DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "A network isn't an address or a network, or the configuration wouldn't be valid."),
+        (status = 409, body = Problem, description = "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once (`Retry-After`: retry shortly)."),
+    ))]
+pub(crate) async fn put_reverse_dns(
+    State((backend, auth)): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    let input = match body(b) {
+        Ok(i) => i,
+        Err(p) => return p.into_response(),
+    };
+    let request = format!("PUT /reverse-dns/default {}", json_of(&input));
+    write(
+        backend,
+        auth,
+        headers,
+        ext,
+        dry(&q),
+        request,
+        "default".to_owned(),
+        Op::Managed(ManagedKind::ReverseDns, Some(input)),
+    )
+    .await
+}
+
+/// Go back to the config file's reverse-DNS settings (API-015).
+///
+/// Removes what the API or UI stored, so `[reverse_dns]` in the config files (or the default:
+/// off) applies again. 404 when nothing was stored.
+#[utoipa::path(delete, path = "/api/v1/reverse-dns/default", tag = "config",
+    params(DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "The result."),
+        (status = 404, body = Problem, description = "Nothing was changed through the API: the file's settings are in effect already."),
+        (status = 409, body = Problem, description = "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once (`Retry-After`: retry shortly)."),
+    ))]
+pub(crate) async fn delete_reverse_dns(
+    State((backend, auth)): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    write(
+        backend,
+        auth,
+        headers,
+        ext,
+        dry(&q),
+        "DELETE /reverse-dns/default".to_owned(),
+        "default".to_owned(),
+        Op::Managed(ManagedKind::ReverseDns, None),
+    )
+    .await
+}
+
 /// What a write changes.
 enum Op {
     Client(Option<ClientInput>),
@@ -1976,14 +2178,24 @@ impl Op {
             Self::Managed(ManagedKind::RateLimit, _) => "ratelimit",
             Self::Managed(ManagedKind::Exclusions, _) => "exclusions",
             Self::Managed(ManagedKind::Simulate, _) => "simulate",
+            Self::Managed(ManagedKind::ReverseDns, _) => "reverse_dns",
             Self::Managed(ManagedKind::Rollout, _) => "rollout_settings",
             Self::Managed(ManagedKind::KubernetesMap, _) => "kubernetes_map",
             Self::Managed(ManagedKind::Router, _) => "router",
             Self::Managed(ManagedKind::ListenInterfaces, _) => "listen_interfaces",
+            Self::Managed(ManagedKind::OutboundProxy, _) => "outbound_proxy",
         }
     }
     fn deleting(&self) -> bool {
         matches!(self, Self::Client(None) | Self::Managed(_, None))
+    }
+    /// REQ: API-002, FLT-004 (ADR-261) — the kind of definition whose credentials the answer to
+    /// this write doesn't show (`secret_fields`), if it is one.
+    fn credential_kind(&self) -> Option<&'static str> {
+        match self {
+            Self::Managed(kind, _) => kind.credential_kind(),
+            Self::Client(_) => None,
+        }
     }
 }
 
@@ -2032,17 +2244,18 @@ fn json_of<T: serde::Serialize>(v: &T) -> String {
 ///
 /// Names devices across every view: the query log, live tail, charts, and history (names
 /// are resolved when read, so earlier queries are relabelled too). To rename, send the new
-/// `name` in the body. Devices defined in the config files are read-only here (409), and so,
-/// on a primary promoted from replica, are those of the cluster version it builds on. The
-/// change is checked against the configuration the node applies (ADR-040, ADR-191): those
-/// files or that version, every device and setting made through the API, and the change.
+/// `name` in the body. Devices defined in the config files are read-only here (409); on a
+/// primary promoted from replica, devices inherited from the cluster version it builds on can
+/// be edited or renamed through the API (ADR-243). The change is checked against the
+/// configuration the node applies (ADR-040, ADR-191): those files or that version, every
+/// device and setting made through the API, and the change.
 /// Needs the operator role (or a `write` token).
 #[utoipa::path(put, path = "/api/v1/clients/{name}", tag = "config",
     params(("name" = String, Path, description = "The device's current name (or the name for a new one)."), DryRun),
     request_body = ClientInput,
     responses(
         (status = 200, body = ClientChange, description = "Applied (or, with dryRun, what would change)."),
-        (status = 409, body = Problem, description = "Defined in the config files (or in the cluster version a promoted primary builds on), or an Idempotency-Key reused for another request; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
+        (status = 409, body = Problem, description = "Defined in the config files, or an Idempotency-Key reused for another request; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
         (status = 412, body = Problem, description = "If-Match: the config changed since that version."),
         (status = 422, body = Problem, description = "The resulting configuration is invalid (e.g. an unknown group, or a match key another device has: the hint names that device to whoever may read every device); nothing is stored."),
         (status = 503, body = Problem, description = "Too many configuration changes are running at once (`Retry-After`: retry shortly)."),
@@ -2076,18 +2289,18 @@ pub(crate) async fn put_client(
 /// Delete a device named through the API.
 ///
 /// Its queries, past and future, go back to showing the address, and it leaves its groups
-/// (the `default` group applies). Devices from the config files can't be deleted here (409),
-/// nor, on a primary promoted from replica, those of the cluster version it builds on. A device
-/// stored through the API that isn't in effect (the files or that version have a device of its
-/// name, or the devices and settings made through the API don't apply) is removed too, even
-/// while they still don't apply after it (`warnings` then say why, ADR-191). Needs the operator
-/// role (or a `write` token).
+/// (the `default` group applies). Devices from the config files can't be deleted here (409);
+/// on a primary promoted from replica, devices inherited from the cluster version it builds on
+/// can be deleted through the API (ADR-243). A device stored through the API that isn't in
+/// effect (the config files have a device of its name, or the devices and settings made
+/// through the API don't apply) is removed too, even while they still don't apply after it
+/// (`warnings` then say why, ADR-191). Needs the operator role (or a `write` token).
 #[utoipa::path(delete, path = "/api/v1/clients/{name}", tag = "config",
     params(("name" = String, Path, description = "The device's name."), DryRun),
     responses(
         (status = 200, body = ClientChange, description = "The result: removed (or, with dryRun, what would change)."),
         (status = 404, body = Problem, description = "No device by that name was created through the API."),
-        (status = 409, body = Problem, description = "Defined in the config files (or in the cluster version a promoted primary builds on); or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
+        (status = 409, body = Problem, description = "Defined in the config files; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
         (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
         (status = 422, body = Problem, description = "Without it the configuration would be invalid (e.g. a quick rule still names it); nothing is stored."),
         (status = 503, body = Problem, description = "Too many configuration changes are running at once (`Retry-After`: retry shortly)."),
@@ -2371,6 +2584,10 @@ pub(crate) const CHANGES_AT_ONCE: usize = 32;
 pub(crate) struct WriteGate {
     running: std::sync::Mutex<std::collections::HashSet<String>>,
     places: Arc<tokio::sync::Semaphore>,
+    /// REQ: API-014 (ADR-268) — one settings import plan at a time on this node: a preview is a dry
+    /// run, which `places` does not count, and each plans up to 500 entries (up to 20 seconds of
+    /// work); a second one is told to retry.
+    import: Arc<tokio::sync::Semaphore>,
 }
 
 impl WriteGate {
@@ -2378,7 +2595,24 @@ impl WriteGate {
         Self {
             running: std::sync::Mutex::new(std::collections::HashSet::new()),
             places: Arc::new(tokio::sync::Semaphore::new(CHANGES_AT_ONCE)),
+            import: Arc::new(tokio::sync::Semaphore::new(1)),
         }
+    }
+
+    /// A place among the changes running at once, if one is free (given back when dropped).
+    pub(crate) fn try_place(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.places).try_acquire_owned().ok()
+    }
+
+    /// REQ: API-014 (ADR-268) — the one place for a settings import to plan in, if it is free.
+    pub(crate) fn try_import_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.import).try_acquire_owned().ok()
+    }
+
+    /// Tests: the import place, until the permit is dropped.
+    #[cfg(test)]
+    pub(crate) fn take_import_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.try_import_slot()
     }
 
     /// Tests: every place, until the permit is dropped.
@@ -2407,7 +2641,7 @@ impl WriteGate {
 
 /// An Idempotency-Key whose first request is running; let go when dropped: when the change's
 /// task ends, or unwinds.
-struct KeyHeld {
+pub(crate) struct KeyHeld {
     gate: Arc<WriteGate>,
     key: String,
 }
@@ -2440,7 +2674,12 @@ pub(crate) fn idempotency_key(p: &crate::auth::Principal, raw: &str) -> Option<S
 /// second time: the answer is stored only once the first has finished). The lookup and the
 /// claim are one step, under the gate's lock. `Ok` holds the key until dropped; `Err` is the
 /// answer to send instead.
-fn claim_key(auth: &Auth, key: &str, request: &str, now: u64) -> Result<KeyHeld, Box<Response>> {
+pub(crate) fn claim_key(
+    auth: &Auth,
+    key: &str,
+    request: &str,
+    now: u64,
+) -> Result<KeyHeld, Box<Response>> {
     let gate = auth.write_gate();
     let mut running = gate
         .running
@@ -2567,6 +2806,7 @@ async fn write(
         if op.deleting() { "delete" } else { "put" }
     );
     let local_version = matches!(op, Op::Managed(ManagedKind::ListenInterfaces, _));
+    let hide_kind = op.credential_kind();
     let work = {
         let (backend, auth) = (Arc::clone(&backend), Arc::clone(&auth));
         async move {
@@ -2626,15 +2866,26 @@ async fn write(
                 }
                 // REQ: API-002, T8.2 (ADR-181) — security F3: the diff of a `409 cluster_pinned`
                 // shows a router's key files and username to an administrator only.
-                if !admin
-                    && let Some(d) = e
-                        .diff
-                        .as_deref_mut()
-                        .and_then(serde_json::Value::as_array_mut)
+                if let Some(d) = e
+                    .diff
+                    .as_deref_mut()
+                    .and_then(serde_json::Value::as_array_mut)
                 {
-                    crate::mask_router_diff(d);
+                    if !admin {
+                        crate::mask_router_diff(d);
+                    }
+                    // REQ: OPS-004, FLT-004 (ADR-240) — proxy credentials are never shown in diffs.
+                    crate::mask_outbound_diff(d);
+                    // REQ: API-002, FLT-004 (ADR-261) — nor those of an upstream or a list.
+                    crate::secret_fields::hide_diff(d);
                 }
                 e
+            });
+            // REQ: API-002, FLT-004 (ADR-261) — the entry before and after, as the answer, the
+            // audit entry and the replay of this request's key say it: without credentials.
+            let result = result.map(|mut c| {
+                crate::secret_fields::hide_change(hide_kind, &mut c);
+                c
             });
             // REQ: AGT-004, API-010 (ADR-064, ADR-191) — the audit entry records the whole answer;
             // a caller that may not read every device is shown of a device delete's answer only

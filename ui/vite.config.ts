@@ -16,6 +16,9 @@ export default defineConfig({
     modulePreload: { polyfill: false },
     // The binary serves these files under a strict CSP: never inline anything.
     assetsInlineLimit: 0,
+    // One stylesheet: the CSS of the lazy chunks (API explorer, settings transfer, language pack card) loads with the
+    // first page instead of with each chunk, which is smaller than four more files.
+    cssCodeSplit: false,
   },
   server: {
     proxy: { '/api': api, '/metrics': api },

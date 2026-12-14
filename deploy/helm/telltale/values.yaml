@@ -3,12 +3,12 @@
 # Shape.
 # - `allInOne`: one StatefulSet (resolver, API, UI, query log).
 # - `scaled` (CLU-009): that StatefulSet becomes the cluster's controller (primary, with the
-#   volume), plus `resolvers.replicas` resolver pods. The pods join the controller
-#   automatically with a generated Secret, take its configuration and lists, ship their query
-#   log to it, and come and go freely (ephemeral members). DNS is spread over every pod; the
-#   UI and API stay on the controller. A node outside Kubernetes (a Pi) can join too: see
-#   `cluster.advertise`.
-# - `daemonSet` (host-network resolvers) comes later.
+#   volume), plus `resolvers.replicas` resolver pods, or one resolver pod on every node with
+#   `resolvers.kind: DaemonSet`. The pods join the controller automatically with a generated
+#   Secret, take its configuration and lists, ship their query log to it, and come and go
+#   freely (ephemeral members). DNS is spread over every pod; the UI and API stay on the
+#   controller. A node outside Kubernetes (a Pi) can join too: see `cluster.advertise`.
+#   The top-level `hostNetwork` is refused with `mode: scaled`.
 mode: allInOne
 
 # REQ: CLU-009 — clustering (mode: scaled).
@@ -51,6 +51,13 @@ cluster:
     history: 20
 
 resolvers:
+  # `Deployment`: `replicas` pods placed by the scheduler.
+  # `DaemonSet`: one pod on every node that `nodeSelector`, `affinity` and `tolerations` allow.
+  # Changing it on an installed release replaces the object: until the new pods have joined,
+  # only the controller answers DNS (or the DNS Service has no endpoints when
+  # `service.dns.includeController` is `false`).
+  kind: Deployment
+  # How many resolver pods the Deployment runs. Not used with `kind: DaemonSet`.
   replicas: 2
   # Seconds the controller keeps a resolver pod it no longer hears from.
   ephemeralTtlSeconds: 600
@@ -78,7 +85,8 @@ resolvers:
   podAnnotations: {}
   nodeSelector: {}
   tolerations: []
-  # e.g. spread the pods: podAntiAffinity on app.kubernetes.io/component: resolver
+  # e.g. spread a Deployment's pods: podAntiAffinity on app.kubernetes.io/component: resolver.
+  # Not a required one with a DaemonSet: its rollout's new pod would never be scheduled.
   affinity: {}
 
 image:
@@ -96,6 +104,14 @@ fullnameOverride: ""
 config: |
   [node]
   # workers = 0  # auto: CPU limit or cores
+
+# REQ: OPS-005, OPS-002 (ADR-280) — how the pods say their configuration is managed: `file` or
+# `gitops`, written as `[cluster] config_source` in the chart's own settings file, so every pod says
+# it. With `gitops` (Argo CD or Flux), a change made in the web UI or the API shows the TOML to add
+# to Git, and in a cluster whose configuration authority is `gitops` a node that doesn't say it only
+# coordinates when elected. Empty (the default): nothing is written and the pods say `file`.
+# A `config_source` in `config` wins over this value.
+configSource: ""
 
 # Bind DNS on the node's network directly (port 53): real client IPs and MAC addresses, no
 # NAT, no LoadBalancer needed. Binding 53 on the host needs root with only NET_BIND_SERVICE
@@ -159,6 +175,14 @@ service:
     loadBalancerClass: ""
     # e.g. metallb.universe.tf/loadBalancerIPs, io.cilium/lb-ipam-ips, kube-vip.io/loadbalancerIPs
     annotations: {}
+    # REQ: OPS-002, OPS-003, CLU-009 (ADR-241) — include the controller pod in the DNS Service in
+    # `mode: scaled`. Set to `false` so the DNS Service selects only the resolver pods and the
+    # controller stays dedicated to the web UI, API, filter lists, and storage (no effect in
+    # `mode: allInOne`). Refused when `service.dns.alsoServe.api` or `.cluster` is true, or with
+    # `resolvers.kind: Deployment` and `resolvers.replicas: 0`. When `false`, changing
+    # `resolvers.kind` on an installed release briefly leaves the DNS Service without endpoints
+    # while the new resolver pods start and join.
+    includeController: true
     # REQ: OPS-003 (T6.14) — one address for everything: the DNS Service also carries the UI/API
     # port and (scaled) the cluster port. Only the controller has those ports, so only it gets
     # that traffic. Use this instead of giving the api or cluster Service the DNS Service's IP:

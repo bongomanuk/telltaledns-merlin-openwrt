@@ -130,6 +130,7 @@
       "description": "Cluster identity (full cluster settings arrive with M5).",
       "$ref": "#/$defs/ClusterConfig",
       "default": {
+        "accept_shared_plugins": false,
         "bootstrap_secret_file": null,
         "config_source": "file",
         "eligible": true,
@@ -165,6 +166,13 @@
       "default": {
         "edns_payload": 1232,
         "nsid": false
+      }
+    },
+    "dnsmasq_leases": {
+      "description": "REQ: FLT-006, API-010, T8.2 (ADR-267, GitHub issue #150) — lease files of a `dnsmasq` that\nruns on this host: each names the devices in it, and, with `identify`, lets their MAC\naddresses identify them. Node-local (a path on this node's own disk), written in the node's\nown file only, and not written while empty. An older version refuses the key: take the\nsection out before going back to one.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/DnsmasqLeases"
       }
     },
     "dnssec": {
@@ -306,9 +314,15 @@
         "drain_delay_secs": 0,
         "maintenance_default_secs": 3600,
         "name": "",
+        "post_quantum_key_exchange": true,
         "role": "all",
         "workers": 0
       }
+    },
+    "outbound": {
+      "description": "REQ: OPS-004, FLT-004 (ADR-240) — outbound HTTP fetches: the update check and URL lists.",
+      "$ref": "#/$defs/OutboundConfig",
+      "default": {}
     },
     "probe": {
       "description": "REQ: OBS-020 (T11.3) — synthetic probes: each DNS listener asked through its own\nprotocol on a schedule, plus extra targets; TLS certificate expiry.",
@@ -342,6 +356,14 @@
       "default": [],
       "items": {
         "$ref": "#/$defs/LocalRecord"
+      }
+    },
+    "reverse_dns": {
+      "description": "REQ: API-015 (T48.1) — devices named by the reverse-DNS (PTR) name of their address.",
+      "$ref": "#/$defs/ReverseDnsConfig",
+      "default": {
+        "enabled": false,
+        "networks": []
       }
     },
     "route": {
@@ -730,6 +752,16 @@
           "description": "An upstream's circuit breaker is open (one alert per upstream).",
           "type": "string",
           "const": "upstream_down"
+        },
+        {
+          "description": "REQ: OBS-010, UPS-013 (ADR-278) — a group's regular upstreams are all benched and one of its\nbackups answers (one alert per node and group). A node on an earlier version refuses a\nshared configuration with a rule of this kind.",
+          "type": "string",
+          "const": "group_on_backup"
+        },
+        {
+          "description": "REQ: OBS-010, UPS-013 (ADR-278) — nothing in a group answers: its regular upstreams and its\nbackups are all benched, or a group without backups has all its upstreams benched (one alert\nper node and group). A node on an earlier version refuses a shared configuration with a\nrule of this kind.",
+          "type": "string",
+          "const": "upstream_group_down"
         },
         {
           "description": "A cluster node isn't connected (one alert per node).",
@@ -1337,6 +1369,13 @@
       "description": "Client identification (`spec/03` §3 step 2).",
       "type": "object",
       "properties": {
+        "dhcp_push_sources": {
+          "description": "REQ: FLT-006, API-010, T8.2 (ADR-248) — the names of the DHCP servers on other hosts\n(`POST /api/v1/dhcp/leases`, its `source`) whose MAC addresses may identify devices, like\nthe MACs a `[[router]]` reports (`router_macs` must be on too). A pushed host name always\nnames a device; a source not listed here never identifies one by its MACs (the push says\nso: `identifies: false`). Each name is 1 to 64 of letters, digits, `.`, `_` and `-`; at\nmost 8 names. Empty (the default) = no pushed MAC identifies anything. The cluster shares\nit, and it is not written while it is empty: set it only once every node runs this\nversion (an older node refuses the key).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "infrastructure": {
           "description": "Addresses that are infrastructure, not devices: Kubernetes node and pod networks, a\nDocker bridge, a forwarding router. When > 90% of queries come from ≤ 3 of them, the\nUI warns that client IPs appear masked (OPS-003). Loopback, this host's default\ngateways, and `TELLTALE_NODE_IPS` (set by the Helm chart) are always included.",
           "type": "array",
@@ -1375,6 +1414,14 @@
           "description": "REQ: FLT-006 (ADR-183) — recognize a device named by its MAC address (`[[client]]`\n`match = [\"aa:bb:cc:dd:ee:ff\"]`) from the client lists of the routers (`[[router]]`) as\nwell as from this host's neighbor table: the MAC a router reports for an address, on this\nnode and on the cluster's other full members. That is what lets a device named by its MAC\nkeep its name, groups and rules when its address changes, also in a Docker bridge, a\nKubernetes pod or another VLAN, where the neighbor table sees nothing. On by default;\n`false` keeps to the neighbor table and trusted EDNS MACs. The cluster shares it, so every\nnode identifies devices the same way, and it is not written while it is on: set it to\n`false` only once every node runs this version (an older node refuses the key). While it\nis on and a device is named by its MAC, each router is read at least every 10 minutes\n(600 seconds), whatever its `interval_secs`, and a router silent for 15 minutes\nidentifies nothing.",
           "type": "boolean"
         },
+        "trust_edns_ecs_from": {
+          "description": "REQ: FLT-006 (ADR-238) — forwarders (`CoreDNS`: `rewrite edns0 subnet set 32 128`) whose\nEDNS Client Subnet option names the client: one whole address (/32 or /128). Empty (the\ndefault) = ignore the option: any client could send it and claim another device's\nidentity. List only forwarders that replace the option their own clients send. The\ncluster shares it: set it only once every node runs this version (an older node refuses\nthe key).",
+          "type": "array",
+          "items": {
+            "description": "IP network, e.g. \"192.168.0.0/16\" or \"fd00::/8\" (a bare address means a single host).",
+            "type": "string"
+          }
+        },
         "trust_edns_mac_from": {
           "description": "Forwarders whose EDNS MAC option (dnsmasq `add-mac`) is trusted. Empty = ignore the\noption: any client could send it and claim another device's identity.",
           "type": "array",
@@ -1390,6 +1437,11 @@
     "ClusterConfig": {
       "type": "object",
       "properties": {
+        "accept_shared_plugins": {
+          "description": "REQ: UPS-011, CLU-003 (ADR-251) — run the plugin upstreams (`exec://`, `unix://`, or\nany with `args`) that the cluster's shared configuration names. Off (the default): this\nnode runs one only when its own configuration file defines an upstream with the same\nname, `url` and `args` (and not `node_only`); it leaves the others out of what it runs,\nwhat named them is adjusted (an upstream group loses them as members, and a group left\nwithout members, with the routes that named it, is left out: the names of those routes\nare answered by the default upstream group, or by none if `default` itself is left out; a client group that named it uses the\ndefault), and the rest of the shared configuration applies as usual. The same definition\nonly allows the plugin to run: the entry that runs is the cluster's, with its other fields.\nWhat the node\npublishes if it becomes primary still has them. Plugin upstreams in this node's own\nconfiguration files that only it has (`node_only = true`), and on a primary or a single\nnode reading its own files or its Git source, run as before. Node-local: never sent to\nother nodes. Set it, once every node runs a version that knows it, on every node that\nshould run the plugins the cluster publishes.",
+          "type": "boolean",
+          "default": false
+        },
         "bootstrap_secret_file": {
           "description": "A shared join secret, in a file (e.g. a Kubernetes Secret). A node holding the cluster\nkey accepts it like a join token that never expires; a node with `join_url` joins with\nit on first start.",
           "type": [
@@ -1566,6 +1618,30 @@
           "description": "REQ: DNS-021 (T12.4) — answer the NSID option (RFC 5001) with this node's name, so\n`dig +nsid` says which node or pod answered (behind a shared address, say). Only for\nqueries that ask for it.",
           "type": "boolean",
           "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "DnsmasqLeases": {
+      "description": "REQ: FLT-006, API-010, T8.2 (ADR-267, GitHub issue #150) — one lease file of a `dnsmasq` on this\nhost (`[[dnsmasq_leases]]`, at most [`MAX_DNSMASQ_LEASES`]). The node reads it itself, with no\nnetwork call and no token, every few seconds, and holds what it says as a pushed set\n(`file:<name>`, ADR-248). A host name always names a device. The MAC addresses in it identify\ndevices (like a `[[router]]`'s list) only with `identify = true`, `[clients] router_macs` on,\nand a file that is a regular file owned by root or by the user the node runs as and that group\nand others cannot write. The path is a file on this node's own disk, so the section is\nnode-local: never replicated, never set through the API or the UI.",
+      "type": "object",
+      "properties": {
+        "identify": {
+          "description": "`true`: the MAC addresses in the file may identify devices, as a router's do (needs\n`[clients] router_macs`, and a file owned by root or the node's user that group and others\ncannot write; otherwise names only). `false` (the default): host names only.",
+          "type": "boolean",
+          "default": false
+        },
+        "name": {
+          "description": "This source's name in logs, metrics and the leases list: 1 to 64 of letters, digits, `.`,\n`_` and `-`. Two entries need a name each.",
+          "type": "string",
+          "default": "dnsmasq",
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
+        "path": {
+          "description": "Absolute path of the lease file (dnsmasq's `dhcp-leasefile`: `/tmp/dhcp.leases` on `OpenWrt`).\nA regular file of at most 1 MiB. The node only reads it.",
+          "type": "string",
+          "default": "",
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         }
       },
       "additionalProperties": false
@@ -2046,7 +2122,7 @@
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         },
         "max_bytes": {
-          "description": "Largest file accepted.",
+          "description": "Largest file accepted, at most 64 MiB. A fetch reads at most 16 times this in all.",
           "default": "1MiB",
           "oneOf": [
             {
@@ -2695,6 +2771,11 @@
           "default": "",
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         },
+        "post_quantum_key_exchange": {
+          "description": "REQ: DNS-002, UPS-001 (ADR-247) — offer the hybrid post-quantum key exchange\n(`X25519MLKEM768`) first in every TLS and QUIC handshake of this node: its DoT, DoH, DoQ\nand DoH3 listeners, the API's HTTPS port, the cluster channel, and everything it dials\n(encrypted upstreams, list downloads, the update check, webhooks, router consoles, mail and\nsyslog over TLS). A peer that doesn't know it still connects with a classic group (X25519,\nP-256 or P-384). The hybrid hello is about 1.2 KiB larger, and a network device that\ncannot take a hello of that size drops such connections: set `false` to take every ML-KEM\ngroup out, so the node uses classic groups only. The cost: the keys of a recorded session\nare not protected against a later decryption by a quantum computer. Node-local (never\nreplicated), read once at start-up: a change takes effect after a restart.",
+          "type": "boolean",
+          "default": true
+        },
         "role": {
           "description": "Process role.",
           "$ref": "#/$defs/Role",
@@ -2733,6 +2814,10 @@
             "description": "IP network, e.g. \"192.168.0.0/16\" or \"fd00::/8\" (a bare address means a single host).",
             "type": "string"
           }
+        },
+        "auto_start": {
+          "description": "REQ: API-004 (issue #193, ADR-263) — start the sign-in with the provider for a visitor who is\nnot signed in, without a click, instead of showing the \"Sign in with ...\" button. It takes\neffect only when exactly one `[[auth.oidc.provider]]` is set, `disable_local_login` is on,\nand the password form is not offered to that visitor (they are outside\n`allowed_admin_networks`): a visitor who is offered the form still gets the page, as today.\nAfter a sign-out, or when the provider refuses or the sign-in does not take, the page waits\nfor a click and says why. Set it only after every node runs a version that knows the key\n(an older one refuses to start with an unknown key), and remove it before a downgrade.\n`#/?autostart=off` on the sign-in page shows the button without starting. Default: false.",
+          "type": "boolean"
         },
         "disable_local_login": {
           "description": "Turn off password sign-in (and HTTP Basic) except for admins signing in from\n`allowed_admin_networks` (break-glass, for when the provider is down). That list is\nprivate networks and loopback unless you change it, so on a home or office network the\nsign-in form is still shown and the local admin can still sign in: this is a way in for\nwhen the provider is down, not a switch that hides the form. Narrow\n`allowed_admin_networks` to hide it from the rest of your network, or set it to `[]` to\nturn password sign-in off for everyone. Turning it on doesn't sign anyone out: earlier\nsessions and API tokens keep working.",
@@ -2932,6 +3017,21 @@
       },
       "additionalProperties": false
     },
+    "OutboundConfig": {
+      "description": "`[outbound]` (REQ: OPS-004, FLT-004, ADR-240) — the connections this node makes to fetch\nthings: its channel's release index and URL blocklists. DNS upstreams have their own proxy\nsetting (`[[upstream]] proxy`).",
+      "type": "object",
+      "properties": {
+        "proxy": {
+          "description": "Send outbound HTTP fetches through this proxy:\n`http://[user:password@]host:port` (HTTP CONNECT) or\n`socks5://[user:password@]host:port` (SOCKS5; `socks5h` is an alias). The host is an IP\naddress or a DNS name; the port is required. Credentials are sent verbatim (not\npercent-decoded) and are never logged, shown in the UI, or included in a support package.\nOmitted: a direct connection. Covers the update check (and Check now) and URL list\ndownloads, redirects included, and updates on reload without a restart. `http://` proxies\ntunnel via `CONNECT`, so `https://` list URLs are recommended (or the proxy must permit\n`CONNECT` on the target port).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        }
+      },
+      "additionalProperties": false
+    },
     "ProbeConfig": {
       "description": "REQ: OBS-020 (T11.3, ADR-107, `spec/06` §9) — synthetic probes: every `interval_secs`,\neach DNS listener is asked `probe.telltale.invalid` through its own protocol (UDP, TCP, DoT,\nDoH, DoH3, DoQ) from this node, and so is every extra target; each TLS listener's\ncertificate expiry is read from its file. Probes don't show in the query log or analytics.",
       "type": "object",
@@ -3073,7 +3173,7 @@
           "minimum": 0
         },
         "queries": {
-          "description": "Queries allowed per `window_secs` per client (token bucket; bursts up to this).",
+          "description": "Queries allowed per `window_secs` per client (token bucket; bursts up to this). A forwarder\nin `[clients] trust_edns_ecs_from` has ten times this for all the clients it names.",
           "type": "integer",
           "format": "uint32",
           "default": 1000,
@@ -3122,6 +3222,27 @@
             "null"
           ],
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ReverseDnsConfig": {
+      "description": "REQ: API-015 (T48.1, ADR-270) — devices without another name are named by the reverse-DNS\n(PTR) name of their address, looked up in the background the way a client's PTR query is\nanswered: local names and zones first, then the routes (forwarded domains, stub zones), then\nthe upstreams. Private addresses (RFC 6303) go upstream only through an explicit `[[route]]`\nunless `[special] private_ptr_nxdomain = false`. Shared by the whole cluster.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Look up the reverse-DNS name of devices that have no other name (off by default). A name\nyou give a device, its router's DHCP name, and its mDNS name come first.",
+          "type": "boolean",
+          "default": false
+        },
+        "networks": {
+          "description": "Only devices in these networks are looked up (addresses or networks, at most 1,000).\nEmpty: none; `0.0.0.0/0` and `::/0` cover every address. List the networks your own\nreverse zones cover so other devices' addresses never reach the upstreams.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "description": "IP network, e.g. \"192.168.0.0/16\" or \"fd00::/8\" (a bare address means a single host).",
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false
@@ -4086,7 +4207,7 @@
           "$ref": "#/$defs/DohMethod"
         },
         "ecs": {
-          "description": "REQ: DNS-015 (T7.23) — EDNS Client Subnet: `strip` (default: clients' subnets are\nnever sent), a subnet to send instead (`203.0.113.0/24`), so CDNs answer for that\narea without learning client addresses, or (T9.9) `client`: each client's own /24\n(IPv4) or /56 (IPv6), for public clients only, with answers cached per subnet.",
+          "description": "REQ: DNS-015 (T7.23) — EDNS Client Subnet: `strip` (default: clients' subnets are\nnever sent), a subnet to send instead (`203.0.113.0/24`), so CDNs answer for that\narea without learning client addresses, or (T9.9) `client`: each client's own /24\n(IPv4) or /56 (IPv6), for public clients only, with answers cached per subnet (that of\nthe client a forwarder in `[clients] trust_edns_ecs_from` names, not the forwarder's).",
           "type": [
             "string",
             "null"
@@ -4127,6 +4248,12 @@
         "loop_tag": {
           "description": "REQ: UPS-009 (ADR-192) — send the loop-detection EDNS option (code 65429, with this node's\nrandom tag) in every query forwarded to this upstream and to its own `bootstrap` servers,\nso a query that comes back to this node is dropped instead of going round. On by default.\n`false` leaves it out, for a resolver that drops every query carrying an EDNS option it\ndoesn't know. It doesn't fix a loop, it hides one: keep it on for any upstream that can\nsend queries back to this node. `false` is refused on a `recursive://` upstream (which\nnever sends the option) and toward this node, as far as the configuration tells: a\nloopback or unspecified address, `localhost` or a name under it, or a `[[listen]]`\naddress on any port, in the URL or in `bootstrap`. Validation reads no host, so it\ndoesn't see the machine's other addresses or names, a DNS stamp's address, or a resolver\nthat forwards back. Not written while it is on. Don't write this key until every node\nruns this version: an older node refuses it in its own file, and in a shared\nconfiguration (where only `false` is written) it stops converging.",
           "type": "boolean"
+        },
+        "max_backoff_secs": {
+          "description": "REQ: UPS-006 (ADR-276) — the longest, in seconds, that this upstream waits before it is\nchecked again once it is benched (its circuit breaker has opened). The first wait is 10\nseconds and doubles after each failed check, up to this; a check that succeeds starts it over\nat 10. Between 10 and 300, and 300 by default. With 30, an upstream that comes back is noticed\nwithin about 30 seconds however long it was down; with 10 it is checked every 10 seconds, six\nchecks a minute while it stays down. Not written while it is 300. Don't write this key until\nevery node runs this version: an older node refuses it in a shared configuration and stops\nconverging, and in its own file; it skips an upstream made in the web UI or the API that\ncarries it (and that the files don't define), with a warning, and then every upstream group\nthat lists that upstream as a member or a backup makes everything made in the web UI and\nthe API invalid on that node. Remove it from every upstream before you roll back.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
         },
         "name": {
           "description": "Unique name referenced by upstream groups.",
@@ -4267,6 +4394,14 @@
     "UpstreamGroup": {
       "type": "object",
       "properties": {
+        "backup": {
+          "description": "REQ: UPS-013 (ADR-264) — backup upstreams, in the order they are asked: asked only while\nno member of `members` has a closed circuit breaker (every one is benched), and then after\nthe members' own turn. No backup gets a name while a regular member's breaker is closed: a\nslow member, a SERVFAIL or REFUSED answer, a failing name and a DNSSEC retry never send a\nquery to one, except while an admin has this group ask its backups first for a failover\ntest (ADR-277). A backup is an upstream of its own (named under `[[upstream]]`), may serve\nseveral groups, and may be a regular member of another group, but not of this one; none can\nsend clients' subnets (`ecs = \"client\"`). The strategy applies to `members` only. It is\nhealth-checked like any upstream (the root's NS records, no client name). When every member\nand every backup is benched, all are asked at once. Not written while empty. Don't write\nthis key until every node runs this version: an older node refuses it in a shared\nconfiguration and stops converging, and remove it before you roll back.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+          }
+        },
         "members": {
           "description": "Upstream names, in priority order for `failover`.",
           "type": "array",

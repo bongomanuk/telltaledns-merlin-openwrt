@@ -13,6 +13,8 @@
 // REQ: NFR-003 — no unsafe outside telltale-net.
 #![forbid(unsafe_code)]
 
+pub mod alert_fields;
+mod depth;
 mod env;
 pub mod mute;
 pub mod safesearch;
@@ -21,6 +23,7 @@ pub mod schema;
 pub mod services;
 pub mod shared;
 mod types;
+pub mod url_secrets;
 mod validate;
 
 use std::fmt;
@@ -28,9 +31,15 @@ use std::path::Path;
 
 use toml::{Table, Value};
 
+pub use depth::{
+    MAX_LEVELS, MAX_NAME_PARTS, MAX_NESTING, MAX_TABLES, TooDeep, check_depth, table_count,
+};
 pub use env::{ENV_PREFIX, SITE_VAR, SiteEnv};
 pub use schema::*;
-pub use types::{ByteSize, Cidr, ListenAddr, SafeString, parse_octal_mode, parse_rfc3339};
+pub use types::{
+    ByteSize, Cidr, ListenAddr, Rfc3339Error, SafeString, parse_octal_mode, parse_rfc3339,
+    parse_rfc3339_parts,
+};
 pub use validate::{
     MAX_LISTS, MatchKey, UPSTREAM_SCHEMES, client_id_keyable_name, client_id_keyed, group_site,
     is_loopback_interface_name, probe_target, rule_device_known, valid_interface_name,
@@ -70,6 +79,7 @@ pub struct Loaded {
 pub struct Loader {
     layers: Vec<(String, Result<String, String>)>,
     env: Vec<(String, String)>,
+    stored: bool,
 }
 
 impl Loader {
@@ -117,6 +127,19 @@ impl Loader {
         self
     }
 
+    /// REQ: FLT-005, OBS-038, CLU-003 (GitHub issue #200) — the layers are configuration that was
+    /// accepted and stored earlier (the Git source's commit in use, read back from disk at every
+    /// reload), not what a person is writing now: an `expires` that is not a time that exists is
+    /// then a warning and the rule or mute counts as ended, as in any merged configuration
+    /// ([`validate_config`]), not an error that sets the whole stored text aside. A text that was
+    /// never a time stays an error. What is read when it is written (a file at start-up, a commit
+    /// when it is fetched) is not `stored`.
+    #[must_use]
+    pub fn stored(mut self) -> Self {
+        self.stored = true;
+        self
+    }
+
     /// Merges, applies env overrides, deserializes, and validates. Returns every error found.
     pub fn load(self) -> Result<Loaded, Vec<ConfigError>> {
         let mut errors = Vec::new();
@@ -127,11 +150,14 @@ impl Loader {
         for (origin, text) in &self.layers {
             match text {
                 Err(msg) => errors.push(ConfigError::new(origin.clone(), msg)),
-                Ok(text) => match text.parse::<Table>() {
+                // REQ: OPS-005, CLU-003 — the limits first: a text nested too deeply, or that makes
+                // too many tables, is an error before anything is built from it.
+                Ok(text) => match check_depth(text)
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| text.parse::<Table>().map_err(|e| e.to_string()))
+                {
                     Ok(t) => merge(&mut root, t),
-                    Err(e) => {
-                        errors.push(ConfigError::new(origin.clone(), e.to_string().trim_end()));
-                    }
+                    Err(e) => errors.push(ConfigError::new(origin.clone(), e.trim_end())),
                 },
             }
         }
@@ -140,29 +166,37 @@ impl Loader {
             return Err(errors);
         }
 
-        let config: Config = match serde_path_to_error::deserialize(Value::Table(root)) {
-            Ok(c) => c,
-            Err(e) => {
-                let path = e.path().to_string();
-                let path = if path == "." {
-                    "<root>".to_owned()
-                } else {
-                    path
-                };
-                // toml appends an "in `table`" context line; the path already says that.
-                let msg = e.into_inner().to_string();
-                let msg = msg.lines().next().unwrap_or_default().trim_end();
-                return Err(vec![ConfigError::new(path, msg)]);
-            }
-        };
+        let config: Config = deserialize_table(root).map_err(|e| vec![e])?;
 
-        warnings.extend(validate::validate(&config, &mut errors));
+        warnings.extend(validate::validate(&config, &mut errors, !self.stored));
         if errors.is_empty() {
             Ok(Loaded { config, warnings })
         } else {
             Err(errors)
         }
     }
+}
+
+/// Reads a TOML table as a `T` the way the loader reads the configuration, so an error names the key
+/// path it is at (`upstream[1].url`, `<root>` for the table itself) and a value the types cannot
+/// read is the first line of the parser's message.
+///
+/// REQ: OPS-005 — unknown keys error with their path. REQ: API-014 (ADR-269) — the settings file is
+/// read by this too, once: a second way to read the same types (`toml::from_str`, `Table::try_into`)
+/// is a second copy of every deserializer of every type in the binary.
+pub fn deserialize_table<T: serde::de::DeserializeOwned>(table: Table) -> Result<T, ConfigError> {
+    serde_path_to_error::deserialize(Value::Table(table)).map_err(|e| {
+        let path = e.path().to_string();
+        let path = if path == "." {
+            "<root>".to_owned()
+        } else {
+            path
+        };
+        // toml appends an "in `table`" context line; the path already says that.
+        let msg = e.into_inner().to_string();
+        let msg = msg.lines().next().unwrap_or_default().trim_end();
+        ConfigError::new(path, msg)
+    })
 }
 
 /// Deep-merges `over` into `base`: tables merge recursively, everything else replaces.
@@ -181,7 +215,7 @@ fn merge(base: &mut Table, over: Table) {
 /// ADR-040). Returns the warnings, or every error.
 pub fn validate_config(config: &Config) -> Result<Vec<String>, Vec<ConfigError>> {
     let mut errors = Vec::new();
-    let warnings = validate::validate(config, &mut errors);
+    let warnings = validate::validate(config, &mut errors, false);
     if errors.is_empty() {
         Ok(warnings)
     } else {

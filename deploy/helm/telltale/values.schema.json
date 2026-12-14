@@ -4,7 +4,7 @@
   "type": "object",
   "properties": {
     "mode": {
-      "description": "allInOne (one StatefulSet) or scaled (a controller StatefulSet plus resolver pods that join it, CLU-009). daemonSet comes later.",
+      "description": "allInOne (one StatefulSet) or scaled (a controller StatefulSet plus resolver pods that join it, CLU-009; resolvers.kind makes them a Deployment or a DaemonSet).",
       "enum": [
         "allInOne",
         "scaled"
@@ -20,6 +20,15 @@
     },
     "config": {
       "type": "string"
+    },
+    "configSource": {
+      "type": "string",
+      "description": "REQ: OPS-005, OPS-002 (ADR-280) — [cluster] config_source for every pod: file or gitops. Empty (the default) writes nothing.",
+      "enum": [
+        "",
+        "file",
+        "gitops"
+      ]
     },
     "encrypted": {
       "type": "object",
@@ -136,6 +145,10 @@
             "clusterIP": {
               "description": "REQ: FLT-017 \u2014 a fixed cluster address for the DNS Service (the kubelet's cluster DNS).",
               "type": "string"
+            },
+            "includeController": {
+              "description": "REQ: OPS-002, OPS-003, CLU-009 (ADR-241) \u2014 in mode: scaled, include the controller pod in the DNS Service (true) or select only the resolver pods (false).",
+              "type": "boolean"
             }
           }
         },
@@ -282,6 +295,13 @@
     "resolvers": {
       "type": "object",
       "properties": {
+        "kind": {
+          "description": "REQ: OPS-002 (ADR-239). The object that runs the resolver pods: a Deployment with resolvers.replicas pods, or a DaemonSet with one pod on every selected node.",
+          "enum": [
+            "Deployment",
+            "DaemonSet"
+          ]
+        },
         "replicas": {
           "type": "integer",
           "minimum": 0

@@ -114,28 +114,36 @@ test('dashboard shows traffic and top blocked names', async () => {
   await expect(heading('Upstreams')).toHaveCount(0);
 });
 
-// REQ: API-005 (ADR-157) — the previous dashboard is one address away: `#/?view=legacy` shows it
-// and the choice is remembered in this browser; `#/?view=new` (its quiet link) goes back. Nothing
-// else in the UI points at it.
-test('api_005 the previous dashboard is reachable and remembered', async () => {
+// REQ: API-005 (ADR-274) — the dashboard has one version. The address of the earlier one
+// (`#/?view=legacy`, or `#/?view=new`) shows it, with no link to another, and a choice an earlier
+// build stored in this browser (`dashboard.view`) is cleared when the page loads.
+test('api_005 the dashboard has one version: the old address shows it and a stored choice is cleared', async () => {
   await page.setViewportSize({ width: 1280, height: 800 });
+  const stored = () => page.evaluate(() => localStorage.getItem('dashboard.view'));
+  const one = async (what: string) => {
+    await expect(page.getByTestId('dashboard-chart'), what).toBeVisible();
+    await expect(page.getByTestId('dashboard-new-link'), what).toHaveCount(0);
+    await expect(page.getByText('Switch to the new dashboard'), what).toHaveCount(0);
+  };
+  // A browser that kept the earlier build's choice: the page loads the one dashboard and clears the key.
+  await page.goto('/#/queries');
+  await page.evaluate(() => localStorage.setItem('dashboard.view', 'legacy'));
+  expect(await stored()).toBe('legacy');
   await page.goto('/#/');
-  await expect(page.getByTestId('dashboard-chart')).toBeVisible();
-  await expect(page.getByTestId('dashboard-new-link')).toHaveCount(0);
-  await page.goto('/#/?view=legacy');
-  // The old page: its own chart card, no new chart.
-  await expect(page.getByRole('heading', { name: 'Queries by status' })).toBeVisible();
-  await expect(page.getByTestId('dashboard-chart')).toHaveCount(0);
-  // Remembered: away and back without the parameter.
+  await page.reload();
+  await one('a stored choice');
+  await expect.poll(stored, { message: 'the stored choice is cleared' }).toBeNull();
+  // The old addresses, each loaded afresh: the same dashboard, and nothing is stored again.
+  for (const view of ['legacy', 'new']) {
+    await page.goto(`/#/?view=${view}`);
+    await page.reload();
+    await one(`?view=${view}`);
+    expect(await stored(), `?view=${view} stores nothing`).toBeNull();
+  }
+  // Away and back without the parameter: still the one dashboard.
   await page.goto('/#/queries');
   await page.goto('/#/');
-  await expect(page.getByRole('heading', { name: 'Queries by status' })).toBeVisible();
-  // And back to the new one.
-  await page.getByTestId('dashboard-new-link').click();
-  await expect(page.getByTestId('dashboard-chart')).toBeVisible();
-  await page.goto('/#/queries');
-  await page.goto('/#/');
-  await expect(page.getByTestId('dashboard-chart')).toBeVisible();
+  await one('back without the parameter');
 });
 
 // REQ: OBS-026 — the traffic map: the real queries above (ads.e2e.test blocked, nas.e2e.test
@@ -197,7 +205,7 @@ test('query log finds the blocked query and explains it', async () => {
     await expect(page.locator('table.log tbody tr').first()).toContainText('blocked', { timeout: 2000 });
   }).toPass({ timeout: 20_000 });
   await expect(page.locator('table.log tbody tr').first()).toContainText('e2e-block');
-  await page.getByRole('button', { name: 'Why?' }).first().click();
+  await page.getByRole('button', { name: 'Explain & rule' }).first().click();
   const drawer = page.getByRole('dialog');
   await expect(drawer).toContainText('e2e-block');
   await expect(drawer).toContainText('★');
@@ -291,6 +299,9 @@ test('explain page', async () => {
 
 test('the menu links to the project on GitHub and its site', async () => {
   await page.goto('/#/');
+  const brand = page.locator('nav.side a.brand');
+  await expect(brand).toHaveAttribute('href', 'https://github.com/paimonsoror/telltaledns');
+  await expect(brand).toHaveAttribute('target', '_blank');
   const gh = page.getByRole('link', { name: 'TelltaleDNS on GitHub' });
   await expect(gh).toHaveAttribute('href', 'https://github.com/paimonsoror/telltaledns');
   await expect(gh).toHaveAttribute('target', '_blank');
@@ -382,10 +393,18 @@ test('obs_004 top clients split by status; the top lists follow the range', asyn
 // becomes a time, the range's sums one bucket's counts). Each keeps its width, so on a narrow
 // screen the legend doesn't rewrap and move the plot under the cursor.
 test('chart legend keeps its place while hovering', async () => {
-  // This legend is the shared Chart's (the previous dashboard, the Cache page); the new
-  // dashboard's chart has a legend of its own that doesn't change on hover (ADR-157).
-  await page.goto('/#/?view=legacy');
-  const card = page.locator('section.card.chart', { hasText: 'Queries by status' });
+  // This legend is the shared Chart's (the Cache page's charts); the dashboard's chart has a
+  // legend of its own that doesn't change on hover (ADR-157). Four nodes, a series each, give the
+  // legend enough items to wrap on a phone.
+  const end = Math.floor(Date.now() / 1000 / 15) * 15;
+  const stat = (node: string, k: number) => ({
+    answeredPercent: 80, bytes: 1e6, entries: 100, evictions: 0, hitPercent: 70, hits: 900, inserts: 500, misses: 100, node, prefetches: 0, staleServed: 0, uncacheable: 0, settings: null, sizing: null, warmStart: null,
+    history: Array.from({ length: 241 }, (_, i) => ({ answeredPercent: 55 + 8 * k + (i % 9), at: new Date((end - (240 - i) * 15) * 1000).toISOString(), bytes: 1e6, entries: 100, evictions: 0, hitPercent: 50 + 8 * k + (i % 7), lookups: 40 + 10 * k + (i % 13), prefetches: 0, staleServed: 0 })),
+  });
+  const nodes = ['pi', 'homelab-primary', 'homelab-pod-2', 'attic-resolver'];
+  await page.route('**/api/v1/cache/stats', (r) => r.fulfill({ json: { items: nodes.map(stat) } }));
+  await page.goto('/#/cache');
+  const card = page.locator('section.card.chart', { hasText: 'Answered from the cache' });
   const over = card.locator('.u-over');
   const layout = () =>
     card.evaluate((c) => {
@@ -410,9 +429,7 @@ test('chart legend keeps its place while hovering', async () => {
   }
   await page.mouse.move(0, 0);
   await page.setViewportSize({ width: 1280, height: 800 });
-  // The choice of the previous dashboard is remembered: put the new one back for the tests after.
-  await page.goto('/#/?view=new');
-  await expect(page.getByTestId('dashboard-chart')).toBeVisible();
+  await page.unroute('**/api/v1/cache/stats');
 });
 
 // REQ: OBS-016 — the dashboard's Service level card (Advanced view only): the server's
@@ -904,7 +921,9 @@ test('API tokens: created once, usable, revocable', async ({ request }) => {
   const auth = { authorization: `Bearer ${token}` };
   expect((await request.get('/api/v1/system/info', { headers: auth })).status()).toBe(200);
   expect((await request.get('/api/v1/system/info')).status()).toBe(401);
-  await page.getByRole('button', { name: 'Revoke' }).click();
+  // Revoke asks twice (API-003): the first click arms it, the second revokes.
+  await page.getByRole('button', { name: 'Revoke', exact: true }).click();
+  await page.getByRole('button', { name: 'Really revoke?', exact: true }).click();
   await expect(page.getByText('No tokens yet.')).toBeVisible();
   expect((await request.get('/api/v1/system/info', { headers: auth })).status()).toBe(401);
 });
@@ -1643,7 +1662,7 @@ test('api_011 explain says when a group sends its questions to its own upstream 
 test('flt_005 quick rule: allow for 1 hour from the query log', async () => {
   expect(await query('ads.e2e.test')).toBe(0); // blocked: 0.0.0.0
   await page.goto('/#/queries?status=blocked&name=ads.e2e.test&match=exact');
-  await page.getByRole('button', { name: 'Why?' }).first().click();
+  await page.getByRole('button', { name: 'Explain & rule' }).first().click();
   const form = page.getByTestId('quick-rule-form');
   await expect(form.getByRole('textbox', { name: 'Domain' })).toHaveValue('ads.e2e.test');
   await expect(form.getByRole('combobox', { name: 'Duration' })).toHaveValue('60');
@@ -2176,6 +2195,30 @@ test('api_002 upstreams and lists can be added, overridden, and reverted', async
   expect(await overrides()).toEqual([]);
 });
 
+// REQ: UPS-007, API-002 (ADR-273) — Remove on the group `default` shows the API's refusal, with its
+// hint, and the row stays (the server keeps the group, so later tests are not affected).
+test('ups_007 the Upstreams page shows why the group default is not removed', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto('/#/upstreams');
+  const groups = page.getByTestId('editor-upstream_group');
+  const row = groups.getByTestId('entry-row').filter({ hasText: 'default' });
+  await expect(row).toContainText('config file');
+  expectedRefusal = /status of 422/;
+  try {
+    await row.getByRole('button', { name: 'Remove' }).click();
+    const note = groups.getByRole('alert');
+    await expect(note).toContainText('the upstream group `default` takes the queries no route matches');
+    await expect(note).toContainText("can't be removed");
+    await expect(note).toContainText('change its members instead');
+    await expect(note).toContainText("Edit the group's members");
+    await expect(row).toHaveCount(1);
+    await expect(row).toContainText('config file');
+  } finally {
+    // The refusal is on the page, so its console message (which comes before it) is in.
+    expectedRefusal = null;
+  }
+});
+
 // REQ: AGT-012 (T8.6) — the Analyze page runs vqlog: a top list linked to the query log, a cost
 // estimate without scanning, and a mistake shown with its hint.
 test('agt_012 analyze page', async () => {
@@ -2442,6 +2485,22 @@ test('obs_010 alerts page: destinations, test, rules', async () => {
 
     await rules.getByTestId('entry-row').filter({ hasText: 'ui-disk' }).getByRole('button', { name: 'Remove' }).click();
     await expect(rules.getByTestId('entry-row').filter({ hasText: 'ui-disk' })).toHaveCount(0);
+
+    // ADR-278: the form offers the two kinds for a group on its backup and a group that is down.
+    await rules.getByRole('button', { name: 'Add rule' }).click();
+    await page.getByRole('textbox', { name: 'Name', exact: true }).fill('ui-group');
+    const when = page.getByLabel('When', { exact: true });
+    await expect(when.locator('option[value="group_on_backup"]')).toHaveCount(1);
+    await expect(when.locator('option[value="upstream_group_down"]')).toHaveCount(1);
+    await when.selectOption('upstream_group_down');
+    await page.getByRole('group', { name: 'Send to' }).getByLabel('ui-hook').check();
+    await page.getByRole('spinbutton', { name: 'For at least (seconds)' }).fill('30');
+    await page.getByRole('button', { name: 'Check' }).click();
+    await page.getByRole('button', { name: 'Apply' }).click();
+    const groupRow = rules.getByTestId('entry-row').filter({ hasText: 'ui-group' });
+    await expect(groupRow).toContainText('upstream_group_down → ui-hook');
+    await groupRow.getByRole('button', { name: 'Remove' }).click();
+    await expect(groupRow).toHaveCount(0);
     await row.getByRole('button', { name: 'Remove' }).click();
     await expect(row).toHaveCount(0);
   } finally {
@@ -4040,6 +4099,9 @@ test('obs_035 wall display link', async () => {
   expect((await wall.request.get('/api/v1/stats/slo', { headers: { authorization: `Bearer ${code}` } })).status()).toBe(401);
 
   // Revoked: the screen is signed out.
+  // (Revoke asks twice: the first click arms it, the second revokes.)
+  await card.getByTestId('display-revoke').click();
+  await expect(card.getByTestId('display-revoke')).toHaveText('Really revoke?');
   await card.getByTestId('display-revoke').click();
   await expect(card.getByTestId('display-row')).toHaveCount(0);
   expect((await wall.request.get('/api/v1/stats/slo')).status()).toBe(401);
@@ -4614,11 +4676,11 @@ async function whyDrawerFor(client: string, shows: string, name = 'ads.e2e.test'
   await page.goto(`/#/queries?client=${client}&name=${name}&match=exact`);
   await expect(async () => {
     await page.reload();
-    await expect(page.getByRole('button', { name: 'Why?' }).first()).toBeVisible({ timeout: 2000 });
+    await expect(page.getByRole('button', { name: 'Explain & rule' }).first()).toBeVisible({ timeout: 2000 });
     await expect(page.locator('table.log tbody')).toContainText(shows, { timeout: 2000 });
   }).toPass({ timeout: 20_000 });
   opts.before?.();
-  await page.getByRole('button', { name: 'Why?' }).first().click();
+  await page.getByRole('button', { name: 'Explain & rule' }).first().click();
   return page.getByTestId('quick-rule-form');
 }
 
@@ -5023,14 +5085,14 @@ test('flt_005_quick_rule_viewer_why_drawer_asks_no_device_list', async ({ browse
     await vp.getByRole('button', { name: 'Sign in' }).click();
     await expect(vp.getByRole('heading', { name: 'Dashboard' })).toBeVisible({ timeout: 30_000 });
     await vp.goto('http://127.0.0.1:18054/#/queries?client=127.0.0.39&name=ads.e2e.test&match=exact');
-    await expect(vp.getByRole('button', { name: 'Why?' }).first()).toBeVisible({ timeout: 20_000 });
+    await expect(vp.getByRole('button', { name: 'Explain & rule' }).first()).toBeVisible({ timeout: 20_000 });
     const lists: string[] = [];
     vp.on('request', (r) => {
       // REQ: FLT-005, FLT-006 (issue #95) — nor for the address's identity, which only the form's MAC hint reads.
       const path = new URL(r.url()).pathname;
       if (path === '/api/v1/clients' || path.endsWith('/identity')) lists.push(r.url());
     });
-    await vp.getByRole('button', { name: 'Why?' }).first().click();
+    await vp.getByRole('button', { name: 'Explain & rule' }).first().click();
     await expect(vp.getByText('Explains how this query would be handled now')).toBeVisible();
     await expect(vp.getByTestId('quick-rule-form')).toHaveCount(0); // a viewer makes no rules
     await vp.waitForTimeout(500); // a request the drawer would still make would have been made
@@ -5473,7 +5535,7 @@ async function idDrawer(p: Page) {
   });
   await p.route('**/api/v1/queries?**', (route) => route.fulfill({ json: idPage([ID_ROW]) }));
   await p.goto('http://127.0.0.1:18054/#/queries');
-  await p.getByRole('button', { name: 'Why?' }).first().click();
+  await p.getByRole('button', { name: 'Explain & rule' }).first().click();
   return asked;
 }
 
@@ -5573,4 +5635,138 @@ test('flt_005 a viewer sees no quick rule form on the Why drawer of a client ID 
   } finally {
     await ctx.close();
   }
+});
+
+// REQ: FLT-005 (ADR-245, GitHub issue #151) — one-click Allow on a blocked query log row creates a
+// global allow rule with inline confirmation and one-click Undo.
+test('flt_005 one-click Allow and Undo on a blocked query log row', async () => {
+  await removeRules();
+  // Leave /queries first so the drawer left open by the preceding client-ID test unmounts.
+  await page.goto('/#/');
+  await page.goto('/#/queries?status=blocked&name=ads.e2e.test&match=exact');
+  const allowBtn = page.getByTestId('quick-allow').first();
+  await expect(allowBtn).toBeVisible();
+  await allowBtn.click();
+  await expect(page.getByTestId('quick-allowed').first()).toBeVisible();
+  const notice = page.getByTestId('quick-allow-notice');
+  await expect(notice).toBeVisible();
+  expect((await rulesNow()).some((r) => r.action === 'allow' && r.devices.length === 0 && r.groups.length === 0)).toBe(true);
+  await notice.getByRole('button', { name: 'Undo' }).click();
+  await expect(notice).toBeHidden();
+  expect(await rulesNow()).toEqual([]);
+});
+
+// REQ: OBS-003 (ADR-244, GitHub issue #161) — multi-day query log shows day separators, respects
+// the chosen display timezone, and displays the winning upstream.
+test('obs_003 query log day separators, timezone selector, and winning upstream', async () => {
+  await page.route('**/api/v1/queries?*', (route) =>
+    route.fulfill({
+      json: {
+        items: [
+          {
+            time: '2026-12-06T23:30:00.123Z',
+            tsUnixMicros: 1796599800123000,
+            client: '192.168.1.20',
+            name: 'example.com',
+            qtype: 'A',
+            status: 'forwarded',
+            rcode: 'NOERROR',
+            proto: 'udp',
+            upstream: 'quad9',
+            totalMs: 12.3,
+            upstreamMs: 11.8,
+            responseBytes: 64,
+            answers: 1,
+          },
+          {
+            time: '2026-12-05T10:15:00.456Z',
+            tsUnixMicros: 1796465700456000,
+            client: '192.168.1.20',
+            name: 'example.org',
+            qtype: 'A',
+            status: 'forwarded',
+            rcode: 'NOERROR',
+            proto: 'udp',
+            upstream: 'cloudflare',
+            totalMs: 8.1,
+            upstreamMs: 7.5,
+            responseBytes: 64,
+            answers: 1,
+          },
+        ],
+        scanned: { segments: 1, blocksRead: 1, blocksTotal: 1, rowsScanned: 2 },
+      },
+    }),
+  );
+  try {
+    await page.goto('/#/queries');
+    await expect(page.getByTestId('day-sep')).toHaveCount(2);
+    await expect(page.getByTestId('row-upstream').first()).toHaveText('quad9');
+    await page.getByTestId('qlog-tz').selectOption('UTC');
+    await expect(page.locator('table.log tbody tr:not(.day-sep)').first()).toContainText('23:30:00.123');
+    await page.getByTestId('qlog-tz').selectOption('Europe/Amsterdam');
+    // 23:30 UTC in December is 00:30 CET the next day.
+    await expect(page.locator('table.log tbody tr:not(.day-sep)').first()).toContainText('00:30:00.123');
+    await page.getByTestId('qlog-tz').selectOption('');
+  } finally {
+    await page.unroute('**/api/v1/queries?*');
+  }
+});
+
+// REQ: DNS-006, FLT-013, API-005 (ADR-246, GitHub issue #152) — Explain shows decoded local/cached
+// answer records, Cache lookup shows decoded cached records, and tables sort by column headers.
+test('dns_006 answer records in Explain and Cache lookup, and sortable table columns', async () => {
+  // Explain on the local record shows its A record directly.
+  await page.goto('/#/explain?name=nas.e2e.test&client=127.0.0.1');
+  await expect(page.getByTestId('explain-records')).toBeVisible();
+  await expect(page.getByTestId('explain-records')).toContainText('192.168.1.10');
+
+  // Cache lookup renders decoded answer records when present.
+  await page.route('**/api/v1/cache/lookup?*', (route) =>
+    route.fulfill({
+      json: {
+        name: 'www.example.com',
+        entries: [
+          {
+            node: null,
+            qtype: 'A',
+            rcode: 'NOERROR',
+            answers: 2,
+            authentic: false,
+            dnssecOk: false,
+            checkingDisabled: false,
+            ttlLeftSeconds: 120,
+            ageSeconds: 30,
+            bytes: 128,
+            hits: 5,
+            records: [
+              { name: 'www.example.com', rtype: 'CNAME', ttl: 120, value: 'cdn.example.net' },
+              { name: 'cdn.example.net', rtype: 'A', ttl: 120, value: '93.184.216.34' },
+            ],
+          },
+        ],
+      },
+    }),
+  );
+  try {
+    await page.goto('/#/cache');
+    const card = page.getByTestId('cache-card');
+    await card.locator('form input').fill('www.example.com');
+    await card.locator('form button').click();
+    const recs = page.getByTestId('cache-records');
+    await expect(recs).toBeVisible();
+    await expect(recs).toContainText('cdn.example.net');
+    await expect(recs).toContainText('93.184.216.34');
+  } finally {
+    await page.unroute('**/api/v1/cache/lookup?*');
+  }
+
+  // Sortable columns toggle aria-sort ascending/descending on Lists.
+  await page.goto('/#/lists');
+  const listHeader = page.locator('table th', { hasText: 'List' }).first();
+  await expect(listHeader).toHaveAttribute('aria-sort', 'none');
+  await listHeader.getByRole('button').click();
+  await expect(listHeader).toHaveAttribute('aria-sort', 'ascending');
+  await listHeader.getByRole('button').click();
+  await expect(listHeader).toHaveAttribute('aria-sort', 'descending');
 });

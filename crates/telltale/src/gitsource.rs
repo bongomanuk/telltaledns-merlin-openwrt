@@ -74,14 +74,24 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// The shared settings from the commit in use, as the JSON `with_shared` takes.
+///
+/// REQ: CLU-003, FLT-005 (GitHub issue #200) — the commit was checked when it was fetched
+/// ([`check`], strictly); this reads it back from disk at every reload, as stored: an `expires` that
+/// is not a time that exists, accepted before the calendar was checked, is a warning and the rule
+/// counts as ended, not a reason to drop the Git source's whole commit.
 pub(crate) fn shared(cfg: &Config) -> Option<serde_json::Value> {
     let text = std::fs::read_to_string(cluster_dir(cfg).join(SHARED)).ok()?;
-    parse(&text).ok()
+    parse(&text, true).ok()
 }
 
-/// Loads a commit's file as a TelltaleDNS configuration and returns its shared part.
-fn parse(text: &str) -> Result<serde_json::Value, String> {
-    let loaded = Loader::new().toml_str("git", text).load().map_err(|errs| {
+/// Loads a commit's file as a TelltaleDNS configuration and returns its shared part. `stored`: the
+/// file is a commit that was accepted earlier ([`Loader::stored`]), not one being checked.
+fn parse(text: &str, stored: bool) -> Result<serde_json::Value, String> {
+    let mut commit = Loader::new().toml_str("git", text);
+    if stored {
+        commit = commit.stored();
+    }
+    let loaded = commit.load().map_err(|errs| {
         errs.iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
@@ -93,7 +103,7 @@ fn parse(text: &str) -> Result<serde_json::Value, String> {
 /// Checks a commit's file: it must load, and the cluster's configuration it makes (merged
 /// with this node's own settings) must validate.
 fn check(file: &Config, text: &str) -> Result<(), String> {
-    let shared = parse(text)?;
+    let shared = parse(text, false)?;
     let merged = telltale_config::shared::with_shared(file, &shared).map_err(|errs| {
         errs.iter()
             .map(ToString::to_string)
@@ -169,6 +179,22 @@ impl telltale_git::Transport for Https {
             self.send(req, body).await
         })
     }
+    // REQ: CLU-003 (ADR-253) — inflating and resolving a pack is CPU work: it runs on a thread
+    // for blocking work, so a large pack never holds up the tasks on a runtime worker.
+    fn read_pack(
+        &self,
+        pack: Vec<u8>,
+        budget: telltale_git::pack::Budget,
+    ) -> telltale_git::BoxFut<
+        '_,
+        Result<std::collections::HashMap<String, telltale_git::pack::Object>, String>,
+    > {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || telltale_git::pack::read_within(&pack, budget))
+                .await
+                .map_err(|e| format!("reading the pack failed: {e}"))?
+        })
+    }
 }
 
 /// `Authorization` from a credentials file: `user:password`, or a bare token (GitHub's
@@ -189,7 +215,54 @@ fn auth_header(path: &str) -> Result<String, String> {
 }
 
 /// One poll: fetch, check, and keep the result. Returns whether the commit in use changed.
+///
+/// REQ: API-002, CLU-003 (ADR-261) — a failure's text names the repository (and the one the cluster
+/// is pinned to) as the Cluster page shows it: with no login and no key in the address. It is hidden
+/// here, where the text is made, so the status, the node's log, the cluster's event list and the page
+/// all hold the hidden form.
 async fn poll(cfg: &Config, g: &GitSourceConfig) -> Result<bool, (String, bool)> {
+    fetch_and_keep(cfg, g)
+        .await
+        .map_err(|(text, refused)| (hide_failure(cfg, &text), refused))
+}
+
+/// REQ: API-002, CLU-003 (ADR-261) — a failure's text with the repository's address and the one the
+/// cluster is pinned to, exactly as they are written (and without the `/` they may end in, which is
+/// how the transport names the repository), replaced by how they read hidden, and then any other
+/// address in the text hidden. The exact replacement comes first: the scan for addresses in a text
+/// ends an address at a space, a quote, a backtick or an angle bracket, which a password may hold.
+fn hide_failure(cfg: &Config, text: &str) -> String {
+    let mut known: Vec<String> = cfg
+        .cluster
+        .git
+        .iter()
+        .map(|g| g.repo.as_str().to_owned())
+        .chain(pin(cfg).map(|(repo, _, _)| repo))
+        .filter(|r| !r.is_empty())
+        .collect();
+    // The form without the closing `/`, as the transport names the repository.
+    let trimmed: Vec<String> = known
+        .iter()
+        .map(|r| r.trim_end_matches('/'))
+        .filter(|r| !r.is_empty() && !known.iter().any(|k| k == r))
+        .map(ToOwned::to_owned)
+        .collect();
+    known.extend(trimmed);
+    // The longer first, so an address that holds another is replaced whole (the address as it is
+    // configured goes before its form without the `/`).
+    known.sort_by_key(|r| std::cmp::Reverse(r.len()));
+    let mut out = text.to_owned();
+    for repo in &known {
+        let hidden = shown(repo);
+        if hidden != *repo {
+            out = out.replace(repo.as_str(), &hidden);
+        }
+    }
+    telltale_api::secret_fields::hide_urls_in_text(&out)
+}
+
+/// [`poll`], with the failure text as it was made.
+async fn fetch_and_keep(cfg: &Config, g: &GitSourceConfig) -> Result<bool, (String, bool)> {
     // A promoted node fetches only from the source the cluster is pinned to.
     if let Some((repo, git_ref, path)) = pin(cfg)
         && (repo.as_str(), git_ref.as_str(), path.as_str())
@@ -330,7 +403,7 @@ pub(crate) async fn run(
                         &telltale_api::auth::Actor::system("git"),
                         "config.git",
                         s.commit.as_deref().unwrap_or(""),
-                        &serde_json::json!({ "author": s.author, "subject": s.subject, "signedBy": s.signed_by, "repo": g.repo.as_str() }),
+                        &serde_json::json!({ "author": s.author, "subject": s.subject, "signedBy": s.signed_by, "repo": shown(g.repo.as_str()) }),
                     );
                 }
                 // REQ: OBS-033 — the marker says Git, and the commit's author.
@@ -348,24 +421,34 @@ pub(crate) async fn run(
                 }
             }
             Ok(false) => {}
-            Err((e, refused)) => {
-                let mut st = status(&cfg).unwrap_or_default();
-                let fresh = st.error.as_deref() != Some(e.as_str());
-                st.checked_ms = now_ms();
-                st.error = Some(e.clone());
-                st.refused = refused;
-                save_status(&cfg, &st);
-                if fresh {
-                    warn!(refused, "cluster: Git source: {e}");
-                    cluster.event(
-                        if refused { "git_refused" } else { "git_failed" },
-                        &cluster.identity.meta.node_id,
-                        e,
-                    );
-                }
-            }
+            Err((e, refused)) => failed(&cfg, &cluster, e, refused),
         }
     }
+}
+
+/// What a failed poll leaves: the status keeps the failure's text, and when it is a new one the node
+/// logs it and the cluster's event list gets it.
+fn failed(cfg: &Config, cluster: &Cluster, e: String, refused: bool) {
+    let mut st = status(cfg).unwrap_or_default();
+    let fresh = st.error.as_deref() != Some(e.as_str());
+    st.checked_ms = now_ms();
+    st.error = Some(e.clone());
+    st.refused = refused;
+    save_status(cfg, &st);
+    if fresh {
+        warn!(refused, "cluster: Git source: {e}");
+        cluster.event(
+            if refused { "git_refused" } else { "git_failed" },
+            &cluster.identity.meta.node_id,
+            e,
+        );
+    }
+}
+
+/// REQ: API-002, CLU-003 (ADR-261) — the repository's address as the Cluster page, the audit log
+/// and the API show it: the password of a user part and the values of a query are `(hidden)`.
+fn shown(repo: &str) -> String {
+    telltale_api::secret_fields::hide_url_credentials(repo)
 }
 
 /// The Git source as the Cluster page shows it: from this primary's polls, or from the
@@ -379,7 +462,7 @@ pub(crate) fn view(cfg: &Config, primary: bool) -> Option<telltale_api::model::C
     if primary && let Some(g) = &cfg.cluster.git {
         let s = status(cfg).unwrap_or_default();
         return Some(telltale_api::model::ClusterSource {
-            repo: g.repo.to_string(),
+            repo: shown(g.repo.as_str()),
             git_ref: g.git_ref.to_string(),
             path: g.path.to_string(),
             commit: s.commit.clone(),
@@ -388,13 +471,13 @@ pub(crate) fn view(cfg: &Config, primary: bool) -> Option<telltale_api::model::C
             subject: s.commit.as_ref().map(|_| s.subject.clone()),
             signed_by: s.signed_by,
             checked_at: at(s.checked_ms),
-            error: s.error,
+            error: s.error.map(|e| hide_failure(cfg, &e)),
             refused: s.refused,
         });
     }
     let m = crate::replication::last_applied(cfg)?.source?;
     Some(telltale_api::model::ClusterSource {
-        repo: m.repo,
+        repo: shown(&m.repo),
         git_ref: m.git_ref,
         path: m.path,
         commit: Some(m.commit),
@@ -428,13 +511,197 @@ pub(crate) fn webhook_ok(cfg: &Config, signature: Option<&str>, body: &[u8]) -> 
         *b = u8::from_str_radix(sig.get(i * 2..i * 2 + 2).unwrap_or("zz"), 16)
             .map_err(|_| "bad signature")?;
     }
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.trim().as_bytes());
-    ring::hmac::verify(&key, body, &want).map_err(|_| "the signature doesn't match".to_owned())
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret.trim().as_bytes());
+    aws_lc_rs::hmac::verify(&key, body, &want).map_err(|_| "the signature doesn't match".to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// REQ: API-002, CLU-003 (ADR-261) — the repository's address as the Cluster page shows it: the
+    /// password of a user part and the values of a query are `(hidden)`; the configuration holds the
+    /// address as written.
+    #[test]
+    fn api_002_the_git_source_view_shows_no_credentials_of_its_address() {
+        let mut cfg = Config::default();
+        cfg.cluster.git = Some(GitSourceConfig {
+            repo: "https://gu:SECRET_R1@git.example/r.git?token=SECRET_R2".into(),
+            git_ref: "main".into(),
+            path: "t.toml".into(),
+            credentials_file: None,
+            poll_secs: 60,
+            require_signed: false,
+            allowed_signers_file: None,
+            allow_rewind: false,
+            max_bytes: telltale_config::ByteSize::mib(1),
+            webhook_secret_file: None,
+        });
+        let v = view(&cfg, true).expect("the source of a primary with a repository");
+        assert_eq!(
+            v.repo,
+            "https://gu:(hidden)@git.example/r.git?token=(hidden)"
+        );
+        assert!(!format!("{v:?}").contains("SECRET_R"), "{v:?}");
+        assert_eq!(
+            shown("https://git.example/r.git"),
+            "https://git.example/r.git"
+        );
+    }
+
+    /// REQ: API-002, CLU-003 (ADR-261) — a poll that fails (here, as it does without a network: the
+    /// cluster is pinned to another source) says so with the repository's addresses as the Cluster
+    /// page shows them: the failure text, the status, the node's log line and the cluster's event
+    /// list hold no login and no key.
+    #[tokio::test]
+    async fn api_002_a_failed_git_poll_leaves_no_credentials_in_the_status_the_log_or_the_events() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.node.data_dir =
+            telltale_config::SafeString::new(tmp.path().to_string_lossy().into_owned()).unwrap();
+        let git = GitSourceConfig {
+            repo: "https://gu:SECRET_R1@git.example/r.git?token=SECRET_R2".into(),
+            git_ref: "main".into(),
+            path: "t.toml".into(),
+            credentials_file: None,
+            poll_secs: 60,
+            require_signed: false,
+            allowed_signers_file: None,
+            allow_rewind: false,
+            max_bytes: telltale_config::ByteSize::mib(1),
+            webhook_secret_file: None,
+        };
+        cfg.cluster.git = Some(git.clone());
+        std::fs::create_dir_all(cluster_dir(&cfg)).unwrap();
+        save_pin(
+            &cfg,
+            "https://pu:SECRET_R3@git2.example/r.git?key=SECRET_R4",
+            "main",
+            "t.toml",
+        );
+        let clean = |what: &str, text: &str| {
+            for secret in ["SECRET_R1", "SECRET_R2", "SECRET_R3", "SECRET_R4"] {
+                assert!(!text.contains(secret), "{what} shows {secret}: {text}");
+            }
+        };
+        let (e, refused) = poll(&cfg, &git).await.unwrap_err();
+        assert!(refused && e.contains("not fetching"), "{e}");
+        clean("the failure text", &e);
+        assert!(
+            e.contains("git.example/r.git?token=(hidden)")
+                && e.contains("git2.example/r.git?key=(hidden)"),
+            "it still says which addresses: {e}"
+        );
+        let id = telltale_cluster::node::Identity::init_with(
+            tmp.path(),
+            "home",
+            vec!["https://p:8443".into()],
+            "k8s",
+            "gitops",
+        )
+        .unwrap();
+        let cluster = Cluster::new(id, "0.1.0");
+        let ((), log) = crate::test_log::said(|| failed(&cfg, &cluster, e.clone(), refused));
+        let line = log
+            .iter()
+            .find(|(_, l)| l.contains("cluster: Git source"))
+            .map(|(_, l)| l.clone())
+            .expect("the failure is logged");
+        clean("the log line", &line);
+        let events = crate::cluster::events_view(&cluster);
+        assert!(
+            events.iter().any(|ev| ev.kind == "git_refused"),
+            "{events:?}"
+        );
+        clean("the event list", &format!("{events:?}"));
+        let st = status(&cfg).unwrap();
+        clean("the status", &format!("{st:?}"));
+        let shown = view(&cfg, true).unwrap();
+        clean("the Cluster page's source", &format!("{shown:?}"));
+        assert!(shown.error.is_some_and(|e| e.contains("not fetching")));
+    }
+
+    /// REQ: API-002, CLU-003 (ADR-261) — a repository address whose login holds a quote, a backtick or
+    /// an angle bracket, or whose query value holds a `'`, is replaced as it is configured (and as
+    /// the cluster is pinned to it), so a failure's text, the status and the Cluster page hold no part
+    /// of the login or the key, even where a text's scan for addresses would end the address early.
+    #[tokio::test]
+    async fn api_002_a_git_failure_hides_an_address_whose_login_holds_a_quote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.node.data_dir =
+            telltale_config::SafeString::new(tmp.path().to_string_lossy().into_owned()).unwrap();
+        let repo = "https://gu:pa\"ss_SECRET_R5@git.example/r.git?key=SEC'RET_R6";
+        let git = GitSourceConfig {
+            repo: telltale_config::SafeString::new(repo).unwrap(),
+            git_ref: "main".into(),
+            path: "t.toml".into(),
+            credentials_file: None,
+            poll_secs: 60,
+            require_signed: false,
+            allowed_signers_file: None,
+            allow_rewind: false,
+            max_bytes: telltale_config::ByteSize::mib(1),
+            webhook_secret_file: None,
+        };
+        cfg.cluster.git = Some(git.clone());
+        std::fs::create_dir_all(cluster_dir(&cfg)).unwrap();
+        let pinned = "https://pu:pa`ss_SECRET_R7<SECRET_R8@git2.example/r.git?k=a<b>SECRET_R9";
+        save_pin(&cfg, pinned, "main", "t.toml");
+        let clean = |what: &str, text: &str| {
+            for part in ["SECRET_R5", "RET_R6", "SECRET_R7", "SECRET_R8", "SECRET_R9"] {
+                assert!(!text.contains(part), "{what} shows {part}: {text}");
+            }
+        };
+        let (e, refused) = poll(&cfg, &git).await.unwrap_err();
+        assert!(refused && e.contains("not fetching"), "{e}");
+        clean("the failure text", &e);
+        assert!(
+            e.contains("git.example/r.git?key=(hidden)")
+                && e.contains("git2.example/r.git?k=(hidden)"),
+            "it still says which addresses: {e}"
+        );
+        // A status an earlier text was kept in, with the address as it is written, is shown hidden.
+        let mut st = status(&cfg).unwrap_or_default();
+        st.error = Some(format!("{repo}: HTTP 404"));
+        save_status(&cfg, &st);
+        let shown = view(&cfg, true).unwrap();
+        clean("the Cluster page's source", &format!("{shown:?}"));
+        let said = shown.error.expect("the status keeps the failure");
+        assert!(
+            said.contains("git.example/r.git?key=(hidden)") && said.contains("HTTP 404"),
+            "{said}"
+        );
+        // A configured address that ends in `/`: the transport names the repository without it (the
+        // request is made for the trimmed address), so the trimmed form is replaced as it is
+        // configured too, whatever the login holds.
+        let tmp = tempfile::tempdir().unwrap();
+        for c in ['\'', '"', '`', '<', ' ', 'x'] {
+            let slashed = format!("https://gu:pa{c}ss_SECRET_R10@git.example/r.git/");
+            let trimmed = slashed.trim_end_matches('/');
+            let mut cfg = Config::default();
+            cfg.node.data_dir =
+                telltale_config::SafeString::new(tmp.path().to_string_lossy().into_owned())
+                    .unwrap();
+            cfg.cluster.git = Some(GitSourceConfig {
+                repo: telltale_config::SafeString::new(slashed.as_str()).unwrap(),
+                ..git.clone()
+            });
+            for text in [
+                format!("{trimmed}: HTTP 404"),
+                format!("{slashed} didn't answer within 30s"),
+                format!("{trimmed}/info/refs?service=git-upload-pack: HTTP 404"),
+                format!("{slashed}: HTTP 404"),
+            ] {
+                let said = hide_failure(&cfg, &text);
+                assert!(
+                    !said.contains("SECRET_R10"),
+                    "a login with {c:?}, `{text}` is said as `{said}`"
+                );
+                assert!(said.contains("git.example/r.git"), "{said}");
+            }
+        }
+    }
 
     // REQ: CLU-003 — a commit's file must load and validate before it's used.
     #[test]
@@ -465,6 +732,67 @@ mod tests {
         );
     }
 
+    // REQ: CLU-003, FLT-005 (GitHub issue #200) — a commit is checked strictly once, when it is
+    // fetched: a quick rule whose `expires` is a day the calendar doesn't have is refused then. The
+    // commit that is in use is read back from disk at every reload, and it may have been accepted
+    // before the calendar was checked: it is read as the shared settings it was, not refused (that
+    // would drop the Git primary's whole source and leave the cluster on its own files), and the
+    // rule counts as ended.
+    #[test]
+    fn clu_003_a_stored_commit_with_an_expiry_that_does_not_exist_is_still_the_source() {
+        let rule = |at: &str| {
+            format!(
+                "[[rule]]\nid = \"r1\"\naction = \"block\"\ndomain = \"a.example\"\nexpires = \"{at}\"\n"
+            )
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.node.data_dir =
+            telltale_config::SafeString::new(tmp.path().to_string_lossy().into_owned()).unwrap();
+        std::fs::create_dir_all(cluster_dir(&cfg)).unwrap();
+        let keep = |text: &str| std::fs::write(cluster_dir(&cfg).join(SHARED), text).unwrap();
+
+        // A real date: stored and read back, as before.
+        keep(&rule("2099-03-01T00:00:00Z"));
+        let v = shared(&cfg).expect("a commit that was accepted");
+        assert_eq!(v["rule"][0]["id"], "r1");
+        // A day that does not exist (and an offset that does not): the stored commit is read, with the
+        // text as it is; it is the fetch-time check that refuses them.
+        for bad in [
+            "2099-02-31T00:00:00Z",
+            "2099-03-01T00:00:00+99:99",
+            "2099-03-01T00:00:00+-1:00",
+        ] {
+            keep(&rule(bad));
+            let v = shared(&cfg).unwrap_or_else(|| panic!("{bad}: the stored commit is dropped"));
+            assert_eq!(v["rule"][0]["expires"], bad, "{bad}");
+            let e = check(&cfg, &rule(bad)).expect_err(bad);
+            assert!(
+                e.contains("rule[0].expires") && e.contains(bad),
+                "{bad}: {e}"
+            );
+        }
+        // What was never a time is not read from disk either: a damaged file stays unread.
+        keep(&rule("next week"));
+        assert!(shared(&cfg).is_none());
+    }
+
+    // REQ: CLU-003 — a commit's file whose tables are nested beyond the limit is refused like any
+    // other file that can't be read, on a thread with the stack a worker thread has.
+    #[test]
+    fn clu_003_a_commit_nested_beyond_the_limit_is_refused() {
+        let open = format!("{{{}=", vec!["a"; 78].join("."));
+        let text = format!("x={}1{}\n", open.repeat(40), "}".repeat(40));
+        let said = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || check(&Config::default(), &text))
+            .unwrap()
+            .join()
+            .expect("reading it ends with an answer")
+            .expect_err("refused");
+        assert!(said.contains("nested"), "{said}");
+    }
+
     #[test]
     fn clu_003_webhooks_need_the_right_signature() {
         let tmp = tempfile::tempdir().unwrap();
@@ -485,8 +813,8 @@ mod tests {
                 telltale_config::SafeString::new(secret.to_string_lossy().into_owned()).unwrap(),
             ),
         });
-        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"s3cret");
-        let tag = ring::hmac::sign(&key, b"{}");
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, b"s3cret");
+        let tag = aws_lc_rs::hmac::sign(&key, b"{}");
         let hex = tag.as_ref().iter().fold(String::new(), |mut s, b| {
             use std::fmt::Write as _;
             let _ = write!(s, "{b:02x}");
@@ -495,5 +823,33 @@ mod tests {
         assert!(webhook_ok(&cfg, Some(&format!("sha256={hex}")), b"{}").is_ok());
         assert!(webhook_ok(&cfg, Some(&format!("sha256={hex}")), b"{\"x\":1}").is_err());
         assert!(webhook_ok(&cfg, None, b"{}").is_err());
+    }
+
+    /// REQ: CLU-003, NFR-005 — known answer: the documented `X-Hub-Signature-256` example (secret
+    /// `It's a Secret to Everybody`, body `Hello, World!`), computed outside this project.
+    #[test]
+    fn clu_003_webhook_signature_known_answer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret = tmp.path().join("hook");
+        std::fs::write(&secret, "It's a Secret to Everybody\n").unwrap();
+        let mut cfg = Config::default();
+        cfg.cluster.git = Some(GitSourceConfig {
+            repo: "https://example.com/r".into(),
+            git_ref: "main".into(),
+            path: "t.toml".into(),
+            credentials_file: None,
+            poll_secs: 60,
+            require_signed: false,
+            allowed_signers_file: None,
+            allow_rewind: false,
+            max_bytes: telltale_config::ByteSize::mib(1),
+            webhook_secret_file: Some(
+                telltale_config::SafeString::new(secret.to_string_lossy().into_owned()).unwrap(),
+            ),
+        });
+        let sig = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
+        assert!(webhook_ok(&cfg, Some(sig), b"Hello, World!").is_ok());
+        assert!(webhook_ok(&cfg, Some(sig), b"Hello, World?").is_err());
+        assert!(webhook_ok(&cfg, Some(&sig.replace("7571", "7572")), b"Hello, World!").is_err());
     }
 }

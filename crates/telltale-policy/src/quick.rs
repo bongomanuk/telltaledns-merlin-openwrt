@@ -93,6 +93,10 @@ pub struct QuickRules {
     rules: Vec<QuickRule>,
     /// xxh3 of the lowercase wire-format domain → rule indices.
     by_domain: HashMap<u64, Vec<u32>, BuildHasherDefault<PassThrough>>,
+    /// REQ: FLT-005 (GitHub issue #200) — the rules (ID, and the `expires` as written) whose
+    /// `expires` is not a time that exists. They have ended; the node that serves with the table
+    /// says so (this crate logs nothing).
+    unreadable: Vec<(Box<str>, Box<str>)>,
 }
 
 /// `example.com` → `\x07example\x03com\x00` (the wire form a query name has).
@@ -149,16 +153,22 @@ impl QuickRules {
                 RuleScope::Everyone
             };
             let idx = u32::try_from(t.rules.len()).unwrap_or(u32::MAX);
+            // REQ: FLT-005 (issue #200) — an `expires` that is not a time that exists (stored before
+            // the calendar was checked, or never a time) is an end that has passed (the epoch), never
+            // "no end" and never another date. Done once, here; `decide` is unchanged.
+            let expires = r.expires.as_deref().map(|text| {
+                telltale_config::parse_rfc3339(text).unwrap_or_else(|| {
+                    t.unreadable.push((r.id.as_str().into(), text.into()));
+                    0
+                })
+            });
             t.rules.push(QuickRule {
                 id: r.id.as_str().into(),
                 allow: r.action == RuleAction::Allow,
                 labels: u8::try_from(domain.split('.').count()).unwrap_or(u8::MAX),
                 domain: domain.into(),
                 scope,
-                expires: r
-                    .expires
-                    .as_deref()
-                    .and_then(telltale_config::parse_rfc3339),
+                expires,
                 note: r.note.as_deref().map(Into::into),
                 targets: r
                     .devices
@@ -175,6 +185,13 @@ impl QuickRules {
 
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
+    }
+
+    /// REQ: FLT-005 (GitHub issue #200) — the rules, by ID with their `expires` as written, whose
+    /// `expires` is not a time that exists: each counts as ended (it never matches, and
+    /// [`QuickRules::expired`] lists it). For the warning of the node that serves with the table.
+    pub fn unreadable_expiries(&self) -> &[(Box<str>, Box<str>)] {
+        &self.unreadable
     }
 
     /// The rule a query-log reference names ([`quick_ref`]), if it still exists.

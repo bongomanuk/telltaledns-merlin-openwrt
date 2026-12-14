@@ -141,7 +141,7 @@
       "summary": "TelltaleDNS watches your cluster's pods and names each pod address by its workload (media/deploy/jellyfin): a Deployment's replicas are one device, so its queries, anomalies, rhythm, and timeline survive every rollout.",
       "when": "You run apps in Kubernetes and want to see which workload asked for which domain, or give a namespace its own lists.",
       "example": "media/deploy/jellyfin talks to api.themoviedb.org every 15 minutes; label the media namespace telltaledns.io/group=media and every pod in it gets the media group's lists.",
-      "caution": "Pods show up as themselves only when they ask TelltaleDNS directly (the cluster's DNS pointed at it, or a workload's dnsConfig); through CoreDNS they all look like CoreDNS.",
+      "caution": "Pods show up as themselves only when they ask TelltaleDNS directly (the cluster's DNS pointed at it, or a workload's dnsConfig); through CoreDNS they all look like CoreDNS, unless it sends each pod's address and you trust it (clients.trust_edns_ecs_from).",
       "docs": "kubernetes#kubernetes-workloads-as-devices"
     },
     {
@@ -296,7 +296,7 @@
       "summary": "The public DNS servers TelltaleDNS asks for names it doesn't know yet, ideally encrypted so your ISP can't read them.",
       "when": "Choosing privacy (Quad9, Cloudflare) or filtering (family resolvers) at the source.",
       "example": "DNS over TLS to Cloudflare and Quad9, using whichever answers faster.",
-      "caution": "Every upstream you add sees the names you look up. A failing server is benched automatically.",
+      "caution": "Every upstream you add sees the names you look up. A failing server is benched automatically. A failover test (the Test failover button on this page in Advanced view, for admins, or `telltale ctl failover-test`) shows that a group's backups answer while the group asks them first; it does not show how quickly the group notices a real failure, or how soon it goes back after the regular upstream returns. The panel lists the checks before you start, and a bar at the top of the page shows the running test and ends it. Names already in this node's cache never reach the backups, and a regular upstream still answers when a backup is slow or fails; the result counts both.",
       "diagram": "upstream",
       "docs": "upstream-presets"
     },
@@ -328,8 +328,8 @@
       "term": "Configuration overrides",
       "summary": "Entries made here are stored on the server and shared with the cluster; the config files are never rewritten, so a file's entry can be overridden, hidden, or brought back.",
       "when": "You want to add a list or switch an upstream without editing files or redeploying.",
-      "example": "Edit the file's upstream 'quad9' to use DNS over TLS: the row shows 'overrides the file' until you revert it.",
-      "caution": "On a node configured from Git, also add the change to Git (the UI shows what to add), or a rebuild won't have it.",
+      "example": "Edit the file's upstream 'quad9' to use DNS over TLS: the row shows 'overrides the file' until you revert it. Under that badge the row says: \"The config file's entry is not used while this is set here; a change to it in the file has no effect until it is reverted to the file.\" Under 'hidden' it says: \"The config file's entry is not used while it is hidden.\"",
+      "caution": "On a node configured from Git, also add the change to Git (the UI shows what to add), or a rebuild won't have it. While Health lists that the settings saved from the web UI or API are not applied, the node runs the file's entries, and the badges still show what is saved.",
       "docs": "web-ui-api-and-agents#changing-the-configuration-in-the-ui"
     },
     {
@@ -373,7 +373,7 @@
       "summary": "Change your password; at least 10 characters, and a passphrase is easiest.",
       "when": "First sign-in, or if a password may have leaked.",
       "example": "correct-horse-battery-staple style passphrases are long and memorable.",
-      "caution": "Changing it signs out your other sessions.",
+      "caution": "Changing it signs out your other sessions. An account that signs in with a provider has no password here: the provider manages it.",
       "docs": "users-and-sign-in#users-and-sign-in"
     },
     {
@@ -392,7 +392,7 @@
       "summary": "After your password, a 6-digit code from an authenticator app; recovery codes get you in if the phone is lost.",
       "when": "Anyone who can change settings should turn it on.",
       "example": "Scan the QR code with any authenticator app, enter the code, and keep the recovery codes somewhere safe.",
-      "caution": "Lose both the phone and the recovery codes and an admin must reset it for you.",
+      "caution": "Lose both the phone and the recovery codes and an admin must reset it for you. An account that signs in with a provider has no two-factor setup here: the provider manages it.",
       "docs": "users-and-sign-in#users-and-sign-in"
     },
     {
@@ -401,28 +401,38 @@
       "term": "API tokens",
       "summary": "A secret for Homepage, Grafana, scripts, or AI agents to use the API without your password; revoke it any time.",
       "when": "Connecting another tool to TelltaleDNS.",
-      "example": "A read token for a Homepage widget, valid for a year.",
-      "caution": "Give each tool its own token with the smallest scope; the token is shown once.",
+      "example": "A read API token for a Homepage widget, valid for a year.",
+      "caution": "Give each tool its own API token with only what it needs; an API token is shown once.",
+      "docs": "web-ui-api-and-agents#api"
+    },
+    {
+      "id": "api-explorer",
+      "title": "Try API endpoints from the browser",
+      "term": "API explorer",
+      "summary": "Browse endpoints from this node's OpenAPI 3.1 spec, test calls with your session or a pasted API token, and copy curl commands.",
+      "when": "Building a script, checking an endpoint's response shape, or verifying what a newly scoped token can access.",
+      "example": "Paste a read-only token, run GET /api/v1/system/info (200), then confirm a write route returns 403.",
+      "caution": "Tokens pasted here stay in memory only and omit your browser cookie. Mutating routes default to dryRun=true when supported; live changes ask for confirmation first.",
       "docs": "web-ui-api-and-agents#api"
     },
     {
       "id": "token-scope",
-      "title": "What a token may do",
-      "term": "Token scope",
-      "summary": "read can look, write can also change settings like device names, admin can manage users; never more than its owner's role.",
-      "when": "Creating a token.",
-      "example": "Dashboards need read; a script that names devices needs write.",
-      "caution": "An admin token can create users: keep those rare and short-lived.",
+      "title": "What an API token may do",
+      "term": "API token role",
+      "summary": "A role API token acts as read (can look), write (can also change settings like device names) or admin (can change nearly everything except accounts), never more than its owner's role; with chosen permissions it holds only the ones you tick.",
+      "when": "Making an API token.",
+      "example": "Dashboards need read; a script that names devices needs write; an assistant that may only run the failover test gets chosen permissions.",
+      "caution": "An admin API token can change nearly everything except accounts: keep those rare and short-lived.",
       "docs": "web-ui-api-and-agents#api"
     },
     {
       "id": "agent-tokens",
       "title": "Let an AI assistant help, safely",
       "term": "Agent tokens",
-      "summary": "A token for an AI agent or automation that can do only what you tick, must say why it changes anything, and can be switched off for the whole cluster at once.",
+      "summary": "An API token for an AI assistant or automation that can do only the permissions you tick, must say why it changes anything, and can be switched off for the whole cluster at once.",
       "when": "You want an assistant to answer \"why is the TV slow?\" or tidy up device names, without giving it your account.",
-      "example": "A read-only token for an assistant with statistics and device names; a second token, restricted to the kids group, that can rename those devices.",
-      "caution": "The query log shows who looked up what: tick it only for agents you trust with that. Revoke a token here, or stop all agents with [agents] enabled = false.",
+      "example": "A read-only API token for an assistant with statistics and device names; a second one, restricted to the kids group, that can rename those devices; a third that may only run the failover test.",
+      "caution": "analytics:read shows statistics and top lists, health, the cluster, the cache (and what it holds for any named domain), the node's network interfaces and addresses, and for each device the names it asks most, how its queries are spaced, which nodes it asks and the domains it looked up; querylog:read shows the query log: who asked for what, when, and the answer. The guide's table lists every area of each permission. Revoke an API token here, or switch every agent token off with [agents] enabled = false.",
       "docs": "web-ui-api-and-agents#ai-agents-and-automation"
     },
     {
@@ -442,7 +452,7 @@
       "summary": "Lets tools like Prometheus send a username and password with each request instead of a token.",
       "when": "A tool can't send a bearer token.",
       "example": "A Prometheus scrape job with basic_auth.",
-      "caution": "Only over HTTPS: on plain HTTP anyone on the network path can read the password.",
+      "caution": "Only over HTTPS: on plain HTTP anyone on the network path can read the password. An account that signs in with a provider has no password here, so HTTP Basic is not available for it.",
       "docs": "users-and-sign-in#users-and-sign-in"
     },
     {
@@ -462,8 +472,18 @@
       "summary": "One file with your settings, users, API tokens, the devices and names you added, the audit log, and statistics history.",
       "when": "Before an upgrade, before moving to new hardware, or just to have a copy.",
       "example": "Download a backup on the old Pi, then run telltale backup restore on the new one.",
-      "caution": "The file holds password hashes: keep it private. The query log is only included from the command line (--include-qlog).",
+      "caution": "The file holds password hashes: keep it private. Downloading one needs you to be signed in (an API token can't); scripts and cron use telltale backup create. The query log is only included from the command line (--include-qlog).",
       "docs": "backups-and-moving-to-a-new-machine"
+    },
+    {
+      "id": "settings-transfer",
+      "title": "Move your settings to another install",
+      "term": "Settings export and import",
+      "summary": "Export writes the settings you made by hand (devices, local names, forwarded domains, quick rules, upstreams, lists, groups, schedules) to one file. Import reads such a file into another install, after a preview of what it would do.",
+      "when": "To set up a second install, or a new one, with what you made on this one, without the users, tokens and history a backup carries.",
+      "example": "Export on the old install, choose the file here on the new one, read the preview, then import. Something that already exists there is left alone, never replaced.",
+      "caution": "The file names your devices with their MAC addresses: keep it private, like a backup. Logins, query values and header values are taken out of it, so an upstream that needed one comes in without it and says so: put the value back. An import can't be undone through the API: download a backup first.",
+      "docs": "exporting-settings"
     },
     {
       "id": "support-package",
@@ -583,7 +603,7 @@
       "summary": "The exact build (version, commit, channel), and whether a newer one exists on your channel, checked once a day against a signed release list.",
       "when": "Before reporting a problem, or to know when to update.",
       "example": "0.1.0-edge.60 · commit abc1234 · edge: Update available 0.1.0-edge.64.",
-      "caution": "TelltaleDNS never updates itself from the UI: follow the step shown for your install (self-update, a new image, or a chart upgrade), replicas first in a cluster. Turn the check off with [updates] check = false.",
+      "caution": "TelltaleDNS never updates itself from the UI: follow the step shown for your install (self-update, a new image, or a chart upgrade), replicas first in a cluster. Behind an egress proxy, [outbound] proxy (HTTP CONNECT or SOCKS5) carries the check and URL blocklist downloads. Turn the check off with [updates] check = false.",
       "docs": "versions-and-updates"
     },
     {
@@ -676,6 +696,16 @@
       "example": "Add connectivitycheck.gstatic.com and ntp.org, and the monitoring host 192.168.1.10: the top domains show what people use, and the probe's queries no longer fill the log.",
       "caution": "Excluded queries can't be searched later, and the dashboard's totals leave them out (Prometheus doesn't). Queries logged before stay. Under a Git-managed configuration, change [exclusions] in Git.",
       "docs": "monitoring#keeping-names-and-devices-out-of-the-log"
+    },
+    {
+      "id": "reverse-dns",
+      "title": "Device names from reverse DNS",
+      "term": "Reverse DNS (PTR) names",
+      "summary": "A device without another name is named by the PTR record of its address, asked like any other question.",
+      "when": "Your network already has PTR records for its devices.",
+      "example": "10.20.0.0/16 with a stub zone for 20.10.in-addr.arpa: 10.20.4.12 shows as pc12.corp.example.",
+      "caution": "Only listed networks are looked up (0.0.0.0/0 and ::/0: all). An address outside your own reverse zones goes to the upstreams.",
+      "docs": "names-from-reverse-dns"
     },
     {
       "id": "exemplars",

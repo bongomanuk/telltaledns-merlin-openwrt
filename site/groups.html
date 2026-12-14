@@ -101,7 +101,7 @@
         <li>a route for a domain, such as <code>home.arpa</code> to your router, so local names keep working for every group;</li>
         <li>a route that names the group;</li>
         <li>the group's upstream servers;</li>
-        <li><code>default</code>.</li>
+        <li><code>default</code>: the group that takes the queries no route matches. It can't be removed through the API, and a shared one can't be switched to <code>node_only</code>; change its members instead.</li>
       </ol>
       <p class="muted">Answers are cached per upstream group, so an answer from the family resolver is never served to a group that uses another. Cached answers cost nothing extra: the choice is made only when a question goes upstream.</p>
       <p class="muted">Reverse lookups of private addresses stay on your network: a group's upstream servers don't get them, only a route does (<a href="faq.html#q-ptr">reverse lookups</a>).</p>

@@ -111,7 +111,9 @@ error, like `[[client]] groups`).
   fallback (covers a resolver pod that started after the last push). A peer on an older build answers
   "unknown call" and is skipped. Resolver pods therefore identify pods on the query path within about
   2 s of the pod existing. The Pi receives the table too, for naming shipped rows; it never sees pod
-  traffic.
+  traffic. A resolver pod that starts stays unready (`workloads_pending`) until a table that names
+  the pods arrives, pulling every 2 s, for 30 s at most; after that it asks after 5, 10, 20 and then
+  every 30 s until one comes (ADR-249).
 - **History for names at read time (§6):** the controller also keeps `history: HashMap<[u8;16],
   SmallVec<(workload_idx, from_s, to_s)>>`, at most 8 intervals per address and 30 days, persisted to
   `<data_dir>/workloads.json` hourly and at shutdown, loaded at start. Peers get the history with the
@@ -131,7 +133,8 @@ synthetic address; the handler expands either to the addresses the workload held
 synthetic address or the text form directly.
 
 ## 7. Getting pod traffic to TelltaleDNS (decision; chart + docs, no resolver change)
-Pods must query TelltaleDNS **directly**; forwarding from CoreDNS hides them behind CoreDNS's address.
+Pods must query TelltaleDNS **directly**; forwarding from CoreDNS hides them behind CoreDNS's address
+(unless it sends the pod's address in ECS and `[clients] trust_edns_ecs_from` lists it, ADR-238).
 Two supported paths, documented in `running.md` ("Kubernetes workloads as devices") and NOTES:
 1. **Cluster-wide (recommended):** point the kubelet's cluster DNS at TelltaleDNS's Service address
    (k3s: `--cluster-dns=<clusterIP>` in `/etc/rancher/k3s/config.yaml`; kubeadm: `clusterDNS` in the
@@ -205,7 +208,9 @@ an `info` line and nothing else (not an error: the section is shared).
 `telltale_kubernetes_pods` and `telltale_kubernetes_workloads` gauges, `telltale_kubernetes_table_age_
 seconds`, `telltale_kubernetes_watch_errors_total`, `telltale_kubernetes_sync_total{result}`. Health
 (OBS-015): `kubernetes_stale` is **degraded** when enabled on this node and the table is older than 15
-minutes (reason text: "pods may be named by address until the API server is reachable"). PrometheusRule
+minutes (reason text: "pods may be named by address until the API server is reachable"); `kubernetes_table_missing`
+is **degraded** on a resolver pod that went 30 s without the table it waited for (ADR-249), until one comes.
+Both show on the overview's Kubernetes line. PrometheusRule
 `TelltaleDNSKubernetesWatchStale` on the same condition. No new `AlertWhen` (the health level covers it).
 
 ## 11. Performance

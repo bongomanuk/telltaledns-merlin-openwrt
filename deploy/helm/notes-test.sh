@@ -60,5 +60,34 @@ expect quiet "scaled, no resolver pods"                        "${scaled[@]}" --
 expect quiet "scaled, externalTrafficPolicy Cluster"           "${scaled[@]}" --set service.dns.externalTrafficPolicy=Cluster --set service.dns.alsoServe.cluster=true
 expect quiet "scaled, alsoServe off (the default)"             "${scaled[@]}"
 expect quiet "allInOne, the default mode"                      --set service.dns.alsoServe.cluster=true
+# REQ: OPS-002 (ADR-239).
+expect warn  "scaled, DaemonSet, replicas 0, alsoServe.cluster" "${scaled[@]}" --set resolvers.kind=DaemonSet --set resolvers.replicas=0 --set service.dns.alsoServe.cluster=true
+expect quiet "scaled, DaemonSet, alsoServe off"                "${scaled[@]}" --set resolvers.kind=DaemonSet
+
+# text present|absent "label" "text" <helm --set arguments...>
+text() {
+  local want=$1 label=$2 needle=$3 out got
+  shift 3
+  out=$(helm template notes-test "$tmp/chart" --show-only templates/zz-notes.yaml "$@" 2>&1) || { echo "FAIL: $label: helm failed"; fail=1; return; }
+  if grep -qF -- "$needle" <<<"$out"; then got=present; else got=absent; fi
+  if [ "$got" = "$want" ]; then echo "ok:   $label"; else echo "FAIL: $label: '$needle' is $got"; fail=1; fi
+}
+text present "DaemonSet: the notes describe it"            "get daemonset notes-test-telltale-resolver" "${scaled[@]}" --set resolvers.kind=DaemonSet
+text present "DaemonSet: replicas is not used"             "resolvers.replicas" "${scaled[@]}" --set resolvers.kind=DaemonSet
+text absent  "Deployment: no DaemonSet paragraph"          "DaemonSet" "${scaled[@]}"
+text absent  "allInOne: no DaemonSet paragraph"            "DaemonSet" --set resolvers.kind=DaemonSet
+text present "Deployment: the warning offers replicas: 0"  "resolvers.replicas: 0" "${scaled[@]}" --set service.dns.alsoServe.cluster=true
+text absent  "DaemonSet: the warning doesn't"              "resolvers.replicas: 0" "${scaled[@]}" --set resolvers.kind=DaemonSet --set service.dns.alsoServe.cluster=true
+text present "DaemonSet: a rollout surges"                 "needs room for two" "${scaled[@]}" --set resolvers.kind=DaemonSet
+
+# REQ: OPS-002, OPS-003, CLU-009 (ADR-241).
+text present "includeController=false: routes exclusively to resolvers"  "DNS queries go exclusively" "${scaled[@]}" --set service.dns.includeController=false
+text present "includeController=false: notes resolvers.kind gap"         "without endpoints while the new resolver pods start and join" "${scaled[@]}" --set service.dns.includeController=false
+text present "includeController=false (DaemonSet): notes both"           "without endpoints while the new resolver pods start and join" "${scaled[@]}" --set resolvers.kind=DaemonSet --set service.dns.includeController=false
+text absent  "includeController=true: no resolver-only paragraph"        "service.dns.includeController: false" "${scaled[@]}"
+text absent  "allInOne: no resolver-only paragraph"                      "service.dns.includeController: false" --set service.dns.includeController=false
+text present "includeController=false + api LB: notes resolver-only"     "selects only the" "${scaled[@]}" --set service.dns.includeController=false --set service.api.type=LoadBalancer
+text absent  "includeController=false + api LB: doesn't advise alsoServe" "For one address, set service.dns.alsoServe.api" "${scaled[@]}" --set service.dns.includeController=false --set service.api.type=LoadBalancer
+text present "includeController=true + api LB: keeps alsoServe hint"     "For one address, set service.dns.alsoServe.api" "${scaled[@]}" --set service.api.type=LoadBalancer
 
 exit "$fail"

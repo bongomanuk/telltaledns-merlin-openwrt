@@ -1,5 +1,8 @@
 //! `from` / `to` parameters (`spec/07` §1): RFC 3339 (`2026-10-03T12:00:00Z`, offsets
-//! allowed) or relative to now (`-24h`, `-15m`, `-30s`, `-7d`, `now`).
+//! allowed) or relative to now (`-24h`, `-15m`, `-30s`, `-7d`, `now`). An RFC 3339 time is read
+//! by the configuration's reader, so a day the calendar does not have is refused, not moved.
+
+use telltale_config::Rfc3339Error;
 
 /// Seconds since the Unix epoch for a time parameter, relative to `now_s`.
 pub fn parse_time(text: &str, now_s: u64) -> Result<u64, String> {
@@ -22,9 +25,9 @@ pub fn parse_time(text: &str, now_s: u64) -> Result<u64, String> {
         };
         return Ok(now_s.saturating_sub(n.saturating_mul(secs)));
     }
-    rfc3339(t).ok_or_else(|| {
-        format!("`{t}`: expected RFC 3339 time (2026-10-03T12:00:00Z) or a relative offset (-24h)")
-    })
+    rfc3339(t)
+        .map(|(secs, _)| secs)
+        .map_err(|why| refused(t, why))
 }
 
 /// REQ: OBS-024 (T13.1) — an end time the request may leave to the endpoint's default: `None`
@@ -42,7 +45,7 @@ pub fn parse_until(text: Option<&str>, now_s: u64) -> Result<Option<u64>, String
 /// milliseconds (a page cursor must not round to the second).
 pub fn parse_time_ms(text: &str, now_ms: u64) -> Result<u64, String> {
     let t = text.trim();
-    if let Some((secs, ms)) = rfc3339_parts(t) {
+    if let Ok((secs, ms)) = rfc3339(t) {
         return Ok(secs.saturating_mul(1000) + ms);
     }
     parse_time(t, now_ms / 1000).map(|s| {
@@ -54,71 +57,25 @@ pub fn parse_time_ms(text: &str, now_ms: u64) -> Result<u64, String> {
     })
 }
 
-/// Parses `YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)` to Unix seconds.
-fn rfc3339(text: &str) -> Option<u64> {
-    rfc3339_parts(text).map(|(s, _)| s)
+/// REQ: OBS-033, FLT-005 (GitHub issue #200) — Unix seconds and the fraction's milliseconds of an
+/// RFC 3339 time, read by the one reader the configuration uses
+/// ([`telltale_config::parse_rfc3339_parts`]): a time has to exist. The API has no time before 1970.
+fn rfc3339(text: &str) -> Result<(u64, u64), Rfc3339Error> {
+    let (secs, ms) = telltale_config::parse_rfc3339_parts(text)?;
+    u64::try_from(secs)
+        .map(|secs| (secs, u64::from(ms)))
+        .map_err(|_| Rfc3339Error::Form)
 }
 
-/// Unix seconds and the fraction's milliseconds.
-fn rfc3339_parts(text: &str) -> Option<(u64, u64)> {
-    let bytes = text.as_bytes();
-    let num = |r: std::ops::Range<usize>| -> Option<i64> {
-        let part = text.get(r)?;
-        part.bytes()
-            .all(|c| c.is_ascii_digit())
-            .then(|| part.parse().ok())?
-    };
-    if bytes.len() < 20
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || !matches!(bytes[10], b'T' | b't' | b' ')
-    {
-        return None;
+/// What a time parameter that is not a time says: the form that is expected, or what is wrong with
+/// a time that has the form (a day the calendar does not have, a UTC offset past 23:59).
+fn refused(t: &str, why: Rfc3339Error) -> String {
+    match why {
+        Rfc3339Error::Form => format!(
+            "`{t}`: expected RFC 3339 time (2026-10-03T12:00:00Z) or a relative offset (-24h)"
+        ),
+        _ => format!("`{t}`: {why}"),
     }
-    let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
-    let (hour, minute, second) = (num(11..13)?, num(14..16)?, num(17..19)?);
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
-        return None;
-    }
-    let mut rest = &text[19..];
-    let mut millis = 0;
-    if let Some(frac) = rest.strip_prefix('.') {
-        let digits = frac.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 {
-            return None;
-        }
-        millis = format!("{:0<3}", &frac[..digits.min(3)]).parse().ok()?;
-        rest = &frac[digits..];
-    }
-    let offset = match rest {
-        "Z" | "z" => 0,
-        _ if rest.len() == 6
-            && matches!(rest.as_bytes()[0], b'+' | b'-')
-            && rest.as_bytes()[3] == b':' =>
-        {
-            let oh: i64 = rest.get(1..3)?.parse().ok()?;
-            let om: i64 = rest.get(4..6)?.parse().ok()?;
-            let v = oh * 3600 + om * 60;
-            if rest.starts_with('-') { -v } else { v }
-        }
-        _ => return None,
-    };
-    let days = days_from_civil(year, month, day);
-    let secs = days * 86_400 + hour * 3600 + minute * 60 + second - offset;
-    u64::try_from(secs).ok().map(|s| (s, millis))
-}
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }
 
 /// RFC 3339 UTC with milliseconds for Unix microseconds.
@@ -223,5 +180,175 @@ mod tests {
         assert_eq!(parse_time_ms("now", now_ms), Ok(now_ms));
         assert_eq!(parse_time_ms("-1h", now_ms), Ok(1_791_068_400_000));
         assert!(parse_time_ms("yesterday", now_ms).is_err());
+    }
+
+    /// Times that do not exist (issue #200), and a word of what the answer says of each.
+    const NOT_A_TIME: &[(&str, &str)] = &[
+        ("2026-02-30T00:00:00Z", "exist"),
+        ("2026-02-31T00:00:00Z", "exist"),
+        ("2024-02-30T00:00:00Z", "exist"),
+        ("2025-02-29T00:00:00Z", "exist"),
+        ("2100-02-29T00:00:00Z", "exist"),
+        ("1900-02-29T00:00:00Z", "exist"),
+        ("2026-04-31T00:00:00Z", "exist"),
+        ("2026-06-31T00:00:00Z", "exist"),
+        ("2026-09-31T00:00:00Z", "exist"),
+        ("2026-11-31T00:00:00Z", "exist"),
+        ("2026-00-10T00:00:00Z", "exist"),
+        ("2026-13-10T00:00:00Z", "exist"),
+        ("2026-10-00T00:00:00Z", "exist"),
+        ("2026-10-32T00:00:00Z", "exist"),
+        ("2026-02-31t00:00:00z", "exist"),
+        ("2026-02-31 00:00:00Z", "exist"),
+        ("2026-02-31T00:00:00.5+01:00", "exist"),
+        ("2026-10-05T21:30:00+24:00", "offset"),
+        ("2026-10-05T21:30:00-24:00", "offset"),
+        ("2026-10-05T21:30:00+00:60", "offset"),
+        ("2026-10-05T21:30:00+99:99", "offset"),
+    ];
+
+    /// REQ: OBS-033 (GitHub issue #200) — a time parameter that names a day the calendar does not
+    /// have, or a UTC offset past 23:59, is a `400`-worthy error that says so, not another date.
+    /// Every door that reads a time parameter says it: the plain one, the one with milliseconds (a
+    /// page cursor) and the optional end.
+    #[test]
+    fn obs_033_time_parameters_refuse_times_that_do_not_exist() {
+        let now = 1_791_072_000;
+        for (bad, said) in NOT_A_TIME {
+            for e in [
+                parse_time(bad, now).unwrap_err(),
+                parse_time_ms(bad, now * 1000).unwrap_err(),
+                parse_until(Some(bad), now).unwrap_err(),
+            ] {
+                assert!(e.contains(bad) && e.contains(said), "{bad}: {e}");
+            }
+        }
+        // A text that is no time at all keeps the old sentence.
+        let e = parse_time("2026-10-04T00x00x00Z", now).unwrap_err();
+        assert!(e.contains("expected RFC 3339"), "{e}");
+    }
+
+    fn is_leap(y: i64) -> bool {
+        y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+    }
+
+    fn month_days(y: i64, m: usize) -> i64 {
+        match m {
+            2 if is_leap(y) => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        }
+    }
+
+    /// Days from 1970-01-01 to a date counted year by year and month by month (not the code's formula).
+    fn counted_days(y: i64, m: usize, d: i64) -> i64 {
+        let mut days = 0;
+        for year in 1970..y {
+            days += if is_leap(year) { 366 } else { 365 };
+        }
+        for month in 1..m {
+            days += month_days(y, month);
+        }
+        days + d - 1
+    }
+
+    /// REQ: OBS-033 — everything that was a time stays the same instant (seconds, and the
+    /// milliseconds of the fraction), in every spelling: the calendar check only refuses.
+    #[test]
+    fn obs_033_every_valid_time_keeps_its_instant() {
+        let now = 1_791_072_000;
+        let mut checked = 0u32;
+        for year in [
+            1971, 1972, 1999, 2000, 2001, 2004, 2024, 2025, 2026, 2038, 2100, 2399,
+        ] {
+            for month in 1..=12usize {
+                for day in [1, 15, month_days(year, month) - 1, month_days(year, month)] {
+                    let base = counted_days(year, month, day) * 86_400;
+                    for (clock, secs) in [
+                        ("00:00:00", 0),
+                        ("12:34:56", 12 * 3600 + 34 * 60 + 56),
+                        ("23:59:59", 86_399),
+                        ("23:59:60", 86_400),
+                    ] {
+                        for (zone, offset) in [
+                            ("Z", 0),
+                            ("z", 0),
+                            ("-00:00", 0),
+                            ("+01:00", 3600),
+                            ("-05:30", -(5 * 3600 + 1800)),
+                            ("+23:59", 23 * 3600 + 59 * 60),
+                            ("-23:59", -(23 * 3600 + 59 * 60)),
+                        ] {
+                            let want = u64::try_from(base + secs - offset).unwrap();
+                            for sep in ["T", "t", " "] {
+                                for (frac, ms) in
+                                    [("", 0), (".5", 500), (".123", 123), (".9876", 987)]
+                                {
+                                    let text = format!(
+                                        "{year:04}-{month:02}-{day:02}{sep}{clock}{frac}{zone}"
+                                    );
+                                    assert_eq!(parse_time(&text, now), Ok(want), "{text}");
+                                    assert_eq!(
+                                        parse_time_ms(&text, now * 1000),
+                                        Ok(want * 1000 + ms),
+                                        "{text}"
+                                    );
+                                    checked += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 50_000, "{checked}");
+        // The leap days, by name; the epoch; and a time before it, which the API has no number for.
+        assert_eq!(parse_time("1970-01-01T00:00:00Z", now), Ok(0));
+        assert!(parse_time("1969-12-31T23:59:59Z", now).is_err());
+        for (text, want) in [
+            ("2024-02-29T00:00:00Z", 1_709_164_800),
+            ("2000-02-29T00:00:00Z", 951_782_400),
+            ("2026-12-31T23:59:59Z", 1_798_761_599),
+            (" 2026-10-05T21:30:00Z ", 1_791_235_800),
+        ] {
+            assert_eq!(parse_time(text, now), Ok(want), "{text}");
+        }
+    }
+
+    /// REQ: OBS-033, FLT-005 — the API and the configuration read RFC 3339 times with one
+    /// implementation: over a corpus of good and bad texts they agree on whether it is a time and on
+    /// which instant (the API has no time before 1970).
+    #[test]
+    fn obs_033_the_api_and_the_configuration_read_the_same_times() {
+        let mut corpus: Vec<String> = NOT_A_TIME.iter().map(|(t, _)| (*t).to_owned()).collect();
+        corpus.extend(
+            [
+                "2024-02-29T00:00:00Z",
+                "2000-02-29T00:00:00.25Z",
+                "2026-12-31T23:59:60Z",
+                "2026-10-05T21:30:00-23:59",
+                "2026-10-05T21:30:00+23:59",
+                "2026-10-05T21:30:00+0200",
+                "2026-10-05T21:30:00",
+                "2026-10-05T21x30x00Z",
+                "2026-10-05T21:30x00Z",
+                "2026-10-05T21:30:00+-1:00",
+                "2026-10-05T21:30:00+1:00",
+                "2026-10-05T21:30:00.Z",
+                "2026-10-05T25:30:00Z",
+                "2026-10-05T21:60:00Z",
+                "2026-10-05T21:30:61Z",
+                "2026-10-05",
+                "tomorrow",
+                "1969-12-31T23:59:59Z",
+            ]
+            .map(str::to_owned),
+        );
+        for text in &corpus {
+            let api = parse_time(text, 0).ok();
+            let config = telltale_config::parse_rfc3339(text).and_then(|s| u64::try_from(s).ok());
+            assert_eq!(api, config, "{text}");
+        }
     }
 }

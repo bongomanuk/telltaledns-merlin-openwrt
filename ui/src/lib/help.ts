@@ -1,7 +1,8 @@
 // REQ: API-011, ADR-036 — the help glossary (docs/help/topics.json), shared with the site.
 // Every "?" in the UI names a topic id; `npm run check:help` (CI) proves each id exists and
 // every topic not marked `general` is used somewhere.
-import data from '../../../docs/help/topics.json';
+// Only `topics`: the file's `$comment` stays out of the bundle.
+import { topics as rawTopics } from '../../../docs/help/topics.json';
 import { tr } from './i18n';
 
 const { t } = tr('help');
@@ -22,7 +23,7 @@ export interface Topic {
   general?: boolean;
 }
 
-const topics = new Map<string, Topic>((data.topics as Topic[]).map((t) => [t.id, t]));
+const topics = new Map<string, Topic>((rawTopics as Topic[]).map((t) => [t.id, t]));
 
 /** The topic, or a stand-in that says it's missing (the CI check keeps this from shipping). */
 export function topic(id: string): Topic {

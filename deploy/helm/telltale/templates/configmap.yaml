@@ -1,5 +1,5 @@
 {{- if not (has .Values.mode (list "allInOne" "scaled")) }}
-{{- fail "mode: allInOne or scaled (daemonSet comes later)" }}
+{{- fail "mode: allInOne or scaled" }}
 {{- end }}
 {{- if and (include "telltale.scaled" .) .Values.hostNetwork }}
 {{- fail "mode: scaled with hostNetwork isn't supported yet: resolver pods would compete for port 53 on a node" }}
@@ -78,6 +78,12 @@ data:
 
     [api]
     listen = "0.0.0.0:{{ .Values.service.api.port }}"
+    {{- /* REQ: OPS-005, OPS-002 (ADR-280) — only when set: the default renders what it always did. */}}
+    {{- if .Values.configSource }}
+
+    [cluster]
+    config_source = {{ .Values.configSource | quote }}
+    {{- end }}
   # From values.config (later files override earlier ones).
   10-values.toml: |
     {{- .Values.config | nindent 4 }}

@@ -17,8 +17,9 @@ export interface paths {
          *     error, if it failed). Rules are checked on the cluster's primary; on another node
          *     `evaluating` is false. The destinations and rules themselves are configuration:
          *     `GET /api/v1/config/entries?kind=alert_destination` and `kind=alert_rule`. An agent reads a
-         *     failing list's alert without the text of a line it quotes (AGT-009); the messages sent to the
-         *     destinations are unchanged.
+         *     failing list's alert without the text of a line it quotes (AGT-009), and a failed delivery as
+         *     "not delivered" without the error (ADR-255); the messages sent to the destinations are
+         *     unchanged.
          */
         get: operations["alerts_status"];
         put?: never;
@@ -79,8 +80,10 @@ export interface paths {
          * Send a test alert to one destination (OBS-010, T9.6).
          * @description Sends a message marked as a test, from this node, and answers with what happened: `ok`, or
          *     the destination's error (a wrong password, an unreachable server). Nothing is stored, but
-         *     the test is audited. Needs the operator role. When the private CA file (`tls_ca`) can't be
-         *     used, only an administrator is told why; anyone else gets that it couldn't be (ADR-180).
+         *     the test is audited. Needs the operator role (agents: `config:write:alerts`). An agent is
+         *     told only that the message wasn't delivered, not why (ADR-255); the audit log keeps the
+         *     reason. When the private CA file (`tls_ca`) can't be used, only an administrator is told why;
+         *     anyone else gets that it couldn't be (ADR-180).
          */
         post: operations["test_alert_destination"];
         delete?: never;
@@ -101,8 +104,10 @@ export interface paths {
          * Add or change an alert rule (OBS-010, T9.6).
          * @description The body has the same fields as `[[alerts.rule]]` (the name comes from the path):
          *     `{"when": "upstream_down", "for_secs": 60, "to": ["phone"]}`. `when` is one of
-         *     `upstream_down`, `node_down`, `list_failing`, `anomaly`, `servfail_rate`,
-         *     `update_available`, `sync_lag`, `new_device`, `disk_full`, `plan_pending`.
+         *     `upstream_down`, `group_on_backup`, `upstream_group_down`, `node_down`, `list_failing`,
+         *     `list_stale`, `anomaly`, `servfail_rate`, `update_available`, `sync_lag`, `new_device`,
+         *     `disk_full`, `plan_pending`, `slo_burn`, `probe_failing`, `cert_expiring`, `maintenance`,
+         *     `rollout_failed`, `cluster_pinned`, `chatty_loop`, `drill_report`.
          */
         put: operations["put_alert_rule"];
         post?: never;
@@ -516,7 +521,8 @@ export interface paths {
         /**
          * Who am I.
          * @description The signed-in user: role (capped by a token's scope), two-factor state, unused recovery
-         *     codes, and how this request authenticated.
+         *     codes, how this request authenticated, and `oidcProvider` for an account made by a provider
+         *     sign-in.
          */
         get: operations["get_me"];
         put?: never;
@@ -584,6 +590,8 @@ export interface paths {
         /**
          * Change my password.
          * @description Needs the current password. Ends every other session of this user. Needs a signed-in session: API tokens and Basic credentials get 403.
+         *     An account made by a provider sign-in has no local password: its password is managed at the
+         *     provider, and the answer is 409.
          */
         post: operations["change_password"];
         delete?: never;
@@ -647,6 +655,9 @@ export interface paths {
         /**
          * Turn off two-factor sign-in.
          * @description Needs the current password. Removes the TOTP secret and the unused recovery codes. Needs a signed-in session: API tokens and Basic credentials get 403.
+         *     An account made by a provider sign-in has no local password and no two-factor sign-in here: the
+         *     answer is 409 (an administrator can clear a two-factor sign-in with `resetTotp` on
+         *     `PATCH /users/{id}`).
          */
         post: operations["totp_disable"];
         delete?: never;
@@ -668,6 +679,8 @@ export interface paths {
          * Turn on two-factor sign-in.
          * @description Confirms a current code from the app enrolled with POST /auth/totp/setup, turns
          *     enforcement on, and returns ten single-use recovery codes (shown only now). Needs a signed-in session: API tokens and Basic credentials get 403.
+         *     An account made by a provider sign-in has no two-factor sign-in here: it is managed at the
+         *     provider, and the answer is 409.
          */
         post: operations["totp_enable"];
         delete?: never;
@@ -689,6 +702,8 @@ export interface paths {
          * Start two-factor enrollment.
          * @description Returns a new TOTP secret (base32 and an `otpauth://` URL for a QR code). Nothing is
          *     enforced until POST /auth/totp/enable confirms a code from the app. Needs a signed-in session: API tokens and Basic credentials get 403.
+         *     An account made by a provider sign-in has no two-factor sign-in here: it is managed at the
+         *     provider, and the answer is 409.
          */
         post: operations["totp_setup"];
         delete?: never;
@@ -713,6 +728,8 @@ export interface paths {
          *     `telltale backup restore FILE` on the new machine.
          *
          *     The file holds password hashes: keep it private. Admin only; audited as `backup.create`.
+         *     Needs a signed-in session: API tokens and Basic credentials get 403 (for scripts and cron, run
+         *     `telltale backup create` on the node).
          */
         get: operations["backup_download"];
         put?: never;
@@ -1108,10 +1125,11 @@ export interface paths {
          * Create, rename, or change a device (API-010).
          * @description Names devices across every view: the query log, live tail, charts, and history (names
          *     are resolved when read, so earlier queries are relabelled too). To rename, send the new
-         *     `name` in the body. Devices defined in the config files are read-only here (409), and so,
-         *     on a primary promoted from replica, are those of the cluster version it builds on. The
-         *     change is checked against the configuration the node applies (ADR-040, ADR-191): those
-         *     files or that version, every device and setting made through the API, and the change.
+         *     `name` in the body. Devices defined in the config files are read-only here (409); on a
+         *     primary promoted from replica, devices inherited from the cluster version it builds on can
+         *     be edited or renamed through the API (ADR-243). The change is checked against the
+         *     configuration the node applies (ADR-040, ADR-191): those files or that version, every
+         *     device and setting made through the API, and the change.
          *     Needs the operator role (or a `write` token).
          */
         put: operations["put_client"];
@@ -1119,12 +1137,12 @@ export interface paths {
         /**
          * Delete a device named through the API.
          * @description Its queries, past and future, go back to showing the address, and it leaves its groups
-         *     (the `default` group applies). Devices from the config files can't be deleted here (409),
-         *     nor, on a primary promoted from replica, those of the cluster version it builds on. A device
-         *     stored through the API that isn't in effect (the files or that version have a device of its
-         *     name, or the devices and settings made through the API don't apply) is removed too, even
-         *     while they still don't apply after it (`warnings` then say why, ADR-191). Needs the operator
-         *     role (or a `write` token).
+         *     (the `default` group applies). Devices from the config files can't be deleted here (409);
+         *     on a primary promoted from replica, devices inherited from the cluster version it builds on
+         *     can be deleted through the API (ADR-243). A device stored through the API that isn't in
+         *     effect (the config files have a device of its name, or the devices and settings made
+         *     through the API don't apply) is removed too, even while they still don't apply after it
+         *     (`warnings` then say why, ADR-191). Needs the operator role (or a `write` token).
          */
         delete: operations["delete_client"];
         options?: never;
@@ -1436,9 +1454,19 @@ export interface paths {
          *     from (ADR-069): `file`, `added` (made through the UI or API), `override` (replaces the
          *     config files' entry of the same name), or `hidden` (the files' entry is left out; listed so
          *     it can be brought back). `DELETE` on an override's or a hidden entry's path brings the
-         *     files' version back. Secrets aren't part of these sections. A router's key-file paths and
-         *     `username` are shown to an administrator only (their own sign-in or an admin API token);
-         *     everyone gets each router's `credentials` status.
+         *     files' version back. Credentials in a definition are not shown back, to anyone, an
+         *     administrator included: an upstream's `headers` values and `args` read `(hidden)` (the names
+         *     and the number of arguments stay), and the password of the user part and every query value of
+         *     an upstream's `url`, `proxy` and `relay`, of a list's or an alert destination's `url` and of a
+         *     forwarded domain's servers read `(hidden)` (scheme, host, port and path stay). Writing a
+         *     definition back as it was read keeps the stored value of each, while the definition still goes
+         *     where the stored one went (each address keeps its scheme, host, port and path, and every field
+         *     that only tunes it, such as a weight or a timeout, may change; the resolver, proxy, relay and
+         *     TLS fields may not; the headers that name the site on a server stay as stored, and a header is
+         *     added or renamed by writing the hidden values again); a `(hidden)` with nothing stored to keep, or in a definition that moved, is
+         *     refused (422) and the answer names the field. A
+         *     router's key-file paths and `username` are shown to an administrator only (their own sign-in or
+         *     an admin API token); everyone gets each router's `credentials` status.
          */
         get: operations["config_entries"];
         put?: never;
@@ -1465,7 +1493,29 @@ export interface paths {
          */
         get: operations["dhcp_leases"];
         put?: never;
-        post?: never;
+        /**
+         * Push a DHCP server's leases.
+         * @description For a DHCP server on another host than this node (a `dnsmasq` TelltaleDNS can't read). Replaces
+         *     everything `source` pushed before with `leases` (so ended leases drop out; an empty list clears
+         *     the source) and names those devices in the query log and the clients list, below the routers
+         *     TelltaleDNS reads itself. At most 8 sources hold a set at once, at most 2,048 leases across all
+         *     of them, and a body is at most 1 MiB. A host name always names a device; the MAC addresses of a
+         *     source may identify devices (as a router's do) only when `[clients] dhcp_push_sources` lists it:
+         *     the answer says which (`identifies`, also `false` while `router_macs` is off). The list names
+         *     sources; it does not tie a token to one: any token that may push can push under any source name,
+         *     replace or clear that source's set, and take up the 8 source slots, so give each DHCP host its
+         *     own token and trust it as much as that host. A listed source can bind any IPv4 address, as a
+         *     `[[router]]` can. A lease stops naming its address when it ends; a set not
+         *     pushed again within 15 minutes stops identifying devices, and one not pushed within an hour is
+         *     forgotten, as is every set when the node restarts: push on every lease event and at least every
+         *     5 to 10 minutes. The set is held on the node that gets the push; the other cluster members learn
+         *     the names from it through the device-name exchange within about a minute (a full member also
+         *     takes the MACs of a listed source, for up to 15 minutes after that node last answers), so push to
+         *     one full member, such as the primary's address. Needs the operator role, or an agent token with
+         *     the `dhcp:push` scope (which allows nothing else; send `X-Telltale-Reason`). Audit-logged as
+         *     `dhcp.push` when the set changed.
+         */
+        post: operations["dhcp_leases_push"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2065,6 +2115,56 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/nodes/{id}/failover-test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The failover test running on a node, and the last results.
+         * @description The running test (its group, the backups and regular upstreams, the seconds left, who started
+         *     it, how many names the backups have answered so far, and the probes that have come back with
+         *     what they come to), and the last five results the node kept in memory, newest first (a restart
+         *     clears them). Any signed-in user can read it (agent tools: `analytics:read`).
+         */
+        get: operations["failover_test_status"];
+        put?: never;
+        /**
+         * Start a failover test of an upstream group on a node.
+         * @description For `forSecs` (15 to 300, default 60) the `group` asks its backup upstreams first, in the
+         *     order they are listed, and its regular upstreams only when a backup is slow or fails. The
+         *     names this node looks up through that group go to its backups meanwhile, and the answers it
+         *     gives are cached as usual. Nothing is saved to the configuration; the test ends by itself,
+         *     when it is ended, when the node enters maintenance, or when the upstream, group, route, or
+         *     listener settings change, and a restart ends it. Refused (409 `failover_test_refused`, the
+         *     failing checks in the detail) while the node is in maintenance, a regular upstream of the group
+         *     has an open circuit breaker, or no backup has a closed one; 409 `failover_test_active` while
+         *     one runs on the node; 422 `failover_test_request` for an unknown group, a group without
+         *     backup upstreams, or a bad length or reason. `?dryRun=true` returns every check and the
+         *     preview without starting anything or asking anyone. Unless `probes` is false, the node also
+         *     asks each backup directly for lookups of made-up names under `example.com` (at most 3 per
+         *     backup and 6 in all, the first at the start and the rest spread over the time) and judges the
+         *     answers: NOERROR and NXDOMAIN pass; the `verdict` of the result comes from them alone.
+         *     `probesOnly` runs only those lookups: no group changes its order and no household name
+         *     moves, so maintenance doesn't refuse it; it ends when the last lookup is done. Not a
+         *     configuration change. Needs the admin role (agent tools: the permission `ops:failover_test`,
+         *     which no API token has by default); audit-logged as `failover_test.start`.
+         */
+        post: operations["failover_test_start"];
+        /**
+         * End a node's failover test early.
+         * @description The group asks its upstreams in the usual order again at once, and the result is returned (and
+         *     kept with the last five on the node). 404 when no test runs there. Needs the admin role (agent
+         *     tools: the permission `ops:failover_test`); audit-logged as `failover_test.end`.
+         */
+        delete: operations["failover_test_end"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/nodes/{id}/maintenance": {
         parameters: {
             query?: never;
@@ -2151,6 +2251,34 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/outbound-proxy/default": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set the outbound HTTP/SOCKS5 proxy used for update checks and URL blocklist downloads.
+         * @description The body holds `{ "proxy": "http://proxy.example:3128" }` (or `{}` to connect directly).
+         *     Supports `http://` (HTTP CONNECT) and `socks5://` / `socks5h://`, with optional `user:password@`
+         *     credentials sent verbatim. Credentials are never logged, shown in the UI, or echoed back in API
+         *     responses or diffs. Applies live on every cluster node without a restart. Admins only.
+         */
+        put: operations["put_outbound_proxy"];
+        post?: never;
+        /**
+         * Go back to the config file's `[outbound] proxy` setting.
+         * @description Removes what the API or UI stored, so `[outbound] proxy` in the config files (or direct
+         *     connections by default) applies again. 404 when nothing was stored.
+         */
+        delete: operations["delete_outbound_proxy"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/plans": {
         parameters: {
             query?: never;
@@ -2213,6 +2341,27 @@ export interface paths {
          *     role; agent tokens can't reject. Audit-logged as `plan.reject`.
          */
         post: operations["reject"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/presets/lists": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Suggested blocklists.
+         * @description The curated starter lists with their source URLs and memory notes. Add a list by
+         *     sending its name and URL through the normal list configuration endpoint.
+         */
+        get: operations["list_presets"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2356,6 +2505,37 @@ export interface paths {
          *     usual. Names from the config files can't be removed here (409).
          */
         delete: operations["delete_records"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/reverse-dns/default": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Name devices by reverse DNS (API-015).
+         * @description The body has the same fields as `[reverse_dns]` in `telltale.toml`: `enabled` (look up the
+         *     reverse-DNS name of devices that have no other name; off by default) and `networks` (only
+         *     addresses in these networks are looked up, e.g. `["10.20.0.0/16"]`; empty: none; `0.0.0.0/0`
+         *     and `::/0`: every address). Nothing is looked up while the query log hides clients. Names are
+         *     asked the way a client's PTR query is answered: local names and zones, then the
+         *     routes (forwarded domains, stub zones), then the upstreams. It replaces the whole section
+         *     until it's deleted again, on every node of a cluster.
+         */
+        put: operations["put_reverse_dns"];
+        post?: never;
+        /**
+         * Go back to the config file's reverse-DNS settings (API-015).
+         * @description Removes what the API or UI stored, so `[reverse_dns]` in the config files (or the default:
+         *     off) applies again. 404 when nothing was stored.
+         */
+        delete: operations["delete_reverse_dns"];
         options?: never;
         head?: never;
         patch?: never;
@@ -2511,6 +2691,86 @@ export interface paths {
         get: operations["services"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/settings/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export the settings made by hand, as one TOML file.
+         * @description The entries made in the web UI or through the API and stored on this node: devices, local
+         *     names, forwarded domains, quick rules, upstreams, upstream groups, lists, groups and schedules,
+         *     and, only when named in `kinds`, anomaly mutes. The answer is a settings file
+         *     (`application/toml`, an attachment named `telltale-settings-<date>.toml`, `Cache-Control:
+         *     no-store`): a `[telltale_settings]` header (an integer `format`, `created`, `from`, `kinds`,
+         *     what was left out and why, the entries a credential was taken out of), then one `[[table]]` per
+         *     entry. It is not a backup: no users, tokens, sessions, audit log, statistics, router keys or
+         *     cluster identity. The whole user part of an address (name and password), the values of its query,
+         *     its fragment and header values are left out of what is written (never marked `(hidden)`), but the
+         *     file names devices with their MAC addresses and client IDs, local names, addresses and notes:
+         *     treat it like a backup. Left out and named in the header: entries a config file (or the cluster
+         *     version a promoted primary builds on) defines, entries that name a file on this machine (a list's
+         *     `path`; an upstream's `tls_ca`, `tls_client_cert`, `tls_client_key`), program or socket
+         *     upstreams, node-only entries, expired rules and mutes, and entries with a value the file cannot
+         *     carry (`invalid`). On a primary promoted from a replica the header says
+         *     (`inherited_left_out = true`) that the entries inherited from the cluster version are not in the
+         *     file. It runs on a standalone node or a cluster's primary: a replica answers 409 and names the
+         *     primary. Needs the operator role (agents: `config:read` plus another scope that gives the
+         *     operator role, and no restriction to a group); audited as `settings.export` (counts only).
+         *     Changes nothing.
+         */
+        get: operations["settings_export"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/settings/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import the settings from a settings file (a preview first; one change to apply it).
+         * @description The body is a settings file (the answer of `GET /api/v1/settings/export`, `text/plain` or
+         *     `application/toml`, at most 2 MiB). By default this only checks it and answers what an import
+         *     would do (`dryRun: true`): for each entry of the kinds read (`kinds`) `add` (it is new here),
+         *     `unchanged` (the same entry is stored here already), `conflict` (an entry of that name exists and
+         *     is not the same, or a config file or the cluster version this node builds on defines it: the
+         *     import never replaces one, and there is no way to ask it to), `refused` (it cannot be imported:
+         *     it names a file on this machine, which is never imported, or a program or socket upstream, or a
+         *     reference to something that does not exist, or any other content this node refuses; nothing is
+         *     stored while one is), `needs_value` (a credential was taken out of the entry when the file was
+         *     written and has not been put back: the entry is not created) or `left_out` (an expired rule or
+         *     mute). To import, repeat the request with `dryRun=false` and `If-Match` set to the preview's
+         *     `configVersion`: every `add` entry is stored in ONE change (in the order upstreams, upstream
+         *     groups, lists, schedules, groups, devices, local names, forwarded domains, quick rules, mutes),
+         *     or none is, and the node reloads once. **An import cannot be undone through the API**: take a
+         *     backup first (`telltale backup create`). If the reload fails after the change was stored, the
+         *     answer is a `500` that names the entries (they are saved, not applied). A change made since the
+         *     preview (another version) stores nothing (`412`). Needs the operator role and a person: an agent
+         *     token is refused whatever its scopes. A replica answers `409` and names the primary; a cluster
+         *     whose configuration comes from Git answers `409` (`gitops_managed`), and on a node whose
+         *     configuration source is Git the answer carries `keepInGit`. One import is checked at a time on a
+         *     node (`503` with `Retry-After` for another). `Idempotency-Key` is honoured for an import. Audited
+         *     as `settings.import` with the counts and the names, never the file.
+         */
+        post: operations["settings_import"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3042,9 +3302,40 @@ export interface paths {
          * Create an API token.
          * @description For scripts, dashboards, and agents: send as `Authorization: Bearer <token>`. `scope`
          *     `read` acts as viewer, `write` as operator, `admin` as admin, never above the owner's role.
+         *     With `kind` `agent` the API token holds only the chosen `scopes` (the list is in
+         *     `GET /api/v1/tokens/scopes`; none given means the default) and each needs a role you have.
          *     The token is shown only in this response. Needs a signed-in session: API tokens and Basic credentials get 403.
          */
         post: operations["create_token"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tokens/scopes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The permissions an API token with chosen permissions can hold.
+         * @description REQ: AGT-004, API-003 (ADR-279) — the list the Settings page draws its checklist from: for each
+         *     permission its `id` (what `scopes` takes in `POST /api/v1/tokens`), `description` (one line of
+         *     English saying everything it shows or does), `needs` (the role its owner needs to give it to
+         *     an API token: `viewer`, `operator` or `admin`; making one with a permission above your role is
+         *     refused), `default` (whether an API token made without naming permissions holds it) and `group`
+         *     (`read`, `change` or `wide`: a permission is `wide` when it needs the admin role or is never a
+         *     default). The order is the server's. `config:write:*` is not listed: it is an input alias for
+         *     every `config:write:` entry. The same answer for every role. Needs a sign-in; a wall display
+         *     session and an API token with chosen permissions are refused (API tokens are made by people).
+         *     Example: `GET /api/v1/tokens/scopes`, or `telltale ctl get tokens/scopes`.
+         */
+        get: operations["token_scopes"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3082,7 +3373,11 @@ export interface paths {
         /**
          * Add or change an upstream group (ADR-069).
          * @description The body has the same fields as `[[upstream_group]]` in `telltale.toml` (the name comes from the path),
-         *     e.g. `{"members": ["quad9", "cloudflare"], "strategy": "fastest"}`. A name the config files use is overridden: this definition replaces theirs
+         *     e.g. `{"members": ["quad9", "cloudflare"], "strategy": "fastest"}`. `backup` lists upstreams
+         *     asked, in that order, only while no member has a closed circuit breaker: no backup gets a name
+         *     while a regular member's breaker is closed, except while an admin has this group ask its
+         *     backups first for a failover test (ADR-277). A write that sets it warns about the nodes that run
+         *     an earlier version, which refuse it. A name the config files use is overridden: this definition replaces theirs
          *     until it's deleted again (`GET /api/v1/config/overrides` lists such changes). The whole
          *     configuration is checked before anything is stored. On a node whose configuration comes from
          *     Git, the response's `toml` says what to add to the repository to keep the change.
@@ -3138,7 +3433,10 @@ export interface paths {
          *     configuration is checked before anything is stored. On a node whose configuration comes from
          *     Git, the response's `toml` says what to add to the repository to keep the change. Plugin
          *     upstreams (`exec://`, `unix://`, and `args`) are defined in the config file: such a body is
-         *     refused for everyone, an administrator included (422, ADR-180).
+         *     refused for everyone, an administrator included (422, ADR-180). `max_backoff_secs` (10 to 300,
+         *     default 300) is the longest, in seconds, that a benched upstream waits before it is checked
+         *     again; set it only once every node runs a version that has it (the response's warnings name the
+         *     nodes that don't).
          */
         put: operations["put_upstream"];
         post?: never;
@@ -3173,6 +3471,7 @@ export interface paths {
         /**
          * Add a user (admin).
          * @description `role` is `viewer`, `operator`, or `admin`. The password needs at least 10 characters.
+         *     Needs a signed-in session: API tokens and Basic credentials get 403.
          */
         post: operations["create_user"];
         delete?: never;
@@ -3194,6 +3493,7 @@ export interface paths {
         /**
          * Delete a user (admin).
          * @description Also deletes their sessions and tokens. The last enabled admin can't be deleted.
+         *     Needs a signed-in session: API tokens and Basic credentials get 403.
          */
         delete: operations["delete_user"];
         options?: never;
@@ -3201,7 +3501,10 @@ export interface paths {
         /**
          * Change a user (admin).
          * @description Role, disabled, HTTP Basic opt-in, a new password (ends their sessions), or a TOTP reset.
-         *     The last enabled admin can't be demoted or disabled.
+         *     The last enabled admin can't be demoted or disabled. An account made by a provider sign-in has
+         *     no local password: a new password, or turning HTTP Basic on, is refused with 409 (the rest, and
+         *     a TOTP reset, are allowed).
+         *     Needs a signed-in session: API tokens and Basic credentials get 403.
          */
         patch: operations["update_user"];
         trace?: never;
@@ -3293,6 +3596,40 @@ export interface components {
             targets: string;
             until: string;
         };
+        /** @description REQ: UPS-014 (ADR-277) — the failover test running on a node. */
+        ActiveFailoverTest: {
+            /**
+             * Format: int64
+             * @description Names the backups have answered so far.
+             */
+            backupAnswers: number;
+            backups: string[];
+            /** @description Who started it: the actor's name. */
+            by: string;
+            /** Format: int32 */
+            forSecs: number;
+            group: string;
+            id: string;
+            members: string[];
+            node: string;
+            /** @description The probes made so far, in the order they were made. */
+            probeResults?: components["schemas"]["FailoverTestProbe"][];
+            /** @description Whether only the probes run (no group changes its order). */
+            probesOnly?: boolean;
+            /**
+             * Format: int32
+             * @description How many probe lookups it will make (0: none).
+             */
+            probesPlanned?: number;
+            /** Format: int64 */
+            secondsLeft: number;
+            since: string;
+            /** @description In one line, for a banner. */
+            statusLine: string;
+            until: string;
+            /** @description What the probes made so far come to: `passed`, `partly`, `failed`, or `no_probes`. */
+            verdict?: string;
+        };
         /** @description REQ: CLU-014 — one node's share of a device's queries. */
         AffinityNode: {
             node: string;
@@ -3325,6 +3662,10 @@ export interface components {
         /** @description REQ: OBS-010 (T9.6) — the last delivery to a destination. */
         AlertDelivery: {
             destination: string;
+            /**
+             * @description Why it failed (the destination's own message where there is one). An agent is told only
+             *     that it wasn't delivered (ADR-255).
+             */
             error?: string | null;
             ok: boolean;
             /** Format: int64 */
@@ -3332,7 +3673,10 @@ export interface components {
         };
         /** @description REQ: OBS-010 (T9.6) — the result of a test alert. */
         AlertTest: {
-            /** @description Why it wasn't delivered (the destination's own message where there is one). */
+            /**
+             * @description Why it wasn't delivered (the destination's own message where there is one). An agent is
+             *     told only that it wasn't delivered (ADR-255).
+             */
             error?: string | null;
             ok: boolean;
         };
@@ -3371,8 +3715,8 @@ export interface components {
             /**
              * @description `config.applied`, `build.started`, `node.restarted`, `lists.refreshed`, `rollout.stage`,
              *     `maintenance.entered`, `maintenance.left`, `blocking.paused`, `blocking.resumed`,
-             *     `cache.flushed`, `upstream.breaker`, `drill.started`, `drill.ended` (CLU-014), or
-             *     `note`.
+             *     `cache.flushed`, `upstream.breaker`, `drill.started`, `drill.ended` (CLU-014),
+             *     `failover_test.started`, `failover_test.ended` (UPS-014), or `note`.
              * @example config.applied
              */
             kind: string;
@@ -3550,6 +3894,20 @@ export interface components {
             windowSeconds: number;
             /** @description The window examined (RFC 3339 start, and length in seconds). */
             windowStart: string;
+        };
+        /**
+         * @description REQ: DNS-006, FLT-013 (ADR-246, GitHub issue #152) — one decoded DNS resource record from a
+         *     cached or local answer.
+         */
+        AnswerRecord: {
+            /** @example example.com */
+            name: string;
+            /** @example A */
+            rtype: string;
+            /** Format: int32 */
+            ttl: number;
+            /** @example 93.184.216.34 */
+            value: string;
         };
         /** @description REQ: OBS-027 — the budget over the window. */
         AttributionBudget: {
@@ -3779,6 +4137,11 @@ export interface components {
             qtype: string;
             /** @example NOERROR */
             rcode: string;
+            /**
+             * @description REQ: DNS-006 (ADR-246, GitHub issue #152) — decoded answer records from the cached
+             *     response (absent for negative/NODATA entries or answers from older nodes).
+             */
+            records?: components["schemas"]["AnswerRecord"][];
             /**
              * Format: int64
              * @description Seconds until it goes stale; negative: how long it has been stale.
@@ -4625,7 +4988,7 @@ export interface components {
          * @description Stable error codes.
          * @enum {string}
          */
-        Code: "invalid_parameter" | "not_found" | "unsupported_scope" | "unavailable" | "internal" | "unauthorized" | "totp_required" | "forbidden" | "csrf_rejected" | "conflict" | "version_conflict" | "invalid_config" | "rate_limited" | "gitops_managed" | "maintenance_too_long" | "maintenance_invalid" | "node_unreachable" | "node_unknown" | "simulation_busy" | "simulation_window" | "cluster_pinned" | "no_rollout" | "version_unknown" | "version_blobs_missing" | "annotation_text" | "annotation_time" | "method_not_allowed" | "heatmap_window" | "privacy_level" | "kubernetes_disabled" | "drill_refused" | "drill_active" | "drill_targets" | "node_is_primary" | "node_is_up" | "change_in_progress" | "update_unsupported" | "update_not_enabled" | "update_downgrade" | "update_invalid" | "update_channel" | "update_in_progress" | "update_failed_recently" | "client_id_given" | "client_id_device_unsupported";
+        Code: "invalid_parameter" | "not_found" | "unsupported_scope" | "unavailable" | "internal" | "unauthorized" | "totp_required" | "forbidden" | "csrf_rejected" | "conflict" | "version_conflict" | "invalid_config" | "rate_limited" | "gitops_managed" | "maintenance_too_long" | "maintenance_invalid" | "node_unreachable" | "node_unknown" | "simulation_busy" | "simulation_window" | "cluster_pinned" | "no_rollout" | "version_unknown" | "version_blobs_missing" | "annotation_text" | "annotation_time" | "method_not_allowed" | "heatmap_window" | "privacy_level" | "kubernetes_disabled" | "drill_refused" | "drill_active" | "drill_targets" | "failover_test_active" | "failover_test_refused" | "failover_test_request" | "node_is_primary" | "node_is_up" | "change_in_progress" | "update_unsupported" | "update_not_enabled" | "update_downgrade" | "update_invalid" | "update_channel" | "update_in_progress" | "update_failed_recently" | "client_id_given" | "client_id_device_unsupported";
         /**
          * @description A sentence as a stable code with its parameters, for the web UI to put in the reader's
          *     language, and the same sentence in English (`text`) for agents and logs.
@@ -4746,12 +5109,10 @@ export interface components {
             ratePerMinute?: number | null;
             scope?: components["schemas"]["Scope"] | null;
             /**
-             * @description Agent tokens: any of `analytics:read`, `querylog:read`, `config:read`,
-             *     `config:write:clients`, `config:write:records`, `config:write:forwards`
-             *     (`config:write:*` for all three), `ops:pause`, `ops:cache`, `ops:anomalies`,
-             *     `cluster:admin`, `cluster:upgrade`.
-             *     Default: `analytics:read` and `config:read` (read-only, no query log). Each needs a
-             *     role you have.
+             * @description Agent tokens: the permission ids to hold. `GET /api/v1/tokens/scopes` lists every one with
+             *     what it allows, the role it needs, and whether it is in the default; `config:write:*` is
+             *     an alias for every `config:write:` permission in that list. Default: `analytics:read` and
+             *     `config:read` (read-only, no query log). Each needs a role you have.
              */
             scopes?: string[];
         };
@@ -4916,6 +5277,57 @@ export interface components {
              */
             source: string;
         };
+        /** @description One lease of a pushed set (`POST /api/v1/dhcp/leases`). */
+        DhcpLeaseIn: {
+            /**
+             * Format: int64
+             * @description When the lease ends (Unix seconds; 0 or left out when unknown). An ended one is skipped.
+             */
+            expiresUnixSeconds?: number;
+            /** @description Its host name; empty or `*` (dnsmasq's "none") means it has none. */
+            hostname?: string | null;
+            /** @description Its IPv4 address. */
+            ip: string;
+            /** @description The device's MAC (`aa:bb:cc:dd:ee:ff` or `aa-bb-..`). */
+            mac: string;
+        };
+        /** @description The leases one DHCP server holds, pushed from another host (REQ: T8.2, issue 150). */
+        DhcpLeasePush: {
+            /**
+             * @description All the server's current leases (at most 2,048, and at most 2,048 across all sources); an
+             *     empty list clears the source.
+             */
+            leases: components["schemas"]["DhcpLeaseIn"][];
+            /**
+             * @description Who pushes: 1 to 64 of letters, digits, `.`, `_`, `-` (for example `dnsmasq-main`). Each
+             *     push replaces everything this source pushed before. At most 8 sources hold a set at once.
+             */
+            source: string;
+        };
+        /** @description What a lease push kept. */
+        DhcpLeasePushed: {
+            /** @description Leases now held for the source. */
+            accepted: number;
+            /**
+             * @description Whether the set differs from the source's last one (a repeat of the same list only
+             *     refreshes its clock).
+             */
+            changed: boolean;
+            /**
+             * @description Whether this source's MAC addresses may identify devices: it is listed in `[clients]
+             *     dhcp_push_sources` (and `router_macs` is on). `false`: its host names name devices, and
+             *     nothing else of it is used.
+             */
+            identifies: boolean;
+            /** @description Leases left out because they had already ended. */
+            skippedExpired: number;
+            /**
+             * @description Leases left out because no device can have them: a loopback, unspecified, multicast or
+             *     broadcast address, or a MAC that is all zero or multicast.
+             */
+            skippedUnusable: number;
+            source: string;
+        };
         /** @description REQ: OBS-035 (T14.13) — a wall display token, as an admin sees it (never its secret). */
         DisplayInfo: {
             /** Format: int64 */
@@ -5062,6 +5474,11 @@ export interface components {
             baseline: number;
             /** @description Every precondition (on a start, all hold). */
             checks: components["schemas"]["DrillCheck"][];
+            /**
+             * Format: int64
+             * @description The configuration version this was checked against (a plan sends it back in `If-Match`).
+             */
+            configVersion?: number;
             /** @description On a dry run: the devices it would stop answering (at most 200). */
             devices?: components["schemas"]["DrillTargetDevice"][];
             dryRun: boolean;
@@ -5290,9 +5707,218 @@ export interface components {
              */
             pausedUntilUnixSeconds?: number | null;
             qtype: string;
+            /**
+             * @description REQ: FLT-013 (ADR-246, GitHub issue #152) — decoded answer records currently known for
+             *     this name and type (from local records/zones or this node's cache; absent when blocked,
+             *     refused, or not cached).
+             */
+            records?: components["schemas"]["AnswerRecord"][];
             route?: components["schemas"]["ExplainRoute"] | null;
             /** @description One sentence for people. */
             summary: string;
+        };
+        /** @description REQ: UPS-014 (ADR-277) — one precondition of a failover test and whether it holds. */
+        FailoverTestCheck: {
+            /**
+             * @description `maintenance` (the node is not in maintenance), `no_test` (no test runs on the node),
+             *     `members_closed` (every regular upstream of the group has a closed breaker), or
+             *     `backup_closed` (at least one backup has a closed breaker).
+             * @example members_closed
+             */
+            code: string;
+            /** @description In one sentence. */
+            detail: string;
+            ok: boolean;
+        };
+        /**
+         * @description REQ: UPS-014 (ADR-277) — one direct lookup of a made-up name that the node asked a backup:
+         *     the backup, how it came out, and how long the node waited.
+         */
+        FailoverTestProbe: {
+            /** @description The backup's name. */
+            backup: string;
+            /**
+             * Format: double
+             * @description Milliseconds from asking to the answer or the failure, measured by the node.
+             */
+            ms: number;
+            /**
+             * @description `ok` (NOERROR or NXDOMAIN came back), or why not: `timeout`, `network`, `refused`,
+             *     `servfail`, `bad_answer`, `other`. Never the text of an error: it can carry an address.
+             * @example ok
+             */
+            result: string;
+        };
+        /** @description REQ: UPS-014 (ADR-277) — `POST /api/v1/nodes/{id}/failover-test`. */
+        FailoverTestRequest: {
+            /**
+             * Format: int32
+             * @description How long, in seconds: 15 to 300 (default 60).
+             * @example 60
+             */
+            forSecs?: number | null;
+            /**
+             * @description The upstream group to test: one with backup upstreams.
+             * @example default
+             */
+            group: string;
+            /**
+             * @description Whether the node also asks each backup directly for a few lookups of made-up names under
+             *     `example.com` and judges the answers (default true): at most 3 per backup and 6 in all,
+             *     the first at the start and the rest spread over the time. The verdict comes from them.
+             * @example true
+             */
+            probes?: boolean | null;
+            /**
+             * @description Run only those lookups (default false): no household name moves and no group changes its
+             *     order, so it is allowed in maintenance. Needs `probes` not to be false.
+             * @example false
+             */
+            probesOnly?: boolean | null;
+            /**
+             * @description Why, in a few words (1 to 200 characters, one line); it shows in the audit log.
+             * @example do the backups answer?
+             */
+            reason?: string | null;
+        };
+        /**
+         * @description REQ: UPS-014 (ADR-277) — the result of a failover test: exact figures only (counters read at
+         *     the start and the end), and sentences that say them.
+         */
+        FailoverTestResult: {
+            /**
+             * Format: int64
+             * @description Names the group's backups answered during the test.
+             */
+            backupAnswers: number;
+            /** @description Whether a backup's circuit breaker opened during the test. */
+            backupBreakerOpened: boolean;
+            /** @description Who started it. */
+            by: string;
+            ended: string;
+            /**
+             * @description `expired` (its time ran out), `ended_early`, `config_changed` (the upstream, group, route
+             *     or listener settings changed), `maintenance` (the node entered maintenance), or `done`
+             *     (the last probe of a run of probes only came back).
+             */
+            endedBy: string;
+            /** Format: int32 */
+            forSecs: number;
+            group: string;
+            /** @description "A regular upstream answered N of M names while the backup was asked first." */
+            household: string;
+            id: string;
+            node: string;
+            /** @description Every probe that ran, in the order they ran. */
+            probeResults?: components["schemas"]["FailoverTestProbe"][];
+            /** @description Whether only the probes ran: no group changed its order and no household name moved. */
+            probesOnly?: boolean;
+            /**
+             * Format: int32
+             * @description How many probe lookups were planned (0: none).
+             */
+            probesPlanned?: number;
+            /**
+             * Format: int64
+             * @description How long it ran, in seconds.
+             */
+            ranSecs: number;
+            since: string;
+            /** @description The result in a few sentences. */
+            summary: string;
+            /** @description Every regular upstream and backup of the group, in the order they are asked. */
+            upstreams: components["schemas"]["FailoverTestUpstream"][];
+            /**
+             * @description What the probes came to: `passed` (every one answered NOERROR or NXDOMAIN), `partly`,
+             *     `failed` (none did), or `no_probes` (they were off, or none ran). From the probes only:
+             *     the household's counts never change it.
+             */
+            verdict?: string;
+        };
+        /** @description REQ: UPS-014 (ADR-277) — a failover test started (or, with `dryRun`, what would happen). */
+        FailoverTestStart: {
+            /** @description The group's backup upstreams, in the order they are asked. */
+            backups: string[];
+            /** @description Every precondition (on a start, all hold). */
+            checks: components["schemas"]["FailoverTestCheck"][];
+            /**
+             * Format: int64
+             * @description The configuration version this was checked against (a plan sends it back in `If-Match`).
+             */
+            configVersion?: number;
+            dryRun: boolean;
+            /** Format: int32 */
+            forSecs: number;
+            group: string;
+            /** @description The test's ID (empty on a dry run). */
+            id: string;
+            /** @description The group's regular upstreams. */
+            members: string[];
+            /** @description The node (its pod, site, or ID). */
+            node: string;
+            /** @description In plain words, what it will do. */
+            preview: string;
+            /** @description Whether the node asks the backups directly for lookups of made-up names. */
+            probes?: boolean;
+            /** @description Whether only those lookups run: no group changes its order and no household name moves. */
+            probesOnly?: boolean;
+            /**
+             * Format: int32
+             * @description How many lookups it will make (0 when there are none); at most 6.
+             */
+            probesPlanned?: number;
+            /** @description When it started and ends (RFC 3339; on a dry run, as if now). */
+            since: string;
+            until: string;
+        };
+        /** @description REQ: UPS-014 (ADR-277) — `GET /api/v1/nodes/{id}/failover-test`. */
+        FailoverTestState: {
+            active?: components["schemas"]["ActiveFailoverTest"] | null;
+            node: string;
+            /** @description The last five results the node kept in memory (a restart clears them), newest first. */
+            recent: components["schemas"]["FailoverTestResult"][];
+        };
+        /**
+         * @description REQ: UPS-014 (ADR-277) — what one upstream of the group did during a failover test: the
+         *     change of its own counters between the start and the end.
+         */
+        FailoverTestUpstream: {
+            /** @description Whether its breaker opened during the test. */
+            breakerOpened: boolean;
+            /**
+             * Format: double
+             * @description Its smoothed latency at the end, in milliseconds (absent before any answer).
+             */
+            ewmaMs?: number | null;
+            /**
+             * Format: int64
+             * @description Failed attempts, and the same by kind (`timeout`, `network`, `bad_response`,
+             *     `unresolved`, `servfail`, `refused`, `other_rcode`; only the kinds that occurred).
+             */
+            failures: number;
+            failuresByKind: {
+                [key: string]: number;
+            };
+            name: string;
+            /**
+             * Format: int64
+             * @description How often its circuit breaker opened.
+             */
+            opens: number;
+            /** @description `backup` or `member`. */
+            role: string;
+            /** @description Other groups it is a member or backup of: its counters count their queries too. */
+            sharedWith?: string[];
+            /**
+             * @description A backup's own probes: `passed` (every one answered), `partly`, `failed` (none did), or
+             *     `no_probes`. Absent for a regular upstream.
+             */
+            verdict?: string | null;
+            /**
+             * Format: int64
+             * @description Queries whose winning answer came from it (all groups it is in).
+             */
+            won: number;
         };
         /** @description Failed attempts by kind (their sum is `failures`). */
         FailureKinds: {
@@ -5575,10 +6201,17 @@ export interface components {
         /** @description REQ: OBS-015 — one condition behind [`Health`]. */
         HealthReason: {
             /**
-             * @description Stable: `upstream_down`, `upstream_group_down`, `not_serving`, `node_down`,
+             * @description Stable: `upstream_down`, `upstream_group_down`, `group_on_backup` (every regular member of
+             *     a group is benched and a backup answers: degraded), `no_default_upstream` (no upstream for
+             *     the queries no route matches: no group `default` and no route that applies to every query;
+             *     severe), `stored_settings_not_applied` (the merge of the config files with the settings saved
+             *     from the web UI or API was refused, so the node runs without them: degraded; its `path`
+             *     parameter is the key path of the first error),
+             *     `not_serving`, `node_down`,
              *     `sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,
              *     `slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,
-             *     `rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:
+             *     `rollout_stuck`, `kubernetes_stale`, `kubernetes_table_missing` (a resolver pod turned
+             *     ready without the cluster's workload table), `history_unavailable` (a node's history store fails:
              *     degraded, never severe), `site_differs` (a node's groups follow the site it announced, not
              *     the one `[cluster] site` says now), `site_empty` (`TELLTALE_CLUSTER_SITE` is empty, or unset
              *     where a site is required: the node uses its `[cluster] site`).
@@ -6723,6 +7356,12 @@ export interface components {
         /** @description A list wrapper used by every collection endpoint. */
         Items_UpstreamInfo: {
             items: {
+                /**
+                 * @description REQ: UPS-013 (ADR-264) — groups that list it as a backup: asked only while no member of the
+                 *     group has a closed circuit breaker (except during a failover test, ADR-277). Never the same
+                 *     group as in `groups`.
+                 */
+                backupGroups: string[];
                 /** @description Circuit breaker: `closed` (healthy), `open` (benched), or `half_open` (probing). */
                 breaker: string;
                 /** @description `udp://…`, `tls://…`, `https://…`. */
@@ -7069,6 +7708,12 @@ export interface components {
              */
             warnings?: string[];
         };
+        ListPreset: {
+            description: string;
+            name: string;
+            title: string;
+            url: string;
+        };
         /** @description Names a list shares with another (OBS-009). */
         ListShare: {
             list: string;
@@ -7228,6 +7873,12 @@ export interface components {
             display?: string | null;
             /** Format: int64 */
             id: number;
+            /**
+             * @description The sign-in provider of an account made by a provider sign-in (absent for an account of
+             *     this server). Such an account has no local password or two-factor sign-in: they are
+             *     managed at the provider.
+             */
+            oidcProvider?: string | null;
             /**
              * Format: int64
              * @description Unused recovery codes (when TOTP is on).
@@ -7766,6 +8417,13 @@ export interface components {
         };
         /** @description A "Sign in with ..." button. */
         OidcButton: {
+            /**
+             * @description Present (true) only when the operator turned on `[auth.oidc] auto_start`, this is the only
+             *     provider, and the password form is not offered to this client (`localLogin` is false): the
+             *     sign-in page may then send the browser to the start address once, without a click. Absent
+             *     otherwise, and from a server that does not know the option.
+             */
+            autoStart?: boolean;
             id: string;
             /** @description Label. */
             name: string;
@@ -8260,6 +8918,11 @@ export interface components {
             totalMs: number;
             /** Format: int64 */
             tsUnixMicros: number;
+            /**
+             * @description REQ: OBS-001, OBS-003 (ADR-244) — the upstream whose answer won for this query, resolved
+             *     from the logged upstream ID (absent when no upstream answered or the ID is unknown).
+             */
+            upstream?: string | null;
             /** Format: double */
             upstreamMs: number;
         };
@@ -8547,6 +9210,14 @@ export interface components {
          * @enum {string}
          */
         Scope: "read" | "write" | "admin";
+        /**
+         * @description REQ: AGT-004, API-003 (ADR-279) — how the permission picker groups a permission: what only
+         *     reads (`read`), what changes something (`change`), or what has a wide effect (`wide`: it
+         *     needs the admin role, or it is never a default). Every entry of the list of permissions names
+         *     one, so a permission cannot be added without choosing; `GET /api/v1/tokens/scopes` says it.
+         * @enum {string}
+         */
+        ScopeGroup: "read" | "change" | "wide";
         /** @description REQ: FLT-012 (T7.9) — a blockable service. */
         ServiceInfo: {
             /** @description `social`, `video`, `music`, `gaming`, `messaging`, `dating`, `ai`, ... */
@@ -8560,6 +9231,93 @@ export interface components {
             id: string;
             /** @example TikTok */
             name: string;
+        };
+        /** @description REQ: API-014 (ADR-268) — what an import of a settings file would do (`dryRun: true`), or did. */
+        SettingsImport: {
+            /** @description True when the entries were stored and are in effect. */
+            applied: boolean;
+            /**
+             * Format: int64
+             * @description The configuration version: of the preview (send it as `If-Match` to apply), or after the
+             *     import.
+             */
+            configVersion: number;
+            /** @description True for a preview: nothing was stored. */
+            dryRun: boolean;
+            /** @description Every entry of the kinds read, in the order an import applies them. */
+            entries: components["schemas"]["SettingsImportEntry"][];
+            /**
+             * Format: int32
+             * @description The file's `format`.
+             */
+            format: number;
+            /** @description The version that wrote the file. */
+            from: string;
+            /** @description What the import does, in one sentence, with the numbers (AGT-002). */
+            impact: string;
+            /**
+             * @description On a node whose configuration comes from Git: the TOML to add to the repository to make the
+             *     imported entries permanent there (the concatenation of what each entry would give).
+             */
+            keepInGit?: string | null;
+            /** @description The kinds read from the file. */
+            kinds: string[];
+            /**
+             * Format: int64
+             * @description Queries in the last two hours for the names an added record, forwarded domain or quick rule
+             *     covers (a lower bound).
+             */
+            recentQueries?: number;
+            /**
+             * @description True when the entries were stored but could not be applied (the answer is then an error that
+             *     names them; the node's log says why). Only in the audit entry: the route answers `500`.
+             */
+            saved?: boolean;
+            /**
+             * @description Entries per outcome (`add`, `unchanged`, `conflict`, `refused`, `needs_value`, `left_out`),
+             *     and `not_selected` for entries of kinds that were not read.
+             */
+            summary: {
+                [key: string]: number;
+            };
+            /** @description Configuration warnings after the import. */
+            warnings: string[];
+        };
+        /** @description REQ: API-014 (ADR-268) — one entry of a settings file, and what an import does with it. */
+        SettingsImportEntry: {
+            /** @description For `needs_value`: the fields to put a value in (`url`, `headers.<name>`, `servers[1]`). */
+            fields?: string[];
+            /**
+             * @description `upstream`, `upstream_group`, `list`, `schedule`, `group`, `client`, `record`, `forward`,
+             *     `rule` or `anomaly_mute`.
+             */
+            kind: string;
+            /**
+             * @description The entry's name as the file writes it, with control characters and invisible or
+             *     reordering characters shown as `?`.
+             */
+            name: string;
+            /**
+             * @description For `unchanged` and `conflict`: where the name is defined: `stored` (made through the web UI
+             *     or the API on this node), `file` (a config file) or `inherited` (the cluster version this
+             *     node builds on as a promoted primary).
+             */
+            origin?: string | null;
+            /**
+             * @description `add` (it would be, or was, added), `unchanged` (the same entry is stored here already),
+             *     `conflict` (an entry of this name exists and is not the same: nothing is replaced),
+             *     `refused` (the entry cannot be imported: nothing is stored while one is), `needs_value` (a
+             *     credential was taken out when the file was written and has not been put back: not created)
+             *     or `left_out` (an expired rule or mute: not created).
+             */
+            outcome: string;
+            /** @description Why, for everything but `add` and `unchanged`. */
+            reason?: string | null;
+            /**
+             * @description Warnings about this entry: a reference to something only a config file defines, or a
+             *     credential in the file for an entry that is stored here (it is not compared and not imported).
+             */
+            warnings?: string[];
         };
         SetupRequest: {
             /** @description At least 10 characters. */
@@ -9149,6 +9907,30 @@ export interface components {
          * @enum {string}
          */
         TokenKind: "user" | "agent";
+        /** @description One permission an API token with chosen permissions can hold (REQ: AGT-004, API-003; ADR-279). */
+        TokenScope: {
+            /** @description Whether an API token made without naming permissions holds it. */
+            default: boolean;
+            /** @description What it allows, in one line of English: everything the routes behind it show or do. */
+            description: string;
+            /**
+             * @description `read` only reads, `change` changes something, `wide` has a wide effect (it needs the
+             *     admin role, or it is never a default).
+             */
+            group: components["schemas"]["ScopeGroup"];
+            /**
+             * @description The id sent in `scopes` when an API token is created.
+             * @example ops:failover_test
+             */
+            id: string;
+            /** @description The role its owner needs to give it to an API token. */
+            needs: components["schemas"]["Role"];
+        };
+        /** @description Every permission an API token can be made with, in the server's order. */
+        TokenScopes: {
+            /** @description `config:write:*` is not listed: it is an input alias for every `config:write:` entry. */
+            scopes: components["schemas"]["TokenScope"][];
+        };
         /**
          * @description Which window a top list reads: an hour, or (clients only) the last 60 minutes.
          * @enum {string}
@@ -9219,9 +10001,13 @@ export interface components {
             state: string;
         };
         UpdateUser: {
+            /** @description Turning it on is refused (409) for an account made by a provider sign-in. */
             allowBasicApi?: boolean | null;
             disabled?: boolean | null;
-            /** @description Set a new password (ends the user's sessions). */
+            /**
+             * @description Set a new password (ends the user's sessions). Refused (409) for an account made by a
+             *     provider sign-in.
+             */
             password?: string | null;
             /** @description Turn off the user's TOTP (if they lost their device). */
             resetTotp?: boolean | null;
@@ -9266,6 +10052,12 @@ export interface components {
         };
         /** @description An upstream server and its health. */
         UpstreamInfo: {
+            /**
+             * @description REQ: UPS-013 (ADR-264) — groups that list it as a backup: asked only while no member of the
+             *     group has a closed circuit breaker (except during a failover test, ADR-277). Never the same
+             *     group as in `groups`.
+             */
+            backupGroups: string[];
             /** @description Circuit breaker: `closed` (healthy), `open` (benched), or `half_open` (probing). */
             breaker: string;
             /** @description `udp://…`, `tls://…`, `https://…`. */
@@ -9401,7 +10193,7 @@ export interface components {
             healthy: number;
             /**
              * @description The worst level among the OBS-015 reasons about upstreams (`upstream_down`,
-             *     `upstream_group_down`).
+             *     `upstream_group_down`, `group_on_backup`, `no_default_upstream`).
              * @example healthy
              */
             level: string;
@@ -10769,6 +11561,15 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description This client already has the most sign-ins in progress that one address may have: wait for Retry-After seconds, or finish one. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description Not available on this node right now. */
             503: {
                 headers: {
@@ -10802,6 +11603,15 @@ export interface operations {
             };
             /** @description Not signed in, or the credentials are wrong. */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflicts with the current state: problem+json says what to change. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -10902,6 +11712,15 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description Conflicts with the current state: problem+json says what to change. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     totp_enable: {
@@ -10928,6 +11747,15 @@ export interface operations {
             };
             /** @description Not signed in, or the credentials are wrong. */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflicts with the current state: problem+json says what to change. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -10982,6 +11810,15 @@ export interface operations {
                 };
                 content: {
                     "application/octet-stream": number[];
+                };
+            };
+            /** @description Signed in, but not allowed to do this (role, token scope, or agent restriction). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
             /** @description Backups aren't available on this node. */
@@ -11518,7 +12355,7 @@ export interface operations {
                     "application/json": components["schemas"]["ClientChange"];
                 };
             };
-            /** @description Defined in the config files (or in the cluster version a promoted primary builds on), or an Idempotency-Key reused for another request; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            /** @description Defined in the config files, or an Idempotency-Key reused for another request; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -11601,7 +12438,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Defined in the config files (or in the cluster version a promoted primary builds on); or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            /** @description Defined in the config files; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -12287,6 +13124,48 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Items_DhcpLease"];
+                };
+            };
+        };
+    };
+    dhcp_leases_push: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DhcpLeasePush"];
+            };
+        };
+        responses: {
+            /** @description What was kept. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DhcpLeasePushed"];
+                };
+            };
+            /** @description A bad source name, MAC, address, or host name, more than 2,048 leases, a ninth source, more than 2,048 across all sources, or a body over 1 MiB. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Signed in, but not allowed to do this (role, token scope, or agent restriction). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };
@@ -13918,6 +14797,163 @@ export interface operations {
             };
         };
     };
+    failover_test_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description `local`, or a node's ID, site, or pod name. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The running test (if any) and the last results. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FailoverTestState"];
+                };
+            };
+            /** @description No such node. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The node isn't reachable over the cluster channel (`node_unreachable`). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    failover_test_start: {
+        parameters: {
+            query?: {
+                /** @description Only check the preconditions; nothing is started and nothing is asked. */
+                dryRun?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description `local`, or a node's ID, site, or pod name. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FailoverTestRequest"];
+            };
+        };
+        responses: {
+            /** @description A dry run: every check and the preview. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FailoverTestStart"];
+                };
+            };
+            /** @description The test started. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FailoverTestStart"];
+                };
+            };
+            /** @description No such node (`node_unknown`). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A precondition refuses it (`failover_test_refused`), or one is running (`failover_test_active`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description An unknown group, a group without backups, or a bad length or reason (`failover_test_request`). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The node isn't reachable over the cluster channel (`node_unreachable`). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    failover_test_end: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description `local`, or a node's ID, site, or pod name. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The result of the test that ended. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FailoverTestResult"];
+                };
+            };
+            /** @description No such node, or no test running there. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The node isn't reachable over the cluster channel (`node_unreachable`). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     start: {
         parameters: {
             query?: never;
@@ -14123,6 +15159,143 @@ export interface operations {
             };
         };
     };
+    put_outbound_proxy: {
+        parameters: {
+            query?: {
+                /** @description Validate and report the change without applying it. */
+                dryRun?: boolean;
+                /**
+                 * @description REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,
+                 *     `7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the
+                 *     change would have done to those queries (`simulation`). `auto`: only when
+                 *     `[simulate] plans_by_default` is on.
+                 */
+                simulate?: string;
+                /**
+                 * @description REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).
+                 *     Default now.
+                 */
+                simulateUntil?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description Applied (or, with dryRun, what would change). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigChange"];
+                };
+            };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The configuration changed since the If-Match version: re-read it and retry. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The proxy URL is malformed or uses an unsupported scheme. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_outbound_proxy: {
+        parameters: {
+            query?: {
+                /** @description Validate and report the change without applying it. */
+                dryRun?: boolean;
+                /**
+                 * @description REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,
+                 *     `7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the
+                 *     change would have done to those queries (`simulation`). `auto`: only when
+                 *     `[simulate] plans_by_default` is on.
+                 */
+                simulate?: string;
+                /**
+                 * @description REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).
+                 *     Default now.
+                 */
+                simulateUntil?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigChange"];
+                };
+            };
+            /** @description Nothing was changed through the API: the file's outbound proxy setting is in effect already. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     list: {
         parameters: {
             query?: never;
@@ -14221,6 +15394,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_presets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Suggested lists. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListPreset"][];
                 };
             };
         };
@@ -14748,6 +15941,143 @@ export interface operations {
             };
         };
     };
+    put_reverse_dns: {
+        parameters: {
+            query?: {
+                /** @description Validate and report the change without applying it. */
+                dryRun?: boolean;
+                /**
+                 * @description REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,
+                 *     `7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the
+                 *     change would have done to those queries (`simulation`). `auto`: only when
+                 *     `[simulate] plans_by_default` is on.
+                 */
+                simulate?: string;
+                /**
+                 * @description REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).
+                 *     Default now.
+                 */
+                simulateUntil?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description Applied (or, with dryRun, what would change). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigChange"];
+                };
+            };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The configuration changed since the If-Match version: re-read it and retry. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A network isn't an address or a network, or the configuration wouldn't be valid. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_reverse_dns: {
+        parameters: {
+            query?: {
+                /** @description Validate and report the change without applying it. */
+                dryRun?: boolean;
+                /**
+                 * @description REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,
+                 *     `7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the
+                 *     change would have done to those queries (`simulation`). `auto`: only when
+                 *     `[simulate] plans_by_default` is on.
+                 */
+                simulate?: string;
+                /**
+                 * @description REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).
+                 *     Default now.
+                 */
+                simulateUntil?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigChange"];
+                };
+            };
+            /** @description Nothing was changed through the API: the file's settings are in effect already. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     put_router: {
         parameters: {
             query?: {
@@ -15249,6 +16579,171 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Items_ServiceInfo"];
+                };
+            };
+        };
+    };
+    settings_export: {
+        parameters: {
+            query?: {
+                /**
+                 * @description The kinds to include, comma separated: `upstream`, `upstream_group`, `list`, `schedule`,
+                 *     `group`, `client`, `record`, `forward`, `rule`, `anomaly_mute`. Default: all but
+                 *     `anomaly_mute` (mutes are about particular devices and travel only when named).
+                 */
+                kinds?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The settings file, as an attachment. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/toml": string;
+                };
+            };
+            /** @description A kind that isn't in the settings file (`invalid_parameter`; the answer names the kinds there are, or says the kind is not in the file yet or never). */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not an operator, or an agent token that lacks `config:read` or is restricted to a group. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description This node is a cluster replica: export on the primary, which the answer names (`conflict`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Exporting isn't available on this node (`unavailable`). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    settings_import: {
+        parameters: {
+            query?: {
+                /**
+                 * @description `true` (the default) only checks the file and says what an import would do: nothing is
+                 *     stored. `false` imports, and needs `If-Match` with the `configVersion` the preview answered
+                 *     with. There is no way to import without having previewed: an apply without that version
+                 *     stores nothing.
+                 */
+                dryRun?: boolean;
+                /**
+                 * @description The kinds to read from the file, comma separated: `upstream`, `upstream_group`, `list`,
+                 *     `schedule`, `group`, `client`, `record`, `forward`, `rule`, `anomaly_mute`. Default: all but
+                 *     `anomaly_mute` (mutes are about particular devices and are imported only when named).
+                 */
+                kinds?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description A settings file (`GET /api/v1/settings/export`), at most 2 MiB. */
+        requestBody: {
+            content: {
+                "text/plain": string;
+            };
+        };
+        responses: {
+            /** @description What an import would do (`dryRun: true`), or did (`applied: true`). Send the `ETag` (the configuration version) as `If-Match` to apply a preview. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SettingsImport"];
+                };
+            };
+            /** @description The file is not a settings file, is over 2 MiB, or is a newer format than this node reads; an unknown kind; or an apply without `If-Match` (`invalid_parameter`). */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not an operator, or an agent token (agents never import). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description This node is a cluster replica (`conflict`, naming the primary), or the cluster's configuration comes from Git (`gitops_managed`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The configuration changed since the preview (`version_conflict`): preview again. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description An entry cannot be imported (`invalid_config`; the detail names the entries and why: nothing was stored), or the file has more than 500 entries or names an entry twice. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The entries were saved but could not be applied (`internal`): the detail names them; the node's log says why. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Another import is being checked on this node, the file took too long to check, or too many changes are running (`unavailable`, with `Retry-After`). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };
@@ -16171,6 +17666,35 @@ export interface operations {
             };
         };
     };
+    token_scopes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Every permission, in the server's order. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TokenScopes"];
+                };
+            };
+            /** @description Not for a wall display session or for an API token with chosen permissions. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     delete_token: {
         parameters: {
             query?: never;
@@ -16594,6 +18118,15 @@ export interface operations {
                     "application/json": components["schemas"]["UserInfo"];
                 };
             };
+            /** @description Signed in, but not allowed to do this (role, token scope, or agent restriction). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description Conflicts with the current state: problem+json says what to change. */
             409: {
                 headers: {
@@ -16623,6 +18156,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Signed in, but not allowed to do this (role, token scope, or agent restriction). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
             };
             /** @description Not found. */
             404: {
@@ -16667,6 +18209,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UserInfo"];
+                };
+            };
+            /** @description Signed in, but not allowed to do this (role, token scope, or agent restriction). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
             /** @description Not found. */

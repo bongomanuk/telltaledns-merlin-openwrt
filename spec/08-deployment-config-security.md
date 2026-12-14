@@ -6,7 +6,7 @@
 *Amended by ADR-176 (2026-11-18): on a Raspberry Pi or Linux machine the docs recommend the native install; what is built, tested and released, and the tiers, are unchanged.*
 
 Why this is the right path:
-- **One artifact, one test matrix.** The image is `FROM scratch` + one static musl binary + a compact zoneinfo (ADR-169; no CA bundle: every TLS client uses the compiled-in Mozilla roots, ADR-168), about 10–15 MiB. A container adds roughly no runtime overhead for a network daemon (host networking on the Pi avoids NAT entirely).
+- **One artifact, one test matrix.** The image is `FROM scratch` + one static musl binary + a compact zoneinfo (ADR-169; no CA bundle: every TLS client uses the compiled-in Mozilla roots, ADR-168), about 10–16 MiB. A container adds roughly no runtime overhead for a network daemon (host networking on the Pi avoids NAT entirely).
 - **Pi upgrades become `docker compose pull && up -d`**, with trivial rollback by tag. That avoids distro/glibc drift (the reason Pi-hole needs per-OS install scripts, and Technitium needs a matching .NET runtime).
 - The Pi joins the same cluster as the k8s pods with the same image version, which is required for CLU-010 compatibility.
 - Native install remains possible for people who want it (no Docker on a Pi Zero, or appliance builds), at almost no maintenance cost, because the binary is static.
@@ -26,8 +26,8 @@ Chart: `deploy/helm/telltale`.
 | Value `mode` | Objects | Use |
 |---|---|---|
 | `allInOne` (default) | 1× StatefulSet (role=all, PVC) + Services | Small clusters, single replica, simplest |
-| `scaled` | StatefulSet `controller` (1 replica, PVC, role=controller, eligible) + Deployment `resolver` (N replicas, role=resolver, ship telemetry) + HPA on CPU or `telltale_queries` rate + PDB (minAvailable 1) + topologySpreadConstraints/anti-affinity | Production, HA within the cluster |
-| `daemonSet` | resolver as a DaemonSet with `hostNetwork: true` + controller StatefulSet | Bare-metal clusters wanting true client IPs and node-local DNS |
+| `scaled` | StatefulSet `controller` (1 replica, PVC, role=controller, eligible) + Deployment `resolver` (N replicas, role=resolver, ship telemetry) + HPA on CPU or `telltale_queries` rate + PDB (minAvailable 1) + topologySpreadConstraints/anti-affinity. With `resolvers.kind: DaemonSet` (ADR-239) the resolver pods are a DaemonSet instead: the same pod on every node that `resolvers.nodeSelector`, `affinity` and `tolerations` allow, no replica count. Not on the host network. With `service.dns.includeController: false` (ADR-241) the DNS Service selects only the resolver pods (`app.kubernetes.io/component: resolver`), leaving the controller dedicated to UI/API/lists/storage; refused with `service.dns.alsoServe.*` or a `Deployment` of `resolvers.replicas: 0` | Production, HA within the cluster; the DaemonSet where each node answers the devices in front of it (`externalTrafficPolicy: Local`, an address per node or per site) |
+| `daemonSet` | not a mode of its own: `mode: scaled` with `resolvers.kind: DaemonSet` (ADR-239), the controller StatefulSet beside it | Bare-metal clusters wanting true client IPs and node-local DNS |
 
 ### 3.2 Exposure and the client-IP problem (critical for analytics)
 Per-client analytics are worthless if every query appears to come from a node IP. The chart therefore:
@@ -37,7 +37,7 @@ Per-client analytics are worthless if every query appears to come from a node IP
 - **Validation:** `helm install` renders a `NOTES.txt` warning if `externalTrafficPolicy=Cluster`. At runtime, the resolver detects when > 90% of queries come from ≤ 3 IPs inside the pod/node CIDRs and raises a UI banner: "client IPs appear masked".
 
 ### 3.3 Config, secrets, probes
-- `values.yaml → config:` renders a ConfigMap (`telltale.toml`) and enables GitOps mode if `gitops: true`. Secrets (admin bootstrap password hash, cluster join token, OIDC client secret, upstream tokens) come from existing Secrets referenced by name (`existingSecret`), so Sealed Secrets/External Secrets/SOPS work.
+- `values.yaml → config:` renders a ConfigMap (the chart's own settings file, then `config:` after it) and `configSource: gitops` (or `file`) writes `[cluster] config_source` in the chart's own file for every pod; it is empty by default, which writes nothing (ADR-280). Secrets (admin bootstrap password hash, cluster join token, OIDC client secret, upstream tokens) come from existing Secrets referenced by name (`existingSecret`), so Sealed Secrets/External Secrets/SOPS work.
 - Probes: `startupProbe /readyz?startup=1` (a fresh pod becomes ready only after the snapshot is applied and listeners are bound; maintenance doesn't count, OPS-010), `readinessProbe /readyz`, `livenessProbe /livez`. Resolver pods with no snapshot and no reachable controller stay unready (they never serve unfiltered DNS), unless `failOpen: true`.
 - `ServiceMonitor` + `PrometheusRule` (default alerts) + Grafana dashboard ConfigMap (sidecar label) are optional.
 - NetworkPolicy: allow 53/udp+tcp from configured CIDRs; 8443 cluster port between TelltaleDNS pods and from external cluster members (configurable CIDR, e.g., the Pi); egress to upstreams.
@@ -83,7 +83,7 @@ services:
 - `kubernetes.enabled` (default `false`) gives the controller (or the `allInOne` pod) a service-account token and a read-only ClusterRole (`get/list/watch` on `pods` and `namespaces`, nothing else); resolver pods keep `automountServiceAccountToken: false` (ADR-120). The controller watches pods, builds the workload table, and pushes it to every peer.
 - Pods are only seen as themselves when they query TelltaleDNS **directly**: through CoreDNS forwarding every query comes from CoreDNS's address. Two supported wirings: (1) cluster-wide, point the kubelet's cluster DNS at the DNS Service (fixed with `service.dns.clusterIP`) and let TelltaleDNS forward the cluster domain and the pod/service reverse zones to CoreDNS (`kubernetes.clusterDns`, required when enabled; the chart writes the `[[forward]]` entries with a DNSSEC NTA); (2) per workload, `dnsPolicy: None` with `dnsConfig.nameservers` set to the Service address.
 - Pod-to-ClusterIP traffic keeps its source address (kube-proxy and Cilium don't SNAT it), so the masked-client-IP check (§3.2) is unaffected.
-- The API server being unreachable never affects answering: the last good table stays, health is degraded after 15 minutes (`kubernetes_stale`), and `TelltaleDNSKubernetesWatchStale` fires.
+- The API server being unreachable never affects answering: the last good table stays, health is degraded after 15 minutes (`kubernetes_stale`), and `TelltaleDNSKubernetesWatchStale` fires. A resolver pod that waited 30 s for the table and went ready without it is degraded too (`kubernetes_table_missing`, ADR-249) until one comes.
 
 ## 4. Linux / Raspberry Pi native (OPS-004, Tier 2)
 `install.sh` detects the arch, downloads + verifies (cosign/minisign) the binary, creates a `telltale` system user, and installs a hardened systemd unit with `DynamicUser`-style sandboxing (`ProtectSystem=strict`, `AmbientCapabilities=CAP_NET_BIND_SERVICE`, `NoNewPrivileges`, `MemoryMax=256M`). It also detects and offers to disable systemd-resolved's stub listener. Upgrades go through `telltale self-update` (verifies the signature, atomic swap, restart; refuses if the cluster's min version is incompatible).
@@ -122,7 +122,7 @@ services:
 - **Vulnerability process:** `SECURITY.md`, private advisories, a 90-day disclosure policy.
 
 ## 7. DHCP (OPS-008, descoped)
-**Descoped (ADR-091):** TelltaleDNS doesn't run a DHCP server; the router does. Device names come from the router's DHCP clients (`[[router]]`) and mDNS. The original text, for the record:
+**Descoped (ADR-091):** TelltaleDNS doesn't run a DHCP server; the router does. Device names come from the router's DHCP clients (`[[router]]`), mDNS, and, when turned on, reverse DNS (`[reverse_dns]`, API-015). The original text, for the record:
 
 DHCPv4 server (static leases, options 3/6/15/42/119, lease file), disabled by default. In clusters, DHCP runs on exactly one designated node (no DHCP failover protocol in v1; documented). Leases feed client naming cluster-wide.
 

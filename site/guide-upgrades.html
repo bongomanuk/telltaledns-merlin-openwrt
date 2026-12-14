@@ -23,6 +23,7 @@
     <li><a href="#upgrade">Upgrade</a></li>
     <li><a href="#cluster">Upgrade a cluster</a></li>
     <li><a href="#backup">Back up</a></li>
+    <li><a href="#export">Export the settings you made by hand</a></li>
     <li><a href="#restore">Restore on a new machine</a></li>
     <li><a href="#movein">Move in from Pi-hole or Technitium</a></li>
     <li><a href="#trouble">Troubleshooting</a></li>
@@ -59,6 +60,7 @@ telltale 0.1.0-edge.64 (commit 3f46fd4, built 2026-10-05T12:00:00Z, channel edge
     <li><b>How:</b> the node reads its channel's <code>releases.json</code>, which is published with every release and signed with the release key. An index whose signature doesn't verify is ignored.</li>
     <li><b>The result</b> is <code>up_to_date</code>, <code>available</code>, <code>newer</code> (a dev build), or <code>unknown</code> (not checked yet, or failing).</li>
     <li><b>Where it shows:</b> an <b>update</b> pill next to the version in the sidebar, the <b>Version and updates</b> panel (with the step for your install), each node's version on the <b>Cluster</b> page, and <code>telltale_update_available</code> (1 when an update exists).</li>
+    <li><b>Behind a proxy:</b> <code>[outbound] proxy</code> (or <b>Settings → System → Outbound proxy</b>) sends the check (and URL blocklist downloads) through an HTTP CONNECT (<code>http://proxy.example:3128</code>) or SOCKS5 (<code>socks5://…</code>) proxy, with credentials in the URL if the proxy needs them (sent verbatim, never shown back in the UI). The index stays signed and verified; the key covers the check, <b>Check now</b>, and every URL list fetch, and takes effect on reload without a restart.</li>
   </ul>
   <p><b>To look now</b>, an admin clicks <b>Check now</b> under <b>Settings → System → Version and updates</b> (or <code>POST /api/v1/system/update-check</code>). Clicks less than a minute apart show the last result without fetching again.</p>
   <div class="callout"><p><b>Air-gapped?</b> <code>[updates] check = false</code> means nothing leaves the node. <code>[updates] index_url</code> points at a mirror, which is still verified with the built-in key. See the <a href="config.html">configuration reference</a>.</p></div>
@@ -136,9 +138,9 @@ telltale ctl --url https://dns.example.com upgrade --to 0.8.0</code></pre>
   <h2>Back up</h2>
   <p>A backup is one file. Make one before a big change, and whenever you'd hate to set things up again.</p>
   <ul>
-    <li><b>In the web UI:</b> an admin clicks <b>Settings → System → Download a backup</b>.</li>
-    <li><b>Through the API:</b> <code>GET /api/v1/backup</code>.</li>
-    <li><b>On the server</b>, safe while TelltaleDNS runs:</li>
+    <li><b>In the web UI:</b> an admin signs in and clicks <b>Settings → Backup &amp; restore → Download a backup</b>.</li>
+    <li><b>Through the API:</b> <code>GET /api/v1/backup</code> from a signed-in session (the session cookie). A backup holds the user database, so, like the other account changes, an API token or HTTP Basic gets <code>403</code>.</li>
+    <li><b>On the server</b>, safe while TelltaleDNS runs, and the way to take one from a script or cron:</li>
   </ul>
 <pre><code>telltale backup create -o pi.ttbk                 # settings, users, history
 telltale backup create --include-qlog -o pi.ttbk  # also the query log (can be large)
@@ -155,6 +157,52 @@ telltale backup show pi.ttbk                      # check it and list what's in 
     </div>
   </div>
   <div class="callout warn"><p><b>Keep it private.</b> It holds password hashes and API tokens. The file is zstd-compressed tar with a manifest of BLAKE3 checksums, written owner-only (<code>0600</code>).</p></div>
+</section>
+
+<section id="export">
+  <h2>Export the settings you made by hand</h2>
+  <p>A backup moves a whole node. To carry only what a person set up in the web UI or through the API, such as devices, local names, forwarded domains and quick rules, write it to one text file. The file is read back with <a href="#import">the import below</a> (a preview first, then one change).</p>
+<pre><code>telltale ctl export-settings -o settings.toml                   # the usual kinds
+telltale ctl export-settings --kind client --kind record -o devices.toml
+telltale ctl export-settings --kind anomaly_mute -o mutes.toml  # mutes only when asked for
+telltale ctl export-settings --all-kinds -o everything.toml</code></pre>
+  <p>It needs an operator's or an administrator's API token (the same one the other <code>telltale ctl</code> commands use), writes the file owner-only (<code>0600</code>), and replaces an existing file only with <code>--force</code> (the new file is written next to the old one and renamed over it, so a failed write leaves the old file as it was; a process killed in between leaves a <code>.NAME.PID-N.tmp</code> file next to it: delete it). Through the API it is <code>GET /api/v1/settings/export</code>. Each export is recorded in the audit log as <code>settings.export</code>, with counts only.</p>
+  <p><b>In the web UI:</b> an admin finds the same export in <b>Settings → Backup &amp; restore</b>, in the card below the backup. Tick the kinds and press <b>Download the settings file</b>. The page then says what is in the file (entries per kind, what was left out and why, which values were taken out) without showing it.</p>
+  <div class="two">
+    <div class="card">
+      <h3>In the file</h3>
+      <p>Devices, local names, forwarded domains, quick rules (without who made them), upstreams, upstream groups, lists, groups, schedules, and, only when you ask for them, anomaly mutes. A header says what the file is, which kinds it covers, and what was left out and why.</p>
+    </div>
+    <div class="card">
+      <h3>Left out, and named in the header</h3>
+      <p>Entries a config file defines (they travel with the files); entries that point at a file on this machine (a list's <code>path</code>, an upstream's certificate files); program and socket upstreams; entries that belong to one node; a node's own file sections that name a path on it (such as a <code>dnsmasq</code> lease file); expired rules and mutes; entries with a value the file cannot carry. On a primary that was promoted from a replica, the header also says that what it inherited from the cluster's earlier version is not in the file. A cluster's replica refuses and names the primary.</p>
+    </div>
+  </div>
+  <div class="callout warn"><p><b>Treat the file like a backup.</b> It holds no user name or password in an address and no query value, fragment or header value (they are taken out, not hidden behind a marker, and the header lists which), but it names your devices with their MAC addresses and client IDs, local names, addresses and notes, and the rest of an address is written as it is (a DNS stamp whole), so a token or profile ID that stands in a web address's path or in a stamp is in it. Keep it private and delete it when it has been used.</p></div>
+  <p class="muted">Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#exporting-settings">Exporting settings</a>.</p>
+</section>
+
+<section id="import">
+  <h2>Import the settings file</h2>
+  <p>Reading the file on another install is a preview first, then one change. <b>An import cannot be undone</b>: take a backup first.</p>
+<pre><code>telltale backup create -o before-import.ttbk              # first: an import has no undo
+telltale ctl import-settings settings.toml                # preview: says what it would add, changes nothing
+telltale ctl import-settings settings.toml --apply        # asks [y/N] at a terminal, then imports in one change
+telltale ctl import-settings settings.toml --apply --yes  # the same without the question (for a script)
+telltale ctl import-settings settings.toml --kind client --kind group</code></pre>
+  <p>It needs an operator's or an administrator's API token and reads a file of at most 2 MiB. A file it cannot read is refused whole: a syntax error names its line and column, and a value of the wrong kind names the entry and key it is at (<code>rule[0].action</code>), not a line. A file nested more deeply than settings ever are (a dotted name of more than 8 parts, or more than 12 arrays and inline tables inside one another) is refused too, and so is a file that makes more than 150,000 tables (each part of a <code>[table]</code> or <code>[[array of tables]]</code> header, each inline table and each part of a dotted key but the last counts; the export of a large install makes about 28,000, a configuration of 10,000 devices and 20,000 local records about 37,000; even 2 MiB of rows that each name their parent table again make at most about 90,000). The error says to split the file into smaller files or fewer entries: for a settings file, export fewer kinds at a time. The limit is on the number of tables; the memory that reading a file takes follows its size and what its tables hold. For a text of at most 2 MiB, which is what a settings file is, reading takes up to a few hundred MiB; for a larger text no such figure holds. Configuration files are read with the same limits but are not limited to 2 MiB (a file in Git has the <code>cluster.git.max_bytes</code> of its source, at most 64 MiB), so for those the memory follows the size of the text. Through the API it is <code>POST /api/v1/settings/import</code>; an apply needs the version the preview answered with. Each applied import is recorded in the audit log as <code>settings.import</code>, with counts and names, never the file.</p>
+  <p><b>In the web UI:</b> an admin chooses the file under the export, in <b>Settings → Backup &amp; restore</b>, and presses <b>Preview what it would do</b>. The page lists, per kind and per entry, what would be added, left alone, refused or skipped, with the reason of each, and changes nothing. <b>Import</b> works only for a preview of exactly that file and those kinds; it asks once, says it cannot be undone, offers <b>Download a backup</b>, and then makes the one change.</p>
+  <div class="two">
+    <div class="card">
+      <h3>Each entry is</h3>
+      <p><b>add</b> (new here, and it passes the checks of a change made in the web UI), <b>unchanged</b> (already there), <b>conflict</b> (a different entry of that name exists, or a config file defines it), <b>refused</b> (with the reason), <b>needs a value</b> (a password or header value was taken out of it when the file was written), or <b>left out</b> (an expired rule or mute).</p>
+    </div>
+    <div class="card">
+      <h3>Never</h3>
+      <p>An import never replaces an entry, never reads a path on this machine (a list's <code>path</code>, an upstream's certificate files), and never creates a program or socket upstream. It takes only what the file holds: the export never writes a credential, so a file you did not edit brings none. A refused entry stops the whole import: nothing is stored. An agent token cannot import, and there is no MCP tool for it.</p>
+    </div>
+  </div>
+  <p class="muted">Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#importing-settings">Importing settings</a>.</p>
 </section>
 
 <section id="restore">
@@ -218,7 +266,7 @@ telltale backup show pi.ttbk                      # check it and list what's in 
   <div class="table-wrap"><table class="std wrap">
     <thead><tr><th>What you see</th><th>What to do</th></tr></thead>
     <tbody>
-      <tr><td>The update status is <code>unknown</code></td><td>The node hasn't checked yet, or the check is failing; a failed check is retried after an hour. On a network with no internet access, set <code>[updates] index_url</code> to a mirror, or <code>[updates] check = false</code>.</td></tr>
+      <tr><td>The update status is <code>unknown</code></td><td>The node hasn't checked yet, or the check is failing; a failed check is retried after an hour. On a network with no internet access, set <code>[updates] index_url</code> to a mirror, or <code>[updates] check = false</code>. Through an egress proxy, set <code>[outbound] proxy</code> (the status's error names a refused tunnel or a bad URL).</td></tr>
       <tr><td><code>telltale self-update</code> refuses to run</td><td>It doesn't run in containers. Pull a new image instead: <code>docker compose pull &amp;&amp; docker compose up -d</code>.</td></tr>
       <tr><td>A replica's sync status says to upgrade it</td><td>The primary uses settings the replica's version doesn't know. The replica keeps serving its last version; upgrade it.</td></tr>
       <tr><td><code>backup restore</code> refuses to start</td><td>TelltaleDNS is running on that data directory. Stop the service first.</td></tr>

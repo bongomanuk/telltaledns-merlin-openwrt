@@ -48,6 +48,16 @@ const REASONS: Table = {
       : undefined,
   disk_full: (p) => (has(p, 'pct') ? t('The data disk is {pct}% full', { pct: n(p.pct) }) : undefined),
   upstream_group_down: (p) => (has(p, 'group', 'upstreams') ? t('No upstream of group {group} answers ({upstreams})', { group: s(p.group), upstreams: s(p.upstreams) }) : undefined),
+  // REQ: UPS-013, OBS-015, OBS-040 (ADR-264) — every regular member of a group is benched and a backup answers: the group serves, from its backup.
+  group_on_backup: (p) =>
+    has(p, 'group', 'backups', 'upstreams')
+      ? t('Group {group} is running on its backup ({backups}): every regular member is benched ({upstreams})', { group: s(p.group), backups: s(p.backups), upstreams: s(p.upstreams) })
+      : undefined,
+  // REQ: UPS-007, OBS-015, OBS-040 (ADR-273) — no group `default` and no route that applies to every query: the queries no route matches have no upstream.
+  no_default_upstream: () => t('No upstream is left for the queries no route matches'),
+  // REQ: OBS-015, OBS-040 (ADR-280) — the settings saved from the web UI or API are not applied: the merge with the config files was refused at the key path.
+  stored_settings_not_applied: (p) =>
+    has(p, 'path') ? t('The settings saved from the web UI or API are not applied: the merge with the config files was refused at {path}, so this node runs without them', { path: s(p.path) }) : undefined,
   upstream_down: (p) => {
     if (!has(p, 'upstream', 'state')) return undefined;
     if (p.state === 'open') return t('Upstream {upstream} is benched: its circuit breaker is open', { upstream: s(p.upstream) });
@@ -82,6 +92,8 @@ const REASONS: Table = {
       ? tn("List {list} hasn't changed in {days} day", "List {list} hasn't changed in {days} days", count(p.days), { list: s(p.list), days: n(p.days) })
       : undefined,
   kubernetes_stale: (p) => (has(p, 'seconds') ? t("The Kubernetes workload table hasn't updated for {age}", { age: age(p.seconds) }) : undefined),
+  // REQ: FLT-017, OBS-040 (ADR-249) — a resolver pod that turned ready without the cluster's workload table.
+  kubernetes_table_missing: (p) => (has(p, 'seconds') ? t('No Kubernetes workload table has come from the cluster for {age}', { age: age(p.seconds) }) : undefined),
   node_down: (p) => (has(p, 'node', 'seconds') ? t("{node} hasn't been heard from for {age}", { node: s(p.node), age: age(p.seconds) }) : undefined),
   sync_lag: (p) =>
     has(p, 'node', 'versions', 'seconds')
@@ -235,6 +247,7 @@ const CHECKS: Table = {
   config_ok: () => t("Every node takes the primary's configuration"),
   clock_offset: (p) => (has(p, 'offsetMs', 'node') ? t('Largest clock offset: {offsetMs} ms ({node})', { offsetMs: n(p.offsetMs), node: s(p.node) }) : undefined),
   kubernetes_stale: () => t('The Kubernetes workload table is stale'),
+  kubernetes_table_missing: () => t('A resolver pod has no Kubernetes workload table from the cluster'),
 };
 
 // ---- Notes (the clients signal's, a node's history)

@@ -37,16 +37,35 @@ Maintenance: a pod in maintenance (Cluster page, or `telltale ctl maintenance st
 not ready, so it leaves every Service that selects it, and keeps answering what still arrives.
 See "Taking a node down for maintenance" in docs/running.md.
 {{- if include "telltale.scaled" . }}
+{{- /* REQ: OPS-002 (ADR-239). Resolver pods as a DaemonSet. */}}
+{{- if eq .Values.resolvers.kind "DaemonSet" }}
+
+Resolver pods (mode: scaled, resolvers.kind: DaemonSet): one on every node that
+resolvers.nodeSelector, resolvers.affinity and resolvers.tolerations allow. resolvers.replicas
+is not used. A rollout starts a node's new pod before it stops the old one, so the node
+needs room for two resolver pods for some seconds.
+  kubectl -n {{ .Release.Namespace }} get daemonset {{ include "telltale.fullname" . }}-resolver
+{{- end }}
+{{- /* REQ: OPS-002, OPS-003, CLU-009 (ADR-241). DNS Service targets resolver pods only. */}}
+{{- if not .Values.service.dns.includeController }}
+
+DNS Service (mode: scaled, service.dns.includeController: false): DNS queries go exclusively
+to the resolver pods; the controller stays dedicated to the web UI, API, filter lists, and
+storage. Changing resolvers.kind on an installed release briefly leaves the DNS Service
+without endpoints while the new resolver pods start and join.
+{{- end }}
 {{- if or (eq .Values.service.api.type "LoadBalancer") (eq .Values.cluster.service.type "LoadBalancer") }}
 
 NOTE (mode: scaled): the {{ if eq .Values.service.api.type "LoadBalancer" }}api{{ end }}{{ if and (eq .Values.service.api.type "LoadBalancer") (eq .Values.cluster.service.type "LoadBalancer") }} and {{ end }}{{ if eq .Values.cluster.service.type "LoadBalancer" }}cluster{{ end }} Service is a LoadBalancer.
   Don't give it the DNS Service's IP: with externalTrafficPolicy Local, MetalLB and Cilium only
-  share an IP between Services that select the same pods, and the DNS Service also selects the
+  share an IP between Services that select the same pods, and the DNS Service {{ if .Values.service.dns.includeController }}also selects the
   resolver pods, so it would lose the IP. For one address, set service.dns.alsoServe.api
-  (and .cluster) instead, and leave those Services on ClusterIP.
+  (and .cluster) instead, and leave those Services on ClusterIP.{{ else }}selects only the
+  resolver pods, so it would lose the IP. Give each Service its own IP (service.dns.alsoServe
+  requires service.dns.includeController: true).{{ end }}
 {{- end }}
 {{- /* REQ: OPS-003 (GitHub issue #2) — alsoServe on a DNS Service that also selects resolver pods. */}}
-{{- if and (eq .Values.service.dns.externalTrafficPolicy "Local") (gt (int .Values.resolvers.replicas) 0) (or .Values.service.dns.alsoServe.api .Values.service.dns.alsoServe.cluster) }}
+{{- if and (eq .Values.service.dns.externalTrafficPolicy "Local") (or (eq .Values.resolvers.kind "DaemonSet") (gt (int .Values.resolvers.replicas) 0)) (or .Values.service.dns.alsoServe.api .Values.service.dns.alsoServe.cluster) }}
 
 WARNING (mode: scaled): service.dns.alsoServe puts the {{ if .Values.service.dns.alsoServe.api }}api{{ end }}{{ if and .Values.service.dns.alsoServe.api .Values.service.dns.alsoServe.cluster }} and {{ end }}{{ if .Values.service.dns.alsoServe.cluster }}cluster{{ end }} port on the DNS Service,
   which also selects the resolver pods, and only the controller listens on it. With
@@ -56,7 +75,7 @@ WARNING (mode: scaled): service.dns.alsoServe puts the {{ if .Values.service.dns
   announces can change after any restart. This only matters when the pods run on more than one
   node. Either keep the controller on every node that can announce the address, or give the
   port its own LoadBalancer Service and address (service.api.type or cluster.service.type:
-  LoadBalancer, each with its own IP), or run no resolver pods (resolvers.replicas: 0).
+  LoadBalancer, each with its own IP){{ if eq .Values.resolvers.kind "DaemonSet" }}.{{ else }}, or run no resolver pods (resolvers.replicas: 0).{{ end }}
   See "Scaling in Kubernetes" in docs/running/kubernetes.md.
 {{- end }}
 {{- end }}
@@ -64,7 +83,8 @@ WARNING (mode: scaled): service.dns.alsoServe puts the {{ if .Values.service.dns
 
 Kubernetes workloads (FLT-017): the {{ if include "telltale.scaled" . }}controller{{ else }}pod{{ end }} watches pods and namespaces (read-only) and
 names each pod address by its workload, e.g. media/deploy/jellyfin. Pods are seen as themselves
-only when they ask TelltaleDNS directly; through CoreDNS they all look like CoreDNS. Either:
+only when they ask TelltaleDNS directly; through CoreDNS they all look like CoreDNS (unless it
+sends their addresses: clients.trust_edns_ecs_from in docs/running.md). Either:
   1. Cluster-wide: point the kubelet's cluster DNS at the DNS Service{{ with .Values.service.dns.clusterIP }} ({{ . }}){{ end }}.
      k3s, in /etc/rancher/k3s/config.yaml on every node, then restart k3s:
        kubelet-arg: ["cluster-dns={{ .Values.service.dns.clusterIP | default "<the DNS Service's ClusterIP>" }}"]

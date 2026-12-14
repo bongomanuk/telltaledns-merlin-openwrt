@@ -181,8 +181,13 @@ async fn start(
         mode: req.mode.unwrap_or_default(),
     };
     match backend.drill(&id, write).await {
-        Ok(r) if r.dry_run => Json(r).into_response(),
-        Ok(r) => {
+        Ok(mut r) if r.dry_run => {
+            // REQ: AGT-007 — the version a plan asks to be applied against.
+            r.config_version = crate::failover_test_api::config_version(&backend).await;
+            Json(r).into_response()
+        }
+        Ok(mut r) => {
+            r.config_version = crate::failover_test_api::config_version(&backend).await;
             auth.record(
                 &actor,
                 "drill.start",

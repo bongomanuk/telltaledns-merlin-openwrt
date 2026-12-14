@@ -476,9 +476,47 @@ mod tests {
     }
 }
 
+/// REQ: FLT-005, OBS-033 (GitHub issue #200) — why a text is not an RFC 3339 time. Its [`Display`]
+/// reads after "is": ``"`2026-02-31T00:00:00Z` is not a date that exists (…)"``.
+///
+/// [`Display`]: fmt::Display
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rfc3339Error {
+    /// Not `YYYY-MM-DDTHH:MM:SS[.fraction](Z|±HH:MM)`, or an hour, minute or second out of range.
+    Form,
+    /// The month is not 1 to 12, or the day is not in its month (the Gregorian leap rule).
+    Date,
+    /// The UTC offset's hours are past 23 or its minutes past 59, or it has a sign or a blank where a
+    /// digit goes (`+-1:00`).
+    Offset,
+}
+
+impl fmt::Display for Rfc3339Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Form => "not an RFC 3339 time",
+            Self::Date => {
+                "not a date that exists (the day is not in its month, or the month is not 1 to 12)"
+            }
+            Self::Offset => "not a UTC offset that exists (hours go up to 23, minutes up to 59)",
+        })
+    }
+}
+
 /// REQ: FLT-005 (T6.12) — an RFC 3339 time (`2026-10-05T21:30:00Z`, `…+02:00`, fractional
-/// seconds allowed) as Unix seconds. `None` if it isn't one.
+/// seconds allowed) as Unix seconds. `None` if it isn't one (or is not a time that exists).
 pub fn parse_rfc3339(text: &str) -> Option<i64> {
+    parse_rfc3339_parts(text).ok().map(|(secs, _)| secs)
+}
+
+/// REQ: FLT-005, OBS-033 (GitHub issue #200) — the one reader of RFC 3339 times, for the
+/// configuration and the API: Unix seconds, and the milliseconds of the fraction (the digits past
+/// the third are dropped). A time has to exist: the day is in its month (Gregorian leap years: 2024
+/// and 2000 have a 29 February, 2025, 2100 and 1900 do not), the hour is up to 23 (a leap second,
+/// `:60`, is let through, as it was), and the UTC offset is up to 23:59. A `T`, `t` or space may
+/// separate the date and the time, and `Z` may be `z`.
+pub fn parse_rfc3339_parts(text: &str) -> Result<(i64, u32), Rfc3339Error> {
+    use Rfc3339Error::{Date, Form, Offset};
     let text = text.trim();
     let bytes = text.as_bytes();
     if bytes.len() < 20
@@ -488,15 +526,15 @@ pub fn parse_rfc3339(text: &str) -> Option<i64> {
         || bytes[13] != b':'
         || bytes[16] != b':'
     {
-        return None;
+        return Err(Form);
     }
-    let num = |range: std::ops::Range<usize>| -> Option<i64> {
-        let digits = text.get(range)?;
-        digits
-            .bytes()
-            .all(|c| c.is_ascii_digit())
-            .then(|| digits.parse().ok())
-            .flatten()
+    let num = |range: std::ops::Range<usize>| -> Result<i64, Rfc3339Error> {
+        let digits = text.get(range).ok_or(Form)?;
+        if digits.bytes().all(|c| c.is_ascii_digit()) {
+            digits.parse().map_err(|_| Form)
+        } else {
+            Err(Form)
+        }
     };
     let year = num(0..4)?;
     let month = num(5..7)?;
@@ -504,34 +542,55 @@ pub fn parse_rfc3339(text: &str) -> Option<i64> {
     let hour = num(11..13)?;
     let minute = num(14..16)?;
     let second = num(17..19)?;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
-        return None;
+    if hour > 23 || minute > 59 || second > 60 {
+        return Err(Form);
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let last = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return Err(Date),
+    };
+    if !(1..=last).contains(&day) {
+        return Err(Date);
     }
     let mut rest = &text[19..];
+    let mut millis = 0;
     if let Some(frac) = rest.strip_prefix('.') {
         let digits = frac.bytes().take_while(u8::is_ascii_digit).count();
         if digits == 0 {
-            return None;
+            return Err(Form);
+        }
+        for (d, scale) in frac.bytes().take(digits.min(3)).zip([100, 10, 1]) {
+            millis += u32::from(d - b'0') * scale;
         }
         rest = &frac[digits..];
     }
-    let offset = match rest {
-        "Z" | "z" => 0,
-        zone if zone.len() == 6
-            && matches!(zone.as_bytes()[0], b'+' | b'-')
-            && zone.as_bytes()[3] == b':' =>
-        {
-            let hours: i64 = zone[1..3].parse().ok()?;
-            let minutes: i64 = zone[4..6].parse().ok()?;
+    let offset = match rest.as_bytes() {
+        b"Z" | b"z" => 0,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+            let digits = [h1, h2, m1, m2];
+            if !digits.iter().all(|b| b.is_ascii_digit()) {
+                // A sign or a blank where a digit goes (`+-1:00`) is an offset that does not exist:
+                // the reader before the calendar was checked took the sign (it parsed the pair as a
+                // number), so a rule made through the API may hold one, and a merged configuration
+                // only warns about an offset. Anything else is text that is no offset at all.
+                let typo = digits
+                    .iter()
+                    .any(|b| matches!(**b, b'+' | b'-') || b.is_ascii_whitespace());
+                return Err(if typo { Offset } else { Form });
+            }
+            let two = |a: &u8, b: &u8| i64::from(a - b'0') * 10 + i64::from(b - b'0');
+            let (hours, minutes) = (two(h1, h2), two(m1, m2));
+            if hours > 23 || minutes > 59 {
+                return Err(Offset);
+            }
             let total = hours * 3600 + minutes * 60;
-            if zone.starts_with('-') { -total } else { total }
+            if *sign == b'-' { -total } else { total }
         }
-        _ => return None,
+        _ => return Err(Form),
     };
     // Days from the civil date (Howard Hinnant's algorithm).
     let shifted_year = if month <= 2 { year - 1 } else { year };
@@ -540,12 +599,15 @@ pub fn parse_rfc3339(text: &str) -> Option<i64> {
     let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     let days = era * 146_097 + day_of_era - 719_468;
-    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
+    Ok((
+        days * 86_400 + hour * 3600 + minute * 60 + second - offset,
+        millis,
+    ))
 }
 
 #[cfg(test)]
 mod rfc3339_tests {
-    use super::parse_rfc3339;
+    use super::{parse_rfc3339, parse_rfc3339_parts};
 
     #[test]
     fn flt_005_rfc3339_times() {
@@ -569,6 +631,196 @@ mod rfc3339_tests {
             "2026-10-05T21:30:00+0200",
         ] {
             assert_eq!(parse_rfc3339(bad), None, "{bad}");
+        }
+    }
+
+    /// Times that do not exist (issue #200): a day past the end of its month, Gregorian leap
+    /// years only, a month or day of 0, a month past 12, a day past 31, a UTC offset past 23:59,
+    /// and an offset that is not two digits, a colon, two digits.
+    const NOT_A_TIME: &[&str] = &[
+        "2026-02-30T00:00:00Z",
+        "2026-02-31T00:00:00Z",
+        "2024-02-30T00:00:00Z",
+        "2024-02-31T00:00:00Z",
+        "2025-02-29T00:00:00Z",
+        "2100-02-29T00:00:00Z",
+        "1900-02-29T00:00:00Z",
+        "2026-04-31T00:00:00Z",
+        "2026-06-31T00:00:00Z",
+        "2026-09-31T00:00:00Z",
+        "2026-11-31T00:00:00Z",
+        "2026-00-10T00:00:00Z",
+        "2026-13-10T00:00:00Z",
+        "2026-10-00T00:00:00Z",
+        "2026-10-32T00:00:00Z",
+        "2026-02-31t00:00:00z",
+        "2026-02-31 00:00:00Z",
+        "2026-02-31T00:00:00.5+01:00",
+        "2026-10-05T21:30:00+24:00",
+        "2026-10-05T21:30:00-24:00",
+        "2026-10-05T21:30:00+00:60",
+        "2026-10-05T21:30:00-00:60",
+        "2026-10-05T21:30:00+99:99",
+        "2026-10-05T21:30:00+-1:00",
+        "2026-10-05T21:30:00++1:00",
+    ];
+
+    #[test]
+    fn flt_005_rfc3339_refuses_times_that_do_not_exist() {
+        for bad in NOT_A_TIME {
+            assert_eq!(parse_rfc3339(bad), None, "{bad}");
+        }
+    }
+
+    /// REQ: FLT-005 (GitHub issue #200) — a sign or a blank where an offset digit goes is an OFFSET
+    /// that does not exist, not text that is no time at all: the reader before the calendar was
+    /// checked took `+-1:00` (a sign is what `i64` parses), so an API-made rule may hold one, and
+    /// a merged configuration only warns about an offset (it errors on a text that is no time).
+    #[test]
+    fn flt_005_rfc3339_a_sign_inside_an_offset_is_an_offset_that_does_not_exist() {
+        use super::Rfc3339Error::{Form, Offset};
+        for bad in [
+            "+-1:00", "++1:00", "-+1:30", "+01:+5", "+01:-5", "+ 1:00", "+01: 5", "+1 :00",
+        ] {
+            let text = format!("2026-10-05T21:30:00{bad}");
+            assert_eq!(parse_rfc3339_parts(&text), Err(Offset), "{text}");
+        }
+        // What is no offset at all stays text that is no time.
+        for bad in [
+            "+ab:cd", "+01-00", "+0100", "+1:00", "+01:000", "01:00", "UTC",
+        ] {
+            let text = format!("2026-10-05T21:30:00{bad}");
+            assert_eq!(parse_rfc3339_parts(&text), Err(Form), "{text}");
+        }
+        // And the two that exist.
+        assert_eq!(
+            parse_rfc3339_parts("2026-10-05T21:30:00+02:00"),
+            Ok((1_791_228_600, 0))
+        );
+        assert_eq!(
+            parse_rfc3339_parts("2026-10-05T21:30:00z"),
+            Ok((1_791_235_800, 0))
+        );
+    }
+
+    /// REQ: FLT-005 (GitHub issue #200) — what is said of a date that does not exist fits every way a
+    /// date can fail to exist: day 0 and a month past 12 are not "past the end" of anything.
+    #[test]
+    fn flt_005_rfc3339_a_date_that_does_not_exist_is_said_to_not_exist() {
+        use super::Rfc3339Error::Date;
+        for bad in [
+            "2026-10-00",
+            "2026-00-10",
+            "2026-13-10",
+            "2026-02-30",
+            "2025-02-29",
+            "2026-10-32",
+        ] {
+            let text = format!("{bad}T00:00:00Z");
+            assert_eq!(parse_rfc3339_parts(&text), Err(Date), "{text}");
+        }
+        let said = Date.to_string();
+        assert!(
+            said.starts_with("not a date that exists")
+                && said.contains("the day is not in its month")
+                && said.contains("the month is not 1 to 12"),
+            "{said}"
+        );
+        assert!(!said.contains("past the end"), "{said}");
+    }
+
+    fn is_leap(y: i64) -> bool {
+        y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+    }
+
+    /// Days from 1970-01-01 to `y-m-d`, counted year by year and month by month: another way than
+    /// the code under test (which is a closed formula).
+    fn counted_days(y: i64, m: usize, d: i64) -> i64 {
+        let mut days = 0;
+        for year in 1970..y {
+            days += if is_leap(year) { 366 } else { 365 };
+        }
+        for year in y..1970 {
+            days -= if is_leap(year) { 366 } else { 365 };
+        }
+        for month in 1..m {
+            days += month_days(y, month);
+        }
+        days + d - 1
+    }
+
+    fn month_days(y: i64, m: usize) -> i64 {
+        match m {
+            2 if is_leap(y) => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        }
+    }
+
+    /// Every time that existed before the calendar check still means the same instant, and the
+    /// check refuses none of them: the first and last day of every month of years of every kind of
+    /// leap rule, at several times of day, in several spellings.
+    #[test]
+    fn flt_005_rfc3339_every_valid_time_keeps_its_instant() {
+        let mut checked = 0u32;
+        for year in [
+            1900, 1969, 1970, 1971, 1972, 1999, 2000, 2001, 2004, 2023, 2024, 2025, 2026, 2038,
+            2099, 2100, 2399, 2400, 9999,
+        ] {
+            for month in 1..=12usize {
+                for day in [
+                    1,
+                    2,
+                    15,
+                    month_days(year, month) - 1,
+                    month_days(year, month),
+                ] {
+                    let date = format!("{year:04}-{month:02}-{day:02}");
+                    let base = counted_days(year, month, day) * 86_400;
+                    for (clock, secs) in [
+                        ("00:00:00", 0),
+                        ("12:34:56", 12 * 3600 + 34 * 60 + 56),
+                        ("23:59:59", 86_399),
+                        ("23:59:60", 86_400),
+                    ] {
+                        for (zone, offset) in [
+                            ("Z", 0),
+                            ("z", 0),
+                            ("+00:00", 0),
+                            ("-00:00", 0),
+                            ("+01:00", 3600),
+                            ("-05:30", -(5 * 3600 + 1800)),
+                            ("+23:59", 23 * 3600 + 59 * 60),
+                            ("-23:59", -(23 * 3600 + 59 * 60)),
+                        ] {
+                            let want = base + secs - offset;
+                            for sep in ["T", "t", " "] {
+                                for frac in ["", ".0", ".123", ".123456789"] {
+                                    let text = format!("{date}{sep}{clock}{frac}{zone}");
+                                    assert_eq!(parse_rfc3339(&text), Some(want), "{text}");
+                                    checked += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 100_000, "{checked}");
+        // The leap days, by name, and around them.
+        for (text, want) in [
+            ("2024-02-29T00:00:00Z", 1_709_164_800),
+            ("2000-02-29T00:00:00Z", 951_782_400),
+            ("1972-02-29T00:00:00Z", 68_169_600),
+            ("2026-12-31T23:59:59Z", 1_798_761_599),
+            ("2026-01-31T00:00:00Z", 1_769_817_600),
+            ("2026-04-30T00:00:00Z", 1_777_507_200),
+            ("2026-10-05T21:30:00-23:59", 1_791_322_140),
+            ("2026-10-05T21:30:00+23:59", 1_791_149_460),
+            ("  2026-10-05T21:30:00Z  ", 1_791_235_800),
+        ] {
+            assert_eq!(parse_rfc3339(text), Some(want), "{text}");
         }
     }
 }

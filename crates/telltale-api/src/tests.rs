@@ -24,6 +24,16 @@ struct Fake {
     /// read.
     devices: Mutex<Vec<ClientInfo>>,
     client_reads: std::sync::atomic::AtomicUsize,
+    /// REQ: API-014 — the next import does blocking work that ends when the test says so: it says
+    /// on the first channel that it has started, and waits for the second.
+    import_work: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
+    /// REQ: API-016 — the read of the lists fails (the handler panics, the route answers an error).
+    lists_down: std::sync::atomic::AtomicBool,
 }
 
 /// The one finding the fake reports.
@@ -36,6 +46,24 @@ const NOW: u64 = 1_791_072_000;
 impl Backend for Fake {
     fn now_unix_seconds(&self) -> u64 {
         NOW
+    }
+    fn dhcp_leases_push(
+        &self,
+        push: crate::model::DhcpLeasePush,
+    ) -> Result<crate::model::DhcpLeasePushed, Problem> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(format!("dhcp_push {}", push.source));
+        Ok(crate::model::DhcpLeasePushed {
+            accepted: push.leases.len(),
+            source: push.source,
+            skipped_expired: 0,
+            skipped_unusable: 0,
+            identifies: false,
+            // The first push of a source differs from nothing; a repeat does not.
+            changed: !push.leases.is_empty(),
+        })
     }
     // REQ: FLT-017 — the map rule writes reach the backend as managed writes.
     fn write_managed(
@@ -215,6 +243,7 @@ impl Backend for Fake {
             proto: "udp".into(),
             list: None,
             rule: None,
+            upstream: None,
             total_ms: 30.0,
             upstream_ms: 29.0,
             response_bytes: 60,
@@ -258,6 +287,7 @@ impl Backend for Fake {
             proto: "udp".into(),
             list: Some("ads".into()),
             rule: Some("domain".into()),
+            upstream: None,
             total_ms: 0.1,
             upstream_ms: 0.0,
             response_bytes: 60,
@@ -296,10 +326,15 @@ impl Backend for Fake {
             paused_until_unix_seconds: None,
             filter: None,
             route: None,
+            records: Vec::new(),
             notes: Vec::new(),
         })
     }
     fn lists(&self) -> Vec<ListInfo> {
+        assert!(
+            !self.lists_down.load(std::sync::atomic::Ordering::SeqCst),
+            "a test read of the lists that fails"
+        );
         // This node's own hits: 1 (the cluster's, from `list_hits`, are what the API shows).
         let list = |name: &str| ListInfo {
             name: name.into(),
@@ -350,6 +385,108 @@ impl Backend for Fake {
     }
     fn upstreams(&self) -> Vec<UpstreamInfo> {
         Vec::new()
+    }
+    fn backup(&self) -> Result<(String, Vec<u8>), Problem> {
+        Ok((
+            "telltale-node-1-20261208T000000Z.ttbk".into(),
+            b"TTBK".to_vec(),
+        ))
+    }
+    /// REQ: API-014 — what the route passes on: the kinds, as one line the tests read back.
+    fn settings_export(&self, kinds: &[String]) -> Result<crate::model::SettingsExport, Problem> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(format!("settings_export {}", kinds.join("|")));
+        if kinds.iter().any(|k| k == "bad") {
+            return Err(Problem::invalid("`bad` isn't a kind of setting"));
+        }
+        if kinds.iter().any(|k| k == "replica") {
+            return Err(Problem::new(
+                crate::problem::Code::Conflict,
+                "this node is a cluster replica",
+            )
+            .hint("export the settings on the primary"));
+        }
+        let kinds = if kinds.is_empty() {
+            vec!["client".to_owned(), "record".to_owned()]
+        } else {
+            kinds.to_vec()
+        };
+        Ok(crate::model::SettingsExport {
+            text: "# fake settings file
+[telltale_settings]
+format = 1
+"
+            .into(),
+            kinds,
+            exported: BTreeMap::from([("client".to_owned(), 2), ("record".to_owned(), 1)]),
+            left_out: BTreeMap::from([("file".to_owned(), 1)]),
+        })
+    }
+    /// REQ: API-014 — what the import route passes on, as one line the tests read back, and a canned
+    /// answer: a text with `REPLICA` in it is refused as a replica refuses, one with
+    /// `SAVED-NOT-APPLIED` is stored and not applied.
+    fn settings_import(
+        &self,
+        req: crate::model::SettingsImportRequest,
+    ) -> BoxFuture<Result<crate::model::SettingsImport, Problem>> {
+        self.seen.lock().unwrap().push(format!(
+            "settings_import apply={} expect={:?} kinds={} by={}",
+            req.apply,
+            req.expect,
+            req.kinds.join("|"),
+            req.by
+        ));
+        let saved = req.text.contains("SAVED-NOT-APPLIED");
+        let replica = req.text.contains("REPLICA");
+        let work = self.import_work.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some((started, finish)) = work {
+                // As the node reads a file: on a blocking thread, which ends in its own time.
+                tokio::task::spawn_blocking(move || {
+                    let _ = started.send(());
+                    let _ = finish.recv();
+                })
+                .await
+                .unwrap();
+            }
+            if replica {
+                return Err(Problem::new(
+                    crate::problem::Code::Conflict,
+                    "this node is a cluster replica: its configuration comes from the primary",
+                )
+                .hint("make this change on the primary"));
+            }
+            let entry = |kind: &str, name: &str, outcome: &str| crate::model::SettingsImportEntry {
+                kind: kind.to_owned(),
+                name: name.to_owned(),
+                outcome: outcome.to_owned(),
+                origin: None,
+                reason: None,
+                fields: Vec::new(),
+                warnings: Vec::new(),
+            };
+            Ok(crate::model::SettingsImport {
+                dry_run: !req.apply,
+                applied: req.apply && !saved,
+                saved: req.apply && saved,
+                config_version: if req.apply { 8 } else { 7 },
+                format: 1,
+                from: "0.11.0".to_owned(),
+                kinds: vec!["client".to_owned(), "group".to_owned()],
+                summary: BTreeMap::from([("add".to_owned(), 2), ("conflict".to_owned(), 1)]),
+                entries: vec![
+                    entry("group", "kids", "add"),
+                    entry("client", "tv", "add"),
+                    entry("client", "old", "conflict"),
+                ],
+                impact: "Would add 2 entries".to_owned(),
+                recent_queries: 0,
+                warnings: Vec::new(),
+                keep_in_git: None,
+            })
+        })
     }
     fn support_package(
         &self,
@@ -1615,6 +1752,33 @@ async fn api_001_errors_are_problem_json_with_codes_and_hints() {
     );
 }
 
+// REQ: OBS-033, API-001 (GitHub issue #200) — a time parameter that names a day the calendar does
+// not have, or a UTC offset past 23:59, is a 400 `invalid_parameter` that names the parameter and
+// says what is wrong with the time; it is not read as another date.
+#[tokio::test]
+async fn obs_033_a_time_parameter_that_names_no_day_is_a_400_that_says_so() {
+    let (app, _) = app();
+    for (path, param, at, said) in [
+        ("summary", "from", "2026-02-31T00:00:00Z", "exist"),
+        ("summary", "from", "2025-02-29T00:00:00Z", "exist"),
+        ("summary", "from", "2026-10-05T21:30:00%2B99:99", "offset"),
+        ("timeseries", "to", "2026-04-31T00:00:00Z", "exist"),
+    ] {
+        let (status, ctype, v) = get(&app, &format!("/api/v1/stats/{path}?{param}={at}")).await;
+        assert_eq!(
+            (status, ctype.as_str()),
+            (StatusCode::BAD_REQUEST, "application/problem+json"),
+            "{param}={at}: {v}"
+        );
+        assert_eq!(v["code"], "invalid_parameter", "{v}");
+        let detail = v["detail"].as_str().unwrap();
+        assert!(
+            detail.contains(&format!("`{param}`")) && detail.contains(said),
+            "{detail}"
+        );
+    }
+}
+
 // REQ: API-005 (ADR-158) — `hour=rolling` reads the last 60 minutes, for clients only.
 #[tokio::test]
 async fn api_005_top_clients_over_the_rolling_hour() {
@@ -1794,6 +1958,60 @@ async fn obs_003_a_name_search_no_node_could_resolve_is_a_404() {
     assert!(v.get("clientUnresolved").is_none(), "{v}");
 }
 
+#[tokio::test]
+async fn api_002_suggested_lists_cover_the_installer_and_oisd_big() {
+    let (app, _) = app();
+    let (status, _, catalog) = get(&app, "/api/v1/presets/lists").await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = catalog.as_array().unwrap();
+    let mut names = std::collections::BTreeSet::new();
+    let mut urls = std::collections::BTreeSet::new();
+    for row in rows {
+        assert!(names.insert(row["name"].as_str().unwrap()));
+        let url = row["url"].as_str().unwrap();
+        assert!(url.starts_with("https://") && urls.insert(url));
+        assert_ne!(row["title"].as_str().unwrap(), "");
+        assert_ne!(row["description"].as_str().unwrap(), "");
+    }
+    assert_eq!(
+        names,
+        [
+            "hagezi-light",
+            "hagezi-pro",
+            "hagezi-pro-plus",
+            "hagezi-tif",
+            "stevenblack",
+            "oisd-small",
+            "oisd-big"
+        ]
+        .into_iter()
+        .collect()
+    );
+}
+
+#[test]
+fn ops_004_outbound_proxy_url_and_diff_redaction() {
+    assert_eq!(
+        crate::redact_proxy_url("http://alice:s3cret@proxy.example:3128"),
+        "http://***@proxy.example:3128"
+    );
+    assert_eq!(
+        crate::redact_proxy_url("socks5://u:p@ss@[::1]:1080"),
+        "socks5://***@[::1]:1080"
+    );
+    assert_eq!(
+        crate::redact_proxy_url("http://proxy.example:3128"),
+        "http://proxy.example:3128"
+    );
+    let mut ops = vec![
+        serde_json::json!({ "op": "replace", "path": "/outbound/proxy", "value": "http://alice:s3cret@proxy.example:3128" }),
+        serde_json::json!({ "op": "add", "path": "/outbound", "value": { "proxy": "socks5://bob:pw@127.0.0.1:1080" } }),
+    ];
+    crate::mask_outbound_diff(&mut ops);
+    assert_eq!(ops[0]["value"], "http://***@proxy.example:3128");
+    assert_eq!(ops[1]["value"]["proxy"], "socks5://***@127.0.0.1:1080");
+}
+
 // REQ: OBS-003, API-001 (ADR-229) — the route's documentation lists the 404 that its `client` text
 // says, and the page says (`clientUnresolved`) what the 404 is made from.
 #[tokio::test]
@@ -1851,7 +2069,11 @@ async fn api_001_openapi_is_served_and_documents_every_route() {
     // /nodes/{id}/update; 120 with FLT-004's /lists/{name}/check and /lists/{name}/refresh.
     // 121 with OBS-045's /health/overview; 123 with DNS-001 (ADR-236)'s /system/interfaces and
     // /listen-interfaces/default.
-    assert_eq!(paths.len(), 123);
+    // 124 with API-002's /presets/lists; 125 with OPS-004 (ADR-240)'s /outbound-proxy/default;
+    // 126 with API-014 (ADR-268)'s /settings/export; 127 with its /settings/import; 128 with
+    // API-015's /reverse-dns/default; 129 with UPS-014's /nodes/{id}/failover-test; 130 with
+    // AGT-004's /tokens/scopes (ADR-279).
+    assert_eq!(paths.len(), 130);
     for (path, ops) in paths {
         for (method, op) in ops.as_object().unwrap() {
             // AGT-001: every operation has a summary and a description for agents.
@@ -2104,9 +2326,11 @@ async fn api_003_http_sign_in_csrf_tokens_and_roles() {
         (s, v["items"].as_array().map(Vec::len)),
         (StatusCode::OK, Some(2))
     );
+    // REQ: API-003 (T38.4, ADR-254) — changes to users come from the admin's signed-in session
+    // (the token is refused: `api_003_user_management_requires_a_signed_in_session`).
     let (s, _, v) = send(
         &app,
-        admin(
+        app.signed_in(
             "PATCH",
             "/api/v1/users/1",
             serde_json::json!({"role": "viewer"}),
@@ -2117,14 +2341,14 @@ async fn api_003_http_sign_in_csrf_tokens_and_roles() {
         (s, v["code"].as_str()),
         (StatusCode::CONFLICT, Some("conflict"))
     );
-    let (s, _, v) = send(&app, admin("POST", "/api/v1/users", serde_json::json!({"username": "ana", "password": "another long password", "role": "viewer"}))).await;
+    let (s, _, v) = send(&app, app.signed_in("POST", "/api/v1/users", serde_json::json!({"username": "ana", "password": "another long password", "role": "viewer"}))).await;
     assert_eq!(
         (s, v["code"].as_str()),
         (StatusCode::CONFLICT, Some("conflict"))
     );
     let (s, _, v) = send(
         &app,
-        admin(
+        app.signed_in(
             "POST",
             "/api/v1/users",
             serde_json::json!({"username": "bob"}),
@@ -2139,7 +2363,7 @@ async fn api_003_http_sign_in_csrf_tokens_and_roles() {
     // Disabling ana ends her session.
     let (s, _, _) = send(
         &app,
-        admin(
+        app.signed_in(
             "PATCH",
             "/api/v1/users/2",
             serde_json::json!({"disabled": true}),
@@ -2291,33 +2515,27 @@ async fn obs_008_live_tail_streams_server_sent_events() {
     );
 }
 
-/// API-006, AGT-005: changes are audited with who (token and owner), from where, why, and
-/// what changed; the chain verifies; only admins read it.
+/// API-006, AGT-005: changes are audited with who, from where, why, and what changed (this test
+/// makes its user changes from a signed-in session; the token and agent actor formats are asserted
+/// in other tests); the chain verifies; only admins read it.
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one story: changes, reading, verifying, paging, access
 async fn api_006_changes_are_audited_and_the_chain_verifies() {
     let (app, _) = app();
-    let req = |method: &str, uri: &str, body: serde_json::Value, reason: Option<&str>| {
-        let mut b = Request::builder()
-            .method(method)
-            .uri(uri)
-            .header("authorization", format!("Bearer {}", app.bearer))
-            .header("content-type", "application/json");
-        if let Some(r) = reason {
-            b = b.header("x-telltale-reason", r);
-        }
-        b.body(Body::from(body.to_string())).unwrap()
-    };
-    let (s, _, v) = send(&app, req("POST", "/api/v1/users", serde_json::json!({"username": "ana", "password": "another long password", "role": "viewer"}), Some("new family member"))).await;
+    // REQ: API-003 (T38.4, ADR-254) — user changes come from the admin's signed-in session.
+    let mut create = app.signed_in("POST", "/api/v1/users", serde_json::json!({"username": "ana", "password": "another long password", "role": "viewer"}));
+    create
+        .headers_mut()
+        .insert("x-telltale-reason", "new family member".parse().unwrap());
+    let (s, _, v) = send(&app, create).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     let id = v["id"].as_i64().unwrap();
     let (s, _, _) = send(
         &app,
-        req(
+        app.signed_in(
             "PATCH",
             &format!("/api/v1/users/{id}"),
             serde_json::json!({"role": "operator", "password": "a different password"}),
-            None,
         ),
     )
     .await;
@@ -2356,10 +2574,10 @@ async fn api_006_changes_are_audited_and_the_chain_verifies() {
         ["token.revoke", "token.create", "user.update", "user.create"]
     );
     let create = &items[3];
-    assert_eq!(create["actor"], "token:tests (owner: root)");
+    assert_eq!(create["actor"], "root");
     assert_eq!(
         (create["actorKind"].as_str(), create["target"].as_str()),
-        (Some("token"), Some("ana"))
+        (Some("session"), Some("ana"))
     );
     assert_eq!(create["reason"], "new family member");
     assert_eq!(create["detail"]["role"], "viewer");
@@ -3617,6 +3835,259 @@ async fn api_003_account_changes_need_a_signed_in_session() {
     );
 }
 
+// REQ: API-003 (T38.4, ADR-254) — adding, changing and removing a user needs a signed-in
+// session, like the other account changes: an API token (even an admin's) and HTTP Basic get
+// the same 403, nothing changes, and reading the list stays open to an admin token.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one story: token, Basic, session
+async fn api_003_user_management_requires_a_signed_in_session() {
+    type Make<'a> = &'a dyn Fn(&str, &str, serde_json::Value) -> Request<Body>;
+    let (app, _) = app();
+    let ana = app
+        .auth
+        .create_user(
+            "ana",
+            "another long password",
+            auth::Role::Viewer,
+            false,
+            NOW,
+        )
+        .unwrap();
+    app.auth
+        .create_user(
+            "basic",
+            "correct horse battery",
+            auth::Role::Admin,
+            true,
+            NOW,
+        )
+        .unwrap();
+    let bearer = |method: &str, uri: &str, body: serde_json::Value| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {}", app.bearer))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    // HTTP Basic from a TLS terminator on this host (the way the forwarded-proto test reaches
+    // the Basic path): `basic:correct horse battery`.
+    let basic = |method: &str, uri: &str, body: serde_json::Value| {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(
+                "authorization",
+                "Basic YmFzaWM6Y29ycmVjdCBob3JzZSBiYXR0ZXJ5",
+            )
+            .header("x-forwarded-proto", "https")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                40_000,
+            ))));
+        req
+    };
+    let one = format!("/api/v1/users/{}", ana.id);
+    let writes = [
+        (
+            "POST",
+            "/api/v1/users".to_owned(),
+            serde_json::json!({"username": "eve", "password": "another long password",
+                "role": "admin"}),
+        ),
+        (
+            "PATCH",
+            one.clone(),
+            serde_json::json!({"role": "admin", "password": "a brand new password",
+                "resetTotp": true}),
+        ),
+        ("DELETE", one, serde_json::Value::Null),
+    ];
+    for (who, make) in [("token", &bearer as Make), ("basic", &basic as Make)] {
+        for (method, uri, body) in &writes {
+            let (s, _, v) = send(&app, make(method, uri, body.clone())).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{who} {method} {uri}: {v}");
+            assert!(
+                v["detail"].as_str().unwrap().contains("signed-in session"),
+                "{who} {method} {uri}: {v}"
+            );
+        }
+    }
+    // Nothing changed.
+    assert_eq!(
+        app.auth.state().users().unwrap().len(),
+        3,
+        "no user was added or removed"
+    );
+    let after = app.auth.state().user(ana.id).unwrap().unwrap();
+    assert_eq!(
+        (after.role.as_str(), after.password_hash.as_str()),
+        ("viewer", ana.password_hash.as_str())
+    );
+
+    // Reading the list is still open to an admin token.
+    let (s, _, v) = send(
+        &app,
+        bearer("GET", "/api/v1/users", serde_json::Value::Null),
+    )
+    .await;
+    assert_eq!(
+        (s, v["items"].as_array().map(Vec::len)),
+        (StatusCode::OK, Some(3)),
+        "{v}"
+    );
+
+    // The signed-in session can add, change and remove.
+    let (s, _, v) = send(
+        &app,
+        app.signed_in("POST", "/api/v1/users", writes[0].2.clone()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let eve = v["id"].as_i64().unwrap();
+    let (s, _, v) = send(
+        &app,
+        app.signed_in(
+            "PATCH",
+            &format!("/api/v1/users/{eve}"),
+            serde_json::json!({"role": "operator"}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (s, v["role"].as_str()),
+        (StatusCode::OK, Some("operator")),
+        "{v}"
+    );
+    let (s, _, v) = send(
+        &app,
+        app.signed_in(
+            "DELETE",
+            &format!("/api/v1/users/{eve}"),
+            serde_json::Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+}
+
+// REQ: API-003, API-007 (T38.7, ADR-256) — a backup holds the user database, so downloading one
+// needs a signed-in session, like the other account changes: an API token (even an admin's) and
+// HTTP Basic get a 403 and no body, a signed-in admin gets the file (a plain GET, as the web UI
+// link sends it, with no CSRF header), and a signed-in viewer is refused as before. Nothing is
+// recorded for a refused request.
+#[tokio::test]
+async fn api_003_a_backup_download_requires_a_signed_in_session() {
+    let (app, _) = app();
+    app.auth
+        .create_user(
+            "basic",
+            "correct horse battery",
+            auth::Role::Admin,
+            true,
+            NOW,
+        )
+        .unwrap();
+    let vic = app
+        .auth
+        .create_user("vic", "a viewer password", auth::Role::Viewer, false, NOW)
+        .unwrap();
+    let uri = "/api/v1/backup";
+    let audited = |app: &TestApp| {
+        app.auth
+            .state()
+            .audit_page(None, 20, Some("backup.create"), None)
+            .unwrap()
+            .len()
+    };
+
+    // An admin API token.
+    let (s, _, v) = send(
+        &app,
+        Request::get(uri)
+            .header("authorization", format!("Bearer {}", app.bearer))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "token: {v}");
+    assert!(
+        v["detail"].as_str().unwrap().contains("signed-in session"),
+        "{v}"
+    );
+    assert!(
+        v["hint"]
+            .as_str()
+            .unwrap()
+            .contains("telltale backup create")
+    );
+
+    // HTTP Basic from a TLS terminator on this host (`basic:correct horse battery`).
+    let mut req = Request::get(uri)
+        .header(
+            "authorization",
+            "Basic YmFzaWM6Y29ycmVjdCBob3JzZSBiYXR0ZXJ5",
+        )
+        .header("x-forwarded-proto", "https")
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            40_000,
+        ))));
+    let (s, _, v) = send(&app, req).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "basic: {v}");
+    assert!(
+        v["detail"].as_str().unwrap().contains("signed-in session"),
+        "{v}"
+    );
+    assert_eq!(audited(&app), 0, "a refused request makes no backup");
+
+    // A viewer's session: refused as before (the role).
+    let (cookie, _) = app.session_for(&vic);
+    let (s, _, v) = send(
+        &app,
+        Request::get(uri)
+            .header("cookie", cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "viewer session: {v}");
+    assert_eq!(audited(&app), 0);
+
+    // The admin's session: the file, as an attachment.
+    let resp = app
+        .router
+        .clone()
+        .oneshot(
+            Request::get(uri)
+                .header("cookie", &app.cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment; filename=\"telltale-node-1-")
+    );
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(&body[..], b"TTBK");
+    assert_eq!(audited(&app), 1, "the download is audited");
+}
+
 // REQ: FLT-017 — the workload routes: off by default (409 with a hint), the status, and a map
 // rule's key with its slashes reaching the backend whole.
 #[tokio::test]
@@ -3718,6 +4189,267 @@ async fn clu_014_drill_requests_over_http() {
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     let (s, _, v) = send(&app, get("/api/v1/nodes/local/drill")).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+}
+
+// REQ: UPS-014 (ADR-277) — the failover test's requests are checked before the backend sees them
+// (a length outside 15 to 300, a reason on two lines, a field the request doesn't have, a blank group
+// are refused with the failover test's own codes and wording: nothing of a drill's), starting and
+// ending are the admin's (an operator and a viewer are 403, no credentials 401), reading is any
+// signed-in user's, and a valid request reaches the backend (this test backend has no failover
+// tests: 503). What an API token for agent tools needs is the next test's.
+#[tokio::test]
+async fn ups_014_failover_test_requests_over_http() {
+    let (app, _) = app();
+    let operator = bearer_for(&app, "olga", auth::Role::Operator, "write");
+    let viewer = bearer_for(&app, "vic", auth::Role::Viewer, "read");
+    let call = |method: &str, token: Option<&str>, body: Option<&str>| {
+        let mut req = Request::builder()
+            .method(method)
+            .uri("/api/v1/nodes/local/failover-test");
+        if let Some(t) = token {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        match body {
+            Some(b) => req
+                .header("content-type", "application/json")
+                .body(Body::from(b.to_owned()))
+                .unwrap(),
+            None => req.body(Body::empty()).unwrap(),
+        }
+    };
+    let code = |v: &serde_json::Value| v["code"].as_str().map(str::to_owned);
+    for (body, what) in [
+        (r#"{"group":"default","forSecs":301}"#, "301 s"),
+        (r#"{"group":"default","forSecs":14}"#, "14 s"),
+        (r#"{"group":"default","reason":"a\nb"}"#, "two lines"),
+        (r#"{"group":"  "}"#, "a blank group"),
+    ] {
+        let (s, _, v) = send(&app, call("POST", Some(&app.bearer), Some(body))).await;
+        assert_eq!(
+            (s, code(&v).as_deref()),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Some("failover_test_request")
+            ),
+            "{what}: {v}"
+        );
+        let text = v.to_string();
+        assert!(!text.contains("drill"), "{what}: {text}");
+    }
+    let (_, _, v) = send(
+        &app,
+        call(
+            "POST",
+            Some(&app.bearer),
+            Some(r#"{"group":"default","forSecs":301}"#),
+        ),
+    )
+    .await;
+    assert!(v["hint"].as_str().unwrap().contains("15 to 300"), "{v}");
+    for body in [
+        r#"{"group":"default","raiseAlerts":true}"#,
+        r#"{"forSecs":30}"#,
+    ] {
+        let (s, _, v) = send(&app, call("POST", Some(&app.bearer), Some(body))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}: {v}");
+    }
+    let ok = r#"{"group":"default","forSecs":30,"reason":"do the backups answer?"}"#;
+    for (who, token) in [("operator", &operator), ("viewer", &viewer)] {
+        let (s, _, v) = send(&app, call("POST", Some(token), Some(ok))).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{who}: {v}");
+        let (s, _, v) = send(&app, call("DELETE", Some(token), None)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{who}: {v}");
+    }
+    let (s, _, _) = send(&app, call("POST", None, Some(ok))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // The admin's valid request reaches the backend, which has none.
+    let (s, _, v) = send(&app, call("POST", Some(&app.bearer), Some(ok))).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    let (s, _, v) = send(&app, call("DELETE", Some(&app.bearer), None)).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    let (s, _, v) = send(&app, call("GET", Some(&viewer), None)).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+}
+
+/// REQ: UPS-014, AGT-004 (ADR-277) — a dry run, an end and the read ask for the same role and
+/// permission as the start they belong to: an operator and a viewer are 403 on a dry run and on an
+/// end, no credentials are 401 (also on the read), the admin reaches the backend; an API token for
+/// agent tools needs `ops:failover_test` for the dry run, `analytics:read` for the read, and an
+/// owner who is an admin; and a change made with agent tools says why (400 without the reason).
+#[tokio::test]
+async fn ups_014_a_dry_run_and_the_read_ask_for_the_same_role_and_permission() {
+    let (app, _) = app();
+    let operator = bearer_for(&app, "olga", auth::Role::Operator, "write");
+    let viewer = bearer_for(&app, "vic", auth::Role::Viewer, "read");
+    let req = |method: &str, token: Option<&str>, query: &str, reason: bool| {
+        let mut b = Request::builder()
+            .method(method)
+            .uri(format!("/api/v1/nodes/local/failover-test{query}"))
+            .header("content-type", "application/json");
+        if let Some(t) = token {
+            b = b.header("authorization", format!("Bearer {t}"));
+        }
+        if reason {
+            b = b.header("x-telltale-reason", "do the backups answer?");
+        }
+        b.body(Body::from(r#"{"group":"default","forSecs":30}"#.to_owned()))
+            .unwrap()
+    };
+    for (who, token) in [
+        ("operator", Some(operator.as_str())),
+        ("viewer", Some(viewer.as_str())),
+        ("nobody", None),
+    ] {
+        let want = if token.is_none() {
+            StatusCode::UNAUTHORIZED
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        let (s, _, v) = send(&app, req("POST", token, "?dryRun=true", false)).await;
+        assert_eq!(s, want, "dry run POST by {who}: {v}");
+        let (s, _, v) = send(&app, req("DELETE", token, "", false)).await;
+        assert_eq!(s, want, "DELETE by {who}: {v}");
+    }
+    let (s, _, v) = send(&app, req("GET", None, "", false)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "unauthenticated GET: {v}");
+    let (s, _, v) = send(
+        &app,
+        req("POST", Some(app.bearer.as_str()), "?dryRun=true", false),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "admin dry run: {v}");
+    // An API token for agent tools: the dry run is the same route and the same permission.
+    let bare = agent_token(&app, "ft-bare", &["ops:drill", "analytics:read"]).await;
+    let (s, _, v) = send(&app, req("POST", Some(bare.as_str()), "?dryRun=true", true)).await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "API token without the permission: {v}"
+    );
+    let with = agent_token(&app, "ft-with", &["ops:failover_test", "analytics:read"]).await;
+    let (s, _, v) = send(&app, req("POST", Some(with.as_str()), "?dryRun=true", true)).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "API token with it: {v}");
+    // A change made with agent tools says why, a dry run and a start alike.
+    for query in ["?dryRun=true", ""] {
+        let (s, _, v) = send(&app, req("POST", Some(with.as_str()), query, false)).await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("invalid_parameter")),
+            "API token with it, no reason{query}: {v}"
+        );
+    }
+    let only = agent_token(&app, "ft-only", &["ops:failover_test"]).await;
+    let (s, _, v) = send(&app, req("GET", Some(only.as_str()), "", true)).await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "the read needs analytics:read: {v}"
+    );
+    // An operator's API token with the permission is an operator's: the dry run is refused too.
+    let olga = app.auth.state().user_by_name("olga").unwrap().unwrap();
+    let (id, secret) = (auth::crypto::random_id(), auth::crypto::random_secret());
+    app.auth
+        .state()
+        .create_token(
+            &id,
+            olga.id,
+            "tests",
+            &auth::crypto::secret_hash(&secret),
+            "write",
+            None,
+            auth_now(),
+        )
+        .unwrap();
+    app.auth
+        .state()
+        .set_token_agent(&id, "ops:failover_test analytics:read", None, None)
+        .unwrap();
+    let operators = format!("tt_{id}_{secret}");
+    let (s, _, v) = send(
+        &app,
+        req("POST", Some(operators.as_str()), "?dryRun=true", true),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "an operator's API token, dry run: {v}"
+    );
+}
+
+/// REQ: UPS-014, AGT-004 (ADR-277) — an API token for agent tools starts and ends a failover test
+/// only with the permission `ops:failover_test` (and says why, as an API token for agent tools must
+/// with every change): without it the start and the end are 403; with it, an API token whose owner is an
+/// admin reaches the backend, and one whose owner is an operator does not.
+#[tokio::test]
+async fn ups_014_agent_tools_need_a_permission_of_their_own_to_start_or_end_a_failover_test() {
+    let (app, _) = app();
+    let _ = bearer_for(&app, "olga", auth::Role::Operator, "write");
+    let call = |method: &str, token: &str, body: Option<&str>| {
+        let req = Request::builder()
+            .method(method)
+            .uri("/api/v1/nodes/local/failover-test")
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-telltale-reason", "do the backups answer?");
+        match body {
+            Some(b) => req
+                .header("content-type", "application/json")
+                .body(Body::from(b.to_owned()))
+                .unwrap(),
+            None => req.body(Body::empty()).unwrap(),
+        }
+    };
+    let ok = r#"{"group":"default","forSecs":30,"reason":"do the backups answer?"}"#;
+    let agent = agent_token(
+        &app,
+        "ft-without",
+        &["ops:drill", "ops:maintenance", "analytics:read"],
+    )
+    .await;
+    for method in ["POST", "DELETE"] {
+        let (s, _, v) = send(&app, call(method, &agent, Some(ok))).await;
+        assert_eq!(
+            s,
+            StatusCode::FORBIDDEN,
+            "without the permission {method}: {v}"
+        );
+    }
+    let (s, _, v) = send(&app, call("GET", &agent, None)).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "the read: {v}");
+    let admins = agent_token(&app, "ft-with", &["ops:failover_test", "analytics:read"]).await;
+    for method in ["POST", "DELETE", "GET"] {
+        let (s, _, v) = send(&app, call(method, &admins, Some(ok))).await;
+        assert_eq!(
+            s,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "an admin's {method}: {v}"
+        );
+    }
+    // An API token whose owner is an operator (an admin when it was made, say) can't use it: an API token
+    // never exceeds its owner's role.
+    let olga = app.auth.state().user_by_name("olga").unwrap().unwrap();
+    let (id, secret) = (auth::crypto::random_id(), auth::crypto::random_secret());
+    app.auth
+        .state()
+        .create_token(
+            &id,
+            olga.id,
+            "tests",
+            &auth::crypto::secret_hash(&secret),
+            "write",
+            None,
+            auth_now(),
+        )
+        .unwrap();
+    app.auth
+        .state()
+        .set_token_agent(&id, "ops:failover_test analytics:read", None, None)
+        .unwrap();
+    let operators = format!("tt_{id}_{secret}");
+    for method in ["POST", "DELETE"] {
+        let (s, _, v) = send(&app, call(method, &operators, Some(ok))).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "an operator's {method}: {v}");
+    }
 }
 
 /// REQ: CLU-004, CLU-002 (ADR-174) — a backend whose federated reads wait on a gate, the way a
@@ -4989,6 +5721,7 @@ fn api_001_a_query_row_names_by_client_id_only_when_true() {
         proto: "doh".into(),
         list: None,
         rule: None,
+        upstream: None,
         total_ms: 1.0,
         upstream_ms: 0.5,
         response_bytes: 60,
@@ -5005,10 +5738,52 @@ fn api_001_a_query_row_names_by_client_id_only_when_true() {
     assert!(newer.by_client_id);
 }
 
+// REQ: OBS-001, OBS-003 (ADR-244) — `upstream` is omitted when absent and roundtrips across nodes.
+#[test]
+fn obs_003_query_row_upstream_is_omitted_when_none_and_roundtrips() {
+    use crate::model::QueryRow;
+    let mut row = QueryRow {
+        time: "2026-10-04T12:00:00.000Z".into(),
+        ts_unix_micros: 1_791_072_000_000_000,
+        client: "10.0.0.1".into(),
+        client_name: None,
+        by_client_id: false,
+        group: None,
+        name: "example.com".into(),
+        qtype: "A".into(),
+        status: "forwarded".into(),
+        rcode: Some("NOERROR".into()),
+        proto: "udp".into(),
+        list: None,
+        rule: None,
+        upstream: None,
+        total_ms: 1.0,
+        upstream_ms: 0.5,
+        response_bytes: 60,
+        answers: 1,
+        node: None,
+    };
+    let absent = serde_json::to_value(&row).unwrap();
+    assert!(absent.get("upstream").is_none(), "{absent}");
+    let back: QueryRow = serde_json::from_value(absent).unwrap();
+    assert_eq!(back.upstream, None);
+
+    row.upstream = Some("cloudflare".into());
+    let present = serde_json::to_value(&row).unwrap();
+    assert_eq!(present["upstream"], "cloudflare", "{present}");
+    let back: QueryRow = serde_json::from_value(present).unwrap();
+    assert_eq!(back.upstream.as_deref(), Some("cloudflare"));
+}
+
 // REQ: OBS-040, OBS-045 (ADR-225) — the Service health overview's tests, in their own file.
 #[cfg(test)]
 #[path = "health_overview_tests.rs"]
 mod health_overview_tests;
+
+// REQ: AGT-004, API-003 (ADR-279) — the permission catalogue and what it says, in its own file.
+#[cfg(test)]
+#[path = "token_scopes_tests.rs"]
+mod token_scopes_tests;
 
 fn device(
     name: &str,
@@ -5158,4 +5933,2411 @@ fn agt_001_plan_update_group_takes_nodes_and_explain_a_site() {
     )
     .unwrap();
     assert!(calls[0].1.contains("site=home2"), "{calls:?}");
+}
+
+/// `POST /api/v1/dhcp/leases` with `bearer` (none: unauthenticated) and a raw body.
+fn dhcp_push(bearer: Option<&str>, body: &str) -> Request<Body> {
+    let mut r = Request::post("/api/v1/dhcp/leases").header("content-type", "application/json");
+    if let Some(b) = bearer {
+        r = r.header("authorization", format!("Bearer {b}"));
+    }
+    r.body(Body::from(body.to_owned())).unwrap()
+}
+
+// REQ: T8.2, API-010 (ADR-248) — pushing leases needs the operator role (a viewer, an agent
+// without the `dhcp:push` scope and a caller with no credentials are refused), reaches the
+// backend, is audited as `dhcp.push` only when it changed the set, and a body that isn't valid
+// JSON, names an unknown field or is over the limit is a 400.
+#[tokio::test]
+async fn api_010_dhcp_lease_push_is_for_operators_and_audited() {
+    let (app, fake) = app();
+    let good =
+        r#"{"source":"dnsmasq-main","leases":[{"mac":"aa:bb:cc:dd:ee:ff","ip":"192.168.1.20"}]}"#;
+    let viewer = user_token(&app, "vic", auth::Role::Viewer);
+    let operator = user_token(&app, "olga", auth::Role::Operator);
+    let agent = agent_token(
+        &app,
+        "pusher",
+        &["config:write:*", "ops:cache", "config:read"],
+    )
+    .await;
+
+    let (s, _, _) = send(&app, dhcp_push(None, good)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _, _) = send(&app, dhcp_push(Some(&viewer), good)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a viewer can't");
+    let (s, _, _) = send(&app, dhcp_push(Some(&agent), good)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "no agent scope names the path");
+    assert!(
+        fake.seen.lock().unwrap().is_empty(),
+        "refused calls never reach the backend"
+    );
+
+    for bad in [
+        "{not json",
+        r#"{"source":"x","leases":[],"extra":1}"#,
+        r#"{"source":"x","leases":[{"mac":"aa:bb:cc:dd:ee:ff","ip":"1.2.3.4","bogus":1}]}"#,
+        r#"{"leases":[]}"#,
+    ] {
+        let (s, _, v) = send(&app, dhcp_push(Some(&operator), bad)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+    assert!(fake.seen.lock().unwrap().is_empty());
+
+    let (s, _, v) = send(&app, dhcp_push(Some(&operator), good)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (
+            v["source"].as_str(),
+            v["accepted"].as_u64(),
+            v["skippedExpired"].as_u64()
+        ),
+        (Some("dnsmasq-main"), Some(1), Some(0))
+    );
+    assert_eq!(*fake.seen.lock().unwrap(), ["dhcp_push dnsmasq-main"]);
+    let audit = app
+        .auth
+        .state()
+        .audit_page(None, 10, Some("dhcp.push"), None)
+        .unwrap();
+    assert_eq!(audit.len(), 1, "{audit:?}");
+    assert_eq!(audit[0].target, "dnsmasq-main");
+    assert!(audit[0].detail.contains("\"accepted\":1"), "{audit:?}");
+    assert!(
+        audit[0].detail.contains("\"identifies\":false"),
+        "{audit:?}"
+    );
+
+    // One byte over the body limit is a 400 and never reaches the backend.
+    let before = fake.seen.lock().unwrap().len();
+    let pad = " ".repeat(crate::dhcp_api::MAX_PUSH_BODY);
+    let (s, _, v) = send(&app, dhcp_push(Some(&operator), &format!("{good}{pad}"))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(fake.seen.lock().unwrap().len(), before);
+}
+
+// REQ: T8.2, API-010, AGT-004 (ADR-248) — a token that holds only `dhcp:push` pushes (with a reason),
+// is attributed as `agent:<name>` in the audit log, a push that does not change the set is not
+// audited, and the same token is refused on every other route it tries, a push with no reason, and
+// when agents are switched off. A user's `write` token or an operator's session still pushes.
+#[tokio::test]
+async fn agt_004_the_dhcp_push_scope_pushes_and_nothing_else() {
+    let (app, fake) = app();
+    let good =
+        r#"{"source":"dnsmasq-main","leases":[{"mac":"aa:bb:cc:dd:ee:ff","ip":"192.168.1.20"}]}"#;
+    let pusher = agent_token(&app, "dhcp-host", &["dhcp:push"]).await;
+    let with_reason = |bearer: &str, why: Option<&str>| {
+        let mut r = Request::post("/api/v1/dhcp/leases")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {bearer}"));
+        if let Some(w) = why {
+            r = r.header("x-telltale-reason", w);
+        }
+        r.body(Body::from(good.to_owned())).unwrap()
+    };
+    let (s, _, v) = send(&app, with_reason(&pusher, None)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "an agent says why: {v}");
+    assert!(fake.seen.lock().unwrap().is_empty());
+    let (s, _, v) = send(&app, with_reason(&pusher, Some("lease event"))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(*fake.seen.lock().unwrap(), ["dhcp_push dnsmasq-main"]);
+    let audit = app
+        .auth
+        .state()
+        .audit_page(None, 10, Some("dhcp.push"), None)
+        .unwrap();
+    assert_eq!(audit.len(), 1, "{audit:?}");
+    assert!(
+        audit[0].actor.starts_with("agent:dhcp-host (owner: "),
+        "{audit:?}"
+    );
+    assert_eq!(audit[0].actor_kind, "agent");
+    assert_eq!(audit[0].reason.as_deref(), Some("lease event"));
+    assert_eq!(audit[0].target, "dnsmasq-main");
+    // An empty push of a source that holds nothing changes nothing: no audit row.
+    let empty = |bearer: &str| {
+        Request::post("/api/v1/dhcp/leases")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("x-telltale-reason", "lease event")
+            .body(Body::from(r#"{"source":"gone","leases":[]}"#.to_owned()))
+            .unwrap()
+    };
+    let (s, _, v) = send(&app, empty(&pusher)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let audit = app
+        .auth
+        .state()
+        .audit_page(None, 10, Some("dhcp.push"), None)
+        .unwrap();
+    assert_eq!(
+        audit.len(),
+        1,
+        "an unchanged push is not audited: {audit:?}"
+    );
+
+    // Everything else is refused for this token, whatever its method.
+    for (method, uri) in [
+        ("GET", "/api/v1/stats/summary"),
+        ("GET", "/api/v1/queries"),
+        ("GET", "/api/v1/clients"),
+        ("GET", "/api/v1/dhcp/leases"),
+        ("GET", "/api/v1/config/entries"),
+        ("PUT", "/api/v1/clients/tv"),
+        ("PUT", "/api/v1/records/nas.lan"),
+        ("DELETE", "/api/v1/clients/tv"),
+        ("POST", "/api/v1/cache/flush"),
+        ("POST", "/api/v1/blocking/pause"),
+        ("POST", "/api/v1/cluster/promote"),
+        ("POST", "/api/v1/tokens"),
+        ("GET", "/api/v1/users"),
+    ] {
+        let r = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {pusher}"))
+            .header("content-type", "application/json")
+            .header("x-telltale-reason", "lease event")
+            .body(Body::from("{}"))
+            .unwrap();
+        let (s, _, v) = send(&app, r).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{method} {uri}: {v}");
+    }
+
+    // Switched off with the agents.
+    app.auth.agents().set(false, 120);
+    let (s, _, v) = send(&app, with_reason(&pusher, Some("lease event"))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    app.auth.agents().set(true, 120);
+}
+
+// REQ: AGT-001, T8.2 (ADR-248) — no MCP tool takes a lease push, and a token that holds only
+// `dhcp:push` runs none of the tools: each one is refused by the REST call behind it.
+#[tokio::test]
+async fn agt_001_no_mcp_tool_pushes_leases() {
+    let (app, _) = app();
+    let pusher = agent_token(&app, "dhcp-host", &["dhcp:push"]).await;
+    let req = |method: &str, params: serde_json::Value| {
+        Request::post("/mcp")
+            .header("authorization", format!("Bearer {pusher}"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(Body::from(
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+                    .to_string(),
+            ))
+            .unwrap()
+    };
+    let (_, _, v) = send(&app, req("tools/list", serde_json::json!({}))).await;
+    let tools = v["result"]["tools"].as_array().unwrap();
+    assert!(tools.len() > 20, "{v}");
+    for t in tools {
+        let text = format!("{} {}", t["name"], t["description"]).to_lowercase();
+        assert!(
+            !text.contains("dhcp") && !text.contains("lease"),
+            "a tool that names the push: {}",
+            t["name"]
+        );
+    }
+    for t in tools {
+        let name = t["name"].as_str().unwrap();
+        let (_, _, v) = send(
+            &app,
+            req(
+                "tools/call",
+                serde_json::json!({"name": name, "arguments": {}}),
+            ),
+        )
+        .await;
+        // `list_plans` reads `GET /api/v1/plans`, which every agent may call (and shows it only
+        // its own plans); it is the one tool a token with any scope runs.
+        if name == "list_plans" {
+            continue;
+        }
+        assert!(
+            v["error"].is_object() || v["result"]["isError"] == true,
+            "{name} ran with only dhcp:push: {v}"
+        );
+    }
+}
+
+// ---- ADR-261: credentials in an upstream, list or forwarded-domain definition are not shown back.
+
+/// The secrets the readers below are planted with; none may reach a caller.
+const PLANTED: [&str; 9] = [
+    "SECRET1", "SECRET2", "SECRET3", "SECRET4", "SECRET5", "SECRET6", "SECRET7", "SECRET8",
+    "SECRET9",
+];
+
+fn planted_upstream() -> serde_json::Value {
+    serde_json::json!({
+        "name": "doh",
+        "url": "https://u:SECRET4@dns.example/dns-query?token=SECRET5",
+        "headers": {"Authorization": "Bearer SECRET1", "X-Other": "SECRET9"},
+        "args": ["--key=SECRET2"],
+        "proxy": "socks5://u:SECRET3@h.example:1080",
+        "timeout_ms": 2500,
+    })
+}
+
+fn planted_list() -> serde_json::Value {
+    serde_json::json!({
+        "name": "ads",
+        "url": "https://u:SECRET6@lists.example/x.txt?key=SECRET7",
+        "kind": "block",
+    })
+}
+
+fn planted_forward() -> serde_json::Value {
+    serde_json::json!({
+        "domain": "corp.example",
+        "servers": ["10.0.0.53", "https://dns.corp.example/dns-query?token=SECRET8"],
+    })
+}
+
+/// A pin's diff that touches an upstream, a list and a router-free section, with the secrets in
+/// every shape the diff builder makes.
+fn planted_diff() -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({"op": "replace", "path": "/upstream", "value": [planted_upstream()]}),
+        serde_json::json!({"op": "replace", "path": "/upstream/0/url",
+            "value": "https://dns.example/dns-query?token=SECRET5"}),
+        serde_json::json!({"op": "add", "path": "/upstream/0/headers/Authorization",
+            "value": "Bearer SECRET1"}),
+        serde_json::json!({"op": "replace", "path": "/list/0", "value": planted_list()}),
+        serde_json::json!({"op": "replace", "path": "/upstream/0/timeout_ms", "value": 2500}),
+    ]
+}
+
+/// A backend whose definitions carry the planted secrets, in every reader the API has for them.
+struct CredBackend {
+    inner: Fake,
+}
+
+impl Backend for CredBackend {
+    fn now_unix_seconds(&self) -> u64 {
+        NOW
+    }
+    fn system_info(&self) -> SystemInfo {
+        self.inner.system_info()
+    }
+    fn timeseries(&self, step: Step, from_s: u64, to_s: u64) -> Vec<TimeBucket> {
+        self.inner.timeseries(step, from_s, to_s)
+    }
+    fn top(&self, kind: TopKind, hour: Hour, limit: usize, client: Option<IpAddr>) -> Vec<TopItem> {
+        self.inner.top(kind, hour, limit, client)
+    }
+    fn latency(&self, by: LatencyBy, hour: Hour) -> Vec<LatencyRow> {
+        self.inner.latency(by, hour)
+    }
+    fn queries(
+        &self,
+        q: &QueryParams,
+        from_us: u64,
+        to_us: u64,
+        limit: usize,
+    ) -> Result<QueryPage, Problem> {
+        self.inner.queries(q, from_us, to_us, limit)
+    }
+    fn explain(&self, p: &ExplainParams) -> Result<Explanation, Problem> {
+        self.inner.explain(p)
+    }
+    fn groups(&self) -> Vec<GroupInfo> {
+        Vec::new()
+    }
+    fn clients(&self) -> Vec<ClientInfo> {
+        Vec::new()
+    }
+    fn lists(&self) -> Vec<ListInfo> {
+        let mut l = self.inner.lists();
+        l.truncate(1);
+        l[0].name = "ads".into();
+        l[0].source = "https://u:SECRET6@lists.example/x.txt?key=SECRET7".into();
+        l
+    }
+    fn upstreams(&self) -> Vec<UpstreamInfo> {
+        vec![UpstreamInfo {
+            id: 1,
+            name: "doh".into(),
+            endpoint: "https://dns.example:443/dns-query?token=SECRET5".into(),
+            groups: vec!["default".into()],
+            backup_groups: Vec::new(),
+            breaker: "closed".into(),
+            requests: 3,
+            failures: 0,
+            failures_by_kind: crate::model::FailureKinds::default(),
+            latency_ewma_ms: 4.5,
+        }]
+    }
+    fn forwards(&self) -> Vec<ForwardInfo> {
+        vec![ForwardInfo {
+            domain: "corp.example".into(),
+            servers: vec![
+                "10.0.0.53".into(),
+                "https://dns.corp.example/dns-query?token=SECRET8".into(),
+            ],
+            stub: false,
+            source: "api".into(),
+        }]
+    }
+    fn config_entries(&self, kind: Option<&str>) -> Vec<ConfigEntry> {
+        let entry = |kind: &str, name: &str, definition: serde_json::Value| ConfigEntry {
+            kind: kind.into(),
+            name: name.into(),
+            source: "added".into(),
+            definition: Some(definition),
+            credentials: None,
+        };
+        [
+            entry("upstream", "doh", planted_upstream()),
+            entry("list", "ads", planted_list()),
+            entry(
+                "group",
+                "kids",
+                serde_json::json!({"name": "kids", "priority": 5}),
+            ),
+        ]
+        .into_iter()
+        .filter(|e| kind.is_none_or(|k| k == e.kind))
+        .collect()
+    }
+    fn write_managed(
+        &self,
+        w: ManagedWrite,
+    ) -> BoxFuture<Result<crate::model::ConfigChange, Problem>> {
+        if w.name == "pinned" {
+            return Box::pin(async {
+                Err(
+                    Problem::new(crate::problem::Code::ClusterPinned, "the cluster is pinned")
+                        .diff(serde_json::Value::Array(planted_diff())),
+                )
+            });
+        }
+        let (before, after) = match w.kind {
+            ManagedKind::Upstream => (planted_upstream(), planted_upstream()),
+            ManagedKind::List => (planted_list(), planted_list()),
+            ManagedKind::Forward => (planted_forward(), planted_forward()),
+            _ => (serde_json::Value::Null, serde_json::Value::Null),
+        };
+        let applied = !w.dry_run;
+        Box::pin(async move {
+            Ok(serde_json::from_value(serde_json::json!({
+                "applied": applied, "configVersion": 5, "before": before, "after": after,
+                "warnings": []
+            }))
+            .unwrap())
+        })
+    }
+    fn rollout_status(&self) -> BoxFuture<Result<crate::model::RolloutStatus, Problem>> {
+        Box::pin(async {
+            Ok(crate::model::RolloutStatus {
+                stage: "pinned".into(),
+                pinned: Some(crate::model::ClusterPin {
+                    to: "3.124".into(),
+                    diff: planted_diff(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        })
+    }
+    fn rollout_command(
+        &self,
+        w: crate::RolloutWrite,
+    ) -> BoxFuture<Result<crate::model::RolloutAction, Problem>> {
+        let dry_run = w.dry_run();
+        Box::pin(async move {
+            Ok(crate::model::RolloutAction {
+                done: "would pin".into(),
+                dry_run,
+                diff: planted_diff(),
+                changes: vec!["upstream: changed".into()],
+                config_version: 7,
+            })
+        })
+    }
+}
+
+/// Asserts that no planted secret is in `text`, with who read what.
+fn assert_no_secret(what: &str, text: &str) {
+    for s in PLANTED {
+        assert!(!text.contains(s), "{what} shows {s}: {text}");
+    }
+}
+
+/// REQ: API-002, FLT-004 (ADR-261) — a credential in an upstream's, a list's or a forwarded
+/// domain's definition (a header value, a plugin argument, a password or token in a URL) is read
+/// by nobody: not an administrator, not a viewer, not an agent token with `config:read`, on every
+/// route that returns such a definition, in the MCP resources, in the diff a pin holds back and in
+/// a refused write's diff; names, hosts, paths and numbers stay.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one planted backend, every reader
+async fn api_002_no_reader_shows_a_credential_in_a_definition() {
+    let app = app_over(Arc::new(CredBackend {
+        inner: Fake::default(),
+    }));
+    let viewer = bearer_for(&app, "vic", auth::Role::Viewer, "read");
+    let agent = agent_token(&app, "reader", &["config:read", "querylog:read"]).await;
+    let get_as = |bearer: &str, uri: &str| {
+        Request::get(uri)
+            .header("authorization", format!("Bearer {bearer}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let readers = [
+        ("/api/v1/config/entries", "dns.example"),
+        ("/api/v1/config/entries?kind=upstream", "dns.example"),
+        ("/api/v1/config/entries?kind=list", "lists.example"),
+        ("/api/v1/lists", "lists.example"),
+        ("/api/v1/forwards", "dns.corp.example"),
+        ("/api/v1/upstreams", "dns.example"),
+    ];
+    for (who, bearer) in [
+        ("admin", app.bearer.clone()),
+        ("viewer", viewer.clone()),
+        ("agent", agent.clone()),
+    ] {
+        for (uri, kept) in readers {
+            let (s, _, v) = send(&app, get_as(&bearer, uri)).await;
+            assert_eq!(s, StatusCode::OK, "{who} {uri}: {v}");
+            let text = v.to_string();
+            assert_no_secret(&format!("{who} {uri}"), &text);
+            assert!(text.contains(kept), "{who} {uri}: the host stays: {text}");
+        }
+        // What is not a credential stays, in the definition itself.
+        let (_, _, v) = send(
+            &app,
+            get_as(&bearer, "/api/v1/config/entries?kind=upstream"),
+        )
+        .await;
+        let def = &v["items"][0]["definition"];
+        assert_eq!(def["name"], "doh", "{who}: {v}");
+        assert_eq!(def["timeout_ms"], 2500, "{who}: {v}");
+        assert_eq!(def["headers"]["Authorization"], "(hidden)", "{who}: {v}");
+        assert_eq!(def["args"], serde_json::json!(["(hidden)"]), "{who}: {v}");
+        assert!(
+            def["url"].as_str().is_some_and(
+                |u| u.starts_with("https://u:(hidden)@dns.example/dns-query?token=(hidden)")
+            ),
+            "{who}: {v}"
+        );
+        // A kind this doesn't cover is as it was.
+        let (_, _, v) = send(&app, get_as(&bearer, "/api/v1/config/entries?kind=group")).await;
+        assert_eq!(v["items"][0]["definition"]["priority"], 5, "{who}: {v}");
+    }
+    // The MCP resources read the same routes.
+    for uri in ["telltale://config", "telltale://reports/daily"] {
+        let req = Request::post("/mcp")
+            .header("authorization", format!("Bearer {agent}"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(Body::from(
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "resources/read",
+                    "params": {"uri": uri}})
+                .to_string(),
+            ))
+            .unwrap();
+        let (s, _, v) = send(&app, req).await;
+        assert_eq!(s, StatusCode::OK, "{uri}: {v}");
+        assert_no_secret(uri, &v.to_string());
+        assert!(v.to_string().contains("dns.example"), "{uri}: {v}");
+    }
+    // The diff a pin holds back, for an administrator too.
+    for (who, bearer) in [("admin", app.bearer.clone()), ("viewer", viewer.clone())] {
+        let (s, _, v) = send(&app, get_as(&bearer, "/api/v1/cluster/rollout")).await;
+        assert_eq!(s, StatusCode::OK, "{who}: {v}");
+        assert_no_secret(&format!("{who} rollout"), &v.to_string());
+        assert!(v.to_string().contains("2500"), "{who}: the rest stays: {v}");
+    }
+    let pin = Request::builder()
+        .method("DELETE")
+        .uri("/api/v1/cluster/pin?dryRun=true")
+        .header("authorization", format!("Bearer {}", app.bearer))
+        .header("x-telltale-reason", "a test")
+        .body(Body::empty())
+        .unwrap();
+    let (s, _, v) = send(&app, pin).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_no_secret("an unpin's dry run", &v.to_string());
+    // A write: its answer (dry run or not), the answer of a refused one, the replay, the audit log.
+    for (path, body) in [
+        ("/api/v1/upstreams/doh", planted_upstream()),
+        ("/api/v1/lists/ads", planted_list()),
+        (
+            "/api/v1/forwards/corp.example",
+            serde_json::json!({"servers": planted_forward()["servers"]}),
+        ),
+    ] {
+        for dry in ["?dryRun=true", ""] {
+            let req = Request::builder()
+                .method("PUT")
+                .uri(format!("{path}{dry}"))
+                .header("authorization", format!("Bearer {}", app.bearer))
+                .header("content-type", "application/json")
+                .header("x-telltale-reason", "a test")
+                .header(
+                    "idempotency-key",
+                    format!("key-{}-{}", path.len(), dry.len()),
+                )
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let (s, _, v) = send(&app, req).await;
+            assert_eq!(s, StatusCode::OK, "{path}{dry}: {v}");
+            assert_no_secret(&format!("PUT {path}{dry}"), &v.to_string());
+            assert!(v["before"].is_object() && v["after"].is_object(), "{v}");
+        }
+    }
+    let refused = Request::builder()
+        .method("PUT")
+        .uri("/api/v1/upstreams/pinned")
+        .header("authorization", format!("Bearer {}", app.bearer))
+        .header("content-type", "application/json")
+        .header("x-telltale-reason", "a test")
+        .body(Body::from(planted_upstream().to_string()))
+        .unwrap();
+    let (s, _, v) = send(&app, refused).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(v["diff"].is_array(), "{v}");
+    assert_no_secret("a refused write", &v.to_string());
+    let (_, _, v) = send(&app, get_as(&app.bearer, "/api/v1/audit?limit=50")).await;
+    let log = v.to_string();
+    assert!(
+        log.contains("upstream.put") && log.contains("forward.put"),
+        "{log}"
+    );
+    assert_no_secret("the audit log", &log);
+}
+
+/// REQ: API-002, FLT-004 (ADR-261) — what the audit log already holds (written before this
+/// change, with the values in it) is read without them, and the hash chain of such an entry still
+/// verifies: the entry on disk is not changed.
+#[tokio::test]
+async fn api_002_an_audit_entry_written_earlier_is_read_without_the_credentials() {
+    let app = app_over(Arc::new(CredBackend {
+        inner: Fake::default(),
+    }));
+    // Entries as an earlier version wrote them: straight to the store, with the values.
+    let state = app.auth.state();
+    for (action, target, detail) in [
+        (
+            "upstream.put",
+            "doh",
+            serde_json::json!({"before": planted_upstream(), "after": planted_upstream(), "configVersion": 3}),
+        ),
+        (
+            "check.upstream",
+            "https://u:SECRET4@dns.example/dns-query?token=SECRET5",
+            serde_json::json!({"ok": true}),
+        ),
+    ] {
+        let detail = detail.to_string();
+        state
+            .audit_append(&telltale_store::state::NewAudit {
+                ts: NOW,
+                actor: "root",
+                actor_kind: "session",
+                remote: None,
+                action,
+                target,
+                detail: &detail,
+                reason: None,
+            })
+            .unwrap();
+    }
+    let (_, _, v) = send(
+        &app,
+        Request::get("/api/v1/audit?limit=50")
+            .header("authorization", format!("Bearer {}", app.bearer))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let log = v.to_string();
+    assert!(log.contains("dns.example"), "{log}");
+    assert_no_secret("an audit entry written earlier", &log);
+    let (_, _, v) = send(
+        &app,
+        Request::get("/api/v1/audit/verify")
+            .header("authorization", format!("Bearer {}", app.bearer))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(v["ok"], true, "the entries on disk are as they were: {v}");
+}
+
+/// REQ: API-002, AGT-007 (ADR-261) — a plan keeps the write as it was planned (the agent's body is
+/// replayed when it is applied), and shows it without the credentials: `GET /api/v1/plans`, as
+/// whoever approves plans.
+#[tokio::test]
+async fn api_002_a_plan_shows_its_write_without_the_credentials() {
+    let app = app_over(Arc::new(CredBackend {
+        inner: Fake::default(),
+    }));
+    for (path, body) in [
+        ("/api/v1/upstreams/doh", planted_upstream()),
+        ("/api/v1/lists/ads?dryRun=false", planted_list()),
+        ("/api/v1/forwards/corp.example", planted_forward()),
+    ] {
+        app.auth.plans().add(crate::plans::Plan {
+            id: format!("plan_{}", path.len()),
+            tool: "plan_update_upstreams".into(),
+            summary: "a change".into(),
+            method: "PUT".into(),
+            path: path.into(),
+            body: Some(body.clone()),
+            preview: serde_json::json!({"before": body, "after": body, "configVersion": 5}),
+            config_version: 5,
+            reason: "a test".into(),
+            requested_by: "agent".into(),
+            owner: "token:x".into(),
+            created_unix_seconds: crate::plans::now(),
+            expires_unix_seconds: crate::plans::now() + 600,
+            state: "ready".into(),
+            needs_approval: false,
+            decided_by: None,
+            result: Some(serde_json::json!({"before": body, "after": body})),
+        });
+    }
+    let (s, _, v) = send(
+        &app,
+        Request::get("/api/v1/plans")
+            .header("authorization", format!("Bearer {}", app.bearer))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["items"].as_array().map(Vec::len), Some(3), "{v}");
+    assert_no_secret("the plans", &v.to_string());
+    // The plan in memory is what was planned.
+    let kept = app
+        .auth
+        .plans()
+        .get(&format!("plan_{}", "/api/v1/upstreams/doh".len()));
+    assert!(
+        kept.is_some_and(|p| p.body.is_some_and(|b| b.to_string().contains("SECRET1"))),
+        "the stored plan is not changed"
+    );
+}
+
+// ---- API-014 (ADR-268; GitHub issue #196): the settings export route.
+
+/// A bearer token of a new user of `role`; `scope` is the token's scope word (`read`, `write`,
+/// `admin`).
+fn user_bearer(app: &TestApp, name: &str, role: auth::Role, scope: &str) -> String {
+    let u = app
+        .auth
+        .create_user(name, "a long enough password", role, false, NOW)
+        .unwrap();
+    let (id, secret) = (auth::crypto::random_id(), auth::crypto::random_secret());
+    app.auth
+        .state()
+        .create_token(
+            &id,
+            u.id,
+            name,
+            &auth::crypto::secret_hash(&secret),
+            scope,
+            None,
+            NOW,
+        )
+        .unwrap();
+    format!("tt_{id}_{secret}")
+}
+
+/// A GET as `bearer`, with the body as text (the export is TOML, not JSON).
+async fn text_get(
+    app: &TestApp,
+    uri: &str,
+    bearer: &str,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let req = Request::get(uri)
+        .header("authorization", format!("Bearer {bearer}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.router.clone().oneshot(req).await.unwrap();
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+/// REQ: API-014 (review condition 3) — the export names every device with its MAC address and
+/// client ID in one call, so it needs the operator role: a viewer is refused, an operator and an
+/// administrator get the file as an attachment that is not cached or sniffed.
+#[tokio::test]
+async fn api_014_export_needs_the_operator_role() {
+    let (app, fake) = app();
+    let url = "/api/v1/settings/export";
+    let viewer = user_bearer(&app, "vic", auth::Role::Viewer, "read");
+    let (s, _, body) = text_get(&app, url, &viewer).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("operator"), "{body}");
+    let req = Request::get(url).body(Body::empty()).unwrap();
+    assert_eq!(send(&app, req).await.0, StatusCode::UNAUTHORIZED);
+    assert!(
+        fake.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|l| !l.starts_with("settings_export")),
+        "a refused request never reaches the backend"
+    );
+
+    let operator = user_bearer(&app, "olga", auth::Role::Operator, "write");
+    for bearer in [operator.as_str(), app.bearer.as_str()] {
+        let (s, h, body) = text_get(&app, url, bearer).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert!(body.contains("[telltale_settings]"), "{body}");
+        let header = |n: &str| h.get(n).and_then(|v| v.to_str().ok()).unwrap_or_default();
+        assert_eq!(header("content-type"), "application/toml");
+        assert_eq!(header("cache-control"), "no-store");
+        assert_eq!(header("x-content-type-options"), "nosniff");
+        let disposition = header("content-disposition");
+        assert!(
+            disposition.starts_with("attachment; filename=\"telltale-settings-2026-")
+                && disposition.ends_with(".toml\""),
+            "{disposition}"
+        );
+    }
+}
+
+/// REQ: API-014, AGT-004 (review condition 3) — a new GET is forbidden to agent tokens until the
+/// scope table says otherwise: it says `config:read`. The route stays behind the operator role, so
+/// the token must also hold a write scope (its role is what its scopes need), and a token restricted
+/// to a group is refused, since the file names every device.
+#[tokio::test]
+async fn api_014_agents_need_config_read_an_operator_role_and_no_group_restriction() {
+    let (app, fake) = app();
+    let url = "/api/v1/settings/export";
+    let analytics = agent_token(&app, "a-analytics", &["analytics:read"]).await;
+    let reader = agent_token(&app, "a-reader", &["config:read"]).await;
+    let writer_only = agent_token(&app, "a-writer", &["config:write:rules"]).await;
+    let both = agent_token(&app, "a-both", &["config:read", "config:write:rules"]).await;
+    let (s, _, v) = text_get(&app, url, &analytics).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "no config:read: {v}");
+    assert!(v.contains("config:read"), "{v}");
+    let (s, _, v) = text_get(&app, url, &writer_only).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "no config:read: {v}");
+    let (s, _, v) = text_get(&app, url, &reader).await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "a read-only token has the viewer role: {v}"
+    );
+    assert!(v.contains("operator"), "{v}");
+    assert!(
+        fake.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|l| !l.starts_with("settings_export")),
+        "none of those reached the backend"
+    );
+    let (s, _, v) = text_get(&app, url, &both).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    let body = serde_json::json!({"name": "kids-helper", "kind": "agent", "group": "kids",
+        "scopes": ["config:read", "config:write:clients"]});
+    let (s, _, v) = send(&app, app.signed_in("POST", "/api/v1/tokens", body)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let restricted = v["token"].as_str().unwrap().to_owned();
+    let before = fake.seen.lock().unwrap().len();
+    let (s, _, v) = text_get(&app, url, &restricted).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert!(v.contains("restricted to group"), "{v}");
+    assert_eq!(
+        fake.seen.lock().unwrap().len(),
+        before,
+        "a group-restricted token never reaches the backend"
+    );
+    // Switched off with the agents.
+    app.auth.agents().set(false, 120);
+    let (s, _, v) = text_get(&app, url, &both).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    app.auth.agents().set(true, 120);
+}
+
+/// REQ: API-014, API-006 — an export is audited as `settings.export` with the kinds and counts, and
+/// never the file; the kinds the request names reach the backend as a list; what the backend
+/// refuses (a kind the file hasn't, a replica) is the answer.
+#[tokio::test]
+async fn api_014_export_is_audited_with_counts_and_passes_kinds_and_refusals_through() {
+    let (app, fake) = app();
+    let url = "/api/v1/settings/export";
+    let (s, _, body) = text_get(
+        &app,
+        &format!("{url}?kinds=client,%20record,,rule"),
+        &app.bearer,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(
+        fake.seen.lock().unwrap().last().map(String::as_str),
+        Some("settings_export client|record|rule")
+    );
+    let (s, _, _) = text_get(&app, url, &app.bearer).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        fake.seen.lock().unwrap().last().map(String::as_str),
+        Some("settings_export "),
+        "no kinds: the backend's default"
+    );
+    let audit = |app: &TestApp| {
+        app.auth
+            .state()
+            .audit_page(None, 10, Some("settings.export"), None)
+            .unwrap()
+    };
+    let rows = audit(&app);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let mut targets: Vec<&str> = rows.iter().map(|r| r.target.as_str()).collect();
+    targets.sort_unstable();
+    assert_eq!(targets, ["client,record", "client,record,rule"]);
+    let row = rows.iter().find(|r| r.target == "client,record").unwrap();
+    let detail: serde_json::Value = serde_json::from_str(&row.detail).unwrap();
+    assert_eq!(detail["exported"]["client"], 2, "{detail}");
+    assert_eq!(detail["leftOut"]["file"], 1, "{detail}");
+    assert!(detail["bytes"].as_u64().unwrap() > 0, "{detail}");
+    assert!(
+        rows.iter()
+            .all(|r| !r.detail.contains("fake settings file")),
+        "the file is never in the audit log: {rows:?}"
+    );
+
+    let (s, _, body) = text_get(&app, &format!("{url}?kinds=bad"), &app.bearer).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("invalid_parameter"), "{body}");
+    let (s, _, body) = text_get(&app, &format!("{url}?kinds=replica"), &app.bearer).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        audit(&app).len(),
+        2,
+        "a refused export is not audited as one"
+    );
+    let many = vec!["client"; 40].join(",");
+    let (s, _, _) = text_get(&app, &format!("{url}?kinds={many}"), &app.bearer).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+/// A POST of `text` as `bearer` to the import route (`query` is the part after `?`).
+async fn import_post(
+    app: &TestApp,
+    query: &str,
+    bearer: &str,
+    text: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let mut req = Request::post(format!("/api/v1/settings/import?{query}"))
+        .header("authorization", format!("Bearer {bearer}"))
+        .header("content-type", "text/plain");
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let resp = app
+        .router
+        .clone()
+        .oneshot(req.body(Body::from(text.to_owned())).unwrap())
+        .await
+        .unwrap();
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+fn import_calls(fake: &Fake) -> Vec<String> {
+    fake.seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.starts_with("settings_import"))
+        .cloned()
+        .collect()
+}
+
+/// REQ: API-014 (ADR-268, review condition 3) — an import changes the configuration, so it needs the
+/// operator role: a viewer and a stranger are refused before the backend is asked; and with no
+/// parameter it is a preview, which says so, names the version to send back, and stores nothing.
+#[tokio::test]
+async fn api_014_import_needs_the_operator_role_and_is_a_preview_by_default() {
+    let (app, fake) = app();
+    let viewer = user_bearer(&app, "vic", auth::Role::Viewer, "read");
+    let (s, _, body) = import_post(&app, "", &viewer, "x", &[]).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    let req = Request::post("/api/v1/settings/import")
+        .body(Body::from("x"))
+        .unwrap();
+    assert_eq!(send(&app, req).await.0, StatusCode::UNAUTHORIZED);
+    assert!(
+        import_calls(&fake).is_empty(),
+        "a refused request never reaches the backend"
+    );
+
+    let operator = user_bearer(&app, "olga", auth::Role::Operator, "write");
+    let (s, h, body) = import_post(&app, "", &operator, "# a file\n", &[]).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["dryRun"], true, "{v}");
+    assert_eq!(v["applied"], false, "{v}");
+    assert_eq!(v["configVersion"], 7);
+    assert_eq!(v["entries"][0]["outcome"], "add");
+    assert_eq!(h.get("etag").and_then(|v| v.to_str().ok()), Some("\"7\""));
+    assert_eq!(
+        import_calls(&fake),
+        ["settings_import apply=false expect=None kinds= by=token:olga (owner: olga)"]
+    );
+    // `dryRun=true` spelled out, kinds passed on as a list.
+    let (s, _, _) = import_post(
+        &app,
+        "dryRun=true&kinds=client,%20group,,rule",
+        &operator,
+        "x",
+        &[],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        import_calls(&fake).last().map(String::as_str),
+        Some(
+            "settings_import apply=false expect=None kinds=client|group|rule by=token:olga (owner: olga)"
+        )
+    );
+    assert!(
+        app.auth
+            .state()
+            .audit_page(None, 10, Some("settings.import"), None)
+            .unwrap()
+            .is_empty(),
+        "a preview changes nothing and is not audited as an import"
+    );
+}
+
+/// REQ: API-014 (ADR-268, review condition 9) — an apply is `dryRun=false` AND the preview's
+/// version as `If-Match`: without it, or with `*`, nothing is asked of the backend and the answer
+/// says to preview first; with it, the backend is asked to apply at that version.
+#[tokio::test]
+async fn api_014_import_an_apply_needs_the_previews_version() {
+    let (app, fake) = app();
+    let url_query = "dryRun=false";
+    for header in [None, Some("*"), Some("not-a-version")] {
+        let h: Vec<(&str, &str)> = header.map(|v| ("if-match", v)).into_iter().collect();
+        let (s, _, body) = import_post(&app, url_query, &app.bearer, "x", &h).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{header:?}: {body}");
+        assert!(body.contains("invalid_parameter"), "{body}");
+    }
+    let (s, _, body) = import_post(&app, url_query, &app.bearer, "x", &[("if-match", "")]).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(import_calls(&fake), Vec::<String>::new());
+    let (s, h, body) =
+        import_post(&app, url_query, &app.bearer, "x", &[("if-match", "\"7\"")]).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (v["applied"].clone(), v["dryRun"].clone()),
+        (true.into(), false.into()),
+        "{v}"
+    );
+    assert_eq!(h.get("etag").and_then(|v| v.to_str().ok()), Some("\"8\""));
+    assert_eq!(import_calls(&fake).len(), 1);
+    assert!(import_calls(&fake)[0].starts_with("settings_import apply=true expect=Some(7)"));
+}
+
+/// REQ: API-014, AGT-004 (ADR-268, owner decision) — an agent never imports: no token of kind agent
+/// gets the route, with any scopes (all of them, and the operator-level ones that let it export),
+/// for a preview or an apply, and the backend is never asked. The MCP catalog has no tool for it.
+#[tokio::test]
+async fn api_014_agents_never_import() {
+    let (app, fake) = app();
+    let all = [
+        "config:read",
+        "config:write:rules",
+        "config:write:clients",
+        "config:write:lists",
+        "config:write:upstreams",
+        "config:write:groups",
+        "ops:anomalies",
+        "dhcp:push",
+        "cluster:admin",
+        "cluster:upgrade",
+        "analytics:read",
+    ];
+    let everything = agent_token(&app, "a-everything", &all).await;
+    let exporter = agent_token(&app, "a-exporter", &["config:read", "config:write:rules"]).await;
+    for (name, token) in [("everything", &everything), ("exporter", &exporter)] {
+        for query in ["", "dryRun=false"] {
+            // With the reason an agent must give for any change, so that the handler's own refusal is
+            // what answers, not the check of the reason before it.
+            let (s, _, body) = import_post(
+                &app,
+                query,
+                token,
+                "x",
+                &[
+                    ("if-match", "7"),
+                    ("x-telltale-reason", "a settings import"),
+                ],
+            )
+            .await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{name} {query}: {body}");
+        }
+    }
+    assert!(
+        import_calls(&fake).is_empty(),
+        "no agent request reached the backend"
+    );
+    // The same token still exports: the refusal is the import's own.
+    let (s, _, v) = text_get(&app, "/api/v1/settings/export", &exporter).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // Nothing in the MCP catalog reads or writes settings files.
+    let req = Request::post("/mcp")
+        .header("authorization", format!("Bearer {everything}"))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .body(Body::from(
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string(),
+        ))
+        .unwrap();
+    let resp = app.router.clone().oneshot(req).await.unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 22)
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&bytes).to_lowercase();
+    assert!(text.contains("tools"), "the catalog answered: {text}");
+    assert!(
+        !text.contains("settings/import") && !text.contains("import_settings"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("settings_import") && !text.contains("settings/export"),
+        "{text}"
+    );
+}
+
+/// REQ: API-014 (ADR-268, review condition 6) — one import is checked at a time on a node: a second
+/// request while one holds the place gets `503` with `Retry-After`, and is not passed on; a preview
+/// counts too (it plans up to 500 entries).
+#[tokio::test]
+async fn api_014_import_one_plan_at_a_time() {
+    let (app, fake) = app();
+    let held = app
+        .auth
+        .write_gate()
+        .take_import_slot()
+        .expect("the place is free");
+    for query in ["", "dryRun=false"] {
+        let h: Vec<(&str, &str)> = vec![("if-match", "7")];
+        let (s, headers, body) = import_post(&app, query, &app.bearer, "x", &h).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{query}: {body}");
+        assert!(headers.contains_key("retry-after"), "{headers:?}");
+        assert!(body.contains("unavailable"), "{body}");
+    }
+    assert_eq!(import_calls(&fake), Vec::<String>::new());
+    drop(held);
+    let (s, _, body) = import_post(&app, "", &app.bearer, "x", &[]).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    // The place is given back when the request is over.
+    assert!(app.auth.write_gate().take_import_slot().is_some());
+}
+
+/// REQ: API-014 (ADR-268, review condition 6) — the place is held until the work has ended, also
+/// when the client has stopped waiting: while its file is still being read, no second one is.
+#[tokio::test]
+async fn api_014_import_the_place_is_held_until_the_work_ends() {
+    for apply in [false, true] {
+        let (app, fake) = app();
+        let query = if apply { "dryRun=false" } else { "" };
+        let (started, has_started) = tokio::sync::oneshot::channel();
+        let (finish, may_finish) = std::sync::mpsc::channel();
+        *fake.import_work.lock().unwrap() = Some((started, may_finish));
+        {
+            let first = import_post(&app, query, &app.bearer, "x", &[("if-match", "7")]);
+            tokio::pin!(first);
+            tokio::select! {
+                (s, _, body) = &mut first => panic!("answered before its work ended: {s} {body}"),
+                started = has_started => started.unwrap(),
+            }
+            // The client goes away here: its request is dropped.
+        }
+        let (s, _, body) = import_post(&app, "", &app.bearer, "x", &[]).await;
+        finish.send(()).unwrap();
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "apply={apply}: {body}");
+        // And it is given back once the work has ended.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while app.auth.write_gate().take_import_slot().is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the place is given back");
+    }
+}
+
+/// REQ: API-014, AGT-003 (ADR-268, review condition 6) — a retried apply with the same
+/// Idempotency-Key and the same body gets the first answer (the backend is asked once); the same key
+/// for a different body, or another version, is refused; a preview ignores the key.
+#[tokio::test]
+async fn api_014_import_idempotency_is_keyed_by_the_body_hash() {
+    let (app, fake) = app();
+    let h = |key: &'static str| vec![("if-match", "7"), ("idempotency-key", key)];
+    let (s, _, first) = import_post(
+        &app,
+        "dryRun=false",
+        &app.bearer,
+        "the file A",
+        &h("import-key-1"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{first}");
+    let (s, headers, again) = import_post(
+        &app,
+        "dryRun=false",
+        &app.bearer,
+        "the file A",
+        &h("import-key-1"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{again}");
+    assert_eq!(
+        headers
+            .get("idempotency-replayed")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(again, first);
+    assert_eq!(
+        import_calls(&fake).len(),
+        1,
+        "the retry was answered from the record"
+    );
+    let (s, _, body) = import_post(
+        &app,
+        "dryRun=false",
+        &app.bearer,
+        "the file B",
+        &h("import-key-1"),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::CONFLICT,
+        "another body, the same key: {body}"
+    );
+    let (s, _, body) = import_post(
+        &app,
+        "dryRun=false",
+        &app.bearer,
+        "the file A",
+        &[("if-match", "6"), ("idempotency-key", "import-key-1")],
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::CONFLICT,
+        "another version, the same key: {body}"
+    );
+    assert_eq!(import_calls(&fake).len(), 1);
+    // A preview with a key is a preview: asked every time.
+    for _ in 0..2 {
+        let (s, _, _) = import_post(
+            &app,
+            "",
+            &app.bearer,
+            "the file A",
+            &[("idempotency-key", "import-key-2")],
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+    }
+    assert_eq!(import_calls(&fake).len(), 3);
+}
+
+/// REQ: API-014, API-006 (ADR-268, review condition 9) — an applied import is audited as
+/// `settings.import` with the counts and the names by kind and the hash of the body, and never the
+/// file; a refusal is not audited as an import.
+#[tokio::test]
+async fn api_014_import_is_audited_with_counts_and_names_never_the_file() {
+    let (app, _fake) = app();
+    let secret = "UNIQUE-TEXT-OF-THE-FILE-9d41";
+    let (s, _, _) = import_post(
+        &app,
+        "dryRun=false",
+        &app.bearer,
+        &format!("# {secret}\n"),
+        &[("if-match", "7")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _, _) = import_post(
+        &app,
+        "dryRun=false",
+        &app.bearer,
+        "REPLICA",
+        &[("if-match", "7")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let rows = app
+        .auth
+        .state()
+        .audit_page(None, 10, Some("settings.import"), None)
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].target, "client,group");
+    let d: serde_json::Value = serde_json::from_str(&rows[0].detail).unwrap();
+    assert_eq!(d["summary"]["add"], 2, "{d}");
+    assert_eq!(d["added"]["client"][0], "tv", "{d}");
+    assert_eq!(d["added"]["group"][0], "kids", "{d}");
+    assert_eq!(d["configVersion"], 8);
+    assert_eq!(
+        (d["applied"].clone(), d["saved"].clone()),
+        (true.into(), false.into()),
+        "{d}"
+    );
+    assert!(
+        d["bodyHash"].as_str().unwrap().starts_with("blake3:"),
+        "{d}"
+    );
+    assert!(d["bytes"].as_u64().unwrap() > 0);
+    assert!(
+        !rows[0].detail.contains(secret),
+        "the file is never in the audit log"
+    );
+    assert!(
+        !rows[0].detail.contains("old"),
+        "an entry that was not added is not named as added: {d}"
+    );
+}
+
+/// REQ: API-014 (ADR-268, review condition 9) — a reload that failed after the change was stored is
+/// a `500` whose detail names the saved entries and says it cannot be undone through the API; the
+/// audit entry says `saved`, not `applied`; and the answer is not kept for the key.
+#[tokio::test]
+async fn api_014_import_saved_but_not_applied_is_a_500_that_names_the_entries() {
+    let (app, _fake) = app();
+    let h = [("if-match", "7"), ("idempotency-key", "import-key-9")];
+    let (s, _, body) =
+        import_post(&app, "dryRun=false", &app.bearer, "SAVED-NOT-APPLIED", &h).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(body.contains("saved but couldn't be applied"), "{body}");
+    assert!(
+        body.contains("group kids") && body.contains("client tv"),
+        "{body}"
+    );
+    assert!(body.contains("can't be undone"), "{body}");
+    let rows = app
+        .auth
+        .state()
+        .audit_page(None, 10, Some("settings.import"), None)
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let d: serde_json::Value = serde_json::from_str(&rows[0].detail).unwrap();
+    assert_eq!(
+        (d["applied"].clone(), d["saved"].clone()),
+        (false.into(), true.into()),
+        "{d}"
+    );
+    assert!(app.auth.state().idempotent("x", 0).unwrap().is_none());
+}
+
+/// REQ: API-014 (ADR-268; review of T47.2, finding 5) — the import route carries its own body limit,
+/// `MAX_IMPORT_BODY`, whatever the framework's default is or an outer layer says. The test puts a
+/// much lower limit around the whole router, as a changed default would be, and the route still takes
+/// a body over it (the innermost limit is the one that counts); a route with no limit of its own is
+/// held to the outer one (the control: the test would otherwise pass for any route).
+#[tokio::test]
+async fn api_014_import_route_carries_its_own_body_limit() {
+    use axum::extract::DefaultBodyLimit;
+    // The control: how the two layers combine in this version of the framework.
+    let plain = Router::new().route(
+        "/p",
+        axum::routing::post(|body: String| async move { body.len().to_string() }),
+    );
+    let own = Router::new().route(
+        "/p",
+        axum::routing::post(|body: String| async move { body.len().to_string() })
+            .layer(DefaultBodyLimit::max(10_000)),
+    );
+    let post = |router: Router, size: usize| async move {
+        let req = Request::post("/p")
+            .body(Body::from("x".repeat(size)))
+            .unwrap();
+        router.oneshot(req).await.unwrap().status()
+    };
+    let outer = || DefaultBodyLimit::max(64);
+    assert_eq!(
+        post(plain.layer(outer()), 4096).await,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "the outer limit holds a route that has none of its own"
+    );
+    assert_eq!(
+        post(own.layer(outer()), 4096).await,
+        StatusCode::OK,
+        "a route's own limit is the one that counts"
+    );
+    // The import route, under the same outer limit.
+    let (app, fake) = app();
+    let body = format!("# {}\n", "x".repeat(4096));
+    let req = Request::post("/api/v1/settings/import")
+        .header("authorization", format!("Bearer {}", app.bearer))
+        .header("content-type", "text/plain")
+        .body(Body::from(body))
+        .unwrap();
+    let resp = app
+        .router
+        .clone()
+        .layer(outer())
+        .oneshot(req)
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "{resp:?}");
+    assert_eq!(import_calls(&fake).len(), 1);
+    // And its own limit is MAX_IMPORT_BODY: a body of exactly that size passes the limit (the
+    // backend is asked), one byte more does not.
+    let at_the_cap = "#".repeat(crate::settings_api::MAX_IMPORT_BODY);
+    let (s, _, _) = import_post(&app, "", &app.bearer, &at_the_cap, &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(import_calls(&fake).len(), 2);
+    let over = "#".repeat(crate::settings_api::MAX_IMPORT_BODY + 1);
+    let (s, _, _) = import_post(&app, "", &app.bearer, &over, &[]).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(import_calls(&fake).len(), 2, "never reaches the backend");
+}
+
+/// REQ: API-014, CLU-003 (ADR-268) — what the backend refuses is the answer, as it says it: a
+/// replica's conflict with its hint.
+#[tokio::test]
+async fn api_014_import_passes_the_backends_refusal_through() {
+    let (app, _fake) = app();
+    for query in ["", "dryRun=false"] {
+        let (s, _, body) =
+            import_post(&app, query, &app.bearer, "REPLICA", &[("if-match", "7")]).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body.contains("replica") && body.contains("primary"),
+            "{body}"
+        );
+    }
+}
+
+/// REQ: API-014 (ADR-268, review condition 6) — the body is capped at 2 MiB before anything reads it,
+/// and a body that is not UTF-8 is refused: neither reaches the backend.
+#[tokio::test]
+async fn api_014_import_caps_and_checks_the_body() {
+    let (app, fake) = app();
+    let big = "x".repeat(crate::settings_api::MAX_IMPORT_BODY + 1);
+    let req = Request::post("/api/v1/settings/import")
+        .header("authorization", format!("Bearer {}", app.bearer))
+        .body(Body::from(big))
+        .unwrap();
+    let (s, _, v) = send(&app, req).await;
+    assert!(
+        s == StatusCode::BAD_REQUEST || s == StatusCode::PAYLOAD_TOO_LARGE,
+        "{s}: {v}"
+    );
+    let req = Request::post("/api/v1/settings/import")
+        .header("authorization", format!("Bearer {}", app.bearer))
+        .body(Body::from(vec![0xff_u8, 0xfe, b'x']))
+        .unwrap();
+    let (s, _, v) = send(&app, req).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(import_calls(&fake), Vec::<String>::new());
+}
+
+// ---- API-016 (ADR-271): the remove tools, and where each entry comes from in `get_config`.
+
+/// One managed write a [`RemoveBackend`] was asked for.
+#[derive(Debug, Clone, PartialEq)]
+struct SeenWrite {
+    kind: ManagedKind,
+    name: String,
+    body: Option<serde_json::Value>,
+    dry_run: bool,
+    expect: Option<u64>,
+}
+
+/// A backend that records every managed write and answers a DELETE the way the real one does
+/// (before: the entry, after: nothing, version 5), refuses a dry run when told to, answers an
+/// apply with 412 when told the configuration changed, and holds the entries `config/entries`
+/// returns (in the order given: a node's own order).
+struct RemoveBackend {
+    inner: Fake,
+    writes: Mutex<Vec<SeenWrite>>,
+    refuse: Mutex<Option<(crate::problem::Code, String)>>,
+    stale: std::sync::atomic::AtomicBool,
+    entries: Mutex<Vec<ConfigEntry>>,
+    entries_fail: std::sync::atomic::AtomicBool,
+    /// The `kind` of each read of the entries, in order (`None`: every kind).
+    asked: Mutex<Vec<Option<String>>>,
+    /// The `simulate` options of each managed write, in order.
+    simulated: Mutex<Vec<Option<crate::SimulateOpts>>>,
+}
+
+impl RemoveBackend {
+    fn new() -> Self {
+        Self {
+            inner: Fake::default(),
+            writes: Mutex::new(Vec::new()),
+            refuse: Mutex::new(None),
+            stale: std::sync::atomic::AtomicBool::new(false),
+            entries: Mutex::new(Vec::new()),
+            entries_fail: std::sync::atomic::AtomicBool::new(false),
+            asked: Mutex::new(Vec::new()),
+            simulated: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn writes(&self) -> Vec<SeenWrite> {
+        self.writes.lock().unwrap().clone()
+    }
+
+    fn refusing(&self, code: crate::problem::Code, detail: &str) {
+        *self.refuse.lock().unwrap() = Some((code, detail.to_owned()));
+    }
+}
+
+impl Backend for RemoveBackend {
+    fake_reads!();
+    fn config_entries(&self, kind: Option<&str>) -> Vec<ConfigEntry> {
+        self.asked.lock().unwrap().push(kind.map(str::to_owned));
+        assert!(
+            !self.entries_fail.load(std::sync::atomic::Ordering::SeqCst),
+            "a test read of the entries that fails"
+        );
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| kind.is_none_or(|k| k == e.kind))
+            .cloned()
+            .collect()
+    }
+    fn config_version(&self) -> u64 {
+        5
+    }
+    fn write_managed(
+        &self,
+        w: ManagedWrite,
+    ) -> BoxFuture<Result<crate::model::ConfigChange, Problem>> {
+        self.writes.lock().unwrap().push(SeenWrite {
+            kind: w.kind,
+            name: w.name.clone(),
+            body: w.body.clone(),
+            dry_run: w.dry_run,
+            expect: w.expect,
+        });
+        self.simulated.lock().unwrap().push(w.simulate.clone());
+        let refusal = self
+            .refuse
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|_| w.dry_run)
+            .map(|(code, detail)| Problem::new(code, detail));
+        let stale = !w.dry_run && self.stale.load(std::sync::atomic::Ordering::SeqCst);
+        let applied = !w.dry_run;
+        let name = w.name;
+        Box::pin(async move {
+            if let Some(p) = refusal {
+                return Err(p);
+            }
+            if stale {
+                return Err(Problem::new(
+                    crate::problem::Code::VersionConflict,
+                    "the configuration changed since the plan",
+                ));
+            }
+            Ok(serde_json::from_value(serde_json::json!({
+                "applied": applied, "configVersion": 5,
+                "before": {"name": name}, "after": null,
+                "impact": "What was stored through the API or UI under this name is removed.",
+                "warnings": []
+            }))
+            .unwrap())
+        })
+    }
+}
+
+/// The five remove tools: (tool, its name argument, the scope it needs, the write it is).
+const REMOVE_TOOLS: [(&str, &str, &str, ManagedKind); 5] = [
+    (
+        "plan_remove_upstream",
+        "name",
+        "config:write:upstreams",
+        ManagedKind::Upstream,
+    ),
+    (
+        "plan_remove_upstream_group",
+        "name",
+        "config:write:upstreams",
+        ManagedKind::UpstreamGroup,
+    ),
+    (
+        "plan_remove_list",
+        "name",
+        "config:write:lists",
+        ManagedKind::List,
+    ),
+    (
+        "plan_remove_group",
+        "name",
+        "config:write:groups",
+        ManagedKind::Group,
+    ),
+    (
+        "plan_remove_forward",
+        "domain",
+        "config:write:forwards",
+        ManagedKind::Forward,
+    ),
+];
+
+/// The arguments of a remove tool for `name`.
+fn remove_args(arg: &str, name: &str) -> serde_json::Value {
+    let mut a = serde_json::json!({ "reason": "an API-016 test" });
+    a[arg] = serde_json::json!(name);
+    a
+}
+
+/// The plans `list_plans` shows `bearer`.
+async fn plans_of(app: &TestApp, bearer: &str) -> Vec<serde_json::Value> {
+    let v = mcp_call(app, bearer, "list_plans", serde_json::json!({})).await;
+    v["result"]["structuredContent"]["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// REQ: API-016, AGT-007 (ADR-271) — a remove plan is made with the dry run of the REST DELETE and
+/// applied with the version it was made at, with the agent's own scope and nothing else: the agent
+/// that may change lists plans a list's removal and not a group's (the answer names the scope, and
+/// the backend is not asked); applying twice writes once; the applied change is audited with the
+/// reason.
+#[tokio::test]
+async fn api_016_a_remove_plan_is_made_and_applied_with_the_agents_own_scope() {
+    let backend = Arc::new(RemoveBackend::new());
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let agent = agent_token(&app, "tidy", &["config:write:lists"]).await;
+    let made = mcp_call(&app, &agent, "plan_remove_list", remove_args("name", "ads")).await;
+    assert_eq!(made["result"]["isError"], false, "{made}");
+    let plan = &made["result"]["structuredContent"];
+    assert_eq!(plan["state"], "ready", "{made}");
+    assert!(
+        plan["summary"].as_str().is_some_and(|s| s.contains("ads")),
+        "{made}"
+    );
+    assert_eq!(plan["preview"]["before"]["name"], "ads", "{made}");
+    assert!(plan["preview"]["after"].is_null(), "{made}");
+    let id = plan["planId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        backend.writes(),
+        vec![SeenWrite {
+            kind: ManagedKind::List,
+            name: "ads".into(),
+            body: None,
+            dry_run: true,
+            expect: None,
+        }],
+        "the dry run of a DELETE, nothing else"
+    );
+
+    // Another kind of entry is another scope: refused by the route, the backend not asked.
+    let denied = mcp_call(
+        &app,
+        &agent,
+        "plan_remove_group",
+        remove_args("name", "kids"),
+    )
+    .await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert!(
+        denied.to_string().contains("config:write:groups"),
+        "the answer names the scope: {denied}"
+    );
+    assert_eq!(backend.writes().len(), 1, "{denied}");
+
+    // Applied at the version the plan was made at.
+    let apply = || {
+        mcp_call(
+            &app,
+            &agent,
+            "apply_plan",
+            serde_json::json!({ "planId": id }),
+        )
+    };
+    let v = apply().await;
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    assert_eq!(v["result"]["structuredContent"]["state"], "applied", "{v}");
+    let writes = backend.writes();
+    assert_eq!(writes.len(), 2, "{writes:?}");
+    assert_eq!(
+        (writes[1].dry_run, writes[1].expect, writes[1].body.as_ref()),
+        (false, Some(5), None),
+        "{writes:?}"
+    );
+    // The same plan applied again writes nothing more.
+    let v = apply().await;
+    assert_eq!(v["result"]["isError"], true, "{v}");
+    assert_eq!(backend.writes().len(), 2, "{v}");
+
+    // The audit log has it, with the reason.
+    let (s, _, v) = get(&app, "/api/v1/audit").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let row = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["action"] == "list.delete")
+        .unwrap_or_else(|| panic!("no list.delete in the audit log: {v}"));
+    assert_eq!(row["target"], "ads", "{row}");
+    assert_eq!(row["reason"], "an API-016 test", "{row}");
+}
+
+/// REQ: API-016, AGT-007 (ADR-271) — what the REST DELETE refuses comes back as no plan, with the
+/// backend's own text: the only member of a group, a group still in use, a forward a config file
+/// defines, a cluster whose configuration comes from Git. Nothing is stored (`list_plans` is
+/// empty), for every one of the five tools.
+#[tokio::test]
+async fn api_016_a_refusal_of_the_backend_comes_back_as_no_plan() {
+    let backend = Arc::new(RemoveBackend::new());
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let scopes: Vec<&str> = REMOVE_TOOLS.iter().map(|t| t.2).collect();
+    let agent = agent_token(&app, "tidy", &scopes).await;
+    let refusals = [
+        (
+            crate::problem::Code::InvalidConfig,
+            "`ucg` is the only upstream in upstream group `lab`",
+        ),
+        (
+            crate::problem::Code::Conflict,
+            "`corp.example` is defined in the config files",
+        ),
+        (
+            crate::problem::Code::GitopsManaged,
+            "this cluster's configuration comes from Git",
+        ),
+    ];
+    for (code, detail) in refusals {
+        backend.refusing(code, detail);
+        for (tool, arg, _, _) in REMOVE_TOOLS {
+            let v = mcp_call(&app, &agent, tool, remove_args(arg, "x")).await;
+            assert_eq!(v["result"]["isError"], true, "{tool}: {v}");
+            let said = &v["result"]["structuredContent"];
+            assert_eq!(said["planned"], false, "{tool}: {v}");
+            assert!(
+                said["error"]["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains(detail)),
+                "{tool}: the backend's text: {v}"
+            );
+        }
+    }
+    assert!(
+        plans_of(&app, &agent).await.is_empty(),
+        "a refused dry run stores no plan"
+    );
+}
+
+/// REQ: API-016, AGT-004 (ADR-271) — a token restricted to a group runs none of the five tools:
+/// the route refuses it (these routes are not for a group's token), and the backend is not asked.
+#[tokio::test]
+async fn api_016_a_group_restricted_token_runs_no_remove_tool() {
+    let backend = Arc::new(RemoveBackend::new());
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let scopes: Vec<&str> = REMOVE_TOOLS.iter().map(|t| t.2).collect();
+    let body = serde_json::json!({"name": "kids-helper", "kind": "agent", "group": "kids",
+        "scopes": scopes});
+    let (s, _, v) = send(&app, app.signed_in("POST", "/api/v1/tokens", body)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let restricted = v["token"].as_str().unwrap().to_owned();
+    for (tool, arg, _, _) in REMOVE_TOOLS {
+        let v = mcp_call(&app, &restricted, tool, remove_args(arg, "x")).await;
+        assert_eq!(v["result"]["isError"], true, "{tool}: {v}");
+        assert!(
+            v.to_string().contains("restricted"),
+            "{tool}: the refusal says why: {v}"
+        );
+    }
+    assert!(backend.writes().is_empty(), "{:?}", backend.writes());
+}
+
+/// REQ: API-016, AGT-007 (ADR-271) — with `[agents] require_approval` a remove plan waits for an
+/// operator: it is `pending`, applying it is refused and writes nothing, and once an operator
+/// approves it, it is applied.
+#[tokio::test]
+async fn api_016_require_approval_makes_a_remove_plan_pending() {
+    let backend = Arc::new(RemoveBackend::new());
+    let app = app_over(Arc::clone(&backend) as Shared);
+    app.auth.agents().set_require_approval(true);
+    let agent = agent_token(&app, "tidy", &["config:write:groups"]).await;
+    let made = mcp_call(
+        &app,
+        &agent,
+        "plan_remove_group",
+        remove_args("name", "kids"),
+    )
+    .await;
+    assert_eq!(made["result"]["isError"], false, "{made}");
+    assert_eq!(made["result"]["structuredContent"]["state"], "pending");
+    let id = made["result"]["structuredContent"]["planId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let apply = || {
+        mcp_call(
+            &app,
+            &agent,
+            "apply_plan",
+            serde_json::json!({ "planId": id }),
+        )
+    };
+    let v = apply().await;
+    assert_eq!(v["result"]["isError"], true, "{v}");
+    assert_eq!(backend.writes().len(), 1, "only the dry run: {v}");
+    let req = Request::post(format!("/api/v1/plans/{id}/approve"))
+        .header("authorization", format!("Bearer {}", app.bearer))
+        .header("x-telltale-reason", "looked at the preview")
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let (s, _, v) = send(&app, req).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let v = apply().await;
+    assert_eq!(v["result"]["structuredContent"]["state"], "applied", "{v}");
+    assert_eq!(backend.writes().len(), 2);
+}
+
+/// REQ: API-016, CLU-013 (ADR-271) — an agent plans the removal of the upstream group `default`
+/// only where a person approves each plan: without `require_approval` the tool says so and stores
+/// no plan (the backend is not asked, not even a dry run); with it the plan is `pending`. The gate
+/// is for that one name of that one tool: another group, another kind of entry named `default`
+/// and a name that only looks like it are planned as any removal is, and the name with spaces
+/// around it is the same name.
+#[tokio::test]
+async fn api_016_the_default_upstream_group_needs_an_approved_plan() {
+    let backend = Arc::new(RemoveBackend::new());
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let agent = agent_token(
+        &app,
+        "tidy",
+        &["config:write:upstreams", "config:write:groups"],
+    )
+    .await;
+    for name in ["default", "  default  "] {
+        let v = mcp_call(
+            &app,
+            &agent,
+            "plan_remove_upstream_group",
+            remove_args("name", name),
+        )
+        .await;
+        assert_eq!(v["result"]["isError"], true, "{name:?}: {v}");
+        let said = v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert_eq!(
+            said,
+            "plan_remove_upstream_group: queries that match no route use the upstream group `default`, so agents may plan its removal only when an operator approves each plan ([agents] require_approval = true)",
+            "{name:?}: the reason and how to allow it, nothing more: {v}"
+        );
+    }
+    assert!(backend.writes().is_empty(), "{:?}", backend.writes());
+    assert!(
+        plans_of(&app, &agent).await.is_empty(),
+        "the gate stored a plan"
+    );
+
+    // Any other name, and the client group called `default`, are planned as usual.
+    for (tool, name) in [
+        ("plan_remove_upstream_group", "edge"),
+        ("plan_remove_upstream_group", "default2"),
+        ("plan_remove_group", "default"),
+    ] {
+        let v = mcp_call(&app, &agent, tool, remove_args("name", name)).await;
+        assert_eq!(v["result"]["isError"], false, "{tool} {name}: {v}");
+        assert_eq!(v["result"]["structuredContent"]["state"], "ready", "{v}");
+    }
+    assert_eq!(backend.writes().len(), 3);
+
+    // With approval on, the plan is made, and waits for a person.
+    app.auth.agents().set_require_approval(true);
+    let v = mcp_call(
+        &app,
+        &agent,
+        "plan_remove_upstream_group",
+        remove_args("name", "default"),
+    )
+    .await;
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    assert_eq!(v["result"]["structuredContent"]["state"], "pending", "{v}");
+    assert_eq!(backend.writes().len(), 4);
+}
+
+/// REQ: UPS-007, API-016 (ADR-273, ADR-271) — the REST DELETE of the upstream group `default` is
+/// refused, a dry run too, so the tool `plan_remove_upstream_group` comes back as no plan with the
+/// backend's own sentence and nothing is stored, for the name with spaces around it as well. The
+/// backend here is the one that refuses; the request reaches it when the tool's own rule for that
+/// name (ADR-271) lets it through, as for any name.
+#[tokio::test]
+async fn ups_007_a_removal_plan_for_default_is_no_plan_with_the_backends_text() {
+    let backend = Arc::new(RemoveBackend::new());
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let who = agent_token(&app, "tidy", &["config:write:upstreams"]).await;
+    let sentence = "the upstream group `default` takes the queries no route matches, so it can't be removed: change its members instead";
+    backend.refusing(crate::problem::Code::InvalidConfig, sentence);
+    // Without the tool's own rule satisfied, it answers first (the backend isn't asked): no plan either.
+    let v = mcp_call(
+        &app,
+        &who,
+        "plan_remove_upstream_group",
+        remove_args("name", "default"),
+    )
+    .await;
+    assert_eq!(v["result"]["isError"], true, "{v}");
+    assert!(
+        plans_of(&app, &who).await.is_empty(),
+        "the tool's own answer stores no plan"
+    );
+    assert!(backend.writes().is_empty(), "{:?}", backend.writes());
+    // Where the tool's own rule lets the request through, the backend's sentence is the answer.
+    app.auth.agents().set_require_approval(true);
+    for name in ["default", "  default  "] {
+        let v = mcp_call(
+            &app,
+            &who,
+            "plan_remove_upstream_group",
+            remove_args("name", name),
+        )
+        .await;
+        assert_eq!(v["result"]["isError"], true, "{name:?}: {v}");
+        let said = &v["result"]["structuredContent"];
+        assert_eq!(said["planned"], false, "{name:?}: {v}");
+        assert_eq!(said["error"]["detail"], sentence, "{name:?}: {v}");
+    }
+    assert!(
+        plans_of(&app, &who).await.is_empty(),
+        "a refused dry run stores no plan"
+    );
+    assert!(
+        backend.writes().iter().all(|w| w.dry_run),
+        "{:?}",
+        backend.writes()
+    );
+}
+
+/// REQ: API-016, AGT-007 (ADR-271) — a remove plan made before the configuration changed is
+/// refused at apply (412), the plan is `stale` and the answer says to make it again.
+#[tokio::test]
+async fn api_016_a_remove_plan_goes_stale_when_the_configuration_changed() {
+    let backend = Arc::new(RemoveBackend::new());
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let agent = agent_token(&app, "tidy", &["config:write:upstreams"]).await;
+    let made = mcp_call(
+        &app,
+        &agent,
+        "plan_remove_upstream",
+        remove_args("name", "ucg"),
+    )
+    .await;
+    assert_eq!(made["result"]["isError"], false, "{made}");
+    let id = made["result"]["structuredContent"]["planId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    backend
+        .stale
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let v = mcp_call(
+        &app,
+        &agent,
+        "apply_plan",
+        serde_json::json!({ "planId": id }),
+    )
+    .await;
+    assert_eq!(v["result"]["isError"], true, "{v}");
+    let said = &v["result"]["structuredContent"];
+    assert_eq!(said["state"], "stale", "{v}");
+    assert!(
+        said["hint"].as_str().is_some_and(|h| h.contains("again")),
+        "{v}"
+    );
+}
+
+/// An entry as `config/entries` returns it.
+fn entry(kind: &str, name: &str, source: &str) -> ConfigEntry {
+    ConfigEntry {
+        kind: kind.into(),
+        name: name.into(),
+        source: source.into(),
+        definition: (source != "hidden")
+            .then(|| serde_json::json!({"name": name, "members": ["secret-member"]})),
+        credentials: None,
+    }
+}
+
+/// REQ: API-016, API-002 (ADR-271) — `get_config` for groups, lists and upstreams also says where
+/// each entry comes from: `entries`, one `{kind, name, source}` per entry (no definition), kinds
+/// in a fixed order (the upstreams of an `upstreams` read before its upstream groups) and each
+/// kind in the node's own order; an entry the files define and a hidden one are there with their
+/// source, a hidden one though the section's own list lacks it; the section's own result is as it
+/// was (`lists.items[].source` is still where the list comes from). Sections without entries have
+/// none. A token with `config:read` alone reads it.
+#[tokio::test]
+async fn api_016_get_config_says_where_each_entry_comes_from() {
+    let backend = Arc::new(RemoveBackend::new());
+    *backend.entries.lock().unwrap() = vec![
+        entry("upstream_group", "zeta", "file"),
+        entry("list", "quiet", "hidden"),
+        entry("upstream", "ucg", "added"),
+        entry("group", "kids", "override"),
+        entry("router", "udm", "file"),
+        entry("upstream", "dns9", "file"),
+        entry("list", "ads", "file"),
+        entry("upstream_group", "alpha", "hidden"),
+    ];
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let reader = agent_token(&app, "reader", &["config:read"]).await;
+    let slim = |kind: &str, name: &str, source: &str| serde_json::json!({"kind": kind, "name": name, "source": source});
+    let read = |section: &str| {
+        mcp_call(
+            &app,
+            &reader,
+            "get_config",
+            serde_json::json!({ "section": section }),
+        )
+    };
+    let v = read("upstreams").await;
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    let got = &v["result"]["structuredContent"];
+    assert_eq!(
+        got["entries"],
+        serde_json::json!([
+            slim("upstream", "ucg", "added"),
+            slim("upstream", "dns9", "file"),
+            slim("upstream_group", "zeta", "file"),
+            slim("upstream_group", "alpha", "hidden"),
+        ]),
+        "{v}"
+    );
+    assert!(
+        !v.to_string().contains("secret-member"),
+        "no definition: {v}"
+    );
+    assert!(got["upstreams"]["items"].is_array(), "{v}");
+    assert!(got["system"].is_object(), "{v}");
+    assert_eq!(got["missingNodes"], serde_json::json!([]), "{v}");
+
+    let v = read("lists").await;
+    let got = &v["result"]["structuredContent"];
+    assert_eq!(
+        got["entries"],
+        serde_json::json!([slim("list", "quiet", "hidden"), slim("list", "ads", "file")]),
+        "{v}"
+    );
+    assert_eq!(
+        got["lists"]["items"][0]["source"], "inline",
+        "the list's own source is what it was: {v}"
+    );
+    let v = read("groups").await;
+    assert_eq!(
+        v["result"]["structuredContent"]["entries"],
+        serde_json::json!([slim("group", "kids", "override")]),
+        "{v}"
+    );
+    for section in ["clients", "records", "zones", "forwards"] {
+        let v = read(section).await;
+        assert!(
+            v["result"]["structuredContent"].get("entries").is_none(),
+            "{section}: {v}"
+        );
+    }
+    // What the backend was asked: one read for each section that has entries, filtered to its
+    // one kind (lists, groups) or taking every row for two kinds (upstreams); none for the rest.
+    assert_eq!(
+        *backend.asked.lock().unwrap(),
+        [None, Some("list".to_owned()), Some("group".to_owned())],
+        "the reads of the entries, in the order the sections were read"
+    );
+
+    // A token without `config:read` reads neither the section nor the entries.
+    let blind = agent_token(&app, "blind", &["analytics:read"]).await;
+    let v = mcp_call(
+        &app,
+        &blind,
+        "get_config",
+        serde_json::json!({"section": "lists"}),
+    )
+    .await;
+    let got = &v["result"]["structuredContent"];
+    assert!(got["lists"]["error"].is_object(), "{v}");
+    assert!(got["entries"]["error"].is_object(), "{v}");
+}
+
+/// REQ: API-016, API-002, FLT-004 (ADR-271, ADR-261) — no credential of an upstream, a list or a
+/// group reaches `get_config` through `entries`, whatever the definitions hold, and a row has no
+/// other key than its kind, name and source.
+#[tokio::test]
+async fn api_016_get_config_entries_show_no_credentials() {
+    let app = app_over(Arc::new(CredBackend {
+        inner: Fake::default(),
+    }));
+    let reader = agent_token(&app, "reader", &["config:read"]).await;
+    for section in ["upstreams", "lists", "groups"] {
+        let v = mcp_call(
+            &app,
+            &reader,
+            "get_config",
+            serde_json::json!({ "section": section }),
+        )
+        .await;
+        assert_eq!(v["result"]["isError"], false, "{section}: {v}");
+        assert_no_secret(section, &v.to_string());
+        let rows = v["result"]["structuredContent"]["entries"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{section}: no entries: {v}"));
+        assert!(!rows.is_empty(), "{section}: {v}");
+        for row in rows {
+            let mut keys: Vec<&str> = row
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(keys, ["kind", "name", "source"], "{section}: {row}");
+        }
+    }
+}
+
+/// REQ: API-016, CLU-004 (ADR-271) — when the read of the entries fails, `get_config` keeps its
+/// section and says so under `entries`; it is not an error of the call, and `missingNodes` is
+/// there as before.
+#[tokio::test]
+async fn api_016_get_config_keeps_the_section_when_the_entries_call_fails() {
+    let backend = Arc::new(RemoveBackend::new());
+    backend
+        .entries_fail
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let reader = agent_token(&app, "reader", &["config:read"]).await;
+    for section in ["lists", "upstreams"] {
+        let v = mcp_call(
+            &app,
+            &reader,
+            "get_config",
+            serde_json::json!({ "section": section }),
+        )
+        .await;
+        let got = &v["result"]["structuredContent"];
+        assert_eq!(v["result"]["isError"], false, "{section}: {v}");
+        assert!(got[section]["items"].is_array(), "{section}: {v}");
+        assert!(got["entries"]["error"].is_object(), "{section}: {v}");
+        assert_eq!(got["missingNodes"], serde_json::json!([]), "{section}: {v}");
+    }
+}
+
+/// REQ: API-016, AGT-009 (ADR-271) — `entries` is bounded like the section's own rows: at most
+/// `MAX_ROWS` rows, kinds in their order, and when rows are left out the answer says how many
+/// there are (`entriesTruncated`, `entriesTotal`). Without the bound a large configuration filled
+/// the 32 KiB an answer holds with `entries` (it is read first), and the section and the system
+/// information fell off the end with no way to page. At the cap exactly nothing is said.
+#[tokio::test]
+async fn api_016_get_config_entries_stop_at_the_row_cap_and_the_section_stays() {
+    let cap = usize::try_from(crate::mcp::MAX_ROWS).unwrap_or(usize::MAX);
+    let brief = |v: &serde_json::Value| v.to_string().chars().take(600).collect::<String>();
+    let backend = Arc::new(RemoveBackend::new());
+    // Far more rows than 32 KiB holds, and a row of a kind the section does not show.
+    let mut rows: Vec<ConfigEntry> = (0..3000)
+        .map(|i| entry("list", &format!("list-{i:04}"), "file"))
+        .collect();
+    rows.push(entry("router", "udm", "file"));
+    *backend.entries.lock().unwrap() = rows;
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let reader = agent_token(&app, "reader", &["config:read", "analytics:read"]).await;
+    let read = |section: &str| {
+        mcp_call(
+            &app,
+            &reader,
+            "get_config",
+            serde_json::json!({ "section": section }),
+        )
+    };
+
+    let v = read("lists").await;
+    assert_eq!(v["result"]["isError"], false, "{}", brief(&v));
+    assert_eq!(
+        v["result"]["content"].as_array().map(Vec::len),
+        Some(1),
+        "the answer was cut: {}",
+        brief(&v)
+    );
+    let got = &v["result"]["structuredContent"];
+    let rows = got["entries"].as_array().unwrap();
+    assert_eq!(rows.len(), cap, "{}", brief(&v));
+    assert_eq!(
+        rows[0],
+        serde_json::json!({"kind": "list", "name": "list-0000", "source": "file"})
+    );
+    assert_eq!(rows[cap - 1]["name"], format!("list-{:04}", cap - 1));
+    assert_eq!(got["entriesTruncated"], true, "{}", brief(&v));
+    assert_eq!(got["entriesTotal"], 3000, "{}", brief(&v));
+    assert!(got["lists"]["items"].is_array(), "{}", brief(&v));
+    assert!(
+        got["system"].is_object() && got["system"].get("error").is_none(),
+        "{}",
+        brief(&v)
+    );
+
+    // Exactly at the cap: all the rows, and nothing said.
+    *backend.entries.lock().unwrap() = (0..cap)
+        .map(|i| entry("list", &format!("list-{i:04}"), "file"))
+        .collect();
+    let v = read("lists").await;
+    let got = &v["result"]["structuredContent"];
+    assert_eq!(got["entries"].as_array().map(Vec::len), Some(cap));
+    assert!(
+        got.get("entriesTruncated").is_none() && got.get("entriesTotal").is_none(),
+        "{}",
+        brief(&v)
+    );
+
+    // Two kinds: the cut falls after the sort, so the upstreams come before the groups.
+    let ups = cap - 50;
+    let mut rows: Vec<ConfigEntry> = (0..100)
+        .map(|i| entry("upstream_group", &format!("grp-{i:03}"), "override"))
+        .collect();
+    rows.extend((0..ups).map(|i| entry("upstream", &format!("up-{i:03}"), "added")));
+    *backend.entries.lock().unwrap() = rows;
+    let v = read("upstreams").await;
+    let got = &v["result"]["structuredContent"];
+    let rows = got["entries"].as_array().unwrap();
+    assert_eq!(rows.len(), cap, "{}", brief(&v));
+    assert!(
+        rows[..ups].iter().all(|r| r["kind"] == "upstream")
+            && rows[ups..].iter().all(|r| r["kind"] == "upstream_group"),
+        "{}",
+        brief(&v)
+    );
+    assert_eq!(got["entriesTotal"], ups + 100, "{}", brief(&v));
+    assert_eq!(got["entriesTruncated"], true, "{}", brief(&v));
+}
+
+/// REQ: API-016, CLU-004 (ADR-271) — whether a `get_config` call failed is decided by its own reads
+/// alone, as before `entries` existed: the entries are an addition, and a read of them that
+/// answered does not turn a call whose section and system information both failed into a success.
+/// With the system information readable (`analytics:read`) the call is no error.
+#[tokio::test]
+async fn api_016_get_config_is_an_error_when_only_its_entries_were_read() {
+    let backend = Arc::new(RemoveBackend::new());
+    *backend.entries.lock().unwrap() = vec![entry("list", "ads", "file")];
+    backend
+        .inner
+        .lists_down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let args = serde_json::json!({ "section": "lists" });
+
+    // `config:read` alone: the section read fails, the system read is refused, the entries answer.
+    let narrow = agent_token(&app, "narrow", &["config:read"]).await;
+    let v = mcp_call(&app, &narrow, "get_config", args.clone()).await;
+    let got = &v["result"]["structuredContent"];
+    assert!(got["lists"]["error"].is_object(), "{v}");
+    assert!(got["system"]["error"].is_object(), "{v}");
+    assert_eq!(got["entries"].as_array().map(Vec::len), Some(1), "{v}");
+    assert_eq!(
+        v["result"]["isError"], true,
+        "the entries alone are no success: {v}"
+    );
+
+    // With `analytics:read` the system information answers: the call is no error.
+    let wide = agent_token(&app, "wide", &["config:read", "analytics:read"]).await;
+    let v = mcp_call(&app, &wide, "get_config", args).await;
+    let got = &v["result"]["structuredContent"];
+    assert!(got["lists"]["error"].is_object(), "{v}");
+    assert!(got["system"].get("error").is_none(), "{v}");
+    assert_eq!(v["result"]["isError"], false, "{v}");
+}
+
+/// REQ: API-016, OBS-024 (ADR-271) — the remove plan tools pass `simulate` on to the dry run of the
+/// DELETE as the other plan tools do: a window asked for is the window of the dry run (and not
+/// an automatic one), and with none asked the plan asks for the automatic one.
+#[tokio::test]
+async fn api_016_a_remove_plan_passes_simulate_to_the_dry_run() {
+    let backend = Arc::new(RemoveBackend::new());
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let agent = agent_token(&app, "tidy", &["config:write:lists", "querylog:read"]).await;
+    let mut asked = remove_args("name", "ads");
+    asked["simulate"] = serde_json::json!("24h");
+    let v = mcp_call(&app, &agent, "plan_remove_list", asked).await;
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    let v = mcp_call(&app, &agent, "plan_remove_list", remove_args("name", "ads")).await;
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    let seen = backend.simulated.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    let first = seen[0].clone().expect("a window was asked for");
+    assert_eq!(
+        (first.window.as_deref(), first.auto),
+        (Some("24h"), false),
+        "{seen:?}"
+    );
+    let second = seen[1].clone().expect("the automatic one is asked for");
+    assert_eq!((second.window, second.auto), (None, true), "{seen:?}");
+}
+
+/// REQ: UPS-014, AGT-007 (ADR-277) — a backend that records the failover tests it was asked to
+/// start and answers the way the real one does: a start says the configuration version it was
+/// checked against, and a dry run starts nothing.
+struct FailoverBackend {
+    inner: Fake,
+    starts: Mutex<Vec<crate::FailoverTestWrite>>,
+}
+
+impl Backend for FailoverBackend {
+    fake_reads!();
+    fn config_version(&self) -> u64 {
+        9
+    }
+    fn failover_test_start(
+        &self,
+        node: &str,
+        w: crate::FailoverTestWrite,
+    ) -> BoxFuture<Result<crate::model::FailoverTestStart, Problem>> {
+        self.starts.lock().unwrap().push(w.clone());
+        let out = crate::model::FailoverTestStart {
+            id: if w.dry_run {
+                String::new()
+            } else {
+                "ft1-aaaaaaaa".into()
+            },
+            node: node.to_owned(),
+            group: w.group,
+            dry_run: w.dry_run,
+            for_secs: w.for_secs,
+            preview: "For 30 seconds the group asks its backups first.".into(),
+            probes: w.probes,
+            probes_only: w.probes_only,
+            ..Default::default()
+        };
+        Box::pin(async move { Ok(out) })
+    }
+}
+
+/// REQ: UPS-014, AGT-001, AGT-007 (ADR-277) — `plan_failover_test` makes a plan: its dry run is the
+/// REST start with `dryRun`, it keeps the configuration version the dry run reports (a plan
+/// without one is refused), and applying it starts the test once, with the reason.
+#[tokio::test]
+async fn ups_014_a_failover_test_plan_is_made_and_applied() {
+    let backend = Arc::new(FailoverBackend {
+        inner: Fake::default(),
+        starts: Mutex::new(Vec::new()),
+    });
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let agent = agent_token(&app, "tester", &["ops:failover_test", "analytics:read"]).await;
+    let args = serde_json::json!({
+        "node": "local", "group": "default", "forSecs": 30, "probesOnly": true,
+        "reason": "do the backups answer?"
+    });
+    let made = mcp_call(&app, &agent, "plan_failover_test", args.clone()).await;
+    assert_eq!(made["result"]["isError"], false, "{made}");
+    let plan = &made["result"]["structuredContent"];
+    assert_eq!(plan["state"], "ready", "{made}");
+    assert_eq!(plan["preview"]["configVersion"], 9, "{made}");
+    assert_eq!(plan["preview"]["probesOnly"], true, "{made}");
+    let id = plan["planId"].as_str().unwrap().to_owned();
+    let seen = backend.starts.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].dry_run && seen[0].probes_only && seen[0].for_secs == 30);
+    // Agent tools without the permission can't plan one: the dry run is the same route.
+    let bare = agent_token(&app, "bare", &["analytics:read", "ops:drill"]).await;
+    let denied = mcp_call(&app, &bare, "plan_failover_test", args).await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert_eq!(backend.starts.lock().unwrap().len(), 1, "{denied}");
+    // The plan's apply starts it, once.
+    let applied = mcp_call(
+        &app,
+        &agent,
+        "apply_plan",
+        serde_json::json!({ "planId": id }),
+    )
+    .await;
+    assert_eq!(applied["result"]["isError"], false, "{applied}");
+    let seen = backend.starts.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(!seen[1].dry_run && seen[1].probes_only, "{seen:?}");
+    assert_eq!(seen[1].reason, "do the backups answer?", "{seen:?}");
+}
+
+/// REQ: CLU-014, AGT-007 — a backend whose drill answers a dry run the way the real node does: it
+/// says what it would do, and the configuration version is the backend's own.
+struct DrillBackend {
+    inner: Fake,
+}
+
+impl Backend for DrillBackend {
+    fake_reads!();
+    fn config_version(&self) -> u64 {
+        9
+    }
+    fn drill(
+        &self,
+        node: &str,
+        w: crate::DrillWrite,
+    ) -> BoxFuture<Result<crate::model::DrillStart, Problem>> {
+        let out = crate::model::DrillStart {
+            node: node.to_owned(),
+            dry_run: matches!(w, crate::DrillWrite::Start { dry_run: true, .. }),
+            preview: "For 30 seconds the node stops answering the group iot.".into(),
+            ..Default::default()
+        };
+        Box::pin(async move { Ok(out) })
+    }
+}
+
+/// REQ: CLU-014, AGT-001, AGT-007 — `plan_failover_drill` makes a plan: its dry run is the REST
+/// start with `dryRun`, it keeps the configuration version the dry run reports (a plan without one
+/// is refused), and a drill's answer to the REST start says that version too.
+#[tokio::test]
+async fn clu_014_a_failover_drill_plan_is_made_and_keeps_the_config_version() {
+    let backend = Arc::new(DrillBackend {
+        inner: Fake::default(),
+    });
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let agent = agent_token(&app, "tester", &["ops:drill", "analytics:read"]).await;
+    let made = mcp_call(
+        &app,
+        &agent,
+        "plan_failover_drill",
+        serde_json::json!({"group": "iot", "forSecs": 30, "reason": "does the second server work?"}),
+    )
+    .await;
+    assert_eq!(made["result"]["isError"], false, "{made}");
+    let plan = &made["result"]["structuredContent"];
+    assert_eq!(plan["state"], "ready", "{made}");
+    assert_eq!(plan["preview"]["configVersion"], 9, "{made}");
+    // The REST start says the version too, on a dry run and on a start.
+    let body =
+        r#"{"targets":{"group":"iot"},"forSecs":30,"reason":"does the second server work?"}"#;
+    for (query, status) in [("?dryRun=true", StatusCode::OK), ("", StatusCode::CREATED)] {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/nodes/local/drill{query}"))
+            .header("authorization", format!("Bearer {}", app.bearer))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        let (s, _, v) = send(&app, req).await;
+        assert_eq!(s, status, "{query}: {v}");
+        assert_eq!(v["configVersion"], 9, "{query}: {v}");
+    }
 }

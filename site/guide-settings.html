@@ -72,10 +72,11 @@
         <tbody>
           <tr><td>config file</td><td>Defined in your file. <b>Edit</b> makes an override; <b>Remove</b> hides it.</td></tr>
           <tr><td>added here</td><td>Made in the UI or API. <b>Remove</b> deletes it.</td></tr>
-          <tr><td>overrides the file</td><td>The UI's version replaces the file's entry of the same name. <b>Revert to the file</b> brings the file's back.</td></tr>
-          <tr><td>hidden</td><td>The file's entry is left out. <b>Revert to the file</b> brings it back.</td></tr>
+          <tr><td>overrides the file</td><td>The UI's version replaces the file's entry of the same name. <b>Revert to the file</b> brings the file's back. The row says under the badge: "The config file's entry is not used while this is set here; a change to it in the file has no effect until it is reverted to the file."</td></tr>
+          <tr><td>hidden</td><td>The file's entry is left out. <b>Revert to the file</b> brings it back. The row says under the badge: "The config file's entry is not used while it is hidden."</td></tr>
         </tbody>
       </table></div>
+      <p>The other two badges say nothing more. The sentences are on every editor's rows, for every role. While Health lists that the settings saved from the web UI or API are not applied, the node runs the file's entries, and the badges still show what is saved.</p>
     </div>
 
     <div class="panel" id="style-file"><h3>Config file only</h3>
@@ -105,7 +106,7 @@ sudo systemctl reload telltale                       # applied with no dropped q
   name = "quad9"
   url = "tls://9.9.9.9"
   tls_server_name = "dns.quad9.net"</code></pre>
-      <p><b>Changes in the UI still work, at once.</b> After <b>Apply</b>, the UI shows the TOML to add to your repository (under <code>config:</code>) with a <b>Copy</b> button. Once Git has it, <b>Revert to the file</b> removes the UI's copy, so the next rebuild from Git doesn't lose anything. The API returns the same text as <code>keepInGit</code>.</p>
+      <p><b>Changes in the UI still work, at once.</b> After <b>Apply</b>, the UI shows the TOML to add to your repository (under <code>config:</code>) with a <b>Copy</b> button. Once Git has it, <b>Revert to the file</b> removes the UI's copy, so the next rebuild from Git doesn't lose anything. The API returns the same text as <code>keepInGit</code>. A credential in an upstream, a list or a forwarded domain reads <code>(hidden)</code> in it: write the real value in when you add it to the repository.</p>
       <p class="muted">The <a href="guide-kubernetes.html">Kubernetes guide</a> covers the rest of the chart.</p>
     </div>
 
@@ -123,6 +124,10 @@ path = "telltale/shared.toml"
       <ul>
         <li>A commit is used only if it validates and descends from the one in use; anything else is refused, and the cluster stays on the last good commit.</li>
         <li>If the repository is unreachable, every node keeps serving the last commit. DNS never waits for Git.</li>
+        <li>The repository URL is <code>https://</code>; plain <code>http://</code> is accepted only for <code>127.0.0.1</code>, <code>localhost</code> and <code>[::1]</code>, for testing.</li>
+        <li>A fetch is read within a size budget (each object up to <code>max_bytes</code>, all of them together up to 16 times that, at most 16,384 objects). A repository over it fails the poll with a message that names the budget, and the cluster stays on the last good commit. <code>max_bytes</code> can be set up to 64 MiB.</li>
+        <li>The file is a regular file (a Git mode of <code>100644</code> or <code>100755</code>): a symbolic link or a submodule in its place, as the last part of the path or on the way to it, is refused.</li>
+        <li>Plugin upstreams (<code>exec://</code>, <code>unix://</code>) in the file run on the node that fetches it, as from its config files. The other nodes run them only when their own file defines the same upstream or has <code>[cluster] accept_shared_plugins = true</code>; otherwise they leave them out and apply the rest.</li>
       </ul>
       <p><b>Option 2: only Git-managed nodes may publish.</b> On the primary: <code>telltale cluster set-authority gitops</code> (or <code>telltale cluster init --config-authority gitops</code>), then restart. Only nodes with <code>[cluster] config_source = "gitops"</code> may publish the cluster's configuration. Any other node can only take over as an <i>emergency</i> primary, which keeps the last version until a Git-managed node is back. When one is back it takes the role again by itself after about a minute: with automatic failover it asks the emergency primary to hand over and is elected, with manual failover it promotes itself.</p>
       <div class="callout warn"><p>In both cases the UI and API stop changing shared settings: they answer <b>409 <code>gitops_managed</code></b>, and every change goes through your repository.</p></div>
@@ -142,6 +147,7 @@ path = "telltale/shared.toml"
     <li class="step"><b>In a cluster, the primary.</b> Its shared settings replace the shared sections of every other node's own files.</li>
   </ol>
   <p class="muted"><code>telltale config check telltale.toml --print</code> shows layers 1 to 4 merged. The UI's entries are listed with their source by <code>GET /api/v1/config/entries</code>.</p>
+  <p class="muted">Credentials in an upstream's, a list's, an alert destination's or a forwarded domain's definition (a header's value, a login or a token in an address) are not shown back, to an administrator either: the API, the audit log, the plans and the MCP resources show <code>(hidden)</code> in their place, and the host and path stay. Writing a definition back as you read it keeps what is stored while the definition still goes where it went (the same address, resolver, proxy and TLS settings); a <code>(hidden)</code> with nothing stored to keep, or in a definition where one of those changed, is refused with <code>422</code>. The files and Git hold the values.</p>
 </section>
 
 <section id="shared">
@@ -180,6 +186,7 @@ path = "telltale/shared.toml"
       <tr><td>Quick block and allow rules</td><td>Quick rules</td><td><code>[[rule]]</code></td><td><code>/api/v1/rules/{id}</code></td></tr>
       <tr><td>Rate limit</td><td>Settings → Query handling</td><td><code>[ratelimit]</code></td><td><code>/api/v1/ratelimit/default</code></td></tr>
       <tr><td>Kept out of the log</td><td>Settings → Query handling</td><td><code>[exclusions]</code></td><td><code>/api/v1/exclusions/default</code></td></tr>
+      <tr><td>Device names from reverse DNS</td><td>Settings → Query handling</td><td><code>[reverse_dns]</code></td><td><code>/api/v1/reverse-dns/default</code></td></tr>
       <tr><td>Change simulation</td><td>Settings → Query handling</td><td><code>[simulate]</code></td><td><code>/api/v1/simulate-settings/default</code></td></tr>
       <tr><td>Alerts</td><td>Alerts</td><td><code>[[alerts.destination]]</code>, <code>[[alerts.rule]]</code></td><td><code>/api/v1/alerts/destinations/{name}</code>, <code>/api/v1/alerts/rules/{name}</code></td></tr>
       <tr><td>Staged rollouts</td><td>Settings → Cluster</td><td><code>[cluster.rollout]</code></td><td><code>/api/v1/cluster/rollout-settings/default</code></td></tr>

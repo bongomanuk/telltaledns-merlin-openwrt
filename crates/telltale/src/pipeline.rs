@@ -173,6 +173,14 @@ impl Policy {
         }
     }
 
+    /// REQ: FLT-006 (ADR-238) — whether a query of `client`, which `allowed_networks` refuses, can
+    /// be answered through a forwarder that may ask and may name it.
+    pub(crate) fn forwarded_only(&self, client: IpAddr) -> bool {
+        !telltale_policy::is_allowed(&self.allowed, client)
+            && can_be_named(client.to_canonical())
+            && self.clients.any_ecs_forwarder(&self.allowed)
+    }
+
     /// Everything allowed, nothing limited (tests).
     #[cfg(test)]
     pub(crate) fn open() -> Self {
@@ -320,10 +328,65 @@ pub(crate) struct FilterState {
 /// Who sent a query, as far as identification needs (carried into deferred answers).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Who {
-    pub(crate) peer: IpAddr,
+    /// The listener's peer: access, trust in EDNS options, the forwarder's share of the rate limit.
+    sender: IpAddr,
+    /// The address identified, rate limited and logged, whose subnet `ecs = "client"` sends:
+    /// `sender`, or the client a trusted forwarder names
+    /// ([`ecs_client`]).
+    pub(crate) client: IpAddr,
     pub(crate) mac: Option<[u8; 6]>,
     /// From the DoT SNI or the DoH path.
     pub(crate) client_id: Option<telltale_net::ClientId>,
+}
+
+impl Who {
+    fn identify(
+        &self,
+        clients: &ClientTable,
+        neighbors: &Neighbors,
+        workloads: &telltale_policy::Workloads,
+    ) -> Identity {
+        clients.identify_from(
+            self.client,
+            self.sender,
+            self.client_id.as_ref().map(telltale_net::ClientId::as_str),
+            self.mac,
+            neighbors,
+            workloads,
+        )
+    }
+}
+
+/// REQ: FLT-006 (ADR-238) — the client `sender` names in its ECS option, when `sender` is a
+/// listed forwarder that may ask at all (the refusal of one that may not is its own), and the
+/// option is one whole host that can be a client ([`can_be_named`]). Otherwise the query is the
+/// sender's own.
+fn ecs_client(
+    policy: &Policy,
+    sender: IpAddr,
+    edns: Option<&telltale_proto::Edns<'_>>,
+) -> Option<IpAddr> {
+    let edns = edns?;
+    if !policy.clients.trusts_ecs(sender) || !telltale_policy::is_allowed(&policy.allowed, sender) {
+        return None;
+    }
+    let ip = edns.client_subnet_host()?.to_canonical();
+    can_be_named(ip).then_some(ip)
+}
+
+/// REQ: FLT-006 (ADR-238) — whether `ip` (canonical) can be a forwarder's client: not unspecified
+/// or loopback (a program on the forwarder itself), multicast, in `0.0.0.0/8` or `240.0.0.0/4`
+/// (which has the broadcast address), in the deprecated `::/96`, or an address the analytics keep
+/// for keys. Link-local ones can: devices on the forwarder's link ask it from theirs.
+fn can_be_named(ip: IpAddr) -> bool {
+    let usable = match ip {
+        IpAddr::V4(v4) => !matches!(v4.octets()[0], 0 | 240..),
+        IpAddr::V6(v6) => {
+            v6.segments()[..6] != [0; 6]
+                && !telltale_telemetry::client_id::is_synthetic(&v6.octets())
+        }
+    };
+    usable && !ip.is_multicast() && telltale_net::forwarded::is_client(ip)
 }
 
 /// Drops a swapped-out value on a background thread after a grace period (T2.7). Readers
@@ -665,8 +728,16 @@ pub(crate) struct Pipeline {
     pub(crate) schedules: arc_swap::ArcSwap<ScheduleNow>,
     /// REQ: T8.2 — the routers' DHCP clients by address (names for devices; the API).
     pub(crate) router_leases: Arc<arc_swap::ArcSwap<crate::devices::Leases>>,
+    /// REQ: T8.2 (issue 150) — leases DHCP servers on other hosts pushed, by source.
+    pub(crate) pushed_leases: std::sync::Mutex<crate::routers::PushedLeases>,
+    /// REQ: FLT-006, OBS-005 (ADR-267) — what the lease-file task says about each
+    /// `[[dnsmasq_leases]]` entry, for `/metrics`.
+    pub(crate) lease_files: crate::routers::LeaseFileStatus,
     /// REQ: T8.3 — the names devices announce over mDNS, by address.
     pub(crate) mdns_names: Arc<arc_swap::ArcSwap<crate::devices::Leases>>,
+    /// REQ: API-015 (T48.1) — names from reverse DNS, by address, and the addresses waiting for
+    /// a lookup (`crate::rdns`).
+    pub(crate) reverse_names: crate::rdns::ReverseNames,
     /// REQ: CLU-002 (ADR-125) — the names other nodes' routers and mDNS know (after this
     /// node's own).
     pub(crate) peer_names: arc_swap::ArcSwap<crate::devices::Names>,
@@ -772,7 +843,10 @@ impl Pipeline {
             schedules: arc_swap::ArcSwap::from_pointee(ScheduleNow::default()),
             dnstap: std::sync::OnceLock::new(),
             router_leases: Arc::default(),
+            pushed_leases: std::sync::Mutex::default(),
+            lease_files: crate::routers::LeaseFileStatus::default(),
             mdns_names: Arc::default(),
+            reverse_names: crate::rdns::ReverseNames::default(),
             peer_names: arc_swap::ArcSwap::default(),
             peer_router_macs: arc_swap::ArcSwap::default(),
             filter_pin: ArcSwapOption::empty(),
@@ -794,8 +868,9 @@ impl Pipeline {
             .store(crate::upstream_checks::Checker::from_config(cfg).map(Arc::new));
     }
 
-    /// REQ: OBS-019 (T11.4) — after an upstream answered: its EDE code (if any) is counted,
-    /// and now and then the same question goes to a second upstream in the background.
+    /// REQ: OBS-019 (T11.4), OBS-011 (ADR-244) — after an upstream answered: its win and EDE
+    /// code (if any) are counted, and now and then the same question goes to a second upstream in
+    /// the background.
     fn after_upstream(
         &self,
         st: &Arc<Dynamic>,
@@ -804,6 +879,10 @@ impl Pipeline {
         answer: &[u8],
         upstream: u16,
     ) {
+        st.router.record_win(upstream);
+        // REQ: UPS-013, OBS-011 (ADR-264) — a backup's win, counted per group: lock-free, and
+        // one comparison per backup of the group (none for a group without).
+        group.note_answer(upstream);
         self.quality.note_answer(upstream, answer);
         let Some(c) = self.checker.load_full() else {
             return;
@@ -1121,13 +1200,7 @@ impl Pipeline {
             mac,
             client_id: meta.client_id,
         };
-        let ident = st.policy.clients.identify(
-            who.peer,
-            who.client_id.as_ref().map(telltale_net::ClientId::as_str),
-            who.mac,
-            &self.neighbors,
-            &self.workloads,
-        );
+        let ident = who.identify(&st.policy.clients, &self.neighbors, &self.workloads);
         oc.client_ref = ident.client.map_or(0, |c| u32::from(c) + 1);
         oc.group = st
             .policy
@@ -1143,11 +1216,11 @@ impl Pipeline {
             let workloads = workload_table(ident, &self.workloads);
             let workload = workloads
                 .as_ref()
-                .and_then(|w| w.get(who.peer))
+                .and_then(|w| w.get(who.client))
                 .map(|h| &*h.workload.text);
             let name = st.policy.clients.client(ident).map(|c| &*c.name);
             if t.drops(
-                who.peer,
+                who.client,
                 name,
                 workload,
                 st.policy.clients.group_names(ident),
@@ -1308,13 +1381,7 @@ impl Pipeline {
     /// REQ: DNS-016 (T7.21) — the client's group NAT64 prefix and (T9.10) exclusions, when
     /// it has DNS64.
     fn dns64_for(&self, policy: &Policy, who: Who) -> Option<(std::net::Ipv6Addr, Vec<Cidr>)> {
-        let ident = policy.clients.identify(
-            who.peer,
-            who.client_id.as_ref().map(telltale_net::ClientId::as_str),
-            who.mac,
-            &self.neighbors,
-            &self.workloads,
-        );
+        let ident = who.identify(&policy.clients, &self.neighbors, &self.workloads);
         let g = policy.clients.primary_group(ident);
         g.dns64.map(|p| (p, g.dns64_exclude.clone()))
     }
@@ -1355,6 +1422,47 @@ impl Pipeline {
             .resolve_shared(req, key, view, deadline, permit)
             .await?;
         Some(a.to_vec())
+    }
+
+    /// REQ: API-015 (T48.1, ADR-270) — the reverse-DNS name of `ip`, asked the way a client's PTR
+    /// query is answered, without a query event: local names and zones first; a private address
+    /// (RFC 6303) only through an explicit route (`private_ptr_answered_here`); then the routes
+    /// (forwarded domains, stub zones) and upstreams, cached and coalesced like any answer. Asked
+    /// as the node itself (an unknown device: the `default` group). `Some((name, ttl))`: the
+    /// first PTR's target, or no name (NXDOMAIN, no data) with the negative TTL; `None` when
+    /// nothing usable came back.
+    pub(crate) async fn lookup_ptr(self: &Arc<Self>, ip: IpAddr) -> Option<(Option<String>, u32)> {
+        let qname = telltale_policy::reverse_name(ip);
+        let mut buf = [0u8; 512];
+        let len = build_query(&mut buf, rand::random(), &qname, rtype::PTR, 1, true, None).ok()?;
+        let req = buf[..len].to_vec();
+        let groups = {
+            let q = parse_query(&req).ok()?;
+            let st = self.state.load();
+            let ident = Identity {
+                client: None,
+                source: telltale_policy::IdSource::Default,
+                net: None,
+            };
+            let mut out = vec![0u8; MAX_RESPONSE];
+            if let Some(len) = self.local_answer(&q, &st.policy, ident, &mut out) {
+                return ptr_of(&out[..len]);
+            }
+            let groups = st.policy.clients.group_names(ident).to_vec();
+            let private =
+                telltale_policy::classify(&q, &st.policy.special) == Some(Special::PrivatePtr);
+            if private
+                && private_ptr_answered_here(
+                    st.router
+                        .select(&Question::from_query(&q), &groups)
+                        .as_ref(),
+                )
+            {
+                return Some((None, 0));
+            }
+            groups
+        };
+        ptr_of(&self.lookup_internal(req, &groups).await?)
     }
 
     /// The A query for the AAAA query `req` (same ID, RD, and DO).
@@ -1566,16 +1674,8 @@ impl Pipeline {
         let client_id = who.client_id.as_ref().map(telltale_net::ClientId::as_str);
         f.list_rewrite(
             q,
-            |clients| {
-                clients.identify(
-                    who.peer,
-                    client_id,
-                    who.mac,
-                    &self.neighbors,
-                    &self.workloads,
-                )
-            },
-            who.peer,
+            |clients| who.identify(clients, &self.neighbors, &self.workloads),
+            who.client,
             client_id,
             &self.pause,
             &self.workloads,
@@ -1803,9 +1903,15 @@ impl Pipeline {
                 meta,
             ));
         }
-        // REQ: DNS-014 — per-client rate limit.
+        // REQ: DNS-014 — per-client rate limit; FLT-006 (ADR-238) — of the client a forwarder
+        // names, with a larger one for all the forwarder names.
+        let (client, sender) = (oc.client_ip, meta.peer.ip());
         if let Some(rl) = &st.policy.limiter
-            && !rl.check(meta.peer.ip(), start)
+            && !(if client == sender {
+                rl.check(sender, start)
+            } else {
+                rl.check_forwarded(client, sender, start)
+            })
         {
             oc.status = Status::RateLimited;
             return Err(match st.policy.limit_action {
@@ -1916,7 +2022,7 @@ impl Pipeline {
         let mut key = self.key(&q, sel.view);
         // REQ: DNS-015 (T9.9) — a group passing clients' subnets on caches per subnet.
         if sel.group.ecs_client() {
-            key = key.with_ecs(telltale_upstream::client_subnet(who.peer));
+            key = key.with_ecs(telltale_upstream::client_subnet(who.client));
         }
         let client = Client::from_query(&q, response_edns(&q, self.settings.edns_payload, None));
         // REQ: DNS-016 (T7.21) — DNS64 for this client (AAAA only; a validating client that
@@ -2031,21 +2137,20 @@ impl Pipeline {
         name: &[u8],
         qtype: u16,
     ) -> Option<(Identity, Decision)> {
-        let ident = f.clients.identify(
-            who.peer,
-            who.client_id.as_ref().map(telltale_net::ClientId::as_str),
-            who.mac,
-            &self.neighbors,
-            &self.workloads,
-        );
+        let ident = who.identify(&f.clients, &self.neighbors, &self.workloads);
         let group = f.clients.primary_group(ident);
         if self.pause.is_paused(&group.name, unix_now) {
             return None;
         }
         let wl = workload_table(ident, &self.workloads);
         let client = ClientCtx {
-            ip: who.peer,
-            name: client_name(&f.clients, ident, wl.as_deref().map(Arc::as_ref), who.peer),
+            ip: who.client,
+            name: client_name(
+                &f.clients,
+                ident,
+                wl.as_deref().map(Arc::as_ref),
+                who.client,
+            ),
             client_id: who.client_id.as_ref().map(telltale_net::ClientId::as_str),
         };
         let decision = FILTER_SCRATCH.with(|s| {
@@ -2208,13 +2313,7 @@ impl Pipeline {
         // REQ: FLT-015 (T7.20) — the client's answer filter, if its group has one.
         let answer_filter = answers_on
             .then(|| {
-                let ident = st.policy.clients.identify(
-                    who.peer,
-                    who.client_id.as_ref().map(telltale_net::ClientId::as_str),
-                    who.mac,
-                    &self.neighbors,
-                    &self.workloads,
-                );
+                let ident = who.identify(&st.policy.clients, &self.neighbors, &self.workloads);
                 st.policy.clients.primary_group(ident)
             })
             .filter(|g| g.answers.is_some());
@@ -2251,13 +2350,7 @@ impl Pipeline {
             }
             // REQ: FLT-005 (ADR-067) — quick rules decide CNAME targets too, before the lists.
             if !st.policy.quick.is_empty() {
-                let ident = st.policy.clients.identify(
-                    who.peer,
-                    who.client_id.as_ref().map(telltale_net::ClientId::as_str),
-                    who.mac,
-                    &self.neighbors,
-                    &self.workloads,
-                );
+                let ident = who.identify(&st.policy.clients, &self.neighbors, &self.workloads);
                 if let Some(m) = self.quick_decision(&st.policy, target.as_wire(), ident, who) {
                     if m.allow {
                         continue;
@@ -2302,9 +2395,13 @@ impl Pipeline {
             return None;
         }
         let now = i64::try_from(unix_now()).unwrap_or(i64::MAX);
-        let m = policy
-            .quick
-            .decide(name, ident, who.peer, policy.clients.group_ids(ident), now)?;
+        let m = policy.quick.decide(
+            name,
+            ident,
+            who.client,
+            policy.clients.group_ids(ident),
+            now,
+        )?;
         if !m.allow
             && self
                 .pause
@@ -2504,8 +2601,10 @@ impl Pipeline {
                 ))
             }
             Some((resp, upstream)) => {
-                let client =
-                    Client::from_query(&q, response_edns(&q, self.settings.edns_payload, None));
+                // REQ: DNS-013, DNS-005 (ADR-242) — forward only the upstream's numeric EDE code.
+                let ede = telltale_proto::first_ede(&resp).map(|c| (c, ""));
+                let edns = response_edns(&q, self.settings.edns_payload, ede);
+                let client = Client::from_query(&q, edns);
                 // The answer plus our OPT (with room for an EDE and its text).
                 let mut out = vec![0u8; (resp.len() + 512).min(MAX_RESPONSE)];
                 match Cache::render(&q, &resp, &client, &mut out) {
@@ -2883,6 +2982,8 @@ fn ready(len: Option<usize>) -> Response {
 /// What the synchronous stage decided, for metrics.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Outcome {
+    /// The address logged: the peer, or the client a trusted forwarder named (FLT-006).
+    client_ip: IpAddr,
     pub(crate) status: Status,
     pub(crate) qtype: u16,
     /// Configured client index + 1 (0 = unknown) and primary group (OBS-001).
@@ -3024,7 +3125,7 @@ impl Pipeline {
     ) {
         let (name, qclass) = telltale_telemetry::event::question(req);
         let hdr = |i: usize| resp.and_then(|r| r.get(i)).copied().unwrap_or(0);
-        let ip = match peer {
+        let ip = match oc.client_ip {
             std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped(),
             std::net::IpAddr::V6(v6) => v6,
         };
@@ -3154,6 +3255,33 @@ fn proto(t: Transport) -> Proto {
     }
 }
 
+/// REQ: API-015 — the first PTR target in the answer section of `resp` (a CNAME chain before it,
+/// RFC 2317, is passed over) with its TTL, without the trailing dot; no name with the SOA's TTL
+/// (RFC 2308) for NXDOMAIN or no data; `None` for any other RCODE or a malformed message.
+pub(crate) fn ptr_of(resp: &[u8]) -> Option<(Option<String>, u32)> {
+    let rc = response_rcode(resp);
+    if rc != rcode::NOERROR && rc != rcode::NXDOMAIN {
+        return None;
+    }
+    let mut negative = 0;
+    for r in records(resp).ok()? {
+        let r = r.ok()?;
+        if r.section == Section::Answer && r.rtype == rtype::PTR && rc == rcode::NOERROR {
+            let mut n = NameBuf::default();
+            telltale_proto::read_name(resp, r.rdata_off, &mut n).ok()?;
+            let name = n.display().to_string();
+            let name = name.trim_end_matches('.');
+            if !name.is_empty() {
+                return Some((Some(name.to_owned()), r.ttl));
+            }
+        }
+        if r.section == Section::Authority && r.rtype == rtype::SOA {
+            negative = r.ttl;
+        }
+    }
+    Some((None, negative))
+}
+
 /// RCODE of a response (low 4 bits; extended RCODEs are rare and counted via their low bits).
 fn response_rcode(msg: &[u8]) -> u16 {
     msg.get(3).map_or(0, |b| u16::from(b & 0x0F))
@@ -3167,6 +3295,7 @@ impl QueryHandler for Handler {
     fn handle(&self, req: &[u8], meta: &RequestMeta, out: &mut [u8]) -> Response {
         let start = Instant::now();
         let mut oc = Outcome {
+            client_ip: meta.peer.ip(),
             status: Status::Dropped,
             qtype: 0,
             client_ref: 0,
@@ -3325,7 +3454,7 @@ mod tests {
     }
 
     /// Compiles several named lists into one snapshot and installs it.
-    fn install_lists(p: &Pipeline, lists: &[(&str, &str)]) {
+    pub(super) fn install_lists(p: &Pipeline, lists: &[(&str, &str)]) {
         use telltale_filter::compile::{CompileOptions, ListData, ListInput, compile};
         use telltale_filter::matcher::Lookup;
         let tmp = tempfile::tempdir().unwrap();
@@ -5106,6 +5235,55 @@ groups = ["kids"]
         assert_eq!(info.count_total, 0, "hot paths allocated: {info:?}");
     }
 
+    /// REQ: NFR-002, UPS-013 (ADR-264) — the same hot paths, with the default group backed up by a
+    /// second upstream, allocate nothing either: a backup is nothing the cache hit or the blocked
+    /// answer looks at, and the router's routing of the question doesn't walk it. (The attempt order
+    /// of a miss is counted by `telltale-upstream`'s `ups_013_attempt_order_allocates_no_more_with_a_backup_than_without`.)
+    #[test]
+    fn nfr_002_pipeline_hot_paths_do_not_allocate_with_a_group_backup() {
+        let cfg = "[[upstream]]\nname = \"u\"\nurl = \"udp://127.0.0.1:9\"\n\
+                   [[upstream]]\nname = \"bk\"\nurl = \"udp://127.0.0.1:10\"\n\
+                   [[upstream_group]]\nname = \"default\"\nmembers = [\"u\"]\nbackup = [\"bk\"]\n\
+                   [[list]]\nname = \"ads\"\nrules = [\"||ads.example^\"]\n\
+                   [[group]]\nname = \"default\"\nsafe_search = true\n\
+                   [[client]]\nname = \"tablet\"\nmatch = [\"10.0.0.5\"]\n";
+        let p = pipeline_with(cfg, "||ads.example^\n");
+        assert!(
+            p.current()
+                .router
+                .group("default")
+                .is_some_and(|g| g.backups().len() == 1),
+            "the group has its backup"
+        );
+        cache_a(&p, "hit.example.com", Ipv4Addr::new(192, 0, 2, 1));
+        let meta = RequestMeta {
+            peer: "10.0.0.5:1000".parse().unwrap(),
+            local: None,
+            transport: Transport::Udp,
+            client_id: None,
+        };
+        let hit = query("hit.example.com", rtype::A, true);
+        let blocked = query("ads.example", rtype::A, true);
+        let h = Handler(Arc::clone(&p));
+        let mut out = [0u8; 4096];
+        for req in [&hit, &blocked] {
+            assert!(matches!(h.handle(req, &meta, &mut out), Response::Ready(_)));
+        }
+        let info = allocation_counter::measure(|| {
+            for _ in 0..1000 {
+                assert!(matches!(
+                    h.handle(&hit, &meta, &mut out),
+                    Response::Ready(_)
+                ));
+                assert!(matches!(
+                    h.handle(&blocked, &meta, &mut out),
+                    Response::Ready(_)
+                ));
+            }
+        });
+        assert_eq!(info.count_total, 0, "hot paths allocated: {info:?}");
+    }
+
     /// REQ: NFR-002, NFR-001 (ADR-230) — with DNSSEC validation on and the prefetch on (the default), the
     /// hot paths still allocate nothing: a cache hit never reaches the validator, so it asks no question,
     /// makes no plan and moves none of the prefetch's counters. (The allocation counter sees the
@@ -5305,6 +5483,143 @@ groups = ["kids"]
         assert_eq!(forwarded[0].upstream, id, "the upstream that answered");
     }
 
+    /// A stub upstream on loopback that answers every PTR question with `name` and counts what
+    /// it was asked.
+    async fn ptr_upstream(
+        name: &'static str,
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        tokio::spawn(async move {
+            let target = NameBuf::from_presentation(name).unwrap();
+            let mut buf = [0u8; 512];
+            while let Ok((len, from)) = sock.recv_from(&mut buf).await {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Ok(question) = parse_query(&buf[..len]) else {
+                    continue;
+                };
+                let mut out = [0u8; 512];
+                let mut reply = ResponseBuilder::new(&question, &mut out, rcode::NOERROR).unwrap();
+                if question.qtype == rtype::PTR {
+                    reply
+                        .answer_rdata(None, rtype::PTR, 600, target.as_wire())
+                        .unwrap();
+                }
+                let len = reply.finish(None).unwrap();
+                let _ = sock.send_to(&out[..len], from).await;
+            }
+        });
+        (addr, count)
+    }
+
+    /// REQ: API-015 (T48.1, ADR-270) — a device's reverse-DNS name is asked the way a client's
+    /// PTR query is answered: a local name first, a route for the reverse zone (a forwarded
+    /// domain or a stub zone) before the upstreams, a private address with no route nowhere, and
+    /// a public one of the default upstreams; nothing is asked twice (the answer is cached).
+    #[tokio::test]
+    async fn api_015_reverse_names_are_asked_like_a_clients_ptr() {
+        use std::sync::atomic::Ordering;
+        let (public, at_public) = ptr_upstream("host.public.example").await;
+        let (corp, at_corp) = ptr_upstream("pc12.corp.example").await;
+        let cfg = format!(
+            "[[upstream]]\nname = \"public\"\nurl = \"udp://{public}\"\n\
+             [[upstream]]\nname = \"corp\"\nurl = \"udp://{corp}\"\n\
+             [[upstream_group]]\nname = \"default\"\nmembers = [\"public\"]\n\
+             [[upstream_group]]\nname = \"corp\"\nmembers = [\"corp\"]\n\
+             [[route]]\nmatch_suffix = [\"20.10.in-addr.arpa\"]\nupstream_group = \"corp\"\n\
+             [[record]]\nname = \"nas.home.arpa\"\ntype = \"A\"\nvalue = \"192.168.1.10\"\n"
+        );
+        let cfg: telltale_config::Config = telltale_config::Loader::new()
+            .toml_str("t.toml", &cfg)
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        // The whole policy: local names (with their automatic PTR) and `[special]`.
+        let p = crate::pipeline::tests_support::pipeline_from(&cfg);
+        let ask = |a: &str| {
+            let p = Arc::clone(&p);
+            let ip: IpAddr = a.parse().unwrap();
+            async move { p.lookup_ptr(ip).await }
+        };
+        assert_eq!(
+            ask("10.20.4.12").await,
+            Some((Some("pc12.corp.example".into()), 600)),
+            "the route for the reverse zone"
+        );
+        assert_eq!(
+            ask("10.20.4.12").await.map(|r| r.0),
+            Some(Some("pc12.corp.example".into()))
+        );
+        assert_eq!(
+            at_corp.load(Ordering::SeqCst),
+            1,
+            "the second answer is cached"
+        );
+        assert_eq!(
+            ask("192.168.1.10").await.and_then(|r| r.0).as_deref(),
+            Some("nas.home.arpa"),
+            "a local name"
+        );
+        assert_eq!(
+            ask("192.168.1.20").await,
+            Some((None, 0)),
+            "a private address with no route stays here"
+        );
+        assert_eq!(
+            at_public.load(Ordering::SeqCst),
+            0,
+            "nothing private went upstream"
+        );
+        assert_eq!(
+            ask("203.0.113.5").await.and_then(|r| r.0).as_deref(),
+            Some("host.public.example"),
+            "a public address goes to the default upstreams"
+        );
+        assert_eq!(at_public.load(Ordering::SeqCst), 1);
+    }
+
+    /// REQ: API-015 — `ptr_of`: the first PTR past a CNAME chain (RFC 2317) with its TTL, without
+    /// the final dot; NXDOMAIN and no data name nothing, for the SOA's TTL; SERVFAIL (any other
+    /// RCODE) is no answer, so the last name is kept and the address asked again later.
+    #[test]
+    fn api_015_ptr_of_reads_names_negative_answers_and_failures() {
+        let qname = NameBuf::from_presentation("12.4.20.10.in-addr.arpa").unwrap();
+        let mut q = [0u8; 512];
+        let len = build_query(&mut q, 7, &qname, rtype::PTR, 1, true, None).unwrap();
+        let question = parse_query(&q[..len]).unwrap();
+        let reply = |rc: u16, fill: &dyn Fn(&mut ResponseBuilder<'_>)| {
+            let mut out = [0u8; 512];
+            let mut b = ResponseBuilder::new(&question, &mut out, rc).unwrap();
+            fill(&mut b);
+            let len = b.finish(None).unwrap();
+            out[..len].to_vec()
+        };
+        let alias = NameBuf::from_presentation("12.0-25.4.20.10.in-addr.arpa").unwrap();
+        let target = NameBuf::from_presentation("pc12.corp.example").unwrap();
+        let chained = reply(rcode::NOERROR, &|b: &mut ResponseBuilder<'_>| {
+            b.answer_cname(3600, &alias).unwrap();
+            b.answer_rdata(Some(&alias), rtype::PTR, 300, target.as_wire())
+                .unwrap();
+        });
+        assert_eq!(
+            ptr_of(&chained),
+            Some((Some("pc12.corp.example".into()), 300))
+        );
+        let nxdomain = reply(rcode::NXDOMAIN, &|b: &mut ResponseBuilder<'_>| {
+            b.authority_soa(900).unwrap();
+        });
+        assert_eq!(ptr_of(&nxdomain), Some((None, 900)));
+        let no_data = reply(rcode::NOERROR, &|b: &mut ResponseBuilder<'_>| {
+            b.authority_soa(120).unwrap();
+        });
+        assert_eq!(ptr_of(&no_data), Some((None, 120)));
+        let servfail = reply(rcode::SERVFAIL, &|_: &mut ResponseBuilder<'_>| {});
+        assert_eq!(ptr_of(&servfail), None);
+    }
+
     /// A stub upstream on loopback that answers every question NOERROR (no records) and counts
     /// what it was asked.
     async fn counting_upstream() -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
@@ -5326,6 +5641,61 @@ groups = ["kids"]
             }
         });
         (addr, count)
+    }
+
+    /// REQ: UPS-013, OBS-011 (ADR-264) — a miss that a backup answers is counted for its group, from
+    /// `after_upstream` (the one place every winning answer passes): with the member benched the
+    /// backup is asked and counted; with the member closed (the control) the member answers, the
+    /// backup is never asked and nothing is counted.
+    #[tokio::test]
+    async fn obs_011_a_backups_answer_through_the_pipeline_is_counted_for_its_group() {
+        use std::sync::atomic::Ordering;
+        let meta = RequestMeta {
+            peer: "10.0.0.9:1000".parse().unwrap(),
+            local: None,
+            transport: Transport::Udp,
+            client_id: None,
+        };
+        for benched in [true, false] {
+            let (member_addr, member_asked) = counting_upstream().await;
+            let (backup_addr, backup_asked) = counting_upstream().await;
+            let cfg = format!(
+                "[[upstream]]\nname = \"u\"\nurl = \"udp://{member_addr}\"\n\
+                 [[upstream]]\nname = \"bk\"\nurl = \"udp://{backup_addr}\"\n\
+                 [[upstream_group]]\nname = \"default\"\nmembers = [\"u\"]\nbackup = [\"bk\"]\n"
+            );
+            let p = pipeline_with(&cfg, "");
+            let router = Arc::clone(&p.current().router);
+            if benched {
+                let member = router
+                    .upstreams()
+                    .iter()
+                    .find(|u| u.name == "u")
+                    .map(Arc::clone)
+                    .unwrap();
+                let now = Instant::now();
+                for _ in 0..3 {
+                    member.health.record(false, Duration::from_millis(1), now);
+                }
+            }
+            let mut out = [0u8; 4096];
+            let req = query("www.example.org", rtype::A, true);
+            let Response::Deferred(answer) = Handler(Arc::clone(&p)).handle(&req, &meta, &mut out)
+            else {
+                panic!("a miss goes upstream");
+            };
+            assert!(answer.await.is_some());
+            let counted = router.group("default").unwrap().backup_answers();
+            let asked = (
+                member_asked.load(Ordering::SeqCst),
+                backup_asked.load(Ordering::SeqCst),
+            );
+            if benched {
+                assert_eq!((counted, asked), (1, (0, 1)), "the backup answered");
+            } else {
+                assert_eq!((counted, asked), (0, (1, 0)), "the member answered");
+            }
+        }
     }
 
     /// REQ: DNS-013 — when no upstream answers, the client gets SERVFAIL with EDE 22 (No
@@ -5368,6 +5738,366 @@ groups = ["kids"]
         assert!(resp.windows(2).any(|w| w == ede22), "EDE 22");
         let text = b"no upstream answered";
         assert!(resp.windows(text.len()).any(|w| w == text), "the reason");
+    }
+
+    /// Helper: returns the raw OPT RDATA from a wire response, or `None` if there is no OPT.
+    fn response_opt_rdata(msg: &[u8]) -> Option<Vec<u8>> {
+        records(msg)
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|r| r.section == Section::Additional && r.is_opt())
+            .map(|r| r.rdata(msg).to_vec())
+    }
+
+    /// Helper: exact OPT RDATA for a code-only EDE option (RFC 8914, empty extra text).
+    fn code_only_ede_rdata(code: u16) -> Vec<u8> {
+        let [hi, lo] = code.to_be_bytes();
+        vec![0, 15, 0, 2, hi, lo]
+    }
+
+    /// Helper: appends an OPT pseudo-record with arbitrary `rdata` bytes to a message built
+    /// without OPT, incrementing ARCOUNT.
+    fn push_raw_opt(msg: &mut Vec<u8>, rdata: &[u8]) {
+        let arcount = u16::from_be_bytes([msg[10], msg[11]]);
+        msg[10..12].copy_from_slice(&(arcount + 1).to_be_bytes());
+        msg.push(0); // root owner
+        msg.extend_from_slice(&rtype::OPT.to_be_bytes());
+        msg.extend_from_slice(&4096u16.to_be_bytes()); // UDP payload
+        msg.extend_from_slice(&0u32.to_be_bytes()); // ext-rcode/version/flags
+        msg.extend_from_slice(&(u16::try_from(rdata.len()).unwrap()).to_be_bytes());
+        msg.extend_from_slice(rdata);
+    }
+
+    /// REQ: DNS-013, DNS-005 (ADR-242) — an upstream's EDE info code is passed on to EDNS clients
+    /// with empty extra text and without any other upstream EDNS options, on both the initial
+    /// miss and subsequent RFC 9520 cached SERVFAIL hits.
+    #[tokio::test]
+    async fn dns_013_upstream_ede_code_forwarded_without_text_or_other_options() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_bg = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, from)) = sock.recv_from(&mut buf).await {
+                seen_bg.fetch_add(1, Ordering::SeqCst);
+                let Ok(q) = parse_query(&buf[..len]) else {
+                    continue;
+                };
+                let mut out = [0u8; 512];
+                let rlen = ResponseBuilder::new(&q, &mut out, rcode::SERVFAIL)
+                    .unwrap()
+                    .finish(None)
+                    .unwrap();
+                let mut wire = out[..rlen].to_vec();
+                // OPT with NSID + EDE 6 ("secret upstream note") + PADDING.
+                let mut rdata = Vec::new();
+                // NSID (code 3) = "up-node-1"
+                rdata.extend_from_slice(&3u16.to_be_bytes());
+                rdata.extend_from_slice(&9u16.to_be_bytes());
+                rdata.extend_from_slice(b"up-node-1");
+                // EDE (code 15) = info-code 6 + "secret upstream note"
+                let note = b"secret upstream note";
+                rdata.extend_from_slice(&15u16.to_be_bytes());
+                rdata.extend_from_slice(&(u16::try_from(2 + note.len()).unwrap()).to_be_bytes());
+                rdata.extend_from_slice(&ede::DNSSEC_BOGUS.to_be_bytes());
+                rdata.extend_from_slice(note);
+                // PADDING (code 12) = 2 zero bytes
+                rdata.extend_from_slice(&12u16.to_be_bytes());
+                rdata.extend_from_slice(&2u16.to_be_bytes());
+                rdata.extend_from_slice(&[0, 0]);
+                push_raw_opt(&mut wire, &rdata);
+                let _ = sock.send_to(&wire, from).await;
+            }
+        });
+
+        let cfg = format!(
+            "[[upstream]]\nname = \"u\"\nurl = \"udp://{addr}\"\n\
+             [[upstream_group]]\nname = \"default\"\nmembers = [\"u\"]\n"
+        );
+        let p = pipeline_with(&cfg, "");
+        let m = meta();
+        let req = query("broken.example", rtype::A, true);
+
+        // First query: cache miss -> forwarded from upstream.
+        let mut out = [0u8; 4096];
+        let Response::Deferred(fut) = Handler(Arc::clone(&p)).handle(&req, &m, &mut out) else {
+            panic!("expected cache miss");
+        };
+        let miss = tokio::time::timeout(std::time::Duration::from_secs(5), fut)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(summarize(&miss).unwrap().rcode, rcode::SERVFAIL);
+        assert_eq!(
+            response_opt_rdata(&miss),
+            Some(vec![0, 15, 0, 2, 0, 6]),
+            "miss carries only EDE 6 with empty extra text and no other options"
+        );
+        assert!(!miss.windows(b"secret".len()).any(|w| w == b"secret"));
+        assert!(!miss.windows(b"up-node-1".len()).any(|w| w == b"up-node-1"));
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+
+        // Second query: RFC 9520 cached SERVFAIL hit -> still carries code-only EDE 6.
+        let Response::Ready(hit_len) = Handler(Arc::clone(&p)).handle(&req, &m, &mut out) else {
+            panic!("expected RFC 9520 cached SERVFAIL hit");
+        };
+        let hit = &out[..hit_len];
+        assert_eq!(summarize(hit).unwrap().rcode, rcode::SERVFAIL);
+        assert_eq!(
+            response_opt_rdata(hit),
+            Some(vec![0, 15, 0, 2, 0, 6]),
+            "cached SERVFAIL hit preserves code-only EDE 6"
+        );
+        assert_eq!(seen.load(Ordering::SeqCst), 1, "served from cache");
+    }
+
+    /// REQ: DNS-013, DNS-005 (ADR-242) — a client that sent no EDNS OPT receives no OPT and no
+    /// EDE even when the upstream attached one, on both miss and cache hit.
+    #[tokio::test]
+    async fn dns_013_upstream_ede_not_sent_to_non_edns_client() {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, from)) = sock.recv_from(&mut buf).await {
+                let Ok(q) = parse_query(&buf[..len]) else {
+                    continue;
+                };
+                let mut out = [0u8; 512];
+                let rlen = ResponseBuilder::new(&q, &mut out, rcode::SERVFAIL)
+                    .unwrap()
+                    .finish(Some(EdnsOut {
+                        udp_payload: 4096,
+                        dnssec_ok: false,
+                        ede: Some((ede::DNSSEC_BOGUS, "secret upstream note")),
+                    }))
+                    .unwrap();
+                let _ = sock.send_to(&out[..rlen], from).await;
+            }
+        });
+
+        let cfg = format!(
+            "[[upstream]]\nname = \"u\"\nurl = \"udp://{addr}\"\n\
+             [[upstream_group]]\nname = \"default\"\nmembers = [\"u\"]\n"
+        );
+        let p = pipeline_with(&cfg, "");
+        let m = meta();
+        let req = query("no-edns.example", rtype::A, false);
+
+        // Miss: bare SERVFAIL with no OPT.
+        let mut out = [0u8; 4096];
+        let Response::Deferred(fut) = Handler(Arc::clone(&p)).handle(&req, &m, &mut out) else {
+            panic!("expected cache miss");
+        };
+        let miss = tokio::time::timeout(std::time::Duration::from_secs(5), fut)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(summarize(&miss).unwrap().rcode, rcode::SERVFAIL);
+        assert_eq!(response_opt_rdata(&miss), None, "no OPT for non-EDNS miss");
+
+        // Hit: still bare SERVFAIL with no OPT.
+        let Response::Ready(hit_len) = Handler(Arc::clone(&p)).handle(&req, &m, &mut out) else {
+            panic!("expected cache hit");
+        };
+        assert_eq!(summarize(&out[..hit_len]).unwrap().rcode, rcode::SERVFAIL);
+        assert_eq!(
+            response_opt_rdata(&out[..hit_len]),
+            None,
+            "no OPT for non-EDNS cache hit"
+        );
+    }
+
+    /// REQ: DNS-013, DNS-005 (ADR-242) — upstream EDE codes on non-error answers (NXDOMAIN and
+    /// NOERROR, e.g. upstream filtering EDE 17/15) are passed on as code-only on both miss and
+    /// cache hit.
+    #[tokio::test]
+    async fn dns_013_upstream_ede_forwarded_on_non_error_answers() {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, from)) = sock.recv_from(&mut buf).await {
+                let Ok(q) = parse_query(&buf[..len]) else {
+                    continue;
+                };
+                let mut out = [0u8; 512];
+                let name = q.qname.display().to_string();
+                let rlen = if name.starts_with("nx.") {
+                    let mut b = ResponseBuilder::new(&q, &mut out, rcode::NXDOMAIN).unwrap();
+                    b.authority_soa(60).unwrap();
+                    b.finish(Some(EdnsOut {
+                        udp_payload: 4096,
+                        dnssec_ok: false,
+                        ede: Some((ede::FILTERED, "filtered by upstream")),
+                    }))
+                    .unwrap()
+                } else {
+                    let mut b = ResponseBuilder::new(&q, &mut out, rcode::NOERROR).unwrap();
+                    b.answer_a(60, std::net::Ipv4Addr::UNSPECIFIED).unwrap();
+                    b.finish(Some(EdnsOut {
+                        udp_payload: 4096,
+                        dnssec_ok: false,
+                        ede: Some((ede::BLOCKED, "blocked by upstream")),
+                    }))
+                    .unwrap()
+                };
+                let _ = sock.send_to(&out[..rlen], from).await;
+            }
+        });
+
+        let cfg = format!(
+            "[[upstream]]\nname = \"u\"\nurl = \"udp://{addr}\"\n\
+             [[upstream_group]]\nname = \"default\"\nmembers = [\"u\"]\n"
+        );
+        let p = pipeline_with(&cfg, "");
+        let m = meta();
+
+        for (name, want_rcode, want_ede) in [
+            ("nx.example", rcode::NXDOMAIN, ede::FILTERED),
+            ("noerr.example", rcode::NOERROR, ede::BLOCKED),
+        ] {
+            let req = query(name, rtype::A, true);
+            let mut out = [0u8; 4096];
+            let Response::Deferred(fut) = Handler(Arc::clone(&p)).handle(&req, &m, &mut out) else {
+                panic!("{name}: expected miss");
+            };
+            let miss = tokio::time::timeout(std::time::Duration::from_secs(5), fut)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(summarize(&miss).unwrap().rcode, want_rcode);
+            assert_eq!(
+                response_opt_rdata(&miss),
+                Some(code_only_ede_rdata(want_ede)),
+                "{name} miss carries code-only EDE {want_ede}"
+            );
+            assert!(!miss.windows(b"upstream".len()).any(|w| w == b"upstream"));
+
+            let Response::Ready(hit_len) = Handler(Arc::clone(&p)).handle(&req, &m, &mut out)
+            else {
+                panic!("{name}: expected cache hit");
+            };
+            let hit = &out[..hit_len];
+            assert_eq!(summarize(hit).unwrap().rcode, want_rcode);
+            assert_eq!(
+                response_opt_rdata(hit),
+                Some(code_only_ede_rdata(want_ede)),
+                "{name} cache hit carries code-only EDE {want_ede}"
+            );
+        }
+    }
+
+    /// REQ: DNS-013, DNS-007 (ADR-242) — TelltaleDNS's own EDE always takes precedence over an
+    /// upstream's: serve-stale emits EDE 3 even when the cached entry carried upstream EDE 17,
+    /// and a local block emits TelltaleDNS's own EDE 15 without contacting the upstream.
+    #[tokio::test]
+    async fn dns_013_own_ede_takes_precedence_over_upstream_ede() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let answer_on = Arc::new(AtomicBool::new(true));
+        let answer_bg = Arc::clone(&answer_on);
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_bg = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, from)) = sock.recv_from(&mut buf).await {
+                seen_bg.fetch_add(1, Ordering::SeqCst);
+                if !answer_bg.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let Ok(q) = parse_query(&buf[..len]) else {
+                    continue;
+                };
+                let mut out = [0u8; 512];
+                let mut b = ResponseBuilder::new(&q, &mut out, rcode::NOERROR).unwrap();
+                b.answer_a(1, std::net::Ipv4Addr::new(192, 0, 2, 7))
+                    .unwrap();
+                let rlen = b
+                    .finish(Some(EdnsOut {
+                        udp_payload: 4096,
+                        dnssec_ok: false,
+                        ede: Some((ede::FILTERED, "upstream filter")),
+                    }))
+                    .unwrap();
+                let _ = sock.send_to(&out[..rlen], from).await;
+            }
+        });
+
+        let cfg_toml = format!(
+            "[[upstream]]\nname = \"u\"\nurl = \"udp://{addr}\"\ntimeout_ms = 150\n\
+             [[upstream_group]]\nname = \"default\"\nmembers = [\"u\"]\n"
+        );
+        let cfg: telltale_config::Config = telltale_config::Loader::new()
+            .toml_str("t.toml", &cfg_toml)
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        let router = Router::from_config(&cfg).unwrap();
+        let p = Pipeline::new(
+            Settings {
+                stale_answer_timeout: Duration::ZERO,
+                ..Settings::default()
+            },
+            Arc::new(Cache::new(CachePolicy {
+                min_ttl: 1,
+                max_ttl: 1,
+                ..CachePolicy::default()
+            })),
+            Arc::new(router),
+            Policy {
+                clients: Arc::new(ClientTable::from_config(&cfg)),
+                ..Policy::open()
+            },
+        );
+        install_filter(
+            &p,
+            "||blocked.example^\n",
+            telltale_filter::matcher::Lookup::Indexed,
+        );
+        let m = meta();
+
+        // 1. Blocked domain gets TelltaleDNS's own EDE 15 and never contacts the upstream.
+        let mut out = [0u8; 4096];
+        let Response::Ready(blen) =
+            Handler(Arc::clone(&p)).handle(&query("blocked.example", rtype::A, true), &m, &mut out)
+        else {
+            panic!("blocked domain must answer synchronously");
+        };
+        assert_eq!(telltale_proto::first_ede(&out[..blen]), Some(ede::BLOCKED));
+        assert_eq!(seen.load(Ordering::SeqCst), 0);
+
+        // 2. Warm the cache with an answer carrying upstream EDE 17.
+        let req = query("stale-test.example", rtype::A, true);
+        let Response::Deferred(fut) = Handler(Arc::clone(&p)).handle(&req, &m, &mut out) else {
+            panic!("expected miss");
+        };
+        let miss = tokio::time::timeout(std::time::Duration::from_secs(5), fut)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            response_opt_rdata(&miss),
+            Some(code_only_ede_rdata(ede::FILTERED))
+        );
+
+        // Let the 1-second TTL expire and silence the upstream; serve-stale must emit EDE 3.
+        answer_on.store(false, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let Response::Ready(stale_len) = Handler(Arc::clone(&p)).handle(&req, &m, &mut out) else {
+            panic!("stale_answer_client_timeout_ms = 0 must answer synchronously");
+        };
+        assert_eq!(
+            response_opt_rdata(&out[..stale_len]),
+            Some(code_only_ede_rdata(ede::STALE_ANSWER)),
+            "serve-stale EDE 3 must override stored upstream EDE 17"
+        );
     }
 
     /// REQ: DNS-017 — conditional forwarding of a reverse zone (Pi-hole `rev-server`): reverse
@@ -6655,12 +7385,24 @@ members = [\"u\"]
 }
 
 #[cfg(test)]
+#[path = "pipeline_ecs_tests.rs"]
+mod ecs_tests;
+
+#[cfg(test)]
 #[path = "pipeline_flight_tests.rs"]
 mod flight_tests;
 
 #[cfg(test)]
 #[path = "pipeline_stage_tests.rs"]
 mod stage_tests;
+
+#[cfg(test)]
+#[path = "pipeline_recursive_tests.rs"]
+mod recursive_tests;
+
+#[cfg(test)]
+#[path = "pipeline_other_rcode_tests.rs"]
+mod other_rcode_tests;
 
 #[cfg(test)]
 mod policy_tests {
@@ -6884,6 +7626,7 @@ value = "192.168.5.100"
             };
             let mut out = [0u8; 1024];
             let mut oc = Outcome {
+                client_ip: meta.peer.ip(),
                 status: Status::Dropped,
                 qtype: 0,
                 client_ref: 0,

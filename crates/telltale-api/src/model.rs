@@ -785,6 +785,10 @@ pub struct QueryRow {
     /// `domain`, `modifier`, `regex`, `cname`, or `allow`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+    /// REQ: OBS-001, OBS-003 (ADR-244) — the upstream whose answer won for this query, resolved
+    /// from the logged upstream ID (absent when no upstream answered or the ID is unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
     pub total_ms: f64,
     pub upstream_ms: f64,
     pub response_bytes: u16,
@@ -872,6 +876,11 @@ pub struct Explanation {
     /// Where a forwarded query goes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<ExplainRoute>,
+    /// REQ: FLT-013 (ADR-246, GitHub issue #152) — decoded answer records currently known for
+    /// this name and type (from local records/zones or this node's cache; absent when blocked,
+    /// refused, or not cached).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<AnswerRecord>,
     pub notes: Vec<String>,
 }
 
@@ -1461,6 +1470,10 @@ pub struct UpstreamInfo {
     pub endpoint: String,
     /// Groups it belongs to.
     pub groups: Vec<String>,
+    /// REQ: UPS-013 (ADR-264) — groups that list it as a backup: asked only while no member of the
+    /// group has a closed circuit breaker (except during a failover test, ADR-277). Never the same
+    /// group as in `groups`.
+    pub backup_groups: Vec<String>,
     /// Circuit breaker: `closed` (healthy), `open` (benched), or `half_open` (probing).
     pub breaker: String,
     pub requests: u64,
@@ -1578,7 +1591,8 @@ pub enum TailItem {
 #[serde(rename_all = "camelCase")]
 pub struct AlertTest {
     pub ok: bool,
-    /// Why it wasn't delivered (the destination's own message where there is one).
+    /// Why it wasn't delivered (the destination's own message where there is one). An agent is
+    /// told only that it wasn't delivered (ADR-255).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -1688,6 +1702,8 @@ pub struct AlertDelivery {
     pub destination: String,
     pub unix_seconds: u64,
     pub ok: bool,
+    /// Why it failed (the destination's own message where there is one). An agent is told only
+    /// that it wasn't delivered (ADR-255).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -2029,6 +2045,20 @@ pub struct BlockingNode {
     pub error: Option<String>,
 }
 
+/// REQ: DNS-006, FLT-013 (ADR-246, GitHub issue #152) — one decoded DNS resource record from a
+/// cached or local answer.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AnswerRecord {
+    #[schema(example = "example.com")]
+    pub name: String,
+    #[schema(example = "A")]
+    pub rtype: String,
+    pub ttl: u32,
+    #[schema(example = "93.184.216.34")]
+    pub value: String,
+}
+
 /// One cached answer for a name.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -2051,6 +2081,10 @@ pub struct CacheEntry {
     pub age_seconds: u64,
     pub bytes: u64,
     pub hits: u32,
+    /// REQ: DNS-006 (ADR-246, GitHub issue #152) — decoded answer records from the cached
+    /// response (absent for negative/NODATA entries or answers from older nodes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<AnswerRecord>,
 }
 
 /// What the cache holds for a name.
@@ -2302,6 +2336,55 @@ pub struct SimulateRequest {
     /// The end of the window (RFC 3339 or relative, e.g. `-1h`); default now.
     #[serde(default)]
     pub until: Option<String>,
+}
+
+/// One lease of a pushed set (`POST /api/v1/dhcp/leases`).
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DhcpLeaseIn {
+    /// The device's MAC (`aa:bb:cc:dd:ee:ff` or `aa-bb-..`).
+    pub mac: String,
+    /// Its IPv4 address.
+    pub ip: String,
+    /// Its host name; empty or `*` (dnsmasq's "none") means it has none.
+    #[serde(default)]
+    pub hostname: Option<String>,
+    /// When the lease ends (Unix seconds; 0 or left out when unknown). An ended one is skipped.
+    #[serde(default)]
+    pub expires_unix_seconds: u64,
+}
+
+/// The leases one DHCP server holds, pushed from another host (REQ: T8.2, issue 150).
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DhcpLeasePush {
+    /// Who pushes: 1 to 64 of letters, digits, `.`, `_`, `-` (for example `dnsmasq-main`). Each
+    /// push replaces everything this source pushed before. At most 8 sources hold a set at once.
+    pub source: String,
+    /// All the server's current leases (at most 2,048, and at most 2,048 across all sources); an
+    /// empty list clears the source.
+    pub leases: Vec<DhcpLeaseIn>,
+}
+
+/// What a lease push kept.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DhcpLeasePushed {
+    pub source: String,
+    /// Leases now held for the source.
+    pub accepted: usize,
+    /// Leases left out because they had already ended.
+    pub skipped_expired: usize,
+    /// Leases left out because no device can have them: a loopback, unspecified, multicast or
+    /// broadcast address, or a MAC that is all zero or multicast.
+    pub skipped_unusable: usize,
+    /// Whether this source's MAC addresses may identify devices: it is listed in `[clients]
+    /// dhcp_push_sources` (and `router_macs` is on). `false`: its host names name devices, and
+    /// nothing else of it is used.
+    pub identifies: bool,
+    /// Whether the set differs from the source's last one (a repeat of the same list only
+    /// refreshes its clock).
+    pub changed: bool,
 }
 
 /// A device named by a router's DHCP or by mDNS (REQ: API-010; T8.2, T8.3).
@@ -3180,6 +3263,9 @@ pub struct DrillStart {
     pub preview: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The configuration version this was checked against (a plan sends it back in `If-Match`).
+    #[serde(default)]
+    pub config_version: u64,
 }
 
 /// REQ: CLU-014 — the drill running on a node.
@@ -3346,16 +3432,236 @@ pub struct AffinityPage {
     pub caveat: String,
 }
 
+/// REQ: UPS-014 (ADR-277) — `POST /api/v1/nodes/{id}/failover-test`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FailoverTestRequest {
+    /// The upstream group to test: one with backup upstreams.
+    #[schema(example = "default")]
+    pub group: String,
+    /// How long, in seconds: 15 to 300 (default 60).
+    #[serde(default)]
+    #[schema(example = 60)]
+    pub for_secs: Option<u32>,
+    /// Why, in a few words (1 to 200 characters, one line); it shows in the audit log.
+    #[serde(default)]
+    #[schema(example = "do the backups answer?")]
+    pub reason: Option<String>,
+    /// Whether the node also asks each backup directly for a few lookups of made-up names under
+    /// `example.com` and judges the answers (default true): at most 3 per backup and 6 in all,
+    /// the first at the start and the rest spread over the time. The verdict comes from them.
+    #[serde(default)]
+    #[schema(example = true)]
+    pub probes: Option<bool>,
+    /// Run only those lookups (default false): no household name moves and no group changes its
+    /// order, so it is allowed in maintenance. Needs `probes` not to be false.
+    #[serde(default)]
+    #[schema(example = false)]
+    pub probes_only: Option<bool>,
+}
+
+/// REQ: UPS-014 (ADR-277) — one precondition of a failover test and whether it holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FailoverTestCheck {
+    /// `maintenance` (the node is not in maintenance), `no_test` (no test runs on the node),
+    /// `members_closed` (every regular upstream of the group has a closed breaker), or
+    /// `backup_closed` (at least one backup has a closed breaker).
+    #[schema(example = "members_closed")]
+    pub code: String,
+    pub ok: bool,
+    /// In one sentence.
+    pub detail: String,
+}
+
+/// REQ: UPS-014 (ADR-277) — a failover test started (or, with `dryRun`, what would happen).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FailoverTestStart {
+    /// The test's ID (empty on a dry run).
+    pub id: String,
+    /// The node (its pod, site, or ID).
+    pub node: String,
+    pub group: String,
+    pub dry_run: bool,
+    /// When it started and ends (RFC 3339; on a dry run, as if now).
+    pub since: String,
+    pub until: String,
+    pub for_secs: u32,
+    /// The group's backup upstreams, in the order they are asked.
+    pub backups: Vec<String>,
+    /// The group's regular upstreams.
+    pub members: Vec<String>,
+    /// Every precondition (on a start, all hold).
+    pub checks: Vec<FailoverTestCheck>,
+    /// In plain words, what it will do.
+    pub preview: String,
+    /// Whether the node asks the backups directly for lookups of made-up names.
+    #[serde(default)]
+    pub probes: bool,
+    /// Whether only those lookups run: no group changes its order and no household name moves.
+    #[serde(default)]
+    pub probes_only: bool,
+    /// How many lookups it will make (0 when there are none); at most 6.
+    #[serde(default)]
+    pub probes_planned: u32,
+    /// The configuration version this was checked against (a plan sends it back in `If-Match`).
+    #[serde(default)]
+    pub config_version: u64,
+}
+
+/// REQ: UPS-014 (ADR-277) — one direct lookup of a made-up name that the node asked a backup:
+/// the backup, how it came out, and how long the node waited.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FailoverTestProbe {
+    /// The backup's name.
+    pub backup: String,
+    /// `ok` (NOERROR or NXDOMAIN came back), or why not: `timeout`, `network`, `refused`,
+    /// `servfail`, `bad_answer`, `other`. Never the text of an error: it can carry an address.
+    #[schema(example = "ok")]
+    pub result: String,
+    /// Milliseconds from asking to the answer or the failure, measured by the node.
+    pub ms: f64,
+}
+
+/// REQ: UPS-014 (ADR-277) — the failover test running on a node.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveFailoverTest {
+    pub id: String,
+    pub node: String,
+    pub group: String,
+    pub since: String,
+    pub until: String,
+    pub for_secs: u32,
+    pub seconds_left: u64,
+    pub backups: Vec<String>,
+    pub members: Vec<String>,
+    /// Who started it: the actor's name.
+    pub by: String,
+    /// Names the backups have answered so far.
+    pub backup_answers: u64,
+    /// In one line, for a banner.
+    pub status_line: String,
+    /// Whether only the probes run (no group changes its order).
+    #[serde(default)]
+    pub probes_only: bool,
+    /// How many probe lookups it will make (0: none).
+    #[serde(default)]
+    pub probes_planned: u32,
+    /// The probes made so far, in the order they were made.
+    #[serde(default)]
+    pub probe_results: Vec<FailoverTestProbe>,
+    /// What the probes made so far come to: `passed`, `partly`, `failed`, or `no_probes`.
+    #[serde(default)]
+    pub verdict: String,
+}
+
+/// REQ: UPS-014 (ADR-277) — what one upstream of the group did during a failover test: the
+/// change of its own counters between the start and the end.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FailoverTestUpstream {
+    pub name: String,
+    /// `backup` or `member`.
+    pub role: String,
+    /// Queries whose winning answer came from it (all groups it is in).
+    pub won: u64,
+    /// Failed attempts, and the same by kind (`timeout`, `network`, `bad_response`,
+    /// `unresolved`, `servfail`, `refused`, `other_rcode`; only the kinds that occurred).
+    pub failures: u64,
+    pub failures_by_kind: BTreeMap<String, u64>,
+    /// How often its circuit breaker opened.
+    pub opens: u64,
+    /// Whether its breaker opened during the test.
+    pub breaker_opened: bool,
+    /// Its smoothed latency at the end, in milliseconds (absent before any answer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ewma_ms: Option<f64>,
+    /// Other groups it is a member or backup of: its counters count their queries too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_with: Vec<String>,
+    /// A backup's own probes: `passed` (every one answered), `partly`, `failed` (none did), or
+    /// `no_probes`. Absent for a regular upstream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+}
+
+/// REQ: UPS-014 (ADR-277) — the result of a failover test: exact figures only (counters read at
+/// the start and the end), and sentences that say them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FailoverTestResult {
+    pub id: String,
+    pub node: String,
+    pub group: String,
+    pub since: String,
+    pub ended: String,
+    pub for_secs: u32,
+    /// How long it ran, in seconds.
+    pub ran_secs: u64,
+    /// `expired` (its time ran out), `ended_early`, `config_changed` (the upstream, group, route
+    /// or listener settings changed), `maintenance` (the node entered maintenance), or `done`
+    /// (the last probe of a run of probes only came back).
+    pub ended_by: String,
+    /// Who started it.
+    pub by: String,
+    /// Names the group's backups answered during the test.
+    pub backup_answers: u64,
+    /// Every regular upstream and backup of the group, in the order they are asked.
+    pub upstreams: Vec<FailoverTestUpstream>,
+    /// Whether a backup's circuit breaker opened during the test.
+    pub backup_breaker_opened: bool,
+    /// "A regular upstream answered N of M names while the backup was asked first."
+    pub household: String,
+    /// The result in a few sentences.
+    pub summary: String,
+    /// Whether only the probes ran: no group changed its order and no household name moved.
+    #[serde(default)]
+    pub probes_only: bool,
+    /// How many probe lookups were planned (0: none).
+    #[serde(default)]
+    pub probes_planned: u32,
+    /// Every probe that ran, in the order they ran.
+    #[serde(default)]
+    pub probe_results: Vec<FailoverTestProbe>,
+    /// What the probes came to: `passed` (every one answered NOERROR or NXDOMAIN), `partly`,
+    /// `failed` (none did), or `no_probes` (they were off, or none ran). From the probes only:
+    /// the household's counts never change it.
+    #[serde(default)]
+    pub verdict: String,
+}
+
+/// REQ: UPS-014 (ADR-277) — `GET /api/v1/nodes/{id}/failover-test`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FailoverTestState {
+    pub node: String,
+    /// The test running now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<ActiveFailoverTest>,
+    /// The last five results the node kept in memory (a restart clears them), newest first.
+    pub recent: Vec<FailoverTestResult>,
+}
+
 /// REQ: OBS-015 — one condition behind [`Health`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HealthReason {
     /// `degraded` or `severe`.
     pub level: String,
-    /// Stable: `upstream_down`, `upstream_group_down`, `not_serving`, `node_down`,
+    /// Stable: `upstream_down`, `upstream_group_down`, `group_on_backup` (every regular member of
+    /// a group is benched and a backup answers: degraded), `no_default_upstream` (no upstream for
+    /// the queries no route matches: no group `default` and no route that applies to every query;
+    /// severe), `stored_settings_not_applied` (the merge of the config files with the settings saved
+    /// from the web UI or API was refused, so the node runs without them: degraded; its `path`
+    /// parameter is the key path of the first error),
+    /// `not_serving`, `node_down`,
     /// `sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,
     /// `slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,
-    /// `rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:
+    /// `rollout_stuck`, `kubernetes_stale`, `kubernetes_table_missing` (a resolver pod turned
+    /// ready without the cluster's workload table), `history_unavailable` (a node's history store fails:
     /// degraded, never severe), `site_differs` (a node's groups follow the site it announced, not
     /// the one `[cluster] site` says now), `site_empty` (`TELLTALE_CLUSTER_SITE` is empty, or unset
     /// where a site is required: the node uses its `[cluster] site`).
@@ -3455,7 +3761,7 @@ pub struct RolloutFailure {
 
 /// REQ: CLU-008 (T6.11) — the machine a node runs on: its latest sample, what looks wrong,
 /// and the last hour. Values the node couldn't read are absent (see `unavailable`).
-#[derive(Debug, Clone, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HostReport {
     pub latest: HostInfo,
@@ -3464,7 +3770,7 @@ pub struct HostReport {
 }
 
 /// One host sample, with sizes in bytes and shares in percent.
-#[derive(Debug, Clone, Default, Serialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HostInfo {
     /// When it was sampled (RFC 3339, the node's clock).
@@ -3519,7 +3825,7 @@ pub struct HostInfo {
 }
 
 /// A point of the last hour, for trend lines.
-#[derive(Debug, Clone, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HostPoint {
     /// Unix seconds.
@@ -3654,7 +3960,7 @@ pub struct NodeRemoval {
 }
 
 /// One node in [`ClusterView`].
-#[derive(Debug, Clone, Default, Serialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[allow(clippy::struct_excessive_bools)] // independent flags of one record
 #[serde(rename_all = "camelCase")]
 pub struct ClusterNode {
@@ -3937,8 +4243,8 @@ pub struct Annotation {
     pub t_unix_ms: u64,
     /// `config.applied`, `build.started`, `node.restarted`, `lists.refreshed`, `rollout.stage`,
     /// `maintenance.entered`, `maintenance.left`, `blocking.paused`, `blocking.resumed`,
-    /// `cache.flushed`, `upstream.breaker`, `drill.started`, `drill.ended` (CLU-014), or
-    /// `note`.
+    /// `cache.flushed`, `upstream.breaker`, `drill.started`, `drill.ended` (CLU-014),
+    /// `failover_test.started`, `failover_test.ended` (UPS-014), or `note`.
     #[schema(example = "config.applied")]
     pub kind: String,
     /// What happened, in one sentence.
@@ -4174,4 +4480,110 @@ pub struct KubernetesStatus {
     pub source: Option<String>,
     /// Pod addresses left out past the table's cap (20,000).
     pub addresses_dropped: u64,
+}
+
+/// REQ: API-014 (ADR-268) — what `GET /api/v1/settings/export` answers with: the file, and the
+/// counts the audit entry holds (never the file). Not part of the API's JSON: the route sends the
+/// text as `application/toml`.
+#[derive(Debug, Clone, Default)]
+pub struct SettingsExport {
+    /// The settings file, as written.
+    pub text: String,
+    /// The kinds that were included, in file order.
+    pub kinds: Vec<String>,
+    /// Entries written, per included kind (a local name counts once).
+    pub exported: BTreeMap<String, u32>,
+    /// Entries left out, per reason (`file`, `path`, `expired`, `node_only`, `plugin`, `hidden`,
+    /// `invalid`).
+    pub left_out: BTreeMap<String, u32>,
+}
+
+/// REQ: API-014 (ADR-268) — what `POST /api/v1/settings/import` asks the backend for. Not part of
+/// the API's JSON: the route takes the file as `text/plain` and the rest from the query and headers.
+#[derive(Debug, Clone, Default)]
+pub struct SettingsImportRequest {
+    /// The settings file, as sent (at most 2 MiB).
+    pub text: String,
+    /// The kinds to read from the file (empty: every kind but `anomaly_mute`).
+    pub kinds: Vec<String>,
+    /// False for a dry run (nothing is stored); true only for a confirmed apply.
+    pub apply: bool,
+    /// The configuration version the preview was made at (`If-Match`): an apply needs it, and a
+    /// change made since is refused.
+    pub expect: Option<u64>,
+    /// Who asked (the audit name; also the name stored on each row).
+    pub by: String,
+}
+
+/// REQ: API-014 (ADR-268) — one entry of a settings file, and what an import does with it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsImportEntry {
+    /// `upstream`, `upstream_group`, `list`, `schedule`, `group`, `client`, `record`, `forward`,
+    /// `rule` or `anomaly_mute`.
+    pub kind: String,
+    /// The entry's name as the file writes it, with control characters and invisible or
+    /// reordering characters shown as `?`.
+    pub name: String,
+    /// `add` (it would be, or was, added), `unchanged` (the same entry is stored here already),
+    /// `conflict` (an entry of this name exists and is not the same: nothing is replaced),
+    /// `refused` (the entry cannot be imported: nothing is stored while one is), `needs_value` (a
+    /// credential was taken out when the file was written and has not been put back: not created)
+    /// or `left_out` (an expired rule or mute: not created).
+    pub outcome: String,
+    /// For `unchanged` and `conflict`: where the name is defined: `stored` (made through the web UI
+    /// or the API on this node), `file` (a config file) or `inherited` (the cluster version this
+    /// node builds on as a promoted primary).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// Why, for everything but `add` and `unchanged`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// For `needs_value`: the fields to put a value in (`url`, `headers.<name>`, `servers[1]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
+    /// Warnings about this entry: a reference to something only a config file defines, or a
+    /// credential in the file for an entry that is stored here (it is not compared and not imported).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// REQ: API-014 (ADR-268) — what an import of a settings file would do (`dryRun: true`), or did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsImport {
+    /// True for a preview: nothing was stored.
+    pub dry_run: bool,
+    /// True when the entries were stored and are in effect.
+    pub applied: bool,
+    /// True when the entries were stored but could not be applied (the answer is then an error that
+    /// names them; the node's log says why). Only in the audit entry: the route answers `500`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub saved: bool,
+    /// The configuration version: of the preview (send it as `If-Match` to apply), or after the
+    /// import.
+    pub config_version: u64,
+    /// The file's `format`.
+    pub format: u32,
+    /// The version that wrote the file.
+    pub from: String,
+    /// The kinds read from the file.
+    pub kinds: Vec<String>,
+    /// Entries per outcome (`add`, `unchanged`, `conflict`, `refused`, `needs_value`, `left_out`),
+    /// and `not_selected` for entries of kinds that were not read.
+    pub summary: BTreeMap<String, u32>,
+    /// Every entry of the kinds read, in the order an import applies them.
+    pub entries: Vec<SettingsImportEntry>,
+    /// What the import does, in one sentence, with the numbers (AGT-002).
+    pub impact: String,
+    /// Queries in the last two hours for the names an added record, forwarded domain or quick rule
+    /// covers (a lower bound).
+    #[serde(default)]
+    pub recent_queries: u64,
+    /// Configuration warnings after the import.
+    pub warnings: Vec<String>,
+    /// On a node whose configuration comes from Git: the TOML to add to the repository to make the
+    /// imported entries permanent there (the concatenation of what each entry would give).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_in_git: Option<String>,
 }

@@ -7,7 +7,11 @@
   import BreakerBadge from '../lib/components/BreakerBadge.svelte';
   import HelpButton from '../lib/components/HelpButton.svelte';
   import ShareBar from '../lib/components/ShareBar.svelte';
+  import SortTh from '../lib/components/SortTh.svelte';
+  import { sortBy, toggleSort, type SortState } from '../lib/sort';
   import { currentMode } from '../lib/mode.svelte';
+  import { can } from '../lib/session.svelte';
+  import FailoverTest from '../lib/components/FailoverTest.svelte';
   import { href } from '../lib/router.svelte';
   import ConfigEditor, { type Field } from '../lib/components/ConfigEditor.svelte';
   import LatencyHeatmap from '../lib/components/LatencyHeatmap.svelte';
@@ -42,6 +46,9 @@
   const byKey = $derived(new Map(latency.map((r) => [r.key, r])));
   const advanced = $derived(currentMode() === 'advanced');
   const totalRequests = $derived(upstreams.reduce((a, u) => a + u.requests, 0));
+  // REQ: UPS-014, API-004 (ADR-277, T44.8) — the failover test is an admin's, in advanced mode, and needs a group with backups.
+  const backupGroups = $derived([...new Set(upstreams.flatMap((u) => u.backupGroups))].sort());
+  const canTest = $derived(can('admin') && advanced && backupGroups.length > 0);
 
   // REQ: UPS-006, OBS-011 — what the failures were, which says what to fix: timeouts point at
   // the path, network errors at the connection, SERVFAIL at the domain asked about.
@@ -72,6 +79,11 @@
   const names = $derived(upstreams.map((u) => u.name).filter((n) => !n.startsWith('forward:')));
   const groupFields = $derived<Field[]>([
     { key: 'members', label: t('Upstreams'), type: 'multi', options: names },
+    // REQ: UPS-013 (ADR-264, T44.2) — upstreams asked only while every regular member is benched, in the order they are ticked. The
+    // offer leaves out the draft's members; the server checks the rest and the form shows what it says.
+    { key: 'backup', label: t('Backup upstreams'), type: 'multi', omitEmpty: true,
+      optionsFor: (v) => names.filter((n) => !((v.members as string[] | undefined) ?? []).includes(n)),
+      help: t('Backups are asked only while every regular member is benched, in the order they were chosen.') },
     { key: 'strategy', label: t('Strategy'), type: 'select', options: ['failover', 'round_robin', 'weighted', 'fastest', 'parallel'],
       help: t('failover: in order, the next on failure. fastest: the quickest lately. parallel: ask several, take the first answer.') },
   ]);
@@ -92,7 +104,15 @@
     different_rcode: otherResponse,
     filtered,
   };
-  const words = { shareRequests: t('share of all upstream requests'), shareFailures: t('failure rate'), none: t('none') };
+  const words = { shareRequests: t('share of all upstream requests'), shareFailures: t('failure rate'), none: t('none'), backup: t('Backup upstreams') };
+  // The failover test reads these here, in this page's context: the words are the ones the page already has.
+  const failoverWords = {
+    group: t('Upstream groups'),
+    node: t('Node'),
+    upstream: t('Upstream'),
+    failures: t('Failures'),
+    backupOf: (g: string) => t('backup of {group}', { group: g }),
+  };
   const opinions = (q: S['UpstreamQuality']) => results.reduce((n, [k]) => n + (q[k] as number), 0);
   const multiNode = $derived(checks.length > 1);
   const anyQuality = $derived(checks.some((c) => c.upstreams.length > 0));
@@ -111,30 +131,59 @@
   };
   // REQ: OBS-030 — the upstream whose answer times the heatmap shows.
   let latencyOf = $state('');
+  // REQ: API-005 (ADR-246, GitHub issue #152) — sortable table columns.
+  type UpCol = 'name' | 'groups' | 'breaker' | 'requests' | 'failures' | 'ewma' | 'p50' | 'p99';
+  let upSort = $state<SortState<UpCol>>(null);
+  const numUpCols = new Set<UpCol>(['requests', 'failures', 'ewma', 'p50', 'p99']);
+  const onUpSort = (k: UpCol) => (upSort = toggleSort(upSort, k, numUpCols.has(k) ? 'desc' : 'asc'));
+  const sortedUpstreams = $derived(
+    sortBy(upstreams, upSort, {
+      name: (u) => u.name,
+      groups: (u) => u.groups.join(', '),
+      breaker: (u) => u.breaker,
+      requests: (u) => u.requests,
+      failures: (u) => u.failures,
+      ewma: (u) => u.latencyEwmaMs ?? -1,
+      p50: (u) => byKey.get(u.name)?.p50Ms ?? -1,
+      p99: (u) => byKey.get(u.name)?.p99Ms ?? -1,
+    }),
+  );
 </script>
 
 {#snippet strong(x: string)}<strong>{x}</strong>{/snippet}
 {#snippet link(x: string)}<a href={href('/local-dns')}>{x}</a>{/snippet}
 {#snippet samplekey()}<code translate="no">[upstream_check] sample_every = 1000</code>{/snippet}
+<!-- REQ: UPS-013 (ADR-264, T44.2) — a group's backups, in the order they are asked, under its members. -->
+{#snippet backups(d: Record<string, unknown>)}
+  {@const b = (d.backup as string[] | undefined) ?? []}
+  {#if b.length}<div data-testid="group-backup">{words.backup} {#each b as n, i (i)}<span class="chip" translate="no">{n}</span>{/each}</div>{/if}
+{/snippet}
 
 <div class="page">
   <h1>{t('Upstreams')}<HelpButton id="upstreams" /></h1>
   <ErrorNote {error} />
+  {#if canTest}<FailoverTest groups={backupGroups} words={failoverWords} />{/if}
   <section class="card">
     <div class="table-wrap">
       <table>
         <thead>
           <tr>
-            <th>{t('Upstream')}</th><th>{t('Groups')}</th><th>{t('Health')}<HelpButton id="upstream-health" /></th><th class="num">{t('Requests')}</th><th class="num">{t('Failures')}</th>
-            {#if advanced}<th class="num">{t('Smoothed')}</th>{/if}<th class="num">{t('p50')}</th>{#if advanced}<th class="num">{t('p99')}</th>{/if}
+            <SortTh key="name" label={t('Upstream')} sort={upSort} onsort={onUpSort} />
+            <SortTh key="groups" label={t('Groups')} sort={upSort} onsort={onUpSort} />
+            <SortTh key="breaker" label={t('Health')} sort={upSort} onsort={onUpSort}><HelpButton id="upstream-health" /></SortTh>
+            <SortTh key="requests" label={t('Requests')} sort={upSort} onsort={onUpSort} num />
+            <SortTh key="failures" label={t('Failures')} sort={upSort} onsort={onUpSort} num />
+            {#if advanced}<SortTh key="ewma" label={t('Smoothed')} sort={upSort} onsort={onUpSort} num />{/if}
+            <SortTh key="p50" label={t('p50')} sort={upSort} onsort={onUpSort} num />
+            {#if advanced}<SortTh key="p99" label={t('p99')} sort={upSort} onsort={onUpSort} num />{/if}
           </tr>
         </thead>
         <tbody>
-          {#each upstreams as u (u.id)}
+          {#each sortedUpstreams as u (u.id)}
             {@const l = byKey.get(u.name)}
             <tr>
               <td><strong translate="no">{u.name}</strong>{#if advanced}<div class="muted small mono" translate="no">{u.endpoint}</div>{/if}</td>
-              <td translate="no">{u.groups.join(', ')}</td>
+              <td>{#if u.groups.length}<span translate="no">{u.groups.join(', ')}</span> {/if}{#each u.backupGroups as g, i (i)}<span class="chip" data-testid="backup-of">{t('backup of {group}', { group: g })}</span>{/each}</td>
               <td><BreakerBadge value={u.breaker} /></td>
               <td class="num">{num(u.requests)}<ShareBar value={totalRequests ? (u.requests / totalRequests) * 100 : 0} color="--s-forwarded" label={words.shareRequests} /></td>
               <td class="num">{num(u.failures)} <span class="muted small">({pct(u.requests ? (u.failures / u.requests) * 100 : 0)})</span><ShareBar value={u.requests ? (u.failures / u.requests) * 100 : 0} color="--s-blocked" label={words.shareFailures} />
@@ -225,7 +274,11 @@
   <ConfigEditor kind="upstream" path="upstreams" title={t('Upstream servers')} noun={t('upstream')} fields={upstreamFields}
     summary={(d) => String(d.url ?? '')} onchanged={reload} formAction={tryUpstream} />
   <ConfigEditor kind="upstream_group" path="upstream-groups" title={t('Upstream groups')} noun={t('upstream group')} fields={groupFields}
-    summary={(d) => `${String(d.strategy ?? 'failover')}: ${((d.members as string[]) ?? []).join(', ')}`} onchanged={reload} />
+    summary={(d) => `${String(d.strategy ?? 'failover')}: ${((d.members as string[]) ?? []).join(', ')}`} detail={backups} onchanged={reload}>
+    {#snippet caption()}
+      {t('Backups are asked only while every regular member is benched, in the order they were chosen.')}
+    {/snippet}
+  </ConfigEditor>
   <p class="muted small">
     <T ctx="upstreams" msg={'To send one domain to a different server (a work network, your router), add a forwarded domain on the <link>Names on my network</link> page.'} {link} /><HelpButton id="routes" />
   </p>

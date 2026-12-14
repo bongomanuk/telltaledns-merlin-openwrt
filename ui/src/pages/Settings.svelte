@@ -17,8 +17,11 @@
   import { iconPrefs, setIconPrefs } from '../lib/icons/prefs.svelte';
   import DevPackStub from '../lib/devpack/DevPackStub.svelte';
   import LanguageSetting from '../lib/components/LanguageSetting.svelte';
+  import ApiExplorerStub from '../lib/components/ApiExplorerStub.svelte';
+  import SettingsTransferStub from '../lib/components/SettingsTransferStub.svelte';
   import { tr } from '../lib/i18n';
   import T from '../lib/i18n/T.svelte';
+  import { useArmed, useBusy, useCopied } from '../lib/ui-helpers.svelte';
   const { t, tn } = tr('settings');
 
   // The words of the table rows below, read once here (never at module level, never per row).
@@ -27,10 +30,13 @@
     userAgent: t('agent'), userNever: t('never'), userRevoke: t('Revoke'),
     viewer: t('viewer'), operator: t('operator'), admin: t('admin'),
     on: t('on'), off: t('off'), reset: t('Reset'), you: t('(you)'),
-    disabled: t('Disabled · enable'), active: t('Active · disable'), tokens: t('Tokens'), delete: t('Delete'), reallyDelete: t('Really delete?'),
+    disabled: t('Disabled · enable'), active: t('Active · disable'), tokens: t('Tokens'), delete: t('Delete'), reallyDelete: t('Really delete?'), reallyRevoke: t('Really revoke?'),
     webUi: t('Web UI and API'), extraTarget: t('(extra target)'), skipped: t('skipped'), answers: t('answers'), notAnswering: t('not answering'), missedOnce: t('missed once'),
   };
   const selfSigned = t('self-signed certificate (doesn\'t expire)');
+
+  // REQ: API-004 — the name of a sign-in provider (its id when the server no longer lists it).
+  const providerName = (id: string) => session.oidc.find((p) => p.id === id)?.name ?? id;
 
   // OBS-039 — what the Domain icons card previews: a brand, an ordinary name, a name of the network.
   const ICON_PREVIEW = ['www.netflix.com', 'cdn.example.org', 'nas.home.arpa'];
@@ -47,6 +53,8 @@
       { id: 'queries', label: t('Query handling') },
       // REQ: CLU-013 — staged rollouts are an admin's.
       ...(can('admin') ? [{ id: 'cluster', label: t('Cluster') }] : []),
+      // REQ: API-007 (T6.7) — backup and restore are an admin's; the last tab (the settings export and import join it).
+      ...(can('admin') ? [{ id: 'backup', label: t('Backup & restore') }] : []),
     ],
   );
   // REQ: DNS-014 (review 01 q1) — the fields of `[ratelimit]`.
@@ -72,6 +80,12 @@
       help: t('One per line; each covers its subdomains too. Noise like connectivity checks, time servers, or a monitoring probe.') },
     { key: 'clients', label: t('Devices'), type: 'lines', placeholder: '192.168.1.10\n10.20.0.0/24',
       help: t('Addresses or networks, one per line (a monitoring host, say).') },
+  ];
+  // REQ: API-015 (T48.1) — the fields of `[reverse_dns]`.
+  const reverseDnsFields: Field[] = [
+    { key: 'enabled', label: t('Name devices from reverse DNS'), type: 'bool', initial: false },
+    { key: 'networks', label: t('Only these networks'), type: 'lines', placeholder: '10.20.0.0/16\n192.168.1.0/24',
+      help: t('One per line; empty looks up none. 0.0.0.0/0 and ::/0 cover every address.') },
   ];
   // REQ: OBS-024 (T13.1) — the fields of `[simulate]`.
   const simulateFields: Field[] = [
@@ -154,83 +168,162 @@
       interfaces: list.join(', '),
     });
   };
+  // REQ: OPS-004, FLT-004 (ADR-240) — `[outbound] proxy` (config-as-code + UI, credentials redacted on read).
+  const outboundProxyFields = $derived<Field[]>([
+    {
+      key: 'proxy',
+      label: t('Proxy URL'),
+      type: 'text',
+      placeholder: 'http://proxy.example:3128 or socks5://127.0.0.1:1080',
+      help: t('HTTP CONNECT (http://) or SOCKS5 (socks5://, socks5h://). Leave empty for direct connections. Credentials go in the URL (user:password@), are sent verbatim, and are never shown back here.'),
+    },
+  ]);
+  const outboundProxyNote = (v: Record<string, unknown>) => {
+    const raw = typeof v.proxy === 'string' ? v.proxy.trim() : '';
+    if (!raw) return t('Direct connections: update checks and URL blocklist downloads connect without a proxy.');
+    if (raw.includes('***@')) {
+      return t('Credentials are hidden; enter the full URL with credentials to replace it, or clear the field for direct connections.');
+    }
+    return t('Update checks and URL blocklist downloads tunnel through this proxy across the cluster, with no restart.');
+  };
   const tab = $derived(activeTab(tabs));
+
+  // REQ: API-003, API-006 — a button that sends a request is disabled, and says what it is doing, until the answer
+  // comes (an error is an answer too), so a second click cannot send a second request.
+  const busy = { password: useBusy(), setup: useBusy(), enable: useBusy(), disable: useBusy(), token: useBusy(), user: useBusy(), verify: useBusy() };
+  // REQ: API-003 — Revoke and Delete ask twice, without a dialog: the first click arms the button (it says "Really ...?"),
+  // a second click on it does the work. Arming another row, another tab, or about four seconds disarm it.
+  const armed = useArmed();
+  $effect(() => {
+    void tab;
+    armed.clear();
+  });
 
   // ---- account
   let current = $state('');
   let next = $state('');
   let pwMsg = $state('');
   let pwError = $state<unknown>(null);
-  async function changePassword(e: SubmitEvent) {
+  function changePassword(e: SubmitEvent) {
     e.preventDefault();
-    pwError = null;
-    pwMsg = '';
-    try {
-      await api.changePassword({ currentPassword: current, newPassword: next });
-      current = next = '';
-      pwMsg = t('Password changed. Your other sessions were signed out.');
-    } catch (err) {
-      pwError = err;
-    }
+    return busy.password.run(async () => {
+      pwError = null;
+      pwMsg = '';
+      try {
+        await api.changePassword({ currentPassword: current, newPassword: next });
+        current = next = '';
+        pwMsg = t('Password changed. Your other sessions were signed out.');
+      } catch (err) {
+        pwError = err;
+      }
+    });
   }
+
+  // REQ: API-003 — a copy says "Copied" for about two seconds, and only when the clipboard took the text.
+  const copied = { token: useCopied(), codes: useCopied() };
 
   let totp = $state<S['TotpSetup'] | null>(null);
   let totpCode = $state('');
   let recovery = $state<string[]>([]);
   let totpPassword = $state('');
   let totpError = $state<unknown>(null);
-  async function startTotp() {
-    totpError = null;
-    try {
-      totp = await api.totpSetup();
-    } catch (err) {
-      totpError = err;
-    }
-  }
-  async function enableTotp(e: SubmitEvent) {
+  const startTotp = () =>
+    busy.setup.run(async () => {
+      totpError = null;
+      try {
+        totp = await api.totpSetup();
+      } catch (err) {
+        totpError = err;
+      }
+    });
+  function enableTotp(e: SubmitEvent) {
     e.preventDefault();
-    totpError = null;
-    try {
-      recovery = (await api.totpEnable(totpCode)).codes;
-      totp = null;
-      totpCode = '';
-      await refreshSession();
-    } catch (err) {
-      totpError = err;
-    }
+    return busy.enable.run(async () => {
+      totpError = null;
+      try {
+        recovery = (await api.totpEnable(totpCode)).codes;
+        copied.codes.reset();
+        totp = null;
+        totpCode = '';
+        await refreshSession();
+      } catch (err) {
+        totpError = err;
+      }
+    });
   }
-  async function disableTotp(e: SubmitEvent) {
+  function disableTotp(e: SubmitEvent) {
     e.preventDefault();
-    totpError = null;
-    try {
-      await api.totpDisable(totpPassword);
-      totpPassword = '';
-      recovery = [];
-      await refreshSession();
-    } catch (err) {
-      totpError = err;
-    }
+    return busy.disable.run(async () => {
+      totpError = null;
+      try {
+        await api.totpDisable(totpPassword);
+        totpPassword = '';
+        recovery = [];
+        await refreshSession();
+      } catch (err) {
+        totpError = err;
+      }
+    });
   }
 
   // ---- tokens
   let tokens = $state<S['TokenInfo'][]>([]);
+  let explorerToken = $state('');
+  let explorerTokenNonce = $state(0);
+  function testInExplorer(tok: string) {
+    explorerToken = tok;
+    explorerTokenNonce += 1;
+  }
   let tokenName = $state('');
   let tokenScope = $state<S['Scope']>('read');
   let tokenDays = $state('');
-  // REQ: AGT-004 — agent tokens: scopes instead of a role, optional group, rate limit.
+  // REQ: AGT-004, API-003 (ADR-279) — an API token with chosen permissions (kind `agent`): the permissions
+  // come from the server's own list, never a copy here; a group is optional.
   let tokenKind = $state<'user' | 'agent'>('user');
-  const agentScopes: [string, string][] = [
-    ['analytics:read', t('Statistics, top lists, anomalies, explain')],
-    ['querylog:read', t('The query log (who asked for what)')],
-    ['config:read', t('Lists, groups, devices, names, upstreams')],
-    ['config:write:clients', t('Name and regroup devices')],
-    ['config:write:records', t('Change names on my network')],
-    ['config:write:forwards', t('Send domains to other servers')],
-    ['cluster:admin', t('Promote a node; staged rollouts and pins')],
-    ['cluster:upgrade', t('Install newer TelltaleDNS versions on nodes')],
-  ];
-  let tokenScopes = $state<string[]>(['analytics:read', 'config:read']);
+  let tokenScopes = $state<string[]>([]);
   let tokenGroup = $state('');
+  // REQ: API-003 — the group of an agent token is chosen from the groups of this server (the first time the kind
+  // is agent); where they cannot be read it stays a text box.
+  let groupNames = $state<string[] | null>(null);
+  $effect(() => {
+    if (tab !== 'tokens' || tokenKind !== 'agent' || groupNames) return;
+    api
+      .groups()
+      .then((g) => {
+        groupNames = g.items.map((x) => x.name);
+        if (!groupNames.includes(tokenGroup)) tokenGroup = '';
+      })
+      .catch(() => {});
+  });
+  // The list of permissions: read the first time the form for chosen permissions is open, or a list
+  // holds one (to mark the wide ones). It ticks what the server makes the default, among what
+  // this role may give. Where it can't be read the form says so and keeps Create off for that kind; a
+  // role API token needs no list. Switching kind asks again after a failure.
+  let catalogue = $state<S['TokenScope'][] | null>(null);
+  let catalogueError = $state<unknown>(null);
+  let catalogueAsked = false;
+  /** What the form ticks when it starts, and again after an API token is made: what the server defaults to, among what this role may give. */
+  const defaultTicks = (c: S['TokenScope'][]) => c.filter((x) => x.default && can(x.needs)).map((x) => x.id);
+  $effect(() => {
+    if (tab !== 'tokens' || catalogue || catalogueAsked) return;
+    if (tokenKind !== 'agent' && !tokens.some((x) => x.kind === 'agent')) return;
+    catalogueAsked = true;
+    api
+      .tokenScopes()
+      .then((c) => {
+        catalogue = c.scopes;
+        catalogueError = null;
+        tokenScopes = defaultTicks(c.scopes);
+      })
+      .catch((err) => {
+        catalogueError = err;
+        catalogueAsked = false;
+      });
+  });
+  const scopeGroups = ['read', 'change', 'wide'] as const;
+  const wideScopes = $derived(new Set((catalogue ?? []).filter((x) => x.group === 'wide').map((x) => x.id)));
+  /** A role's name in a marker: what a box or an option needs from the person making the API token. */
+  const needsRole = (role: S['Role']) => t('needs the {role} role', { role: words[role] });
   let newToken = $state('');
   let tokenError = $state<unknown>(null);
   async function loadTokens() {
@@ -240,46 +333,46 @@
       tokenError = err;
     }
   }
-  async function createToken(e: SubmitEvent) {
+  function createToken(e: SubmitEvent) {
     e.preventDefault();
-    tokenError = null;
-    try {
-      const made = await api.createToken(
-        tokenKind === 'agent'
-          ? {
-              name: tokenName.trim(),
-              kind: 'agent',
-              scopes: tokenScopes,
-              group: tokenGroup.trim() || undefined,
-              expiresInDays: tokenDays ? Number(tokenDays) : undefined,
-            }
-          : {
-              name: tokenName.trim(),
-              scope: tokenScope,
-              expiresInDays: tokenDays ? Number(tokenDays) : undefined,
-            },
-      );
-      newToken = made.token;
-      tokenName = '';
-      await loadTokens();
-    } catch (err) {
-      tokenError = err;
-    }
+    return busy.token.run(async () => {
+      tokenError = null;
+      try {
+        const made = await api.createToken(
+          tokenKind === 'agent'
+            ? {
+                name: tokenName.trim(),
+                kind: 'agent',
+                scopes: tokenScopes,
+                group: tokenGroup.trim() || undefined,
+                expiresInDays: tokenDays ? Number(tokenDays) : undefined,
+              }
+            : {
+                name: tokenName.trim(),
+                scope: tokenScope,
+                expiresInDays: tokenDays ? Number(tokenDays) : undefined,
+              },
+        );
+        newToken = made.token;
+        copied.token.reset();
+        // The form starts again (REQ: API-011): the name is cleared, the permissions go back to the defaults and the group to All groups; the kind stays.
+        tokenName = '';
+        tokenScopes = defaultTicks(catalogue ?? []);
+        tokenGroup = '';
+        await loadTokens();
+      } catch (err) {
+        tokenError = err;
+      }
+    });
   }
   async function revoke(id: string) {
+    if (!armed.hit(`t${id}`)) return;
     tokenError = null;
     try {
       await api.deleteToken(id);
       await loadTokens();
     } catch (err) {
       tokenError = err;
-    }
-  }
-  async function copy(text: string) {
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      // Clipboard needs HTTPS or localhost; the token stays visible to copy by hand.
     }
   }
 
@@ -299,16 +392,18 @@
       userError = err;
     }
   }
-  async function addUser(e: SubmitEvent) {
+  function addUser(e: SubmitEvent) {
     e.preventDefault();
-    userError = null;
-    try {
-      await api.createUser({ ...nu });
-      nu = { username: '', password: '', role: 'viewer', allowBasicApi: false };
-      await loadUsers();
-    } catch (err) {
-      userError = err;
-    }
+    return busy.user.run(async () => {
+      userError = null;
+      try {
+        await api.createUser({ ...nu });
+        nu = { username: '', password: '', role: 'viewer', allowBasicApi: false };
+        await loadUsers();
+      } catch (err) {
+        userError = err;
+      }
+    });
   }
   async function patchUser(u: S['UserInfo'], b: S['UpdateUser']) {
     userError = null;
@@ -321,7 +416,7 @@
     }
   }
   async function removeUser(u: S['UserInfo']) {
-    if (!confirmDelete(u)) return;
+    if (!armed.hit(`d${u.id}`)) return;
     userError = null;
     try {
       await api.deleteUser(u.id);
@@ -347,6 +442,7 @@
     }
   }
   async function revokeUserToken(u: S['UserInfo'], token: string) {
+    if (!armed.hit(`u${token}`)) return;
     userError = null;
     try {
       await api.revokeUserToken(u.id, token);
@@ -355,21 +451,13 @@
       userError = err;
     }
   }
-  // Two-step delete without a modal dialog: the first click arms the button.
-  let armed = $state<number | null>(null);
-  function confirmDelete(u: S['UserInfo']): boolean {
-    if (armed === u.id) {
-      armed = null;
-      return true;
-    }
-    armed = u.id;
-    return false;
-  }
 
   // ---- audit log (REQ: API-006)
   let audit = $state<S['AuditInfo'][]>([]);
   let auditCursor = $state<string | undefined>();
   let auditAction = $state('');
+  // REQ: API-006 — a text filter over the entries loaded so far (the action menu still asks the server).
+  let auditText = $state('');
   let auditError = $state<unknown>(null);
   let verified = $state<S['AuditVerify'] | null>(null);
   async function loadAudit(more = false) {
@@ -382,14 +470,15 @@
       auditError = err;
     }
   }
-  async function verifyAudit() {
-    auditError = null;
-    try {
-      verified = await api.auditVerify();
-    } catch (err) {
-      auditError = err;
-    }
-  }
+  const verifyAudit = () =>
+    busy.verify.run(async () => {
+      auditError = null;
+      try {
+        verified = await api.auditVerify();
+      } catch (err) {
+        auditError = err;
+      }
+    });
   function summary(e: S['AuditInfo']): string {
     const d = (e.detail ?? {}) as Record<string, unknown>;
     return Object.entries(d)
@@ -403,6 +492,11 @@
       })
       .join(' · ');
   }
+  const shownAudit = $derived.by(() => {
+    const q = auditText.trim().toLowerCase();
+    if (!q) return audit;
+    return audit.filter((e) => `${e.actor} ${e.actorKind} ${e.remote ?? ''} ${e.action} ${e.target} ${e.reason ?? ''} ${summary(e)}`.toLowerCase().includes(q));
+  });
 
   // ---- system
   let info = $state<S['SystemInfo'] | null>(null);
@@ -430,6 +524,24 @@
       return !q || `${a.summary} ${a.actor ?? ''} ${a.node ?? ''}`.toLowerCase().includes(q);
     }),
   );
+  // REQ: OBS-033 — the list is paged (25, 50 or 100 rows) so 200 lines do not fill the page. The poll replaces the
+  // list and never the page; a list that shrank leaves the page on its last one (`changeAt`, which is also written
+  // back). A new filter or page size starts again at the first page. The Node column is decided over the whole
+  // filtered list, not the page, so it does not come and go between pages.
+  const CHANGE_SIZES = [25, 50, 100];
+  let changeSize = $state(CHANGE_SIZES[0]);
+  let changePage = $state(0);
+  $effect(() => {
+    void [changeKind, changeText, changeSize];
+    changePage = 0;
+  });
+  const changePages = $derived(Math.ceil(shownChanges.length / changeSize));
+  const changeAt = $derived(Math.max(0, Math.min(changePage, changePages - 1)));
+  $effect(() => {
+    changePage = changeAt;
+  });
+  const changeRows = $derived(shownChanges.slice(changeAt * changeSize, (changeAt + 1) * changeSize));
+  const changeNodes = $derived(shownChanges.some((a) => a.node));
   // REQ: OBS-020 — every node's listener probes, refreshed while the tab is open.
   let probes = $state<S['ProbeResult'][] | null>(null);
   async function loadProbes() {
@@ -564,6 +676,10 @@
       <section class="card">
         <h2>{t('Account')}<HelpButton id="account" /></h2>
         <p><strong translate="no">{session.user.username}</strong> · <span class="badge" translate="no">{session.user.role}</span></p>
+        <!-- REQ: API-004 (ADR-034) — a provider account has no password or two-factor here: the provider manages them. -->
+        {#if session.user.oidcProvider}
+          <p class="muted" data-testid="provider-account">{t('Signs in with {provider}; its password and two-factor sign-in are managed there.', { provider: providerName(session.user.oidcProvider) })}</p>
+        {:else}
         <form class="stack" onsubmit={changePassword}>
           <h3>{t('Change password')}</h3>
           <label class="field">{t('Current password')}
@@ -574,10 +690,12 @@
           </label>
           <ErrorNote error={pwError} />
           {#if pwMsg}<div class="notice ok">{pwMsg}</div>{/if}
-          <div><button class="primary" type="submit">{t('Change password')}</button></div>
+          <div><button class="primary" type="submit" disabled={busy.password.on}>{busy.password.on ? t('Saving…') : t('Change password')}</button></div>
         </form>
+        {/if}
       </section>
 
+      {#if !session.user.oidcProvider}
       <section class="card stack-card">
         <h2>{t('Two-factor sign-in')}<HelpButton id="two-factor" /></h2>
         <ErrorNote error={totpError} />
@@ -585,6 +703,7 @@
           <div class="notice warn">
             <T ctx="settings" msg={"<strong>Save these recovery codes now.</strong> Each works once if you lose your phone; they won't be shown again."} {strong} />
             <ul class="codes mono" translate="no">{#each recovery as c (c)}<li>{c}</li>{/each}</ul>
+            <div class="foot"><button onclick={() => copied.codes.copy(recovery.join('\n'))}>{copied.codes.on ? t('Copied') : t('Copy codes')}</button></div>
           </div>
         {/if}
         {#if session.user.totpEnabled}
@@ -593,7 +712,7 @@
             <label class="field">{t('Password, to turn it off')}
               <input type="password" autocomplete="current-password" required bind:value={totpPassword} />
             </label>
-            <div><button class="danger" type="submit">{t('Turn off two-factor')}</button></div>
+            <div><button class="danger" type="submit" disabled={busy.disable.on}>{busy.disable.on ? t('Saving…') : t('Turn off two-factor')}</button></div>
           </form>
         {:else if totp}
           <ol class="steps">
@@ -605,14 +724,15 @@
           <!-- REQ: API-003 (issue #64) — in a quoted attribute Svelte reads `{6}` as an expression, so the pattern is one. -->
           <form class="row" onsubmit={enableTotp}>
             <input aria-label={t('6-digit code')} title={t('6 digits')} inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern={'[0-9]{6}'} required placeholder="123456" bind:value={totpCode} />
-            <button class="primary" type="submit">{t('Turn on')}</button>
+            <button class="primary" type="submit" disabled={busy.enable.on}>{busy.enable.on ? t('Verifying…') : t('Turn on')}</button>
             <button type="button" onclick={() => (totp = null)}>{t('Cancel')}</button>
           </form>
         {:else}
           <p class="muted">{t('Ask for a code from an authenticator app when signing in, on top of the password.')}</p>
-          <div><button onclick={startTotp}>{t('Set up two-factor sign-in')}</button></div>
+          <div><button onclick={startTotp} disabled={busy.setup.on}>{busy.setup.on ? t('Creating…') : t('Set up two-factor sign-in')}</button></div>
         {/if}
       </section>
+      {/if}
 
       <!-- REQ: API-012 (ADR-189) — the language of this browser's pages (shown when a language other than English is offered). -->
       <LanguageSetting />
@@ -655,15 +775,16 @@
       </p>
       <form class="row" onsubmit={createToken}>
         <input aria-label={t('Token name')} required placeholder={t('name, e.g. grafana')} bind:value={tokenName} />
-        <select aria-label={t('Kind')} bind:value={tokenKind}>
-          <option value="user">{t('for my scripts')}</option>
-          <option value="agent">{t('for an AI agent')}</option>
+        <select aria-label={t('Kind')} bind:value={tokenKind} onchange={() => (catalogueError = null)}>
+          <option value="user">{t('a role (read, write or admin)')}</option>
+          <option value="agent">{t('chosen permissions (an agent token)')}</option>
         </select>
         {#if tokenKind === 'user'}
+          <!-- REQ: API-003 (ADR-279) — what the maker's role can't give is disabled, not hidden, and says why. -->
           <select aria-label={t('Scope')} bind:value={tokenScope}>
             <option value="read">{t('read (viewer)')}</option>
-            <option value="write">{t('write (operator)')}</option>
-            <option value="admin">{t('admin')}</option>
+            <option value="write" disabled={!can('operator')}>{t('write (operator)')}{can('operator') ? '' : ` · ${needsRole('operator')}`}</option>
+            <option value="admin" disabled={!can('admin')}>{t('admin')}{can('admin') ? '' : ` · ${needsRole('admin')}`}</option>
           </select>
         {/if}
         <select aria-label={t('Expires')} bind:value={tokenDays}>
@@ -674,16 +795,46 @@
           <option value="365">{t('1 year')}</option>
         </select>
         <HelpButton id="token-scope" />
-        <button class="primary" type="submit">{t('Create token')}</button>
+        <button class="primary" type="submit" disabled={busy.token.on || (tokenKind === 'agent' && (!catalogue || tokenScopes.length === 0))}>{busy.token.on ? t('Creating…') : t('Create token')}</button>
       </form>
       {#if tokenKind === 'agent'}
         <fieldset class="agent-scopes">
-          <legend>{t('What the agent may do')}<HelpButton id="agent-tokens" /></legend>
-          {#each agentScopes as [id, label] (id)}
-            <label><input type="checkbox" value={id} bind:group={tokenScopes} /> {label} <code class="small" translate="no">{id}</code></label>
-          {/each}
+          <legend>{t('What this API token may do')}<HelpButton id="agent-tokens" /></legend>
+          {#if catalogueError}
+            <ErrorNote error={catalogueError} />
+          {:else if !catalogue}
+            <p class="muted small">{t('Loading…')}</p>
+          {:else}
+            <!-- REQ: AGT-004, API-003 (ADR-279) — the server's list, in its order, in its three groups. -->
+            {#each scopeGroups as g (g)}
+              {@const items = catalogue.filter((x) => x.group === g)}
+              {#if items.length}
+                <div class="scope-group" data-group={g}>
+                  <h4>{#if g === 'read'}{t('Read')}{:else if g === 'change'}{t('Change')}{:else}{t('Wide effect')}{/if}</h4>
+                  {#if g === 'wide'}<p class="muted small">{t('These can change how a whole node or cluster behaves; none is ticked for you.')}</p>{/if}
+                  {#each items as x (x.id)}
+                    <label class:locked={!can(x.needs)}>
+                      <input type="checkbox" value={x.id} bind:group={tokenScopes} disabled={!can(x.needs)} />
+                      {x.description} <code class="small" translate="no">{x.id}</code>
+                      {#if !can(x.needs)}<span class="badge">{needsRole(x.needs)}</span>{/if}
+                    </label>
+                  {/each}
+                </div>
+              {/if}
+            {/each}
+            {#if tokenScopes.length === 0}<p class="muted small">{t('Tick at least one permission.')}</p>{/if}
+            <p class="muted small">{t('Chosen permissions never open users, API tokens, passwords, backups or the audit log.')}</p>
+          {/if}
           <label>{t('Only this group\'s devices and queries (optional):')}
-            <input aria-label={t('Group')} placeholder={t('e.g. kids')} bind:value={tokenGroup} /></label>
+            {#if groupNames}
+              <select aria-label={t('Group')} bind:value={tokenGroup}>
+                <option value="">{t('All groups')}</option>
+                {#each groupNames as g (g)}<option value={g} translate="no">{g}</option>{/each}
+              </select>
+            {:else}
+              <input aria-label={t('Group')} placeholder={t('e.g. kids')} bind:value={tokenGroup} />
+            {/if}
+          </label>
           <p class="muted small">
             <T ctx="settings" msg={'Agents must give a reason for every change, are limited to 120 requests a minute, show as <agentname/> in the audit log, and stop at once with <agentsoff/>.'} {agentname} {agentsoff} />
           </p>
@@ -693,7 +844,12 @@
       {#if newToken}
         <div class="notice ok new-token">
           <strong>{t('Copy the token now; it won\'t be shown again.')}</strong>
-          <div class="row"><code class="token" translate="no">{newToken}</code><button onclick={() => copy(newToken)}>{t('Copy')}</button><button class="link" onclick={() => (newToken = '')}>{t('Done')}</button></div>
+          <div class="row">
+            <code class="token" translate="no">{newToken}</code>
+            <button onclick={() => copied.token.copy(newToken)}>{copied.token.on ? t('Copied') : t('Copy')}</button>
+            <button onclick={() => testInExplorer(newToken)} data-testid="test-token-in-explorer">{t('Test in explorer')}</button>
+            <button class="link" onclick={() => (newToken = '')}>{t('Done')}</button>
+          </div>
         </div>
       {/if}
       {#if tokens.length === 0}
@@ -709,6 +865,7 @@
                   <td>
                     {#if tok.kind === 'agent'}
                       <span class="badge">{words.agent}</span>
+                      {#if (tok.scopes ?? []).some((id) => wideScopes.has(id))}<span class="badge warn">{t('Wide effect')}</span>{/if}
                       <div class="muted small"><span translate="no">{(tok.scopes ?? []).join(', ')}</span>{tok.group ? ` ${t('· group {group}', { group: tok.group })}` : ''}</div>
                     {:else}
                       <span class="badge" translate="no">{tok.scope}</span>
@@ -717,7 +874,7 @@
                   <td class="small">{ago(tok.createdUnixSeconds)}</td>
                   <td class="small">{ago(tok.lastUsedUnixSeconds)}</td>
                   <td class="small">{tok.expiresUnixSeconds ? dateTime(tok.expiresUnixSeconds) : words.never}</td>
-                  <td class="num"><button class="danger" onclick={() => revoke(tok.id)}>{words.revoke}</button></td>
+                  <td class="num"><button class="danger" onclick={() => revoke(tok.id)}>{armed.is(`t${tok.id}`) ? words.reallyRevoke : words.revoke}</button></td>
                 </tr>
               {/each}
             </tbody>
@@ -725,6 +882,12 @@
         </div>
       {/if}
     </section>
+    <!-- REQ: API-001, API-005 — interactive OpenAPI 3.1 explorer, collapsed by default and lazy-loaded. -->
+    <ApiExplorerStub
+      initialToken={explorerToken}
+      tokenNonce={explorerTokenNonce}
+      onTokenConsumed={() => (explorerToken = '')}
+    />
   {:else if tab === 'users' && can('admin')}
     <!-- REQ: API-004 (ADR-175) — where password sign-in is allowed, when `disable_local_login` limits it. -->
     {#if passwordLogin?.restricted}
@@ -769,18 +932,20 @@
                     <option value="operator">{words.operator}</option>
                     <option value="admin">{words.admin}</option>
                   </select>
+                  {#if u.oidcProvider}<div class="muted small">{t('set by {provider} when they sign in', { provider: u.oidcProvider })}</div>{/if}
                 </td>
                 <td>
-                  {#if u.totpEnabled}<span class="badge ok">{words.on}</span> <button class="link small" onclick={() => patchUser(u, { resetTotp: true })}>{words.reset}</button>{:else}<span class="muted">{words.off}</span>{/if}
+                  {#if u.totpEnabled}<span class="badge ok">{words.on}</span> <button class="link small" onclick={() => patchUser(u, { resetTotp: true })}>{words.reset}</button>{:else}<span class="muted">{#if u.oidcProvider}–<span class="sr-only">{words.off}</span>{:else}{words.off}{/if}</span>{/if}
                 </td>
-                <td><input type="checkbox" role="switch" aria-label={t('HTTP Basic for {name}', { name: u.username })} checked={u.allowBasicApi} onchange={(e) => patchUser(u, { allowBasicApi: e.currentTarget.checked })} /></td>
+                <!-- REQ: API-004 (ADR-034) — HTTP Basic needs a password: none for a provider account (one already on keeps its switch, to turn it off). -->
+                <td>{#if u.oidcProvider && !u.allowBasicApi}<span class="muted">–<span class="sr-only">{words.off}</span></span>{:else}<input type="checkbox" role="switch" aria-label={t('HTTP Basic for {name}', { name: u.username })} checked={u.allowBasicApi} onchange={(e) => patchUser(u, { allowBasicApi: e.currentTarget.checked })} />{/if}</td>
                 <td>
                   <button class="link" onclick={() => patchUser(u, { disabled: !u.disabled })}>{u.disabled ? words.disabled : words.active}</button>
                 </td>
                 <td class="num">
                   <button class="link" aria-expanded={tokensOf === u.id} onclick={() => showTokens(u)}>{words.tokens}</button>
                   {#if u.id !== session.user?.id}
-                    <button class="danger" onclick={() => removeUser(u)}>{armed === u.id ? words.reallyDelete : words.delete}</button>
+                    <button class="danger" onclick={() => removeUser(u)}>{armed.is(`d${u.id}`) ? words.reallyDelete : words.delete}</button>
                   {/if}
                 </td>
               </tr>
@@ -799,7 +964,7 @@
                               <td>{#if tok.kind === 'agent'}<span class="badge">{words.userAgent}</span>{:else}<span class="badge" translate="no">{tok.scope}</span>{/if}</td>
                               <td class="small">{ago(tok.lastUsedUnixSeconds)}</td>
                               <td class="small">{tok.expiresUnixSeconds ? dateTime(tok.expiresUnixSeconds) : words.userNever}</td>
-                              <td class="num"><button class="danger" onclick={() => revokeUserToken(u, tok.id)}>{words.userRevoke}</button></td>
+                              <td class="num"><button class="danger" onclick={() => revokeUserToken(u, tok.id)}>{armed.is(`u${tok.id}`) ? words.reallyRevoke : words.userRevoke}</button></td>
                             </tr>
                           {/each}
                         </tbody>
@@ -823,7 +988,7 @@
             <option value="admin">{t('admin')}</option>
           </select>
           <label class="switch small"><input type="checkbox" role="switch" bind:checked={nu.allowBasicApi} />{t('HTTP Basic')}</label><HelpButton id="http-basic" />
-          <button class="primary" type="submit">{t('Add')}</button>
+          <button class="primary" type="submit" disabled={busy.user.on}>{busy.user.on ? t('Creating…') : t('Add')}</button>
         </div>
         <p class="muted small">{t('Viewers see dashboards and the query log; operators can also pause blocking and manage lists, clients, and groups; admins can do everything.')}</p>
       </form>
@@ -835,6 +1000,7 @@
       <div class="card-head">
         <h2>{t('Audit log')}<HelpButton id="audit-log" /></h2>
         <div class="row">
+          <input class="small" type="search" placeholder={t('Filter')} bind:value={auditText} aria-label={t('Filter audit log')} />
           <span class="pill-field bare">
             <select aria-label={t('Action')} bind:value={auditAction} onchange={() => loadAudit()}>
               <option value="">{t('All changes')}</option>
@@ -844,7 +1010,7 @@
               <option value="config.">{t('Configuration')}</option>
             </select>
           </span>
-          <button onclick={verifyAudit}>{t('Verify chain')}</button>
+          <button onclick={verifyAudit} disabled={busy.verify.on}>{busy.verify.on ? t('Verifying…') : t('Verify chain')}</button>
         </div>
       </div>
       <p class="muted small">
@@ -863,11 +1029,15 @@
       {#if audit.length === 0}
         <p class="empty">{t('No entries.')}</p>
       {:else}
+        {#if auditText.trim() && auditCursor}<p class="muted small">{t('The filter covers only the entries loaded so far.')}</p>{/if}
+        {#if shownAudit.length === 0}
+          <p class="empty">{t('No matching entries.')}</p>
+        {:else}
         <div class="table-wrap">
           <table class="audit">
             <thead><tr><th class="num">#</th><th>{t('When')}</th><th>{t('Who')}</th><th>{t('What')}</th><th>{t('Details')}</th></tr></thead>
             <tbody>
-              {#each audit as e (e.seq)}
+              {#each shownAudit as e (e.seq)}
                 <tr>
                   <td class="num muted">{e.seq}</td>
                   <td class="small nowrap" title={e.time}>{dateTime(e.tsUnixSeconds)}</td>
@@ -885,6 +1055,7 @@
             </tbody>
           </table>
         </div>
+        {/if}
         {#if auditCursor}
           <div class="row foot"><span class="spacer"></span><button onclick={() => loadAudit(true)}>{t('Older')}</button></div>
         {/if}
@@ -902,10 +1073,11 @@
           return c.length
             ? tn('{n} canary entry; bake {secs} s', '{n} canary entries; bake {secs} s', c.length, { n: c.length, secs: String(d.bake_secs ?? 300) })
             : t('off: changes reach every node at once');
-        }} />
-      <p class="muted small">
-        {t('A change to these settings reaches every node at once (it\'s never staged itself). The Cluster page shows the version baking, the guard\'s readings, and the versions you can pin back to.')}
-      </p>
+        }}>
+        {#snippet caption()}
+          {t('A change to these settings reaches every node at once (it\'s never staged itself). The Cluster page shows the version baking, the guard\'s readings, and the versions you can pin back to.')}
+        {/snippet}
+      </ConfigEditor>
     {/if}
   {:else if tab === 'router'}
     <ErrorNote error={routerError} />
@@ -1148,24 +1320,68 @@
       <p class="muted">Reading the router…</p>
     {/if}
   {:else if tab === 'system'}
-    <section class="card">
-      <h2>{t('System')}<HelpButton id="system" /></h2>
-      {#if info}
-        <dl class="sys">
-          <dt>{t('Version')}</dt><dd translate="no">{info.version}</dd>
-          <dt>{t('Node')}</dt><dd translate="no">{info.node} ({info.role})</dd>
-          <dt>{t('Started')}</dt><dd>{t('{since} · up {uptime}', { since: dateTime(Date.parse(info.startedAt) / 1000), uptime: duration(info.uptimeSeconds) })}</dd>
-          <!-- REQ: OBS-002 (T9.13) -->
-          {#if info.starts > 1}
-            <dt>{t('Restarts')}</dt><dd data-testid="restarts">{info.starts - 1}{#if info.uncleanStarts}{t('({n} after a crash or a kill)', { n: info.uncleanStarts })}{/if}</dd>
+    <div class="grid-2 sys-grid">
+      <section class="card">
+        <div class="card-head">
+          <h2>{t('System')}<HelpButton id="system" /></h2>
+        </div>
+        {#if info}
+          <dl class="sys">
+            <dt>{t('Node')}</dt><dd translate="no">{info.node} ({info.role})</dd>
+            <dt>{t('Started')}</dt><dd>{t('{since} · up {uptime}', { since: dateTime(Date.parse(info.startedAt) / 1000), uptime: duration(info.uptimeSeconds) })}</dd>
+            <!-- REQ: OBS-002 (T9.13) -->
+            {#if info.starts > 1}
+              <dt>{t('Restarts')}</dt><dd data-testid="restarts">{info.starts - 1}{#if info.uncleanStarts}{t('({n} after a crash or a kill)', { n: info.uncleanStarts })}{/if}</dd>
+            {/if}
+            <dt>{t('DNS listeners')}</dt><dd class="mono" translate="no">{info.listeners.join(', ')}</dd>
+            <dt>{t('Query log')}</dt><dd>{info.queryLog ? t('on') : t('off')}</dd>
+            <dt>{t('Filter snapshot')}</dt><dd>{info.filterSnapshot != null ? t('{snapshot} · {n} names', { snapshot: info.filterSnapshot, n: num(info.filterNames) }) : t('none yet · {n} names', { n: num(info.filterNames) })}</dd>
+          </dl>
+        {:else}
+          <p class="empty">{t('Loading…')}</p>
+        {/if}
+        <p class="muted small card-foot"><T ctx="settings" msg={'API reference: <openapi/> (OpenAPI 3.1).'} {openapi} /></p>
+      </section>
+      <!-- REQ: OPS-004 (ADR-046) -->
+      <section class="card" data-testid="updates">
+        <div class="card-head">
+          <h2>{t('Version and updates')}<HelpButton id="updates" /></h2>
+          {#if info && can('admin') && info.update.state !== 'off'}
+            <button class="small check-btn" disabled={checking} onclick={checkNow} data-testid="check-updates"
+              >{checking ? t('Checking…') : t('Check now')}</button
+            >
           {/if}
-          <dt>{t('DNS listeners')}</dt><dd class="mono" translate="no">{info.listeners.join(', ')}</dd>
-          <dt>{t('Query log')}</dt><dd>{info.queryLog ? t('on') : t('off')}</dd>
-          <dt>{t('Filter snapshot')}</dt><dd>{info.filterSnapshot != null ? t('{snapshot} · {n} names', { snapshot: info.filterSnapshot, n: num(info.filterNames) }) : t('none yet · {n} names', { n: num(info.filterNames) })}</dd>
-        </dl>
-      {/if}
-      <p class="muted small"><T ctx="settings" msg={'API reference: <openapi/> (OpenAPI 3.1).'} {openapi} /></p>
-    </section>
+        </div>
+        {#if info}
+          <dl class="sys">
+            <dt>{t('This build')}</dt><dd><T ctx="settings" msg={'<strong>{version}</strong> · commit <code>{commit}</code> · {channel} channel'} params={{ version: info.build.version, commit: info.build.commit, channel: info.build.channel }} strong={strongdata} {code} /></dd>
+            <dt>{t('Built')}</dt><dd>{t('{date} · {target} · {install} install', { date: info.build.date, target: info.build.target, install: info.build.install })}</dd>
+            <dt>{t('Status')}</dt>
+            <dd>
+              {#if info.update.state === 'available'}
+                <span class="badge warn">{t('Update available')}</span> <span translate="no">{info.update.latest}{info.update.latestDate ? ` (${info.update.latestDate})` : ''}</span>
+                {#if info.update.notesUrl}<a href={info.update.notesUrl} target="_blank" rel="noreferrer">{t("What's new")}</a>{/if}
+              {:else if info.update.state === 'up_to_date'}
+                <span class="badge ok">{t('Up to date')}</span>
+              {:else if info.update.state === 'newer'}
+                {info.update.latest ? t('Newer than the published {channel} build ({version})', { channel: info.build.channel, version: info.update.latest }) : t('Newer than the published {channel} build', { channel: info.build.channel })}
+              {:else if info.update.state === 'off'}
+                <T ctx="settings" msg={'Not checked (<updatescheck/>)'} {updatescheck} />
+              {:else}
+                {info.update.error ? t('Not known yet: {error}', { error: info.update.error }) : t('Not known yet')}
+              {/if}
+              {#if info.update.checkedUnixSeconds}
+                <div class="muted small">{t('Checked {when}', { when: ago(info.update.checkedUnixSeconds) })}</div>
+              {/if}
+              <ErrorNote error={checkError} />
+            </dd>
+          </dl>
+          <p class="small card-foot" translate="no">{info.update.how}</p>
+        {:else}
+          <p class="empty">{t('Loading…')}</p>
+        {/if}
+      </section>
+    </div>
     <!-- REQ: DNS-001 (ADR-236) — node-local DNS listening interfaces (config-as-code + UI). -->
     <ConfigEditor
       kind="listen_interfaces"
@@ -1187,6 +1403,21 @@
     />
     <p class="muted small">
       {t('Applies to this node\'s wildcard DNS listeners only (never replicated across a cluster). In config files, set interface = "..." on [[listen]].')}
+    </p>
+    <!-- REQ: OPS-004, FLT-004 (ADR-240) — outbound HTTP/SOCKS5 proxy (config-as-code + UI). -->
+    <ConfigEditor
+      kind="outbound_proxy"
+      path="outbound-proxy"
+      singleton
+      role="admin"
+      title={t('Outbound proxy')}
+      noun={t('outbound proxy')}
+      fields={outboundProxyFields}
+      note={outboundProxyNote}
+      summary={(d) => (d.proxy ? String(d.proxy) : t('Direct (no proxy)'))}
+    />
+    <p class="muted small">
+      {t('Carries update checks and URL blocklist downloads across every node in a cluster, with no restart. DNS queries and telltale self-update keep connecting directly. In config files, set [outbound] proxy = "...".')}
     </p>
     <!-- REQ: OBS-020 (ADR-107) — can clients reach each listener? -->
     <section class="card" data-testid="probes">
@@ -1254,13 +1485,13 @@
       {:else}
         <div class="table-wrap">
           <table class="compact">
-            <thead><tr><th>{t('When')}</th>{#if shownChanges.some((a) => a.node)}<th>{t('Node')}</th>{/if}<th>{t('What')}</th><th>{t('Who')}</th></tr></thead>
+            <thead><tr><th>{t('When')}</th>{#if changeNodes}<th>{t('Node')}</th>{/if}<th>{t('What')}</th><th>{t('Who')}</th></tr></thead>
             <tbody>
-              {#each shownChanges as a, i (i)}
+              {#each changeRows as a, i (i)}
                 {@const link = appLink(a.href)}
                 <tr>
                   <td class="nowrap">{dateTime(a.tUnixMs / 1000)}</td>
-                  {#if shownChanges.some((x) => x.node)}<td translate="no">{a.node ?? ''}</td>{/if}
+                  {#if changeNodes}<td translate="no">{a.node ?? ''}</td>{/if}
                   <td translate="no">{#if link}<a href={link}>{a.summary}</a>{:else}{a.summary}{/if}</td>
                   <td class="small" translate="no">{a.actor ?? a.source ?? ''}</td>
                 </tr>
@@ -1268,57 +1499,24 @@
             </tbody>
           </table>
         </div>
+        {#if shownChanges.length > CHANGE_SIZES[0]}
+          <div class="change-pager" role="group" aria-label={t('Pages of changes')} data-testid="changes-pager">
+            <label class="pill-field">
+              {t('Per page')}
+              <select bind:value={changeSize} aria-label={t('Changes per page')} data-testid="changes-size">
+                {#each CHANGE_SIZES as n (n)}<option value={n}>{num(n)}</option>{/each}
+              </select>
+            </label>
+            <button onclick={() => (changePage = changeAt - 1)} disabled={changeAt === 0} data-testid="changes-prev">{t('Previous')}</button>
+            <span class="muted small" aria-live="polite" data-testid="changes-range">{t('{from}–{to} of {total}', { from: num(changeAt * changeSize + 1), to: num(changeAt * changeSize + changeRows.length), total: num(shownChanges.length) })}</span>
+            <button onclick={() => (changePage = changeAt + 1)} disabled={changeAt >= changePages - 1} data-testid="changes-next">{t('Next')}</button>
+          </div>
+        {/if}
       {/if}
       {#if changeList?.missingNodes?.length}<p class="muted small">{t('Not answering: {nodes}.', { nodes: changeList.missingNodes.join(', ') })}</p>{/if}
-      <p class="muted small">{t('The last 200 configuration versions, builds, restarts, list refreshes, rollouts, maintenance, pauses, cache flushes, upstreams benched or recovered, and notes, from every node. Each node keeps 90 days.')}</p>
+      <p class="muted small">{t('The last 200 configuration versions, builds, restarts, list refreshes, rollouts, maintenance, pauses, cache flushes, upstreams benched or recovered, and notes, from every node. Each node keeps 90 days.')} {t('Shown {n} at a time by default.', { n: num(CHANGE_SIZES[0]) })}</p>
     </section>
-    {#if info}
-      <!-- REQ: OPS-004 (ADR-046) -->
-      <section class="card" data-testid="updates">
-        <h2>{t('Version and updates')}<HelpButton id="updates" /></h2>
-        <dl class="sys">
-          <dt>{t('This build')}</dt><dd><T ctx="settings" msg={'<strong>{version}</strong> · commit <code>{commit}</code> · {channel} channel'} params={{ version: info.build.version, commit: info.build.commit, channel: info.build.channel }} strong={strongdata} {code} /></dd>
-          <dt>{t('Built')}</dt><dd>{t('{date} · {target} · {install} install', { date: info.build.date, target: info.build.target, install: info.build.install })}</dd>
-          <dt>{t('Status')}</dt>
-          <dd>
-            {#if info.update.state === 'available'}
-              <span class="badge warn">{t('Update available')}</span> <span translate="no">{info.update.latest}{info.update.latestDate ? ` (${info.update.latestDate})` : ''}</span>
-              {#if info.update.notesUrl}<a href={info.update.notesUrl} target="_blank" rel="noreferrer">{t("What's new")}</a>{/if}
-            {:else if info.update.state === 'up_to_date'}
-              {t('Up to date')}
-            {:else if info.update.state === 'newer'}
-              {info.update.latest ? t('Newer than the published {channel} build ({version})', { channel: info.build.channel, version: info.update.latest }) : t('Newer than the published {channel} build', { channel: info.build.channel })}
-            {:else if info.update.state === 'off'}
-              <T ctx="settings" msg={'Not checked (<updatescheck/>)'} {updatescheck} />
-            {:else}
-              {info.update.error ? t('Not known yet: {error}', { error: info.update.error }) : t('Not known yet')}
-            {/if}
-            <div class="muted small">
-              {#if info.update.checkedUnixSeconds}{t('Checked {when}', { when: ago(info.update.checkedUnixSeconds) })}{/if}
-              {#if can('admin') && info.update.state !== 'off'}
-                <button class="link small" disabled={checking} onclick={checkNow} data-testid="check-updates"
-                  >{checking ? t('Checking…') : t('Check now')}</button
-                >
-              {/if}
-            </div>
-            <ErrorNote error={checkError} />
-          </dd>
-        </dl>
-        <p class="small" translate="no">{info.update.how}</p>
-      </section>
-    {/if}
     {#if can('admin')}
-      <!-- REQ: API-007 (T6.7) -->
-      <section class="card">
-        <h2>{t('Backup')}<HelpButton id="backup" /></h2>
-        <p>
-          <T ctx="settings" msg={'One file with your settings, users and API tokens, the devices and names you added here, the audit log, and statistics history. Restore it on a new machine with <restorecmd/>.'} {restorecmd} />
-        </p>
-        <p><a class="button" href="/api/v1/backup" download>{t('Download a backup')}</a></p>
-        <p class="muted small">
-          <T ctx="settings" msg={"It holds password hashes, so keep it private. The query log isn't included; for that, run <createcmd/> on the server."} {createcmd} />
-        </p>
-      </section>
       <!-- REQ: OPS-011 (ADR-156) — one redacted file for a bug report. -->
       <SupportPackage />
     {/if}
@@ -1330,10 +1528,11 @@
     </section>
     <!-- REQ: DNS-014 (review 01 q1) — the per-client rate limit, adjustable here and in the config file. -->
     <ConfigEditor kind="ratelimit" path="ratelimit" singleton title={t('Rate limit')} noun={t('rate limit')} fields={rateLimitFields}
-      summary={(d) => (d.enabled === false ? t('off') : t('{queries} queries per {secs} s per client, then {action}', { queries: String(d.queries), secs: String(d.window_secs), action: String(d.action) }))} />
-    <p class="muted small">
-      {t('One client is one address (IPv6: one /64). A router or proxy that forwards for a whole network looks like one client: add it to "Never limited", or raise the number. A change applies at once and every client\'s count starts over.')}
-    </p>
+      summary={(d) => (d.enabled === false ? t('off') : t('{queries} queries per {secs} s per client, then {action}', { queries: String(d.queries), secs: String(d.window_secs), action: String(d.action) }))}>
+      {#snippet caption()}
+        {t('One client is one address (IPv6: one /64). A router or proxy that forwards for a whole network looks like one client: add it to "Never limited", or raise the number. A change applies at once and every client\'s count starts over.')}
+      {/snippet}
+    </ConfigEditor>
     <!-- REQ: OBS-022 (T12.1) — names and devices kept out of the query log and analytics. -->
     <ConfigEditor kind="exclusions" path="exclusions" singleton title={t('Kept out of the log')} noun={t('exclusions')} fields={exclusionFields}
       summary={(d) => {
@@ -1342,10 +1541,23 @@
         return d.enabled === false
           ? t('off: {names} names, {devices} devices', { names: n('names'), devices: n('clients') })
           : t('{names} names, {devices} devices', { names: n('names'), devices: n('clients') });
-      }} />
-    <p class="muted small">
-      <T ctx="settings" msg={'Their queries are still answered and still counted in <metrics/>, but left out of the query log, the live view, the dashboard and top lists, anomalies, and exports, on every node. Queries logged before stay.'} {metrics} /><HelpButton id="exclusions" />
-    </p>
+      }}>
+      {#snippet caption()}
+        <T ctx="settings" msg={'Their queries are still answered and still counted in <metrics/>, but left out of the query log, the live view, the dashboard and top lists, anomalies, and exports, on every node. Queries logged before stay.'} {metrics} /><HelpButton id="exclusions" />
+      {/snippet}
+    </ConfigEditor>
+    <!-- REQ: API-015 (T48.1) — device names from reverse DNS. -->
+    <ConfigEditor kind="reverse_dns" path="reverse-dns" singleton title={t('Device names from reverse DNS')} noun={t('reverse-DNS settings')} fields={reverseDnsFields}
+      help="reverse-dns"
+      summary={(d) => {
+        const n = Array.isArray(d.networks) ? (d.networks as unknown[]).length : 0;
+        if (d.enabled !== true) return t('off');
+        return n === 0 ? t('on: no networks') : tn('on: {n} network', 'on: {n} networks', n, { n });
+      }}>
+      {#snippet caption()}
+        {t('A device with no other name is named by its PTR record, a moment after it is first shown.')}<HelpButton id="reverse-dns" />
+      {/snippet}
+    </ConfigEditor>
     <!-- REQ: OBS-024 (T13.1) — change simulation's switches and bounds. -->
     <ConfigEditor kind="simulate" path="simulate-settings" singleton title={t('Change simulation')} noun={t('simulation settings')} fields={simulateFields}
       help="simulate"
@@ -1354,10 +1566,28 @@
           ? t('off')
           : d.plans_by_default
             ? t("on, {window} by default; agents' plans always simulate", { window: String(d.default_window ?? '24h') })
-            : t("on, {window} by default; agents' plans simulate when asked", { window: String(d.default_window ?? '24h') })} />
-    <p class="muted small">
-      {t('A simulation replays the query log with and without a change and shows what would have been answered differently. It never touches DNS answers and runs at background priority; at query-log privacy level 1 or above names can\'t be replayed.')}
+            : t("on, {window} by default; agents' plans simulate when asked", { window: String(d.default_window ?? '24h') })}>
+      {#snippet caption()}
+        {t('A simulation replays the query log with and without a change and shows what would have been answered differently. It never touches DNS answers and runs at background priority; at query-log privacy level 1 or above names can\'t be replayed.')}
+      {/snippet}
+    </ConfigEditor>
+  {:else if tab === 'backup' && can('admin')}
+    <!-- REQ: API-007 (T6.7) — moved here from the System tab. -->
+    <!-- REQ: API-014 (T47.3) — the two apart, and the export and import card below the backup. -->
+    <p class="muted small" data-testid="backup-explainer">
+      <T ctx="settings" msg={'<strong>Backup</strong>: this whole node, with its users, tokens and history, to restore on a new machine. <strong>Export</strong>: only the settings you made by hand, to set up another install.'} {strong} />
     </p>
+    <section class="card" data-testid="backup-tab">
+      <h2>{t('Backup')}<HelpButton id="backup" /></h2>
+      <p>
+        <T ctx="settings" msg={'One file with your settings, users and API tokens, the devices and names you added here, the audit log, and statistics history. Restore it on a new machine with <restorecmd/>.'} {restorecmd} />
+      </p>
+      <p><a class="btn" href="/api/v1/backup" download>{t('Download a backup')}</a></p>
+      <p class="muted small">
+        <T ctx="settings" msg={"It holds password hashes, so keep it private. The query log isn't included; for that, run <createcmd/> on the server."} {createcmd} />
+      </p>
+    </section>
+    <SettingsTransferStub />
   {/if}
   </TabPanel>
 </div>
@@ -1390,12 +1620,16 @@
     align-items: center;
     gap: 8px;
   }
-  .change-filters {
+  .change-filters,
+  .change-pager {
     display: flex;
     flex-wrap: wrap;
     gap: 8px 12px;
     align-items: center;
     margin-bottom: 8px;
+  }
+  .change-pager {
+    margin-top: 10px;
   }
   .cert-soon {
     color: var(--warn);
@@ -1415,6 +1649,23 @@
     border: 1px solid var(--border, #ddd);
     border-radius: 8px;
     padding: 0.75rem 1rem;
+  }
+  .scope-group {
+    display: grid;
+    gap: 0.35rem;
+  }
+  .scope-group h4 {
+    margin: 0.4rem 0 0;
+    font-size: 0.9rem;
+  }
+  .scope-group p {
+    margin: 0;
+  }
+  .scope-group label.locked {
+    opacity: 0.7;
+  }
+  .scope-group label {
+    overflow-wrap: anywhere;
   }
   .stack-card {
     display: grid;
@@ -1465,17 +1716,31 @@
   .foot {
     margin-top: 10px;
   }
+  .sys-grid .card {
+    display: flex;
+    flex-direction: column;
+  }
+  .sys-grid .card-head {
+    min-height: 40px;
+  }
+  .check-btn {
+    min-height: 28px;
+    padding: 3px 10px;
+  }
+  .card-foot {
+    margin: auto 0 0;
+  }
   .sys {
     display: grid;
     grid-template-columns: max-content 1fr;
     gap: 6px 16px;
-    margin: 0 0 10px;
+    margin: 0 0 12px;
   }
   .sys dt {
     color: var(--muted);
   }
   .sys dd {
     margin: 0;
-    word-break: break-all;
+    overflow-wrap: anywhere;
   }
 </style>

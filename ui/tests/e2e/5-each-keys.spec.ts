@@ -4,7 +4,6 @@
 // the page draws, and fails on a page error; a pure function is tested without a page. Expects the state 1-ui.spec.ts leaves
 // (the admin, some queries), as 8-i18n-pages.spec.ts does.
 import { expect, test, type Page } from '@playwright/test';
-import { partKey, partsOf } from '../../src/lib/donut';
 import { keyed, occurrenceKeys } from '../../src/lib/keys';
 import { fold } from '../../src/lib/sankey';
 import { failOnPageErrors } from './page-errors';
@@ -82,41 +81,6 @@ test('api_005 obs_033 markers that share a pixel in two columns: the dashboard',
   await straddle(page, '/', 1, NOW - 22 * 3600, NOW - 2 * 3600);
 });
 
-test('api_005 obs_033 markers that share a pixel in two columns: the previous dashboard', async ({ page }) => {
-  await signIn(page);
-  await straddle(page, '/?view=legacy', 1, NOW - 22.8 * 3600, NOW - 1.2 * 3600);
-});
-
-// ---- The previous dashboard's donut ("Answers by status"): a part is a status, keyed by its id; its words are shown only.
-
-test('api_005 api_012 the donut keys its parts by status: two statuses whose words read alike keep two parts', () => {
-  // In a language, "cached" and "refreshed" may be one word.
-  const parts = partsOf([
-    { id: 'cached', label: 'W', color: '--s-cached', values: [1, 2] },
-    { id: 'refreshed', label: 'W', color: '--s-refreshed', values: [4] },
-  ]);
-  expect(parts).toEqual([
-    { id: 'cached', label: 'W', color: '--s-cached', value: 3 },
-    { id: 'refreshed', label: 'W', color: '--s-refreshed', value: 4 },
-  ]);
-  expect(parts.map(partKey)).toEqual(['cached', 'refreshed']);
-});
-
-const bucket = (t: number, byStatus: Record<string, number>) => {
-  const total = Object.values(byStatus).reduce((a, n) => a + n, 0);
-  return { startUnixSeconds: t, total, byStatus, byQtype: { A: total }, byRcode: { NOERROR: total }, upstreamQueries: 0, upstreamFailures: 0, byGroup: {}, blockedByGroup: {}, slow: 0 };
-};
-
-test('api_005 the previous dashboard draws a donut of two statuses', async ({ page }) => {
-  const last = Math.floor(NOW / 60) * 60;
-  await page.route('**/api/v1/stats/timeseries?**', (r) => r.fulfill({ json: { items: Array.from({ length: 30 }, (_, i) => bucket(last - i * 60, { blocked: 3, forwarded: 7 })) } }));
-  await signIn(page);
-  await page.goto('/#/?view=legacy');
-  const donut = page.locator('.donut');
-  await expect(donut.locator('.breakdown li .name')).toHaveText(['blocked', 'forwarded']);
-  await expect(donut.locator('circle.seg')).toHaveCount(2);
-});
-
 // ---- Lists keyed by place: the data can repeat a value (the server allows it, or passes it through).
 
 const ITEMS = (items: unknown[]) => ({ items, missingNodes: [] });
@@ -185,13 +149,6 @@ test('api_005 the dashboard: a top client whose groups list one group twice', as
   await page.goto('/#/');
   await page.reload();
   await expect(page.locator('ol.tl .gdot')).toHaveCount(2);
-});
-
-test('api_005 the previous dashboard: a top client whose groups list one group twice', async ({ page }) => {
-  await twiceLab(page);
-  await signIn(page);
-  await page.goto('/#/?view=legacy');
-  await expect(page.locator('ol.bars .group-chip')).toHaveText(['lab', 'lab']);
 });
 
 test('api_005 cache: one node lists a name and type twice', async ({ page }) => {
@@ -460,14 +417,6 @@ test('api_005 the dashboard: top names that read alike, each row with its own de
   await expect(rows.nth(0)).not.toHaveClass(/open/);
   await rows.nth(2).locator('button.n').click();
   await expect(rows.nth(2).locator('ul.vars code')).toHaveText([asked, asked]);
-});
-
-test('api_005 the previous dashboard: top names that read alike', async ({ page }) => {
-  await alike(page);
-  await signIn(page);
-  await page.goto('/#/?view=legacy');
-  await expect(page.locator('ol.bars').first().locator('a.name')).toHaveText(['a.b.example', 'a.b.example']);
-  await expect(page.locator('ol.bars').nth(1).locator('a.name')).toHaveText(['ads.b.example', 'ads.b.example']);
 });
 
 test("api_005 groups: a group's top names that read alike", async ({ page }) => {

@@ -224,6 +224,10 @@ enum Read {
     MonitoringParts {
         q: telltale_api::health_overview::parts::PartQuery,
     },
+    /// REQ: CLU-008 (GitHub issue #176) — the primary's cluster nodes and newest config sequence
+    /// so a replica can show sibling replicas it does not link to directly (manual failover,
+    /// ephemeral pods).
+    ClusterNodes,
 }
 
 /// The reads that change the answering node: operational actions a user asked for on the
@@ -232,6 +236,24 @@ fn changes_state(r: &Read) -> bool {
     matches!(
         r,
         Read::BlockingPause { .. } | Read::BlockingResume { .. } | Read::CacheFlush { .. }
+    )
+}
+
+/// What a peer the registry doesn't list is told (the words a shipped segment's refusal uses).
+const NOT_LISTED: &str = "this node isn't in the cluster's registry";
+
+/// REQ: CLU-002, CLU-009 (ADR-252) — the reads an ephemeral member (a resolver pod) is answered
+/// over `api.read`: the cluster's top domains, which its cache warm-up asks for (`warm.rs`:
+/// `Federated::top(TopKind::Domains, hour, limit, None)`), and nothing else. Every other read is
+/// for a node that serves a UI or the API, which a pod doesn't (ADR-143).
+fn pod_may_read(r: &Read) -> bool {
+    matches!(
+        r,
+        Read::Top {
+            kind: TopKind::Domains,
+            client: None,
+            ..
+        }
     )
 }
 
@@ -391,6 +413,10 @@ fn answer(b: &dyn Backend, r: Read) -> Result<Vec<u8>, String> {
             q.check(b.now_unix_seconds())?;
             serde_json::to_vec(&b.health_overview_part(&q).map_err(text)?)
         }
+        Read::ClusterNodes => {
+            let v = b.cluster();
+            serde_json::to_vec(&(v.newest_config_seq, v.nodes))
+        }
     }
     .map_err(|e| e.to_string())
 }
@@ -410,17 +436,19 @@ pub(crate) fn rpc_handler(
             // nothing a user did arrives through it: it never forwards a write, and never
             // pauses blocking or flushes caches on other nodes. REQ: CLU-005 (T10.7, ADR-143) —
             // a peer the registry doesn't list is treated the same.
-            let ephemeral = !cluster
-                .identity
-                .registry()
-                .iter()
-                .any(|n| n.node_id == peer && !n.ephemeral);
+            let registry = cluster.identity.registry();
+            let ephemeral = !registry.iter().any(|n| n.node_id == peer && !n.ephemeral);
+            // REQ: CLU-002, CLU-009 (ADR-252) — whether the registry lists the peer at all.
+            let listed = registry.iter().any(|n| n.node_id == peer);
+            drop(registry);
             if ephemeral && kind == crate::forward::KIND {
                 return Err("an ephemeral member can't forward configuration writes".into());
             }
             if kind == telltale_cluster::failover::KIND {
                 // REQ: CLU-005 — a vote request (ADR-056); the ballot is written to disk first.
-                return tokio::task::spawn_blocking(move || {
+                // REQ: CLU-005 (ADR-252) — on the election's own threads, not the pool the
+                // reads fill.
+                return telltale_cluster::net::run_control(move || {
                     telltale_cluster::failover::answer(&cluster, &peer, &body)
                 })
                 .await
@@ -429,7 +457,7 @@ pub(crate) fn rpc_handler(
             if kind == telltale_cluster::failover::HANDOVER_KIND {
                 // REQ: CLU-005 (ADR-154) — a Git-managed node asks this emergency primary to hand
                 // over; refused unless the asker is an eligible, Git-managed node that is up.
-                return tokio::task::spawn_blocking(move || {
+                return telltale_cluster::net::run_control(move || {
                     telltale_cluster::failover::answer_handover(&cluster, &peer)
                 })
                 .await
@@ -437,7 +465,7 @@ pub(crate) fn rpc_handler(
             }
             if kind == telltale_cluster::renew::KIND {
                 // REQ: CLU-001 — a peer renewing its node certificate (T5.4c).
-                return tokio::task::spawn_blocking(move || {
+                return telltale_cluster::net::run_control(move || {
                     telltale_cluster::renew::answer(&cluster, &peer, &body)
                 })
                 .await
@@ -471,7 +499,22 @@ pub(crate) fn rpc_handler(
             if kind == crate::drill::KIND {
                 // REQ: CLU-014 — a drill started or ended here (a user acted elsewhere; never
                 // through an ephemeral member), a drill's window to record, or a read.
+                // REQ: CLU-009 (ADR-252) — a peer the registry doesn't list is answered none of
+                // it (a listed pod still relays through the primary).
+                if !listed {
+                    return Err(NOT_LISTED.into());
+                }
                 return crate::drill::handle(src, cluster, peer, body, ephemeral).await;
+            }
+            if kind == crate::failover_test::KIND {
+                // REQ: UPS-014 (ADR-277) — a failover test started or ended here (a user acted
+                // elsewhere; never through an ephemeral member), or a read of it.
+                // REQ: CLU-009 (ADR-252) — a peer the registry doesn't list is answered none of
+                // it.
+                if !listed {
+                    return Err(NOT_LISTED.into());
+                }
+                return crate::failover_test::handle(src, cluster, peer, body, ephemeral).await;
             }
             if kind == crate::rollout::surface::KIND {
                 // REQ: CLU-013 — a replica's rollout request (a user acted there). An ephemeral
@@ -500,11 +543,20 @@ pub(crate) fn rpc_handler(
             }
             if kind == crate::devices::KIND {
                 // REQ: CLU-002 (ADR-125) — the device names this node's routers and mDNS know.
+                // REQ: CLU-009 (ADR-252) — to a peer the registry lists (a pod names clients
+                // the same way), not to one it doesn't.
+                if !listed {
+                    return Err(NOT_LISTED.into());
+                }
                 return crate::devices::own(&src.pipeline);
             }
             if kind == crate::kubernetes::KIND {
                 // REQ: FLT-017 — asked for this node's workload table, or given the watcher's.
                 // Resolver pods (ephemeral) never watch, so they never send one.
+                // REQ: CLU-009 (ADR-252) — a peer the registry doesn't list gets neither.
+                if !listed {
+                    return Err(NOT_LISTED.into());
+                }
                 return tokio::task::spawn_blocking(move || {
                     crate::kubernetes::handle(&src, &body, !ephemeral)
                 })
@@ -568,6 +620,16 @@ pub(crate) fn rpc_handler(
                 // REQ: OPS-011 (ADR-172) — a part is redacted under the asker's key, which lets the
                 // asker undo the address permutation: only a member we trust to ask may have one.
                 return Err("an ephemeral member can't ask for a support package".into());
+            }
+            // REQ: CLU-002, CLU-009 (ADR-252) — a peer the registry doesn't list reads nothing
+            // here, and an ephemeral member (a resolver pod) only what its cache warm-up asks the
+            // cluster for: the top domains of all nodes (`warm.rs`). A list of what is allowed, so
+            // a read added later is closed to pods until someone adds it here.
+            if !listed {
+                return Err(NOT_LISTED.into());
+            }
+            if ephemeral && !pod_may_read(&read) {
+                return Err("an ephemeral member can't make this read".into());
             }
             tokio::task::spawn_blocking(move || answer(local.as_ref(), read))
                 .await
@@ -1526,7 +1588,16 @@ impl Backend for Federated {
         self.local.router_action(action)
     }
     fn cluster(&self) -> ClusterView {
-        self.local.cluster()
+        let mut local = self.local.cluster();
+        if !self.cluster.is_primary()
+            && let Some(primary) = self.cluster.reachable_primary()
+            && let Some(Ok(body)) = self.call_one(&primary, &Read::ClusterNodes, VERSION_DEADLINE)
+            && let Ok((seq, nodes)) =
+                serde_json::from_slice::<(u64, Vec<telltale_api::model::ClusterNode>)>(&body)
+        {
+            crate::cluster::merge_primary_siblings(&mut local, seq, nodes);
+        }
+        local
     }
     fn git_hook(&self, signature: Option<String>, body: Vec<u8>) -> Result<(), Problem> {
         self.local.git_hook(signature, body)
@@ -1534,6 +1605,28 @@ impl Backend for Federated {
     // A backup is of this node (ADR-063).
     fn backup(&self) -> Result<(String, Vec<u8>), Problem> {
         self.local.backup()
+    }
+    // REQ: API-014, CLU-003 (ADR-268) — the settings export is of the entries this node stored: a
+    // standalone node or a primary exports them, a replica refuses and names the primary (it is
+    // not forwarded: what a replica shows is the primary's).
+    fn settings_export(
+        &self,
+        kinds: &[String],
+    ) -> Result<telltale_api::model::SettingsExport, Problem> {
+        self.local.settings_export(kinds)
+    }
+    // REQ: API-014, CLU-003 (ADR-268) — an import changes the configuration, so it goes where a
+    // change goes: this node when it is the primary (or standalone), and a replica refuses on its own
+    // (naming the primary: it is not forwarded, the settings file is read here); a primary that holds
+    // no lease cannot publish.
+    fn settings_import(
+        &self,
+        req: telltale_api::model::SettingsImportRequest,
+    ) -> BoxFuture<Result<telltale_api::model::SettingsImport, Problem>> {
+        match self.write_route() {
+            WriteRoute::NoLease => Box::pin(async { Err(no_lease()) }),
+            WriteRoute::Here | WriteRoute::Primary(_) => self.local.settings_import(req),
+        }
     }
     // REQ: OPS-011 (ADR-156) — a support package is of this node: its own log and state, redacted on
     // it. With `cluster` (ADR-172) every reachable node makes and redacts its own part under one key
@@ -2432,6 +2525,61 @@ impl Backend for Federated {
             Err(p) => Box::pin(async move { Err(p) }),
         }
     }
+    // REQ: UPS-014 (ADR-277) — a failover test is the node's own state, like a drill: a request
+    // for another node goes to that node.
+    fn failover_test_start(
+        &self,
+        node: &str,
+        w: telltale_api::FailoverTestWrite,
+    ) -> BoxFuture<Result<telltale_api::model::FailoverTestStart, Problem>> {
+        match self.own_state_node(
+            node,
+            "A failover test is the node's own state, so the node must be up to take it.",
+        ) {
+            Ok(None) => self.local.failover_test_start("local", w),
+            Ok(Some(peer)) => {
+                let cluster = Arc::clone(&self.cluster);
+                let label = self.label_of(&peer);
+                Box::pin(crate::failover_test::send_start(cluster, peer, label, w))
+            }
+            Err(p) => Box::pin(async move { Err(p) }),
+        }
+    }
+    fn failover_test_end(
+        &self,
+        node: &str,
+        by: String,
+    ) -> BoxFuture<Result<telltale_api::model::FailoverTestResult, Problem>> {
+        match self.own_state_node(
+            node,
+            "A failover test is the node's own state, so the node must be up to end it.",
+        ) {
+            Ok(None) => self.local.failover_test_end("local", by),
+            Ok(Some(peer)) => {
+                let cluster = Arc::clone(&self.cluster);
+                let label = self.label_of(&peer);
+                Box::pin(crate::failover_test::send_end(cluster, peer, label, by))
+            }
+            Err(p) => Box::pin(async move { Err(p) }),
+        }
+    }
+    fn failover_test_status(
+        &self,
+        node: &str,
+    ) -> BoxFuture<Result<telltale_api::model::FailoverTestState, Problem>> {
+        match self.own_state_node(
+            node,
+            "A failover test is the node's own state, so the node must be up to answer.",
+        ) {
+            Ok(None) => self.local.failover_test_status("local"),
+            Ok(Some(peer)) => {
+                let cluster = Arc::clone(&self.cluster);
+                let label = self.label_of(&peer);
+                Box::pin(crate::failover_test::send_status(cluster, peer, label))
+            }
+            Err(p) => Box::pin(async move { Err(p) }),
+        }
+    }
     // REQ: CLU-014 — every node keeps the reports of the drills it ran: merged, newest first.
     fn drills(
         &self,
@@ -2661,6 +2809,14 @@ impl Backend for Federated {
     }
     fn dhcp_leases(&self) -> Vec<telltale_api::model::DhcpLease> {
         self.local.dhcp_leases()
+    }
+    // REQ: T8.2, CLU-002 (ADR-248) — the set is held on the node that gets the push; the other
+    // members learn its names (and a listed source's MACs) through the `devices.names` exchange.
+    fn dhcp_leases_push(
+        &self,
+        push: telltale_api::model::DhcpLeasePush,
+    ) -> Result<telltale_api::model::DhcpLeasePushed, Problem> {
+        self.local.dhcp_leases_push(push)
     }
     fn new_domains(
         &self,
@@ -4338,6 +4494,260 @@ mod ephemeral_tests {
         );
     }
 
+    /// A node with a replica, a resolver pod and a registry that lists nobody else, and the
+    /// handler that answers its peers.
+    fn handler_with_a_pod() -> (RpcHandler, tempfile::TempDir, tempfile::TempDir) {
+        use telltale_cluster::node::{Identity, NodeRecord};
+        let dir = tempfile::tempdir().unwrap();
+        let id = Identity::init(
+            dir.path(),
+            "home",
+            vec!["https://127.0.0.1:1".into()],
+            "k8s",
+        )
+        .unwrap();
+        let member = |node_id: &str, ephemeral: bool| NodeRecord {
+            node_id: node_id.into(),
+            site: node_id.into(),
+            eligible: false,
+            advertise: Vec::new(),
+            joined: 1,
+            witness: false,
+            ephemeral,
+        };
+        let mut registry = id.registry();
+        registry.push(member("replica-1", false));
+        registry.push(member("pod-1", true));
+        id.save_registry(&registry).unwrap();
+        let cluster = Cluster::new(id, "0.1.0");
+        let data = tempfile::tempdir().unwrap();
+        let src = Arc::new(crate::http::tests::sources_in(data.path()));
+        (rpc_handler(src, Arc::new(NoBackend), cluster), dir, data)
+    }
+
+    /// REQ: CLU-002, CLU-009 (ADR-252) — over `api.read` a resolver pod (an ephemeral member) is
+    /// answered the one read its cache warm-up makes, the top domains of the cluster, and refused
+    /// every other: what it may read is a list, so a read added later is closed to it until it is
+    /// listed. A member the registry lists is answered everything.
+    #[tokio::test]
+    async fn clu_009_an_ephemeral_member_reads_only_what_the_cache_warm_up_needs() {
+        let (handler, _dir, _data) = handler_with_a_pod();
+        let ask = |peer: &str, read: Read| {
+            handler(peer.into(), KIND.into(), serde_json::to_vec(&read).unwrap())
+        };
+        let top = |kind, client| Read::Top {
+            kind,
+            hour: Hour::Current,
+            limit: 10,
+            client,
+        };
+        ask("pod-1", top(TopKind::Domains, None))
+            .await
+            .expect("the warm-up's read is answered");
+        let client: Option<IpAddr> = Some("192.168.1.9".parse().unwrap());
+        let refused = [
+            top(TopKind::Domains, client),
+            top(TopKind::Clients, None),
+            top(TopKind::Blocked, None),
+            Read::Identities,
+            Read::Identity {
+                client: "192.168.1.9".into(),
+            },
+            Read::Timeseries {
+                step: Step::Minute,
+                from_s: 0,
+                to_s: 1,
+            },
+            Read::ConfigEntries { kind: None },
+            Read::ConfigVersion,
+            Read::ClusterNodes,
+            Read::Health,
+            Read::Anomalies { since_s: 0 },
+            Read::CacheStats,
+        ];
+        for read in refused {
+            let what = format!("{read:?}");
+            let e = ask("pod-1", read)
+                .await
+                .expect_err(&format!("an ephemeral member read {what}"));
+            assert!(e.contains("ephemeral member"), "{what}: {e}");
+        }
+        for read in [
+            top(TopKind::Domains, None),
+            top(TopKind::Clients, client),
+            Read::ConfigVersion,
+        ] {
+            ask("replica-1", read)
+                .await
+                .expect("a listed member reads what it always did");
+        }
+    }
+
+    /// REQ: CLU-002, CLU-009, CLU-005 (ADR-252) — a peer the registry doesn't list (a certificate
+    /// that outlived its entry, or a node the registry hasn't been told of yet) is answered none of
+    /// the reads: not `api.read`, not the device names, not the workload table, and none of the
+    /// drill calls (a list, a report, the seen table, a window, a relay) and none of the failover
+    /// test's (UPS-014: its state, a start, an end). A pod that is listed still gets the device
+    /// names, may pull the workload table, which its start waits for, and relays drill calls
+    /// through the primary.
+    #[tokio::test]
+    async fn clu_009_a_peer_the_registry_does_not_list_is_answered_no_read_or_drill_call() {
+        let (handler, _dir, _data) = handler_with_a_pod();
+        let drill = |op: &crate::drill::Op| serde_json::to_vec(op).unwrap();
+        let read = serde_json::to_vec(&Read::Top {
+            kind: TopKind::Domains,
+            hour: Hour::Current,
+            limit: 10,
+            client: None,
+        })
+        .unwrap();
+        for (kind, body) in [
+            (KIND, read.clone()),
+            (crate::devices::KIND, Vec::new()),
+            (crate::kubernetes::KIND, Vec::new()),
+            (crate::drill::KIND, drill(&crate::drill::Op::List)),
+            (crate::drill::KIND, drill(&crate::drill::Op::Active)),
+            (
+                crate::drill::KIND,
+                drill(&crate::drill::Op::Seen { days: 1 }),
+            ),
+            (
+                crate::drill::KIND,
+                drill(&crate::drill::Op::Report { id: "d1".into() }),
+            ),
+            (
+                crate::drill::KIND,
+                drill(&crate::drill::Op::Relay {
+                    call: Box::new(crate::drill::Op::List),
+                    skip: Vec::new(),
+                }),
+            ),
+            // REQ: UPS-014 (ADR-277) — the failover test's calls, a read and the two writes.
+            (
+                crate::failover_test::KIND,
+                serde_json::to_vec(&crate::failover_test::Op::Status).unwrap(),
+            ),
+            (
+                crate::failover_test::KIND,
+                serde_json::to_vec(&crate::failover_test::Op::End {
+                    by: "olga".into(),
+                    sent_ms: crate::maintenance::now_ms(),
+                })
+                .unwrap(),
+            ),
+            (
+                crate::failover_test::KIND,
+                serde_json::to_vec(&crate::failover_test::Op::Start {
+                    write: telltale_api::FailoverTestWrite {
+                        group: "default".into(),
+                        for_secs: 60,
+                        reason: String::new(),
+                        by: "olga".into(),
+                        dry_run: true,
+                        probes: false,
+                        probes_only: false,
+                    },
+                    sent_ms: crate::maintenance::now_ms(),
+                })
+                .unwrap(),
+            ),
+        ] {
+            let e = handler("a-stranger".into(), kind.into(), body.clone())
+                .await
+                .expect_err(&format!("{kind} answered a peer the registry doesn't list"));
+            assert!(e.contains("registry"), "{kind}: {e}");
+            if kind != KIND {
+                // A listed pod reads them: its own refusals, if any, aren't the registry's.
+                let listed = handler("pod-1".into(), kind.into(), body).await;
+                assert!(
+                    listed.as_ref().is_ok() || !listed.as_ref().unwrap_err().contains("registry"),
+                    "{kind}: {listed:?}"
+                );
+            }
+        }
+        assert!(
+            handler("pod-1".into(), crate::devices::KIND.into(), Vec::new())
+                .await
+                .is_ok(),
+            "a listed pod gets the device names"
+        );
+        assert!(
+            handler("replica-1".into(), crate::devices::KIND.into(), Vec::new())
+                .await
+                .is_ok()
+        );
+    }
+
+    /// REQ: UPS-014, CLU-009 (ADR-277, ADR-252) — a peer's failover test call: a resolver pod (an
+    /// ephemeral member) may read the state and may not start or end a test; a request older than 30
+    /// seconds is dropped; a listed replica's request is answered with the controller's own
+    /// problem (an unknown group is `failover_test_request`, an end with nothing running is
+    /// `not_found`), and its read is the node's state.
+    #[tokio::test]
+    async fn ups_014_a_failover_test_call_is_refused_to_a_pod_and_to_a_stale_request() {
+        use telltale_api::FailoverTestWrite;
+        use telltale_api::model::{FailoverTestResult, FailoverTestStart, FailoverTestState};
+        use telltale_api::problem::Code;
+        let (handler, _dir, _data) = handler_with_a_pod();
+        let ask = |peer: &str, op: &crate::failover_test::Op| {
+            handler(
+                peer.into(),
+                crate::failover_test::KIND.into(),
+                serde_json::to_vec(op).unwrap(),
+            )
+        };
+        let write = |group: &str| FailoverTestWrite {
+            group: group.into(),
+            for_secs: 60,
+            reason: "do the backups answer?".into(),
+            by: "olga".into(),
+            dry_run: true,
+            probes: false,
+            probes_only: false,
+        };
+        let fresh = crate::maintenance::now_ms;
+        let start = |group: &str, sent_ms: u64| crate::failover_test::Op::Start {
+            write: write(group),
+            sent_ms,
+        };
+        let end = |sent_ms: u64| crate::failover_test::Op::End {
+            by: "olga".into(),
+            sent_ms,
+        };
+        // A pod reads and changes nothing.
+        let e = ask("pod-1", &start("default", fresh())).await.unwrap_err();
+        assert!(e.contains("ephemeral member can't change"), "{e}");
+        let e = ask("pod-1", &end(fresh())).await.unwrap_err();
+        assert!(e.contains("ephemeral member can't change"), "{e}");
+        let state = ask("pod-1", &crate::failover_test::Op::Status)
+            .await
+            .unwrap();
+        crate::forward::decode_answer::<FailoverTestState>(&state).expect("a pod reads the state");
+        // A request the sender gave up on is dropped.
+        let old = fresh() - 31_000;
+        for op in [start("default", old), end(old)] {
+            let e = ask("replica-1", &op).await.unwrap_err();
+            assert!(e.contains("too old"), "{e}");
+        }
+        // A listed replica gets the controller's answers.
+        let r = ask("replica-1", &start("nope", fresh())).await.unwrap();
+        let p = crate::forward::decode_answer::<FailoverTestStart>(&r).unwrap_err();
+        assert_eq!(p.code, Code::FailoverTestRequest, "{p:?}");
+        let r = ask("replica-1", &end(fresh())).await.unwrap();
+        let p = crate::forward::decode_answer::<FailoverTestResult>(&r).unwrap_err();
+        assert_eq!(p.code, Code::NotFound, "{p:?}");
+        let r = ask("replica-1", &crate::failover_test::Op::Status)
+            .await
+            .unwrap();
+        let state = crate::forward::decode_answer::<FailoverTestState>(&r).unwrap();
+        assert!(state.active.is_none() && state.recent.is_empty());
+        // A stranger gets none of it (`clu_009_...no_read_or_drill_call` walks the whole list).
+        let e = ask("a-stranger", &crate::failover_test::Op::Status)
+            .await
+            .unwrap_err();
+        assert!(e.contains("registry"), "{e}");
+    }
+
     /// REQ: OPS-010, OPS-014 — maintenance and updates find their node the same way (one helper):
     /// `local` and this node's own ID are here; a member of the registry not heard from is
     /// `node_unreachable` with the call's own hint; anything else `node_unknown`.
@@ -4437,6 +4847,7 @@ mod name_tests {
             proto: "udp".into(),
             list: None,
             rule: None,
+            upstream: None,
             total_ms: 1.0,
             upstream_ms: 0.5,
             response_bytes: 40,

@@ -70,6 +70,8 @@ pub struct Config {
     /// Always serialized, like every top-level section: a replica merges the primary's shared
     /// sections into its own by key (`shared::with_shared`).
     pub exclusions: ExclusionsConfig,
+    /// REQ: API-015 (T48.1) — devices named by the reverse-DNS (PTR) name of their address.
+    pub reverse_dns: ReverseDnsConfig,
     /// REQ: OBS-024 (T13.1) — change simulation over the query log.
     pub simulate: SimulateConfig,
     /// REQ: OPS-011 (ADR-156) — the support package's settings. Node-local: it names this node's
@@ -78,6 +80,13 @@ pub struct Config {
     /// REQ: OPS-012 (ADR-163) — the watchdog: a node that stops answering writes a dump and
     /// restarts. Node-local: it watches this process.
     pub watchdog: WatchdogConfig,
+    /// REQ: FLT-006, API-010, T8.2 (ADR-267, GitHub issue #150) — lease files of a `dnsmasq` that
+    /// runs on this host: each names the devices in it, and, with `identify`, lets their MAC
+    /// addresses identify them. Node-local (a path on this node's own disk), written in the node's
+    /// own file only, and not written while empty. An older version refuses the key: take the
+    /// section out before going back to one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dnsmasq_leases: Vec<DnsmasqLeases>,
     /// REQ: OBS-025 (T13.3) — what kind of device each address is, guessed from its MAC
     /// vendor, the names it announces, and the domains it talks to.
     pub identify: IdentifyConfig,
@@ -100,6 +109,8 @@ pub struct Config {
     pub agents: AgentsConfig,
     /// Whether to check for newer builds (OPS-004, ADR-046).
     pub updates: UpdatesConfig,
+    /// REQ: OPS-004, FLT-004 (ADR-240) — outbound HTTP fetches: the update check and URL lists.
+    pub outbound: OutboundConfig,
     /// Telemetry, query log, and metrics.
     pub telemetry: TelemetryConfig,
     /// REQ: OBS-016 (T11.1) — service-level objectives: how reliably and how fast DNS should
@@ -152,9 +163,11 @@ impl Default for Config {
             access: AccessConfig::default(),
             ratelimit: RateLimitConfig::default(),
             exclusions: ExclusionsConfig::default(),
+            reverse_dns: ReverseDnsConfig::default(),
             simulate: SimulateConfig::default(),
             support: SupportConfig::default(),
             watchdog: WatchdogConfig::default(),
+            dnsmasq_leases: Vec::new(),
             identify: IdentifyConfig::default(),
             kubernetes: KubernetesConfig::default(),
             drill: DrillConfig::default(),
@@ -164,6 +177,7 @@ impl Default for Config {
             dnssec: DnssecConfig::default(),
             agents: AgentsConfig::default(),
             updates: UpdatesConfig::default(),
+            outbound: OutboundConfig::default(),
             telemetry: TelemetryConfig::default(),
             slo: SloConfig::default(),
             probe: ProbeConfig::default(),
@@ -206,6 +220,17 @@ pub struct NodeConfig {
     /// seconds: 60 to 86400 (a day). Maintenance itself is started from the Cluster page,
     /// `telltale ctl maintenance start`, or the API; it's the node's state, not configuration.
     pub maintenance_default_secs: u32,
+    /// REQ: DNS-002, UPS-001 (ADR-247) — offer the hybrid post-quantum key exchange
+    /// (`X25519MLKEM768`) first in every TLS and QUIC handshake of this node: its DoT, DoH, DoQ
+    /// and DoH3 listeners, the API's HTTPS port, the cluster channel, and everything it dials
+    /// (encrypted upstreams, list downloads, the update check, webhooks, router consoles, mail and
+    /// syslog over TLS). A peer that doesn't know it still connects with a classic group (X25519,
+    /// P-256 or P-384). The hybrid hello is about 1.2 KiB larger, and a network device that
+    /// cannot take a hello of that size drops such connections: set `false` to take every ML-KEM
+    /// group out, so the node uses classic groups only. The cost: the keys of a recorded session
+    /// are not protected against a later decryption by a quantum computer. Node-local (never
+    /// replicated), read once at start-up: a change takes effect after a restart.
+    pub post_quantum_key_exchange: bool,
 }
 
 impl Default for NodeConfig {
@@ -217,6 +242,7 @@ impl Default for NodeConfig {
             data_dir: SafeString::from("/var/lib/telltale"),
             drain_delay_secs: 0,
             maintenance_default_secs: 3600,
+            post_quantum_key_exchange: true,
         }
     }
 }
@@ -259,6 +285,22 @@ pub struct ClusterConfig {
     /// fetches it, validates it, and publishes it to every node. Set it on every node that
     /// may become primary.
     pub git: Option<GitSourceConfig>,
+    /// REQ: UPS-011, CLU-003 (ADR-251) — run the plugin upstreams (`exec://`, `unix://`, or
+    /// any with `args`) that the cluster's shared configuration names. Off (the default): this
+    /// node runs one only when its own configuration file defines an upstream with the same
+    /// name, `url` and `args` (and not `node_only`); it leaves the others out of what it runs,
+    /// what named them is adjusted (an upstream group loses them as members, and a group left
+    /// without members, with the routes that named it, is left out: the names of those routes
+    /// are answered by the default upstream group, or by none if `default` itself is left out; a client group that named it uses the
+    /// default), and the rest of the shared configuration applies as usual. The same definition
+    /// only allows the plugin to run: the entry that runs is the cluster's, with its other fields.
+    /// What the node
+    /// publishes if it becomes primary still has them. Plugin upstreams in this node's own
+    /// configuration files that only it has (`node_only = true`), and on a primary or a single
+    /// node reading its own files or its Git source, run as before. Node-local: never sent to
+    /// other nodes. Set it, once every node runs a version that knows it, on every node that
+    /// should run the plugins the cluster publishes.
+    pub accept_shared_plugins: bool,
     /// REQ: CLU-013 (T13.2) — staged rollouts: new configuration reaches the canary nodes
     /// first and everyone else after a bake under a guard. Off until `canaries` is set. Shared
     /// by the whole cluster (the one part of `[cluster]` the primary replicates); also in
@@ -330,7 +372,7 @@ pub struct GitSourceConfig {
     /// Accept a commit that doesn't descend from the one in use (a force-push or rewind).
     #[serde(default)]
     pub allow_rewind: bool,
-    /// Largest file accepted.
+    /// Largest file accepted, at most 64 MiB. A fetch reads at most 16 times this in all.
     #[serde(default = "default_git_max")]
     pub max_bytes: ByteSize,
     /// A file with the secret for `POST /api/v1/hooks/git` (GitHub's `X-Hub-Signature-256`),
@@ -380,6 +422,7 @@ impl Default for ClusterConfig {
             ephemeral: false,
             ephemeral_ttl_secs: 600,
             git: None,
+            accept_shared_plugins: false,
             rollout: RolloutConfig::default(),
         }
     }
@@ -594,7 +637,8 @@ pub struct Upstream {
     /// REQ: DNS-015 (T7.23) — EDNS Client Subnet: `strip` (default: clients' subnets are
     /// never sent), a subnet to send instead (`203.0.113.0/24`), so CDNs answer for that
     /// area without learning client addresses, or (T9.9) `client`: each client's own /24
-    /// (IPv4) or /56 (IPv6), for public clients only, with answers cached per subnet.
+    /// (IPv4) or /56 (IPv6), for public clients only, with answers cached per subnet (that of
+    /// the client a forwarder in `[clients] trust_edns_ecs_from` names, not the forwarder's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ecs: Option<SafeString>,
     /// REQ: UPS-009 (ADR-192) — send the loop-detection EDNS option (code 65429, with this node's
@@ -612,6 +656,22 @@ pub struct Upstream {
     /// configuration (where only `false` is written) it stops converging.
     #[serde(default = "default_true", skip_serializing_if = "is_default_loop_tag")]
     pub loop_tag: bool,
+    /// REQ: UPS-006 (ADR-276) — the longest, in seconds, that this upstream waits before it is
+    /// checked again once it is benched (its circuit breaker has opened). The first wait is 10
+    /// seconds and doubles after each failed check, up to this; a check that succeeds starts it over
+    /// at 10. Between 10 and 300, and 300 by default. With 30, an upstream that comes back is noticed
+    /// within about 30 seconds however long it was down; with 10 it is checked every 10 seconds, six
+    /// checks a minute while it stays down. Not written while it is 300. Don't write this key until
+    /// every node runs this version: an older node refuses it in a shared configuration and stops
+    /// converging, and in its own file; it skips an upstream made in the web UI or the API that
+    /// carries it (and that the files don't define), with a warning, and then every upstream group
+    /// that lists that upstream as a member or a backup makes everything made in the web UI and
+    /// the API invalid on that node. Remove it from every upstream before you roll back.
+    #[serde(
+        default = "default_max_backoff_secs",
+        skip_serializing_if = "is_default_max_backoff_secs"
+    )]
+    pub max_backoff_secs: u32,
     /// Free-form labels.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<SafeString>,
@@ -634,6 +694,23 @@ pub struct Upstream {
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` takes a reference
 const fn is_default_loop_tag(on: &bool) -> bool {
     *on
+}
+
+/// REQ: UPS-006 (ADR-276) — `[[upstream]] max_backoff_secs`: the least it may be (the first wait of
+/// a benched upstream)...
+pub const UPSTREAM_MAX_BACKOFF_SECS_MIN: u32 = 10;
+/// ...and the most it may be, which is also its default (the longest wait there always was).
+pub const UPSTREAM_MAX_BACKOFF_SECS_MAX: u32 = 300;
+
+const fn default_max_backoff_secs() -> u32 {
+    UPSTREAM_MAX_BACKOFF_SECS_MAX
+}
+
+// REQ: UPS-006, CLU-010 (ADR-276) — not written while it is 300, so a node that doesn't know the key
+// (a rolling upgrade; `[[upstream]]` refuses unknown fields) still reads the shared config.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` takes a reference
+const fn is_default_max_backoff_secs(secs: &u32) -> bool {
+    *secs == UPSTREAM_MAX_BACKOFF_SECS_MAX
 }
 
 /// Options for a `recursive://` upstream (`spec/03` §6).
@@ -722,6 +799,20 @@ pub struct UpstreamGroup {
     /// every member at once.
     #[serde(default = "default_parallel_fanout")]
     pub parallel_fanout: u8,
+    /// REQ: UPS-013 (ADR-264) — backup upstreams, in the order they are asked: asked only while
+    /// no member of `members` has a closed circuit breaker (every one is benched), and then after
+    /// the members' own turn. No backup gets a name while a regular member's breaker is closed: a
+    /// slow member, a SERVFAIL or REFUSED answer, a failing name and a DNSSEC retry never send a
+    /// query to one, except while an admin has this group ask its backups first for a failover
+    /// test (ADR-277). A backup is an upstream of its own (named under `[[upstream]]`), may serve
+    /// several groups, and may be a regular member of another group, but not of this one; none can
+    /// send clients' subnets (`ecs = "client"`). The strategy applies to `members` only. It is
+    /// health-checked like any upstream (the root's NS records, no client name). When every member
+    /// and every backup is benched, all are asked at once. Not written while empty. Don't write
+    /// this key until every node runs this version: an older node refuses it in a shared
+    /// configuration and stops converging, and remove it before you roll back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backup: Vec<SafeString>,
     /// REQ: CLU-006, FLT-017 — keep this group on this node only (like `upstream.node_only`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub node_only: bool,
@@ -1531,6 +1622,15 @@ const fn default_alert_for() -> u32 {
 pub enum AlertWhen {
     /// An upstream's circuit breaker is open (one alert per upstream).
     UpstreamDown,
+    /// REQ: OBS-010, UPS-013 (ADR-278) — a group's regular upstreams are all benched and one of its
+    /// backups answers (one alert per node and group). A node on an earlier version refuses a
+    /// shared configuration with a rule of this kind.
+    GroupOnBackup,
+    /// REQ: OBS-010, UPS-013 (ADR-278) — nothing in a group answers: its regular upstreams and its
+    /// backups are all benched, or a group without backups has all its upstreams benched (one alert
+    /// per node and group). A node on an earlier version refuses a shared configuration with a
+    /// rule of this kind.
+    UpstreamGroupDown,
     /// A cluster node isn't connected (one alert per node).
     NodeDown,
     /// A list fails to download (one alert per list).
@@ -1706,6 +1806,14 @@ pub struct ClientsConfig {
     /// Forwarders whose EDNS MAC option (dnsmasq `add-mac`) is trusted. Empty = ignore the
     /// option: any client could send it and claim another device's identity.
     pub trust_edns_mac_from: Vec<Cidr>,
+    /// REQ: FLT-006 (ADR-238) — forwarders (`CoreDNS`: `rewrite edns0 subnet set 32 128`) whose
+    /// EDNS Client Subnet option names the client: one whole address (/32 or /128). Empty (the
+    /// default) = ignore the option: any client could send it and claim another device's
+    /// identity. List only forwarders that replace the option their own clients send. The
+    /// cluster shares it: set it only once every node runs this version (an older node refuses
+    /// the key).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub trust_edns_ecs_from: Vec<Cidr>,
     /// Addresses that are infrastructure, not devices: Kubernetes node and pod networks, a
     /// Docker bridge, a forwarding router. When > 90% of queries come from ≤ 3 of them, the
     /// UI warns that client IPs appear masked (OPS-003). Loopback, this host's default
@@ -1730,6 +1838,30 @@ pub struct ClientsConfig {
     /// identifies nothing.
     #[serde(skip_serializing_if = "is_default_router_macs")]
     pub router_macs: bool,
+    /// REQ: FLT-006, API-010, T8.2 (ADR-248) — the names of the DHCP servers on other hosts
+    /// (`POST /api/v1/dhcp/leases`, its `source`) whose MAC addresses may identify devices, like
+    /// the MACs a `[[router]]` reports (`router_macs` must be on too). A pushed host name always
+    /// names a device; a source not listed here never identifies one by its MACs (the push says
+    /// so: `identifies: false`). Each name is 1 to 64 of letters, digits, `.`, `_` and `-`; at
+    /// most 8 names. Empty (the default) = no pushed MAC identifies anything. The cluster shares
+    /// it, and it is not written while it is empty: set it only once every node runs this
+    /// version (an older node refuses the key).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dhcp_push_sources: Vec<String>,
+}
+
+/// REQ: API-010, T8.2 (ADR-248) — most DHCP servers on other hosts that may hold pushed leases at
+/// once (and so most names `[clients] dhcp_push_sources` may list).
+pub const MAX_PUSH_SOURCES: usize = 8;
+
+/// REQ: API-010, T8.2 (ADR-248) — whether `s` is a name a DHCP server on another host may push
+/// under (`source`): 1 to 64 of letters, digits, `.`, `_` and `-`.
+#[must_use]
+pub fn valid_push_source(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
 // REQ: FLT-006, CLU-010 (ADR-183) — not written while it is on, so a node that doesn't know the
@@ -1745,10 +1877,12 @@ impl Default for ClientsConfig {
             neighbor_table: true,
             neighbor_refresh_secs: 60,
             trust_edns_mac_from: Vec::new(),
+            trust_edns_ecs_from: Vec::new(),
             infrastructure: Vec::new(),
             mdns: false,
             mdns_port: 5353,
             router_macs: true,
+            dhcp_push_sources: Vec::new(),
         }
     }
 }
@@ -1973,7 +2107,8 @@ pub enum RateLimitAction {
 #[serde(deny_unknown_fields, default)]
 pub struct RateLimitConfig {
     pub enabled: bool,
-    /// Queries allowed per `window_secs` per client (token bucket; bursts up to this).
+    /// Queries allowed per `window_secs` per client (token bucket; bursts up to this). A forwarder
+    /// in `[clients] trust_edns_ecs_from` has ten times this for all the clients it names.
     pub queries: u32,
     pub window_secs: u32,
     pub action: RateLimitAction,
@@ -1999,6 +2134,35 @@ impl Default for RateLimitConfig {
             ipv4_prefix: 32,
             ipv6_prefix: 64,
         }
+    }
+}
+
+/// REQ: API-015 (T48.1, ADR-270) — devices without another name are named by the reverse-DNS
+/// (PTR) name of their address, looked up in the background the way a client's PTR query is
+/// answered: local names and zones first, then the routes (forwarded domains, stub zones), then
+/// the upstreams. Private addresses (RFC 6303) go upstream only through an explicit `[[route]]`
+/// unless `[special] private_ptr_nxdomain = false`. Shared by the whole cluster.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct ReverseDnsConfig {
+    /// Look up the reverse-DNS name of devices that have no other name (off by default). A name
+    /// you give a device, its router's DHCP name, and its mDNS name come first.
+    pub enabled: bool,
+    /// Only devices in these networks are looked up (addresses or networks, at most 1,000).
+    /// Empty: none; `0.0.0.0/0` and `::/0` cover every address. List the networks your own
+    /// reverse zones cover so other devices' addresses never reach the upstreams.
+    pub networks: Vec<Cidr>,
+}
+
+impl ReverseDnsConfig {
+    /// Whether `ip` is looked up: on, and in `networks`. `::`, `0.0.0.0` and multicast addresses
+    /// identify no device and are never looked up.
+    pub fn covers(&self, ip: std::net::IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        self.enabled
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+            && self.networks.iter().any(|n| n.contains(ip))
     }
 }
 
@@ -2123,6 +2287,43 @@ impl Default for WatchdogConfig {
         }
     }
 }
+
+/// REQ: FLT-006, API-010, T8.2 (ADR-267, GitHub issue #150) — one lease file of a `dnsmasq` on this
+/// host (`[[dnsmasq_leases]]`, at most [`MAX_DNSMASQ_LEASES`]). The node reads it itself, with no
+/// network call and no token, every few seconds, and holds what it says as a pushed set
+/// (`file:<name>`, ADR-248). A host name always names a device. The MAC addresses in it identify
+/// devices (like a `[[router]]`'s list) only with `identify = true`, `[clients] router_macs` on,
+/// and a file that is a regular file owned by root or by the user the node runs as and that group
+/// and others cannot write. The path is a file on this node's own disk, so the section is
+/// node-local: never replicated, never set through the API or the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct DnsmasqLeases {
+    /// Absolute path of the lease file (dnsmasq's `dhcp-leasefile`: `/tmp/dhcp.leases` on `OpenWrt`).
+    /// A regular file of at most 1 MiB. The node only reads it.
+    pub path: SafeString,
+    /// This source's name in logs, metrics and the leases list: 1 to 64 of letters, digits, `.`,
+    /// `_` and `-`. Two entries need a name each.
+    pub name: SafeString,
+    /// `true`: the MAC addresses in the file may identify devices, as a router's do (needs
+    /// `[clients] router_macs`, and a file owned by root or the node's user that group and others
+    /// cannot write; otherwise names only). `false` (the default): host names only.
+    pub identify: bool,
+}
+
+impl Default for DnsmasqLeases {
+    fn default() -> Self {
+        Self {
+            path: SafeString::default(),
+            name: SafeString::from("dnsmasq"),
+            identify: false,
+        }
+    }
+}
+
+/// REQ: FLT-006, T8.2 (ADR-267) — most `[[dnsmasq_leases]]` entries (`OpenWrt` can run several
+/// `dnsmasq` instances, each with its own lease file).
+pub const MAX_DNSMASQ_LEASES: usize = 4;
 
 /// REQ: OPS-012 — what the watchdog does with a stuck node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
@@ -2340,6 +2541,25 @@ impl Default for UpdatesConfig {
             index_url: None,
         }
     }
+}
+
+/// `[outbound]` (REQ: OPS-004, FLT-004, ADR-240) — the connections this node makes to fetch
+/// things: its channel's release index and URL blocklists. DNS upstreams have their own proxy
+/// setting (`[[upstream]] proxy`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct OutboundConfig {
+    /// Send outbound HTTP fetches through this proxy:
+    /// `http://[user:password@]host:port` (HTTP CONNECT) or
+    /// `socks5://[user:password@]host:port` (SOCKS5; `socks5h` is an alias). The host is an IP
+    /// address or a DNS name; the port is required. Credentials are sent verbatim (not
+    /// percent-decoded) and are never logged, shown in the UI, or included in a support package.
+    /// Omitted: a direct connection. Covers the update check (and Check now) and URL list
+    /// downloads, redirects included, and updates on reload without a restart. `http://` proxies
+    /// tunnel via `CONNECT`, so `https://` list URLs are recommended (or the proxy must permit
+    /// `CONNECT` on the target port).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<SafeString>,
 }
 
 /// `[agents]` (REQ: AGT-009, ADR-064).
@@ -2915,6 +3135,17 @@ pub struct OidcConfig {
     /// (source NAT), address checks can't be trusted: use `[]`. A provider that fails to set up
     /// leaves this limit in force.
     pub allowed_admin_networks: Vec<Cidr>,
+    /// REQ: API-004 (issue #193, ADR-263) — start the sign-in with the provider for a visitor who is
+    /// not signed in, without a click, instead of showing the "Sign in with ..." button. It takes
+    /// effect only when exactly one `[[auth.oidc.provider]]` is set, `disable_local_login` is on,
+    /// and the password form is not offered to that visitor (they are outside
+    /// `allowed_admin_networks`): a visitor who is offered the form still gets the page, as today.
+    /// After a sign-out, or when the provider refuses or the sign-in does not take, the page waits
+    /// for a click and says why. Set it only after every node runs a version that knows the key
+    /// (an older one refuses to start with an unknown key), and remove it before a downgrade.
+    /// `#/?autostart=off` on the sign-in page shows the button without starting. Default: false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_start: bool,
     pub provider: Vec<OidcProvider>,
     /// REQ: AGT-008 (T7.4) — MCP clients (AI assistants) sign in through this provider (its
     /// `id`) with OAuth 2.1: TelltaleDNS accepts the provider's JWT access tokens issued for
@@ -2930,6 +3161,7 @@ impl Default for OidcConfig {
             public_url: SafeString::default(),
             disable_local_login: false,
             allowed_admin_networks: AccessConfig::default().allowed_networks,
+            auto_start: false,
             provider: Vec::new(),
             mcp_provider: SafeString::default(),
             mcp_audience: SafeString::default(),

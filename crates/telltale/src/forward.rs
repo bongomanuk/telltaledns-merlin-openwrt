@@ -189,10 +189,12 @@ fn managed_action(kind: ManagedKind) -> &'static str {
         ManagedKind::RateLimit => "ratelimit",
         ManagedKind::Exclusions => "exclusions",
         ManagedKind::Simulate => "simulate",
+        ManagedKind::ReverseDns => "reverse_dns",
         ManagedKind::Rollout => "rollout_settings",
         ManagedKind::KubernetesMap => "kubernetes_map",
         ManagedKind::Router => "router",
         ManagedKind::ListenInterfaces => "listen_interfaces",
+        ManagedKind::OutboundProxy => "outbound_proxy",
     }
 }
 

@@ -11,6 +11,8 @@ use std::sync::Arc;
 use clap::Subcommand;
 use serde_json::{Value, json};
 
+use crate::routers::pushed::hides_text_shown;
+
 /// Most bytes one answer may have.
 const MAX_ANSWER: u64 = 32 << 20;
 
@@ -73,6 +75,11 @@ pub(crate) enum CtlCommand {
     /// report says who switched to another node.
     #[command(subcommand)]
     Drill(DrillCmd),
+    /// REQ: UPS-014 (ADR-277) — the failover test of an upstream group: for a short time it asks
+    /// its backups first, and the node sends a few lookups of made-up names straight to the
+    /// backups and says whether they answered.
+    #[command(subcommand)]
+    FailoverTest(failover_cmd::FailoverTestCmd),
     /// Staged rollouts (CLU-013): the version baking on the canary nodes, the guard, and the
     /// pin; promote or abort.
     #[command(subcommand)]
@@ -139,6 +146,16 @@ pub(crate) enum CtlCommand {
         #[arg(long)]
         until: Option<String>,
     },
+    /// REQ: API-014 (ADR-268) — write the settings made by hand (devices, local names, forwarded
+    /// domains, quick rules, upstreams, upstream groups, lists, groups, schedules) to a file, owner-only.
+    /// Not a backup: no users, tokens or history. Names your devices, so keep it private. Needs an
+    /// operator's or an administrator's token.
+    ExportSettings(settings::ExportSettingsArgs),
+    /// REQ: API-014 (ADR-268) — read a settings file made by `export-settings`: checks it and says
+    /// what an import would add (nothing is changed), and with `--apply` imports it in one change. It
+    /// never replaces an entry, never reads a path, and cannot be undone: run `telltale backup create`
+    /// first. Needs an operator's or an administrator's token (an agent's is refused).
+    ImportSettings(settings::ImportSettingsArgs),
     /// Why a name is or isn't blocked for a device.
     Explain {
         name: String,
@@ -267,11 +284,25 @@ fn list_now_line(v: &Value) -> String {
 }
 
 /// `text` without control characters (each is shown as `?`), so it can't move the cursor or
-/// change the terminal.
+/// change the terminal, and without the characters that reorder or hide the text around them: the
+/// rule shared by every name that is shown or kept ([`hides_text_shown`]), which covers the
+/// bidirectional embeddings, overrides and isolates, the direction marks, the line and paragraph
+/// separators, the zero-width and other format characters and the private use areas. The
+/// zero-width joiner and non-joiner are kept.
 fn printable(text: &str) -> String {
     text.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| if hides_text_shown(c) { '?' } else { c })
         .collect()
+}
+
+/// [`printable`] for text of several lines (a parse error that quotes the line it stopped at and
+/// marks the place under it): the line breaks stay, so it reads as it was written, and every other
+/// control character is replaced as [`printable`] does.
+fn printable_lines(text: &str) -> String {
+    text.split('\n')
+        .map(printable)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// REQ: CLU-014 — `telltale ctl drill`.
@@ -669,6 +700,8 @@ pub(crate) async fn run(
         } => {
             let text =
                 std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            // REQ: OPS-005 — the depth first, as wherever a file is read.
+            telltale_config::check_depth(&text).map_err(|e| format!("{}: {e}", file.display()))?;
             let config: Value = toml::from_str::<toml::Value>(&text)
                 .map_err(|e| format!("{}: {e}", file.display()))
                 .and_then(|t| serde_json::to_value(t).map_err(|e| e.to_string()))?;
@@ -770,6 +803,8 @@ pub(crate) async fn run(
                 .await?,
             Some(Box::new(|_: &Value| "removed\n".to_owned())),
         ),
+        CtlCommand::ExportSettings(a) => settings::export_settings(&api, &a).await?,
+        CtlCommand::ImportSettings(a) => settings::import_settings(&api, &a).await?,
         CtlCommand::Rules => (
             api.get("rules").await?,
             Some(Box::new(|v: &Value| {
@@ -932,6 +967,17 @@ pub(crate) async fn run(
                 }
             })),
         ),
+        // REQ: UPS-014 (ADR-277) — each node's block is written as soon as it is known; what is left
+        // to print (the JSON document, or the nodes that failed) is returned.
+        CtlCommand::FailoverTest(cmd) => {
+            return failover_cmd::failover_test(&api, cmd, json_out, &mut |text| {
+                use std::io::Write as _;
+                let mut out = std::io::stdout().lock();
+                let _ = out.write_all(text.as_bytes());
+                let _ = out.flush();
+            })
+            .await;
+        }
         // REQ: CLU-014
         CtlCommand::Drill(DrillCmd::Start {
             for_secs,
@@ -2146,6 +2192,14 @@ async fn named(
         })),
     ))
 }
+
+// REQ: API-014 (ADR-268) — `telltale ctl export-settings` and `import-settings`.
+#[path = "ctl_settings.rs"]
+mod settings;
+
+// REQ: UPS-014 (ADR-277) — `telltale ctl failover-test`.
+#[path = "ctl_failover_test.rs"]
+mod failover_cmd;
 
 #[cfg(test)]
 #[path = "ctl_tests.rs"]

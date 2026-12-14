@@ -1,6 +1,6 @@
 // REQ: API-005, CLU-002, OBS-033 (ADR-157) — the dashboard's data: what it loads, how often, and
-// the series derived from it. The same loading as the legacy page (`pages/DashboardLegacy.svelte`),
-// except that the Advanced-only measures are fetched only in the Advanced view.
+// the series derived from it. The Advanced-only measures (latency by path and stage, the service
+// level) are fetched only in the Advanced view.
 import { api, type S } from '../api';
 import { poll } from '../poll';
 import { currentMode } from '../mode.svelte';

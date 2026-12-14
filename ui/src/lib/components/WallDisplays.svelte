@@ -8,6 +8,7 @@
   import HelpButton from './HelpButton.svelte';
   import { tr } from '../i18n';
   import T from '../i18n/T.svelte';
+  import { useArmed, useBusy, useCopied } from '../ui-helpers.svelte';
   const { t } = tr('wallDisplays');
 
   let items = $state<S['DisplayInfo'][]>([]);
@@ -15,9 +16,12 @@
   let name = $state('');
   let networks = $state('');
   let days = $state('');
-  let busy = $state(false);
+  // REQ: OBS-035 — the helpers the Settings page uses: a button that is off while its request runs, a copy that says
+  // Copied for a moment, and a Revoke that asks twice (arming another display disarms the first).
+  const busy = useBusy();
+  const copied = useCopied();
+  const armed = useArmed();
   let made = $state<S['NewDisplay'] | null>(null);
-  let copied = $state(false);
 
   async function load() {
     try {
@@ -30,43 +34,34 @@
   $effect(() => void load());
 
   const link = (n: S['NewDisplay']) => `${location.origin}${location.pathname}${n.link}`;
-  async function create(e: SubmitEvent) {
+  function create(e: SubmitEvent) {
     e.preventDefault();
-    busy = true;
-    try {
-      made = await api.createDisplay({
-        name: name.trim(),
-        networks: networks.split(/[\s,]+/).filter(Boolean),
-        expiresInDays: days.trim() ? Number(days) : null,
-      });
-      name = networks = days = '';
-      copied = false;
-      await load();
-    } catch (err) {
-      error = err;
-    } finally {
-      busy = false;
-    }
+    return busy.run(async () => {
+      try {
+        made = await api.createDisplay({
+          name: name.trim(),
+          networks: networks.split(/[\s,]+/).filter(Boolean),
+          expiresInDays: days.trim() ? Number(days) : null,
+        });
+        name = networks = days = '';
+        copied.reset();
+        await load();
+      } catch (err) {
+        error = err;
+      }
+    });
   }
   async function revoke(d: S['DisplayInfo']) {
-    busy = true;
-    try {
-      await api.revokeDisplay(d.id);
-      if (made?.info.id === d.id) made = null;
-      await load();
-    } catch (err) {
-      error = err;
-    } finally {
-      busy = false;
-    }
-  }
-  async function copy(n: S['NewDisplay']) {
-    try {
-      await navigator.clipboard.writeText(link(n));
-      copied = true;
-    } catch {
-      copied = false;
-    }
+    if (!armed.hit(d.id)) return;
+    await busy.run(async () => {
+      try {
+        await api.revokeDisplay(d.id);
+        if (made?.info.id === d.id) made = null;
+        await load();
+      } catch (err) {
+        error = err;
+      }
+    });
   }
 </script>
 
@@ -80,7 +75,7 @@
     <label class="small">{t('Name')} <input bind:value={name} placeholder={t('hallway')} maxlength="64" required data-testid="display-name" /></label>
     <label class="small">{t('Only from')} <input bind:value={networks} placeholder={t('192.168.2.40, 10.0.0.0/24 (optional)')} data-testid="display-networks" /></label>
     <label class="small">{t('Ends after')} <input bind:value={days} inputmode="numeric" placeholder={t('days (optional)')} size="10" /></label>
-    <button class="primary" disabled={busy || !name.trim()} data-testid="display-create">{t('Make a link')}</button>
+    <button class="primary" disabled={busy.on || !name.trim()} data-testid="display-create">{t('Make a link')}</button>
   </form>
   {#if made}
     <div class="notice ok" data-testid="display-link">
@@ -90,7 +85,7 @@
         >
       </p>
       <p class="mono small link" translate="no">{link(made)}</p>
-      <button type="button" class="small" onclick={() => made && copy(made)}>{copied ? t('Copied') : t('Copy the link')}</button>
+      <button type="button" class="small" onclick={() => made && copied.copy(link(made))}>{copied.on ? t('Copied') : t('Copy the link')}</button>
     </div>
   {/if}
   {#if items.length === 0}
@@ -107,7 +102,7 @@
               <td class="small" translate="no">{d.owner}</td>
               <td class="small">{d.lastUsedUnixSeconds ? ago(d.lastUsedUnixSeconds) : t('never')}</td>
               <td class="small">{d.expiresUnixSeconds ? dateTime(d.expiresUnixSeconds) : t('when revoked')}</td>
-              <td class="num"><button class="link small danger" disabled={busy} onclick={() => revoke(d)} data-testid="display-revoke">{t('Revoke')}</button></td>
+              <td class="num"><button class="link small danger" disabled={busy.on} onclick={() => revoke(d)} data-testid="display-revoke">{armed.is(d.id) ? t('Really revoke?') : t('Revoke')}</button></td>
             </tr>
           {/each}
         </tbody>

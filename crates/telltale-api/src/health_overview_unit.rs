@@ -555,6 +555,28 @@ fn obs_045_upstreams_by_name_never_by_address() {
     assert_eq!(o.signals.upstreams.total, 20, "the signal counts them all");
 }
 
+// REQ: UPS-007, OBS-015, OBS-040 (ADR-273) — `no_default_upstream` is about whether upstreams
+// answer the queries no route matches, so the upstreams signal has its level (never healthier than
+// the verdict) and no other signal does.
+#[test]
+fn obs_015_no_default_upstream_makes_the_upstreams_signal_severe() {
+    let o = assemble(inputs(
+        vec![("a", part("a"))],
+        view(false, vec![]),
+        health(vec![reason("severe", "no_default_upstream", Some("a"))]),
+    ));
+    assert_eq!(o.status.level, "severe");
+    assert_eq!(o.status.headline.code, "no_default_upstream");
+    assert_eq!(o.signals.upstreams.level, "severe");
+    assert_eq!(o.signals.nodes.level, "healthy");
+    let none = assemble(inputs(
+        vec![("a", part("a"))],
+        view(false, vec![]),
+        health(vec![]),
+    ));
+    assert_eq!(none.signals.upstreams.level, "healthy");
+}
+
 fn bucket(start: u64, total: u32, servfail: &[(&str, u32)], stale: u32) -> TimeBucket {
     let mut b = TimeBucket {
         start_unix_seconds: start,
@@ -1559,6 +1581,36 @@ fn obs_040_the_overviews_own_links_open_the_apps_own_pages() {
     for c in &o.checks {
         assert!(links::is_app_link(&c.href), "{}: {}", c.key, c.href);
     }
+}
+
+// REQ: OBS-040, FLT-017 (ADR-225, ADR-249) — a resolver pod that went without the workload table
+// it waited for shows on the overview's Kubernetes line, at the level of its reason; a stale table
+// keeps the line's first word when both are there.
+#[test]
+fn flt_017_a_missing_workload_table_shows_on_the_kubernetes_line() {
+    let line = |reasons: Vec<HealthReason>| {
+        let o = assemble(inputs(
+            vec![("a", part("a"))],
+            view(true, vec![node("a", "primary", true)]),
+            health(reasons),
+        ));
+        o.checks
+            .into_iter()
+            .find(|c| c.key == "kubernetes")
+            .map(|c| (c.level, c.value.code))
+    };
+    assert_eq!(line(vec![]), None, "nothing to say");
+    assert_eq!(
+        line(vec![reason("degraded", "kubernetes_table_missing", None)]),
+        Some(("degraded".into(), "kubernetes_table_missing".into()))
+    );
+    assert_eq!(
+        line(vec![
+            reason("degraded", "kubernetes_table_missing", None),
+            reason("degraded", "kubernetes_stale", None),
+        ]),
+        Some(("degraded".into(), "kubernetes_stale".into()))
+    );
 }
 
 // REQ: OBS-040, OBS-015 (ADR-225) — "Earlier:" comes only from what is stored: a

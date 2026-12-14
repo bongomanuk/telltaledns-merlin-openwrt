@@ -11,6 +11,7 @@
 //! time count once. A benched upstream whose active check is running is probed by that check
 //! (a fixed question it answers when it is up), not by whichever query comes first.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -19,8 +20,11 @@ const WINDOW: usize = 50;
 const WINDOW_U32: u32 = 50;
 const MIN_SAMPLES: u32 = 10;
 const CONSECUTIVE_TO_OPEN: u32 = 3;
-const BASE_BACKOFF: Duration = Duration::from_secs(10);
-const MAX_BACKOFF: Duration = Duration::from_secs(300);
+/// The first wait of a benched upstream, and the least `max_backoff_secs` may be.
+pub(crate) const BASE_BACKOFF: Duration = Duration::from_secs(10);
+/// The longest a benched upstream waits before it is checked again, and the default of
+/// [`Health::with_max_backoff`] (REQ: UPS-006, ADR-276: `[[upstream]] max_backoff_secs`).
+pub(crate) const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// REQ: UPS-006, DNS-011 (ADR-230) — how long a failure of a question asked ahead makes the next attempt
 /// on the member hand over to the next member at once ([`Health::hedges_now`]), unless an answer of the
 /// member clears it first.
@@ -48,7 +52,8 @@ pub enum Breaker {
 }
 
 /// REQ: UPS-006, OBS-011 — what an attempt came to. NOERROR and NXDOMAIN are successes;
-/// everything else is a failure, counted by kind so that a failure rate can be read.
+/// everything else is a failure, counted by kind so that a failure rate can be read. A failure
+/// that is an error code from the upstream is an answer ([`Outcome::is_answer`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Ok,
@@ -62,7 +67,7 @@ pub enum Outcome {
     Unresolved,
     ServFail,
     Refused,
-    /// Any other RCODE (FORMERR, NOTIMP, ...).
+    /// Any other RCODE (FORMERR, NOTIMP, ...): an answer, as SERVFAIL and REFUSED are (ADR-266).
     OtherRcode,
 }
 
@@ -99,14 +104,16 @@ impl Outcome {
         Self::FAILURES.iter().position(|k| *k == self)
     }
 
-    /// REQ: UPS-006 — SERVFAIL and REFUSED are answers: the upstream is up and said no, which
-    /// is often the domain's doing (a lame or DNSSEC-broken name that a browser retries). They
-    /// still count in the rolling error window (an upstream that SERVFAILs half of everything
-    /// is unhealthy) and still send the query to the next member, but they are not the
-    /// upstream being *down*: they don't count toward the consecutive failures that open the
-    /// breaker, and their latency is the real one, not the attempt's timeout.
+    /// REQ: UPS-006 (ADR-266) — SERVFAIL, REFUSED and any other error code (FORMERR, NOTIMP, ...)
+    /// are answers: the upstream is up and said no, which is often the question's doing (a lame
+    /// or DNSSEC-broken name that a browser retries; a name or a record type that a forwarder
+    /// such as a router doesn't take). They still count in the rolling error window (an upstream
+    /// that SERVFAILs or FORMERRs half of everything is unhealthy) and still send the query to
+    /// the next member, but they are not the upstream being *down*: they don't count toward the
+    /// consecutive failures that open the breaker, and their latency is the real one, not the
+    /// attempt's timeout.
     pub fn is_answer(self) -> bool {
-        matches!(self, Self::ServFail | Self::Refused)
+        matches!(self, Self::ServFail | Self::Refused | Self::OtherRcode)
     }
 }
 
@@ -151,6 +158,24 @@ pub struct Opened {
     pub backoff: Duration,
 }
 
+/// REQ: UPS-006, OBS-011 (ADR-232, ADR-276) — what an attempt did to the breaker, for the caller to
+/// log: it opened (from closed), or a successful probe closed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Opened(Opened),
+    Closed,
+}
+
+impl Change {
+    /// The opening, if that is what this is.
+    pub fn opened(self) -> Option<Opened> {
+        match self {
+            Self::Opened(o) => Some(o),
+            Self::Closed => None,
+        }
+    }
+}
+
 /// A point-in-time view for metrics and the API (OBS-011).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HealthSnapshot {
@@ -165,6 +190,9 @@ pub struct HealthSnapshot {
     /// How often the breaker went from closed to open, by cause, in the order of
     /// [`OpenCause::ALL`].
     pub opens: [u64; OPEN_CAUSES],
+    /// REQ: OBS-011 (ADR-244) — queries whose winning answer came from this upstream (excluding
+    /// lost hedged or raced attempts).
+    pub won: u64,
 }
 
 /// REQ: UPS-006 (ADR-232) — an attempt that has ended, and when it ran.
@@ -192,6 +220,9 @@ struct Inner {
     breaker: Breaker,
     open_until: Option<Instant>,
     backoff: Duration,
+    /// REQ: UPS-006 (ADR-276) — the longest `backoff` gets: a failed probe doubles it up to this.
+    /// Always within `BASE_BACKOFF..=MAX_BACKOFF` ([`Health::with_max_backoff`]).
+    max_backoff: Duration,
     probe_in_flight: bool,
     ewma_us: Option<f64>,
     /// When a question asked ahead last failed here (it counts for nothing else).
@@ -218,34 +249,38 @@ struct Inner {
 
 /// Thread-safe health tracker for one upstream.
 #[derive(Debug)]
-pub struct Health(Mutex<Inner>);
+pub struct Health(Mutex<Inner>, AtomicU64);
 
 impl Default for Health {
     fn default() -> Self {
-        Self(Mutex::new(Inner {
-            window: [true; WINDOW],
-            pos: 0,
-            filled: 0,
-            errors: 0,
-            consecutive_failures: 0,
-            breaker: Breaker::Closed,
-            open_until: None,
-            backoff: BASE_BACKOFF,
-            probe_in_flight: false,
-            ewma_us: None,
-            speculative_failure: None,
-            last_failure: None,
-            last_used: None,
-            last_answer: None,
-            counted_until: None,
-            check_until: None,
-            check_declined: false,
-            watchers: 0,
-            requests: 0,
-            failures: 0,
-            by_kind: [0; FAILURE_KINDS],
-            opens: [0; OPEN_CAUSES],
-        }))
+        Self(
+            Mutex::new(Inner {
+                window: [true; WINDOW],
+                pos: 0,
+                filled: 0,
+                errors: 0,
+                consecutive_failures: 0,
+                breaker: Breaker::Closed,
+                open_until: None,
+                backoff: BASE_BACKOFF,
+                max_backoff: MAX_BACKOFF,
+                probe_in_flight: false,
+                ewma_us: None,
+                speculative_failure: None,
+                last_failure: None,
+                last_used: None,
+                last_answer: None,
+                counted_until: None,
+                check_until: None,
+                check_declined: false,
+                watchers: 0,
+                requests: 0,
+                failures: 0,
+                by_kind: [0; FAILURE_KINDS],
+                opens: [0; OPEN_CAUSES],
+            }),
+            AtomicU64::new(0),
+        )
     }
 }
 
@@ -260,6 +295,17 @@ pub enum Admission {
 }
 
 impl Health {
+    /// REQ: UPS-006 (ADR-276) — `[[upstream]] max_backoff_secs`: the longest this upstream waits
+    /// before its next check once it is benched. The first wait (10 s), the doubling after each
+    /// failed probe and the reset to 10 s on a success are unchanged: only where the doubling stops
+    /// moves (300 s by default). `max` is held to 10 s ..= 300 s here, whatever the caller passes, so
+    /// that no value can make a benched upstream be probed on every tick of the check loop.
+    #[must_use]
+    pub fn with_max_backoff(mut self, max: Duration) -> Self {
+        self.0.get_mut().max_backoff = max.clamp(BASE_BACKOFF, MAX_BACKOFF);
+        self
+    }
+
     /// Decides admission; transitions `Open` → `HalfOpen` when the backoff has elapsed.
     ///
     /// REQ: UPS-006 (ADR-232) — except that an upstream an active check loop looks after
@@ -343,17 +389,18 @@ impl Health {
         });
     }
 
-    /// REQ: UPS-006, OBS-011 (ADR-232) — records an attempt that ran from `started` to `ended`.
-    /// `Some` when it opened the breaker.
+    /// REQ: UPS-006, OBS-011 (ADR-232, ADR-276) — records an attempt that ran from `started` to
+    /// `ended`. `Some` when it changed the breaker's side: it opened it ([`Change::Opened`]), or
+    /// it was the half-open probe and succeeded ([`Change::Closed`]).
     ///
     /// Three failures in a row open the breaker only when they are evidence that the upstream
     /// is down, not merely that it was asked: a timeout during which the upstream answered
-    /// something (NOERROR, NXDOMAIN, SERVFAIL or REFUSED, a check's too) is explained by the
+    /// something (NOERROR, NXDOMAIN or an error code of its own, a check's too) is explained by the
     /// name it was asked, and does not count; and a failure counts only if it started after
     /// the previous counted failure ended, so attempts that ran at the same time count once.
     /// Every failure still goes into the rolling window as an error, so an upstream that fails
     /// more than half of everything still opens, and a failure still shows in the counters.
-    pub fn record_attempt(&self, a: Finished) -> Option<Opened> {
+    pub fn record_attempt(&self, a: Finished) -> Option<Change> {
         let mut h = self.0.lock();
         if let Some(i) = a.outcome.index() {
             h.by_kind[i] += 1;
@@ -394,11 +441,12 @@ impl Health {
     /// consecutive failures or the EWMA: a breaker opens on the member's failures of the
     /// questions clients asked, not on how many questions one client's query makes a plan ask at
     /// once, so it never opens one. Two things of the evidence rules still hold for it: a
-    /// SERVFAIL or REFUSED is an answer (the upstream is up, so it explains a timeout of a
+    /// SERVFAIL, REFUSED or other error code is an answer (the upstream is up, so it explains a timeout of a
     /// question that was out meanwhile), and a failure frees a half-open probe that a query held
     /// (the next query takes it) but never one an active check holds (that check's outcome alone
-    /// settles it). `Some` when it opened the breaker: only an answer can, as for any attempt.
-    pub fn record_speculative_attempt(&self, a: Finished) -> Option<Opened> {
+    /// settles it). `Some` when it changed the breaker's side ([`Self::record_attempt`]): only an
+    /// answer can, as for any attempt.
+    pub fn record_speculative_attempt(&self, a: Finished) -> Option<Change> {
         if a.outcome == Outcome::Ok {
             return self.record_attempt(a);
         }
@@ -465,14 +513,14 @@ impl Inner {
         }
     }
 
-    /// The outcome of the half-open probe: a success closes the breaker, anything else opens it
-    /// again with the backoff doubled.
+    /// The outcome of the half-open probe: a success closes the breaker (`true`), anything else
+    /// opens it again with the backoff doubled, up to `max_backoff` (`false`).
     ///
     /// REQ: UPS-006 (ADR-232) — an active check that fails with an answer (REFUSED, FORMERR or
     /// SERVFAIL for its question) found the upstream up: the next probe is a query's, as it was
     /// before checks took the probe, so that an upstream that fails the check's question still
     /// recovers on a node with queries. A check that gets no answer keeps the check as the probe.
-    fn settle_probe(&mut self, a: &Finished) {
+    fn settle_probe(&mut self, a: &Finished) -> bool {
         let now = a.ended;
         self.probe_in_flight = false;
         self.check_until = None;
@@ -481,24 +529,24 @@ impl Inner {
             self.backoff = BASE_BACKOFF;
             self.check_declined = false;
             self.reset_window();
+            true
         } else {
-            let next = (self.backoff * 2).min(MAX_BACKOFF);
+            // REQ: UPS-006 (ADR-276) — the doubling stops at the upstream's own cap.
+            let next = (self.backoff * 2).min(self.max_backoff);
             self.backoff = next;
             self.breaker = Breaker::Open;
             self.open_until = Some(now + next);
             if a.probe {
-                self.check_declined = matches!(
-                    a.outcome,
-                    Outcome::ServFail | Outcome::Refused | Outcome::OtherRcode
-                );
+                self.check_declined = a.outcome.is_answer();
             }
+            false
         }
     }
 
     /// One attempt. `ok` goes into the rolling window; `down` (a failure that isn't an answer,
     /// see [`Outcome::is_answer`]) is what counts toward the consecutive failures that open the
     /// breaker, and an attempt that was answered ends the streak.
-    fn observe(&mut self, a: &Finished) -> Option<Opened> {
+    fn observe(&mut self, a: &Finished) -> Option<Change> {
         let now = a.ended;
         let ok = a.outcome == Outcome::Ok;
         let down = !ok && !a.outcome.is_answer();
@@ -549,10 +597,7 @@ impl Inner {
 
         match self.breaker {
             Breaker::HalfOpen if held => None,
-            Breaker::HalfOpen => {
-                self.settle_probe(a);
-                None
-            }
+            Breaker::HalfOpen => self.settle_probe(a).then_some(Change::Closed),
             Breaker::Closed => {
                 let too_many = self.filled >= MIN_SAMPLES && self.errors * 2 > self.filled;
                 let in_a_row = self.consecutive_failures >= CONSECUTIVE_TO_OPEN;
@@ -568,10 +613,10 @@ impl Inner {
                 self.open_until = Some(now + self.backoff);
                 self.reset_window();
                 self.opens[cause.index()] += 1;
-                Some(Opened {
+                Some(Change::Opened(Opened {
                     cause,
                     backoff: self.backoff,
-                })
+                }))
             }
             Breaker::Open => None,
         }
@@ -603,6 +648,12 @@ impl Health {
         self.0.lock().last_used
     }
 
+    /// REQ: OBS-011 (ADR-244) — records that this upstream's answer won a resolution (excluding
+    /// lost hedged or raced attempts). Lock-free.
+    pub fn record_win(&self) {
+        self.1.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn snapshot(&self) -> HealthSnapshot {
         let h = self.0.lock();
         HealthSnapshot {
@@ -617,6 +668,7 @@ impl Health {
             failures: h.failures,
             failures_by_kind: h.by_kind,
             opens: h.opens,
+            won: self.1.load(Ordering::Relaxed),
         }
     }
 }
@@ -710,6 +762,227 @@ mod tests {
             Admission::No
         );
         assert_eq!(h.admit(probe + BASE_BACKOFF), Admission::Probe);
+    }
+
+    /// Opens `h` with three failures at `t`, then fails every probe the moment it is due and checks
+    /// each wait after a failed probe against `waits` (seconds): nothing is admitted a millisecond
+    /// before it runs out, and the probe is admitted when it does. Returns the instant the next
+    /// probe is due, with that probe not yet taken.
+    fn assert_waits(h: &Health, t: Instant, waits: &[u64]) -> Instant {
+        open_at(h, t);
+        waits_after_opening(h, t, waits)
+    }
+
+    /// [`assert_waits`] for an `h` that opened at `t` already.
+    fn waits_after_opening(h: &Health, t: Instant, waits: &[u64]) -> Instant {
+        let mut probe = t + BASE_BACKOFF;
+        assert_eq!(
+            h.admit(t + BASE_BACKOFF.saturating_sub(MS)),
+            Admission::No,
+            "the first wait is 10 s"
+        );
+        for (i, secs) in waits.iter().enumerate() {
+            assert_eq!(h.admit(probe), Admission::Probe, "probe {i} is due");
+            h.record(false, MS, probe);
+            let wait = Duration::from_secs(*secs);
+            assert_eq!(
+                h.admit(probe + wait.saturating_sub(MS)),
+                Admission::No,
+                "the wait after probe {i} is {secs} s: not over a millisecond before"
+            );
+            probe += wait;
+        }
+        probe
+    }
+
+    /// A success of the probe due at `probe` closes `h`, and the next opening waits 10 s again.
+    fn assert_success_resets(h: &Health, probe: Instant) {
+        assert_eq!(h.admit(probe), Admission::Probe);
+        h.record(true, MS, probe);
+        assert_eq!(h.snapshot().breaker, Breaker::Closed);
+        for _ in 0..3 {
+            h.record(false, MS, probe);
+        }
+        assert_eq!(h.snapshot().breaker, Breaker::Open);
+        assert_eq!(
+            h.admit(probe + BASE_BACKOFF.saturating_sub(MS)),
+            Admission::No,
+            "back to the first wait"
+        );
+        assert_eq!(h.admit(probe + BASE_BACKOFF), Admission::Probe);
+    }
+
+    /// REQ: UPS-006 (ADR-276) — `max_backoff_secs`: with a cap of 30 s the waits after the opening
+    /// are 10, 20, 30, 30 s and on, and a success resets them to 10 s. The default's pin is
+    /// `ups_006_failed_probes_double_the_backoff_up_to_five_minutes`, which this leaves as it was.
+    #[test]
+    fn ups_006_a_cap_stops_the_doubling_at_the_cap() {
+        let t = Instant::now();
+        let h = Health::default().with_max_backoff(Duration::from_secs(30));
+        let due = assert_waits(&h, t, &[20, 30, 30, 30, 30]);
+        assert_success_resets(&h, due);
+    }
+
+    /// REQ: UPS-006 (ADR-276) — a cap of 10 s is the first wait: a benched upstream is checked
+    /// every 10 s, with no doubling.
+    #[test]
+    fn ups_006_a_cap_of_ten_seconds_checks_every_ten_seconds() {
+        let t = Instant::now();
+        let h = Health::default().with_max_backoff(Duration::from_secs(10));
+        let due = assert_waits(&h, t, &[10, 10, 10, 10]);
+        assert_success_resets(&h, due);
+    }
+
+    /// REQ: UPS-006 (ADR-276) — the breaker holds the cap to 10 s ..= 300 s itself, whatever a caller
+    /// passes: nothing makes a benched upstream be probed on every tick of the check loop, and
+    /// nothing waits longer than the 5 minutes it always could.
+    #[test]
+    fn ups_006_a_cap_outside_ten_to_three_hundred_seconds_is_held_to_it() {
+        for cap in [
+            Duration::ZERO,
+            MS,
+            Duration::from_secs(1),
+            Duration::from_millis(9_999),
+        ] {
+            let h = Health::default().with_max_backoff(cap);
+            assert_waits(&h, Instant::now(), &[10, 10, 10]);
+        }
+        for cap in [
+            Duration::from_secs(300),
+            Duration::from_millis(300_001),
+            Duration::from_secs(301),
+            Duration::from_secs(5000),
+            Duration::MAX,
+        ] {
+            let h = Health::default().with_max_backoff(cap);
+            assert_waits(&h, Instant::now(), &[20, 40, 80, 160, 300, 300, 300]);
+        }
+        // 11 s is a cap: the second wait stops at it.
+        let h = Health::default().with_max_backoff(Duration::from_secs(11));
+        assert_waits(&h, Instant::now(), &[11, 11]);
+    }
+
+    /// REQ: UPS-006, OBS-011 (ADR-276) — the first wait, and the backoff the opening line says, are
+    /// 10 s whatever the cap, also after probes failed and a success reset them.
+    #[test]
+    fn ups_006_the_first_wait_and_the_logged_backoff_ignore_the_cap() {
+        // The cap, and the waits after the first failed probes under it.
+        for (secs, waits) in [(10, [10, 10, 10]), (30, [20, 30, 30]), (300, [20, 40, 80])] {
+            let h = Health::default().with_max_backoff(Duration::from_secs(secs));
+            let t = Instant::now();
+            let fail = |h: &Health, at: Instant| {
+                h.record_attempt(Finished {
+                    outcome: Outcome::Timeout,
+                    started: at,
+                    ended: at,
+                    latency: 400 * MS,
+                    probe: false,
+                })
+            };
+            let opening = Some(Change::Opened(Opened {
+                cause: OpenCause::Consecutive,
+                backoff: BASE_BACKOFF,
+            }));
+            assert_eq!(fail(&h, t), None);
+            assert_eq!(fail(&h, t), None);
+            assert_eq!(fail(&h, t), opening, "cap {secs} s");
+            let due = waits_after_opening(&h, t, &waits);
+            assert_eq!(h.admit(due), Admission::Probe);
+            h.record(true, MS, due);
+            assert_eq!(fail(&h, due), None);
+            assert_eq!(fail(&h, due), None);
+            assert_eq!(fail(&h, due), opening, "cap {secs} s, after a success");
+        }
+    }
+
+    /// An attempt of `h` that ran from `at` for 5 ms.
+    fn attempt(h: &Health, outcome: Outcome, at: Instant, probe: bool) -> Option<Change> {
+        h.record_attempt(Finished {
+            outcome,
+            started: at,
+            ended: at + 5 * MS,
+            latency: 5 * MS,
+            probe,
+        })
+    }
+
+    /// REQ: UPS-006, OBS-011 (ADR-276) — the attempt that closes a breaker says so, once: a probe
+    /// (a check's or a query's) that succeeds is `Change::Closed`; an answer that closes nothing, a
+    /// failed probe, and a query that ends while a check holds the probe say nothing; the next
+    /// opening is reported as one again.
+    #[test]
+    fn ups_006_a_successful_probe_reports_the_closing_once() {
+        let t = Instant::now();
+        let h = Health::default();
+        assert_eq!(attempt(&h, Outcome::Ok, t, false), None, "closed already");
+        open_at(&h, t);
+        assert_eq!(attempt(&h, Outcome::Timeout, t, false), None, "still open");
+
+        // A check takes the probe: a query's answer meanwhile settles nothing and says nothing.
+        let p = t + Duration::from_secs(11);
+        assert!(h.begin_check(p));
+        assert_eq!(
+            attempt(&h, Outcome::Ok, p, false),
+            None,
+            "held by the check"
+        );
+        // The check fails: open again, with nothing to report.
+        assert_eq!(attempt(&h, Outcome::Timeout, p, true), None);
+        assert_eq!(h.snapshot().breaker, Breaker::Open);
+        // The next check succeeds: that is a closing, and only that attempt says so.
+        let p2 = p + Duration::from_secs(21);
+        assert!(h.begin_check(p2));
+        assert_eq!(
+            attempt(&h, Outcome::Ok, p2, true),
+            Some(Change::Closed),
+            "the check closes it"
+        );
+        assert_eq!(h.snapshot().breaker, Breaker::Closed);
+        assert_eq!(attempt(&h, Outcome::Ok, p2, false), None, "once");
+        assert_eq!(attempt(&h, Outcome::Ok, p2, true), None, "once");
+
+        // A query takes the probe this time (no check looks after the upstream).
+        let h2 = Health::default();
+        open_at(&h2, t);
+        assert_eq!(h2.admit(p), Admission::Probe);
+        assert_eq!(attempt(&h2, Outcome::Ok, p, false), Some(Change::Closed));
+
+        // The next opening is reported as an opening (three timeouts that began after the answer
+        // that closed it: one that ran across an answer is explained by it and doesn't count).
+        let mut again = None;
+        for i in 1..=3 {
+            again = attempt(&h2, Outcome::Timeout, p + Duration::from_secs(i), false);
+        }
+        assert_eq!(
+            again.and_then(Change::opened).map(|o| o.backoff),
+            Some(BASE_BACKOFF)
+        );
+    }
+
+    /// REQ: UPS-006, DNS-011 (ADR-230, ADR-276) — a question asked ahead that is the half-open
+    /// probe and succeeds closes the breaker as any attempt does, and says so; one that fails
+    /// closes nothing and says nothing.
+    #[test]
+    fn ups_006_a_speculative_probe_that_succeeds_reports_the_closing() {
+        let t = Instant::now();
+        let h = Health::default();
+        open_at(&h, t);
+        let p = t + Duration::from_secs(11);
+        assert_eq!(h.admit(p), Admission::Probe);
+        let ahead = |outcome, at: Instant| {
+            h.record_speculative_attempt(Finished {
+                outcome,
+                started: at,
+                ended: at + 5 * MS,
+                latency: 5 * MS,
+                probe: false,
+            })
+        };
+        assert_eq!(ahead(Outcome::Timeout, p), None);
+        assert_eq!(h.snapshot().breaker, Breaker::HalfOpen, "freed, not failed");
+        assert_eq!(h.admit(p), Admission::Probe, "the next query takes it");
+        assert_eq!(ahead(Outcome::Ok, p), Some(Change::Closed));
+        assert_eq!(h.snapshot().breaker, Breaker::Closed);
     }
 
     #[test]
@@ -817,6 +1090,7 @@ mod tests {
             latency: ended - started,
             probe: false,
         })
+        .and_then(Change::opened)
     }
 
     /// Opens `h` with three failures at `t`, so that its 10 s backoff runs out at `t + 10 s`.
@@ -848,11 +1122,17 @@ mod tests {
     }
 
     /// REQ: UPS-006 (ADR-232) — a timeout during which the upstream answered something is not a
-    /// failure in a row, whatever it answered (NOERROR, NXDOMAIN, SERVFAIL, REFUSED); one during
-    /// which it answered nothing is, and so is one that started after the answer.
+    /// failure in a row, whatever it answered (NOERROR, NXDOMAIN, SERVFAIL, REFUSED, and since
+    /// ADR-266 FORMERR, NOTIMP or any other code); one during which it answered nothing is, and
+    /// so is one that started after the answer.
     #[test]
     fn ups_006_a_timeout_during_which_the_upstream_answered_does_not_count() {
-        for answer in [Outcome::Ok, Outcome::ServFail, Outcome::Refused] {
+        for answer in [
+            Outcome::Ok,
+            Outcome::ServFail,
+            Outcome::Refused,
+            Outcome::OtherRcode,
+        ] {
             let t = Instant::now();
             let h = Health::default();
             ran(&h, answer, t, 50, 100);
@@ -1289,6 +1569,155 @@ mod tests {
         assert_eq!(h.snapshot().opens, [0, 1]);
     }
 
+    /// REQ: UPS-006, OBS-011 (ADR-266) — which outcomes are answers, and that no outcome or
+    /// metric label was added or renamed to say so: the seven failure kinds are the ones that were.
+    #[test]
+    fn ups_006_the_outcomes_that_are_answers_and_the_labels_they_keep() {
+        let answers: Vec<&str> = [
+            Outcome::Ok,
+            Outcome::Timeout,
+            Outcome::Network,
+            Outcome::BadResponse,
+            Outcome::Unresolved,
+            Outcome::ServFail,
+            Outcome::Refused,
+            Outcome::OtherRcode,
+        ]
+        .into_iter()
+        .filter(|o| o.is_answer())
+        .map(Outcome::label)
+        .collect();
+        assert_eq!(
+            answers,
+            ["servfail", "refused", "other_rcode"],
+            "an error code from an upstream that is up says no to the question and is no outage"
+        );
+        assert_eq!(
+            Outcome::FAILURES.map(Outcome::label),
+            [
+                "timeout",
+                "network",
+                "bad_response",
+                "unresolved",
+                "servfail",
+                "refused",
+                "other_rcode"
+            ]
+        );
+        assert_eq!(FAILURE_KINDS, 7);
+    }
+
+    /// REQ: UPS-006 (ADR-266) — FORMERR, NOTIMP and any other error code are answers, as SERVFAIL
+    /// and REFUSED are: three in a row leave the breaker closed with no failure in a row, and they
+    /// end a streak of timeouts, but they are still errors in the window and by kind.
+    #[test]
+    fn ups_006_other_rcode_is_an_answer_not_a_dead_upstream() {
+        let t = Instant::now();
+        let h = Health::default();
+        for i in 0..3 {
+            assert_eq!(ran(&h, Outcome::OtherRcode, t, 10 * i, 10 * i + 5), None);
+        }
+        let s = h.snapshot();
+        assert_eq!(s.breaker, Breaker::Closed);
+        assert_eq!(h.consecutive_failures(), 0);
+        assert_eq!(s.opens, [0, 0]);
+        assert_eq!((s.requests, s.failures), (3, 3), "still errors");
+        let kind = Outcome::FAILURES
+            .iter()
+            .position(|k| *k == Outcome::OtherRcode)
+            .unwrap();
+        assert_eq!(s.failures_by_kind[kind], 3, "and counted by kind");
+        assert!(
+            (s.error_rate - 1.0).abs() < f64::EPSILON,
+            "{}",
+            s.error_rate
+        );
+
+        // An answer between two timeouts ends the streak.
+        let h = Health::default();
+        for (at, o) in (0u64..).step_by(100).zip([
+            Outcome::Timeout,
+            Outcome::OtherRcode,
+            Outcome::Timeout,
+            Outcome::Timeout,
+        ]) {
+            ran(&h, o, t, at, at + 5);
+        }
+        assert_eq!(h.snapshot().breaker, Breaker::Closed);
+        assert_eq!(h.consecutive_failures(), 2);
+
+        // A question asked ahead (a validation's plan) never touches the streak, whatever it came
+        // to, so nothing here tells the old classification from the new one. Where its error code
+        // does matter, that it is an answer which explains a timeout that ran meanwhile, is
+        // `ups_006_an_answer_to_a_question_asked_ahead_explains_a_timeout_that_ran_meanwhile`,
+        // which runs `OtherRcode` with the other answers and fails if it stops being one.
+    }
+
+    /// REQ: UPS-006 (ADR-266) — the rolling window still decides for an upstream that answers
+    /// FORMERR to most of what it is asked: ten of them in a row open it, by the rate, after the
+    /// tenth and not before, when the window holds no earlier successes, and 26 of them in a row
+    /// open it when the window of 50 is full of successes (25 of 50 are not more than half); a
+    /// pattern below the rate never does, however many of them come one after another (three,
+    /// then seven good ones: 30 %).
+    #[test]
+    fn ups_006_other_rcode_answers_open_by_the_rate_only() {
+        let t = Instant::now();
+        let h = Health::default();
+        let mut opened = Vec::new();
+        for i in 0..9 {
+            opened.extend(ran(&h, Outcome::OtherRcode, t, 10 * i, 10 * i + 5));
+        }
+        assert!(opened.is_empty(), "nine samples are too few for the rate");
+        assert_eq!(h.snapshot().breaker, Breaker::Closed);
+        opened.extend(ran(&h, Outcome::OtherRcode, t, 90, 95));
+        assert_eq!(
+            opened,
+            vec![Opened {
+                cause: OpenCause::Rate,
+                backoff: BASE_BACKOFF,
+            }],
+            "the tenth: ten samples and more than half errors"
+        );
+        assert_eq!(h.snapshot().breaker, Breaker::Open);
+        assert_eq!(h.snapshot().opens, [0, 1]);
+
+        // After a full window of successes it takes 26 in a row: more than half of the 50 slots.
+        let h = Health::default();
+        for i in 0..50u64 {
+            assert_eq!(ran(&h, Outcome::Ok, t, 10 * i, 10 * i + 5), None);
+        }
+        let mut opened = Vec::new();
+        for i in 50..75u64 {
+            opened.extend(ran(&h, Outcome::OtherRcode, t, 10 * i, 10 * i + 5));
+        }
+        assert!(opened.is_empty(), "25 of 50 are not more than half");
+        assert_eq!(h.snapshot().breaker, Breaker::Closed);
+        opened.extend(ran(&h, Outcome::OtherRcode, t, 750, 755));
+        assert_eq!(
+            opened,
+            vec![Opened {
+                cause: OpenCause::Rate,
+                backoff: BASE_BACKOFF,
+            }],
+            "the 26th"
+        );
+        assert_eq!(h.snapshot().opens, [0, 1]);
+
+        // Three FORMERR one after another, seven good ones, again and again.
+        let h = Health::default();
+        for i in 0..60u64 {
+            let o = if i % 10 < 3 {
+                Outcome::OtherRcode
+            } else {
+                Outcome::Ok
+            };
+            assert_eq!(ran(&h, o, t, 10 * i, 10 * i + 5), None, "attempt {i}");
+        }
+        assert_eq!(h.snapshot().breaker, Breaker::Closed);
+        assert_eq!(h.snapshot().opens, [0, 0]);
+        assert_eq!(h.consecutive_failures(), 0);
+    }
+
     #[test]
     fn ups_005_ewma_tracks_latency() {
         let h = Health::default();
@@ -1382,18 +1811,19 @@ mod tests {
         assert_eq!(h.snapshot().breaker, Breaker::Closed);
     }
 
-    /// REQ: UPS-006, DNS-011 (ADR-230, ADR-232) — a SERVFAIL or REFUSED that comes back for a
-    /// question asked ahead is an answer like any other: the upstream is up, so it explains a
-    /// timeout of a question that was out meanwhile. A timeout of a question asked ahead is no
-    /// answer.
+    /// REQ: UPS-006, DNS-011 (ADR-230, ADR-232, ADR-266) — a SERVFAIL, REFUSED or other error code
+    /// that comes back for a question asked ahead is an answer like any other: the upstream is
+    /// up, so it explains a timeout of a question that was out meanwhile. A timeout of a
+    /// question asked ahead is no answer.
     #[test]
     fn ups_006_an_answer_to_a_question_asked_ahead_explains_a_timeout_that_ran_meanwhile() {
-        for answer in [Outcome::ServFail, Outcome::Refused] {
+        for answer in [Outcome::ServFail, Outcome::Refused, Outcome::OtherRcode] {
             let t = Instant::now();
             let h = Health::default();
             h.record_speculative(answer, MS, t + 150 * MS);
             ran(&h, Outcome::Timeout, t, 0, 2000);
             assert_eq!(h.consecutive_failures(), 0, "{answer:?} explains it");
+            assert_eq!(h.snapshot().breaker, Breaker::Closed, "{answer:?}");
         }
         let t = Instant::now();
         let h = Health::default();
@@ -1494,5 +1924,19 @@ mod tests {
         assert_eq!(s.breaker, Breaker::Open);
         assert_eq!(s.opens, [1, 0]);
         assert_eq!((s.requests, s.failures), (15, 15), "all of them counted");
+    }
+
+    /// REQ: OBS-011 (ADR-244) — `won` counts winning answers independently of attempts.
+    #[test]
+    fn obs_011_health_tracks_winning_answers_independently_of_attempts() {
+        let h = Health::default();
+        let t = Instant::now();
+        assert_eq!(h.snapshot().won, 0);
+        h.record_outcome(Outcome::Ok, 10 * MS, t);
+        h.record_outcome(Outcome::Ok, 12 * MS, t + MS);
+        assert_eq!(h.snapshot().requests, 2);
+        assert_eq!(h.snapshot().won, 0, "an attempt alone is not a win");
+        h.record_win();
+        assert_eq!(h.snapshot().won, 1);
     }
 }

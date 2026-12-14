@@ -67,8 +67,13 @@ async fn rollout_status(State(backend): State<Shared>, ext: axum::http::Extensio
     let admin = principal(&ext).is_ok_and(|p| crate::config_api::by_admin(&p));
     match backend.rollout_status().await {
         Ok(mut s) => {
-            if !admin && let Some(p) = s.pinned.as_mut() {
-                crate::mask_router_diff(&mut p.diff);
+            if let Some(p) = s.pinned.as_mut() {
+                if !admin {
+                    crate::mask_router_diff(&mut p.diff);
+                }
+                crate::mask_outbound_diff(&mut p.diff);
+                // REQ: API-002, FLT-004 (ADR-261) — nor an upstream's or a list's credentials.
+                crate::secret_fields::hide_diff(&mut p.diff);
             }
             Json(s).into_response()
         }
@@ -120,6 +125,9 @@ async fn run(
             if !admin {
                 crate::mask_router_diff(&mut r.diff);
             }
+            crate::mask_outbound_diff(&mut r.diff);
+            // REQ: API-002, FLT-004 (ADR-261) — nor an upstream's or a list's credentials.
+            crate::secret_fields::hide_diff(&mut r.diff);
             if !dry {
                 auth.record(
                     &actor,

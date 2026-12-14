@@ -31,6 +31,11 @@ export function setCsrf(token: string | undefined) {
   csrf = token;
 }
 
+/** Reads the current session's CSRF token (for the built-in API explorer). */
+export function getCsrf(): string | undefined {
+  return csrf;
+}
+
 /** Called when a request finds the session gone (expired, signed out elsewhere). */
 export function whenSignedOut(f: () => void) {
   onSignedOut = f;
@@ -51,10 +56,12 @@ function qs(q?: Query): string {
 async function call<T>(
   method: string,
   path: string,
-  opts: { query?: Query; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal } = {},
+  // `text`: a body that is text as it is (a settings file), not JSON.
+  opts: { query?: Query; body?: unknown; text?: string; headers?: Record<string, string>; signal?: AbortSignal } = {},
 ): Promise<T> {
   const headers: Record<string, string> = { accept: 'application/json', ...opts.headers };
   if (opts.body !== undefined) headers['content-type'] = 'application/json';
+  if (opts.text !== undefined) headers['content-type'] = 'text/plain; charset=utf-8';
   if (method !== 'GET' && csrf) headers['x-csrf-token'] = csrf;
   let res: Response;
   try {
@@ -62,7 +69,7 @@ async function call<T>(
       method,
       headers,
       credentials: 'same-origin',
-      body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+      body: opts.text !== undefined ? opts.text : opts.body === undefined ? undefined : JSON.stringify(opts.body),
       signal: opts.signal,
     });
   } catch {
@@ -90,7 +97,7 @@ function newKey(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export type EntryPath = 'upstreams' | 'upstream-groups' | 'lists' | 'groups' | 'alerts/destinations' | 'alerts/rules' | 'schedules' | 'anomaly-mutes' | 'ratelimit' | 'exclusions' | 'simulate-settings' | 'cluster/rollout-settings' | 'routers' | 'listen-interfaces';
+export type EntryPath = 'upstreams' | 'upstream-groups' | 'lists' | 'groups' | 'alerts/destinations' | 'alerts/rules' | 'schedules' | 'anomaly-mutes' | 'ratelimit' | 'exclusions' | 'simulate-settings' | 'reverse-dns' | 'cluster/rollout-settings' | 'routers' | 'listen-interfaces' | 'outbound-proxy';
 
 const get = <T>(path: string, query?: Query) => call<T>('GET', path, { query });
 const post = <T>(path: string, body?: unknown) => call<T>('POST', path, { body: body ?? {} });
@@ -231,6 +238,8 @@ export const api = {
   totpEnable: (code: string) => post<S['RecoveryCodes']>('/auth/totp/enable', { code }),
   totpDisable: (password: string) => post<void>('/auth/totp/disable', { password }),
   tokens: () => get<S['Listed_TokenInfo']>('/tokens'),
+  // REQ: AGT-004, API-003 (ADR-279) — every permission an API token with chosen permissions can hold.
+  tokenScopes: () => get<S['TokenScopes']>('/tokens/scopes'),
   // REQ: OBS-035 (T14.13) — wall displays.
   displays: () => get<S['Listed_DisplayInfo']>('/displays'),
   createDisplay: (b: S['CreateDisplay']) => post<S['NewDisplay']>('/displays', b),
@@ -264,6 +273,19 @@ export const api = {
     return { blob, name, id: res.headers.get('x-support-package-id') ?? undefined, manifest: await manifestOf(blob) };
   },
   supportMap: async (id: string) => (await callFile('GET', `/system/support-package/${encodeURIComponent(id)}/map`, undefined)).blob(),
+  // REQ: API-014 (ADR-268, T47.3) — the settings file: export the kinds (the TOML as text and the name it is saved under),
+  // and read one back: a preview (the dry run, the default), or with `version` (the preview's configVersion) the import.
+  settingsExport: async (kinds: string[]) => {
+    const res = await callFile('GET', `/settings/export${qs({ kinds: kinds.join(',') })}`, undefined);
+    const name = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') ?? '')?.[1] ?? 'telltale-settings.toml';
+    return { text: await res.text(), name };
+  },
+  settingsImport: (text: string, o: { kinds: string[]; version?: number }) =>
+    call<S['SettingsImport']>('POST', '/settings/import', {
+      text,
+      query: { kinds: o.kinds.join(','), dryRun: o.version === undefined ? undefined : false },
+      headers: o.version === undefined ? {} : { 'if-match': `"${o.version}"`, 'idempotency-key': newKey() },
+    }),
   // REQ: OPS-004 — "Check now" (admin).
   checkUpdates: () => post<S['UpdateStatus']>('/system/update-check'),
   // `scope`: `cluster` (default, every node), `node:<id>`, or `site:<name>` (CLU-002).
@@ -293,6 +315,7 @@ export const api = {
     get<S['SloAttribution']>('/stats/slo/attribution', q),
   queries: (q: Query) => get<S['QueryPage']>('/queries', q),
   explain: (q: { name: string; client?: string; qtype?: string }) => get<S['Explanation']>('/explain', q),
+  listPresets: () => get<S['ListPreset'][]>('/presets/lists'),
   lists: () => get<S['Items_ListInfo']>('/lists'),
   groups: () => get<S['Items_GroupInfo']>('/groups'),
   // REQ: FLT-012 (T7.9) — the blockable services.
@@ -380,6 +403,15 @@ export const api = {
   drills: (limit = 20) => get<S['DrillPage']>('/drills', { limit }),
   drillReport: (id: string) => get<S['DrillReport']>(`/drills/${encodeURIComponent(id)}`),
   affinity: (window = '7d') => get<S['AffinityPage']>('/clients/affinity', { window }),
+  // REQ: UPS-014 (ADR-277) — the failover test of an upstream group on a node (admins start and end it; anyone signed in reads it).
+  failoverTest: (node: string) => get<S['FailoverTestState']>(`/nodes/${encodeURIComponent(node)}/failover-test`),
+  // The reason is the same for every start made here: what the audit log says of it.
+  startFailoverTest: (node: string, body: Omit<S['FailoverTestRequest'], 'reason'>, dryRun = false) =>
+    call<S['FailoverTestStart']>('POST', `/nodes/${encodeURIComponent(node)}/failover-test`, {
+      body: { ...body, reason: 'started from the web UI' },
+      query: { dryRun: dryRun || undefined },
+    }),
+  endFailoverTest: (node: string) => call<S['FailoverTestResult']>('DELETE', `/nodes/${encodeURIComponent(node)}/failover-test`),
   // REQ: CLU-013 (T13.2) — staged rollouts and pins (commands need an admin).
   rolloutStatus: () => get<S['RolloutStatus']>('/cluster/rollout'),
   clusterVersions: () => get<S['ClusterVersions']>('/cluster/versions'),

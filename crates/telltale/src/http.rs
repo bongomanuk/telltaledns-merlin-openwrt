@@ -16,7 +16,6 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use telltale_cache::Cache;
-use telltale_config::Cidr;
 use telltale_filter::fetch::{Fetcher, ListMeta};
 
 use crate::lists::ListsShared;
@@ -46,19 +45,25 @@ pub(crate) struct Sources {
     pub(crate) maintenance: Arc<crate::maintenance::Maintenance>,
     /// REQ: CLU-014 — this node's failover drills.
     pub(crate) drills: Arc<crate::drill::Drills>,
+    /// REQ: UPS-014 (ADR-277) — this node's failover test of an upstream group.
+    pub(crate) failover_tests: Arc<crate::failover_test::FailoverTests>,
     /// REQ: OBS-025 — what kind of device each address is.
     pub(crate) identify: Arc<crate::identify::Identifier>,
     /// REQ: CLU-013 — the operator's rollout and pin commands for the publish loop, and what
     /// it last reported.
     pub(crate) rollout: Arc<crate::rollout::Hub>,
     pub(crate) started: Instant,
-    pub(crate) allowed: Vec<Cidr>,
     /// The list fetcher and compiler, when this node handles lists.
     pub(crate) lists: ArcSwapOption<ListsShared>,
     /// Query-log write counters, when the query log is on.
     pub(crate) qlog: Option<Arc<telltale_store::qlog::Stats>>,
     /// The running configuration (replaced on reload), for the API.
     pub(crate) config: ArcSwap<telltale_config::Config>,
+    /// REQ: UPS-011, CLU-003 (ADR-251) — the running configuration together with the shared part
+    /// of it as this node received it (see [`Running`]): one value, so whoever reads it reads a
+    /// consistent pair. Written only by [`Sources::set_running`]; `None` until then (a `Sources`
+    /// built by hand), when [`Sources::running`] answers with `config` alone.
+    pub(crate) running: ArcSwapOption<Running>,
     /// The config files alone (what the API's entries are merged onto; ADR-040).
     pub(crate) file_config: ArcSwap<telltale_config::Config>,
     /// REQ: API-002, API-010, CLU-003 (ADR-040, ADR-051, ADR-191; GitHub issue #113) — what the
@@ -72,6 +77,11 @@ pub(crate) struct Sources {
     /// the running configuration instead, until a reload reads them: nothing in it counts as this
     /// node's own when alert destinations' credential files are checked.
     pub(crate) files_unread: std::sync::atomic::AtomicBool,
+    /// REQ: OBS-015 (ADR-280) — `Some` while the node runs without the settings saved from the web
+    /// UI or API because the merge of the files with them was refused (the health reason
+    /// `stored_settings_not_applied`). Set and cleared by the load and the reload of the running node
+    /// only ([`Sources::set_running_checked`]): a read of the pin's diff never touches it.
+    pub(crate) stored_refused: ArcSwapOption<crate::managed::Refused>,
     /// The config files' paths, for backups (ADR-063).
     pub(crate) config_files: Vec<std::path::PathBuf>,
     /// Update status from the signed release index (ADR-046).
@@ -117,7 +127,66 @@ pub(crate) struct Sources {
     pub(crate) client_history: Arc<crate::client_ids::History>,
 }
 
+/// REQ: UPS-011, CLU-003 (ADR-251) — what a node runs and what it publishes, as one value: the
+/// configuration in effect, and the shared part of the configuration as the node received it when
+/// it runs less of it (it leaves out plugin upstreams its own configuration doesn't allow; `None`:
+/// what runs is what the node holds). A primary publishes the received one, so a replica promoted
+/// to primary keeps publishing what it inherited. The two are replaced together, so a reader never
+/// sees the new configuration with the old shared part, or the other way round.
+#[derive(Debug)]
+pub(crate) struct Running {
+    pub(crate) config: Arc<telltale_config::Config>,
+    pub(crate) received_shared: Option<serde_json::Value>,
+}
+
 impl Sources {
+    /// REQ: UPS-011, CLU-003 (ADR-251) — puts `config` into effect with the shared part `received`
+    /// (see [`Running`]): the pair first, then the plain configuration that the other readers load.
+    pub(crate) fn set_running(
+        &self,
+        config: Arc<telltale_config::Config>,
+        received: Option<serde_json::Value>,
+    ) {
+        self.running.store(Some(Arc::new(Running {
+            config: Arc::clone(&config),
+            received_shared: received,
+        })));
+        self.config.store(config);
+    }
+
+    /// REQ: OBS-015 (ADR-280) — [`Sources::set_running`], and whether the merge of the stored
+    /// settings into it was refused: what the load or the reload that made `config` says about
+    /// itself ([`LoadNotes`](crate::replication::LoadNotes)), so the flag follows the configuration
+    /// the node runs (no refusal: applied, or nothing to apply). The one function the start-up and
+    /// every reload put the running configuration in force with; the test
+    /// `obs_015_the_start_up_and_the_reload_put_their_configuration_in_force_through_one_function`
+    /// pins that they do.
+    pub(crate) fn set_running_checked(
+        &self,
+        config: Arc<telltale_config::Config>,
+        notes: crate::replication::LoadNotes,
+    ) {
+        let (received, refused) = notes.into_parts();
+        self.set_running(config, received);
+        self.stored_refused.store(refused.map(Arc::new));
+    }
+
+    /// REQ: OBS-015 (ADR-280) — the refusal the running configuration was made with, if any.
+    pub(crate) fn stored_refused(&self) -> Option<Arc<crate::managed::Refused>> {
+        self.stored_refused.load_full()
+    }
+
+    /// REQ: UPS-011, CLU-003 (ADR-251) — the configuration in effect and its shared part as
+    /// received, from one load: what the primary's publisher reads.
+    pub(crate) fn running(&self) -> Arc<Running> {
+        self.running.load_full().unwrap_or_else(|| {
+            Arc::new(Running {
+                config: self.config.load_full(),
+                received_shared: None,
+            })
+        })
+    }
+
     /// REQ: OBS-010 (ADR-179), API-002, API-010, CLU-003 (ADR-040, ADR-051; GitHub issue #113) —
     /// keeps the config files a reload read, and what it merged the API's entries onto with them
     /// ([`crate::replication::managed_base`]).
@@ -210,7 +279,9 @@ async fn only_allowed(
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if telltale_policy::is_allowed(&src.allowed, peer.ip()) {
+    // REQ: OPS-009 — the running configuration's list, read on every request, so a reload of
+    // `[access]` reaches this listener as it reaches DNS (one atomic load; no copy kept here).
+    if telltale_policy::is_allowed(&src.config.load().access.allowed_networks, peer.ip()) {
         next.run(req).await
     } else {
         StatusCode::FORBIDDEN.into_response()
@@ -557,7 +628,22 @@ fn peer_maintenance_metrics(
 fn refusal_metrics(c: &telltale_cluster::net::Cluster, w: &mut PromWriter) {
     crate::federated::render_metrics(w);
     join_refusal_metrics(&c.join_refusals(), w);
+    rpc_busy_metrics(&c.rpc_busy(), w);
     port_metrics(c, w);
+}
+
+/// REQ: CLU-004, OBS-005 (ADR-252) — `telltale_cluster_rpc_busy_total{lane}`: the requests this
+/// node answered "busy" since it started, every lane (zeros included).
+fn rpc_busy_metrics(counts: &[(&str, u64)], w: &mut PromWriter) {
+    let name = "telltale_cluster_rpc_busy_total";
+    w.family(
+        name,
+        "counter",
+        "Requests from cluster peers this node answered busy since it started, by lane: reads (everything but the next two: reads, forwarded writes, shipped segments, drills; a peer's read lists this node as one that didn't answer), control (votes, lease renewals, handovers, certificate renewals), leave (a resolver pod leaving; the registry drops the pod after its time to live instead).",
+    );
+    for &(lane, n) in counts {
+        w.sample(name, &[("lane", lane)], n);
+    }
 }
 
 /// REQ: CLU-001, OBS-005 — `telltale_cluster_port_connections{kind}` (open now) and
@@ -793,6 +879,10 @@ pub(crate) fn render(src: &Sources) -> String {
     src.pipeline.kube.render(&mut w, crate::kubernetes::now_s());
     // REQ: CLU-014 — drills: running, dropped, and the last report's numbers.
     crate::drill::render(src, &mut w);
+    // REQ: UPS-014 (ADR-277) — failover tests of an upstream group, by result.
+    crate::failover_test::render(src, &mut w);
+    // REQ: OBS-005 (ADR-267) — the lease files of `[[dnsmasq_leases]]`: up, leases held, age.
+    src.pipeline.lease_files.render(&mut w, Instant::now());
     render_slo(&mut w, &src.config.load().slo);
     render_probes(&mut w, &src.probes);
     crate::watchdog::render(&mut w);
@@ -1754,6 +1844,15 @@ fn render_upstreams(w: &mut PromWriter, router: &Router) {
             s.failures,
         );
     }
+    // REQ: OBS-011 (ADR-244) — queries whose winning answer came from each upstream.
+    w.family(
+        "telltale_upstream_won_total",
+        "counter",
+        "Queries whose winning answer came from this upstream (excluding lost hedged/raced attempts).",
+    );
+    for (name, s) in &snaps {
+        w.sample("telltale_upstream_won_total", &[("upstream", name)], s.won);
+    }
     // REQ: UPS-006, OBS-011 — the failures by kind, so a failure rate can be read.
     w.family(
         "telltale_upstream_failures_total",
@@ -1811,7 +1910,65 @@ fn render_upstreams(w: &mut PromWriter, router: &Router) {
             );
         }
     }
+    render_backup_groups(w, router);
     render_upstream_connections(w, router);
+}
+
+/// REQ: UPS-013, OBS-011 (ADR-264) — the groups that have backups: whether each runs on them now (1
+/// while no regular member's breaker is closed), and how many queries a backup has answered. Only
+/// groups with backups are listed, so the series are bounded by the configured groups, and none
+/// appears while no group has a backup. Read at scrape time from breaker snapshots, never by a query.
+fn render_backup_groups(w: &mut PromWriter, router: &Router) {
+    let groups: Vec<_> = router
+        .groups()
+        .iter()
+        .filter(|g| !g.backups().is_empty())
+        .collect();
+    if groups.is_empty() {
+        return;
+    }
+    w.family(
+        "telltale_upstream_group_on_backup",
+        "gauge",
+        "1 while a group with backup upstreams has no regular member with a closed circuit breaker (its backups are asked), else 0.",
+    );
+    for g in &groups {
+        w.sample(
+            "telltale_upstream_group_on_backup",
+            &[("group", g.name.as_str())],
+            u64::from(g.on_backup()),
+        );
+    }
+    w.family(
+        "telltale_upstream_group_backup_answers_total",
+        "counter",
+        "Queries whose winning answer came from a backup upstream of the group.",
+    );
+    for g in &groups {
+        w.sample(
+            "telltale_upstream_group_backup_answers_total",
+            &[("group", g.name.as_str())],
+            g.backup_answers(),
+        );
+    }
+    // REQ: UPS-014 (ADR-277) — seconds left of a failover test, 0 while none runs: read from the
+    // group's own deadline at the scrape, so it is right whichever way the test ends.
+    w.family(
+        "telltale_upstream_group_failover_test_seconds",
+        "gauge",
+        "Seconds left of a failover test of the group (its backups are asked first), rounded up; 0 while none runs.",
+    );
+    let now = Instant::now();
+    for g in &groups {
+        let left = g
+            .failover_test_left(now)
+            .map_or(0, |d| d.as_secs() + u64::from(d.subsec_nanos() > 0));
+        w.sample(
+            "telltale_upstream_group_failover_test_seconds",
+            &[("group", g.name.as_str())],
+            left,
+        );
+    }
 }
 
 /// REQ: UPS-008, OBS-011 — connections to stream upstreams (TCP, DoT, DoH, UDP's TCP
@@ -2129,6 +2286,23 @@ fn write_doq_metrics(w: &mut PromWriter, src: &Sources) {
             "DoQ streams that broke RFC 9250 (the connection was closed).",
             qsum(|s| s.protocol_errors.load(Relaxed)),
         ),
+        // REQ: DNS-004, OBS-005 (ADR-259) — the life of a QUIC connection: handshakes given up,
+        // idle connections closed, and address validation.
+        (
+            "telltale_doq_handshake_timeouts_total",
+            "DoQ handshakes given up because they took longer than the handshake time limit.",
+            qsum(|s| s.handshake_timeouts.load(Relaxed)),
+        ),
+        (
+            "telltale_doq_idle_closed_total",
+            "DoQ connections closed after the idle limit with no stream open on them (PINGs included).",
+            qsum(|s| s.idle_closed.load(Relaxed)),
+        ),
+        (
+            "telltale_doq_retries_total",
+            "DoQ connections from an address not yet validated that were answered with a QUIC Retry (while at least half of the pending handshake places were in use).",
+            qsum(|s| s.retries.load(Relaxed)),
+        ),
     ] {
         w.family(name, "counter", help).sample(name, &[], v);
     }
@@ -2292,6 +2466,12 @@ fn write_doh_metrics(w: &mut PromWriter, src: &Sources) {
             "telltale_doh_idle_closed_total",
             "DoH connections closed after the idle limit with no open request on them.",
             dsum(|s| s.idle_closed.load(Relaxed)),
+        ),
+        // REQ: DNS-004, OBS-005 (ADR-259) — HTTP/3 only.
+        (
+            "telltale_doh_retries_total",
+            "DoH over HTTP/3: connections from an address not yet validated that were answered with a QUIC Retry (while at least half of the pending handshake places were in use).",
+            dsum(|s| s.retries.load(Relaxed)),
         ),
     ] {
         w.family(name, "counter", help).sample(name, &[], v);

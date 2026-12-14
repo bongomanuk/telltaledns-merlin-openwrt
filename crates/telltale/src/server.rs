@@ -82,11 +82,22 @@ fn load_files_logging(files: &[PathBuf], warnings: bool) -> Option<Config> {
             Some(l.config)
         }
         Err(errors) => {
-            for e in &errors {
-                error!("config: {e}");
-            }
+            log_config_errors("config: ", &errors);
             None
         }
+    }
+}
+
+/// Logs each reason a configuration did not load, build or reload, one line each after `prefix`.
+///
+/// REQ: API-002, UPS-011 (ADR-261) — a reason can quote an address as it was written (an upstream
+/// that does not build names its address): the line says it without the login and the token.
+pub(crate) fn log_config_errors<E: std::fmt::Display>(prefix: &str, errs: &[E]) {
+    for e in errs {
+        error!(
+            "{prefix}{}",
+            telltale_api::secret_fields::hide_urls_in_text(&e.to_string())
+        );
     }
 }
 
@@ -179,7 +190,12 @@ pub(crate) fn build_dynamic(
             .collect());
     }
     for up in router.upstreams() {
-        info!(name = %up.name, endpoint = %up.endpoint, "upstream");
+        // REQ: API-002, FLT-004 (ADR-261) — the log goes into a support package: no token in the query.
+        info!(
+            name = %up.name,
+            endpoint = %telltale_api::secret_fields::hide_url_credentials(&up.endpoint.to_string()),
+            "upstream"
+        );
     }
     if !local.is_empty() {
         info!(records = local.len(), "local records loaded");
@@ -187,6 +203,19 @@ pub(crate) fn build_dynamic(
     let zones = load_zones(cfg)?;
     // REQ: FLT-005 (ADR-220) — the groups follow the site this node announces.
     let mut policy = Policy::from_config_for_site(cfg, local, &crate::site_scope::announced(cfg));
+    // REQ: FLT-005 (GitHub issue #200) — a quick rule whose `expires` is not a time that exists
+    // counts as ended: said for each rule and text once while the process runs (every reload builds
+    // this again, and the rule stays until a person removes it), here and not in the policy, which
+    // `build_candidate` builds too, silently. Never on the query path.
+    for (id, expires) in policy.quick.unreadable_expiries() {
+        if crate::site_scope::said(&format!("expiry {id} {expires}")) {
+            warn!(
+                rule = %id,
+                expires = %expires,
+                "a quick rule's `expires` is not a time that exists: the rule counts as ended and never applies"
+            );
+        }
+    }
     policy.zones = Arc::new(zones);
     Ok((router, policy))
 }
@@ -1702,9 +1731,7 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
     telltale_upstream::set_node_tag(rand::random());
     let workers = workers(&cfg);
     let (router, policy) = build_dynamic(&cfg, None).map_err(|errs| {
-        for e in &errs {
-            error!("{e}");
-        }
+        log_config_errors("", &errs);
         io::Error::other("invalid configuration")
     })?;
     let mut health = spawn_health_checks(&router);
@@ -1891,6 +1918,12 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
     } else {
         crate::replication::managed_base(&own_files).map(Arc::new)
     };
+    // REQ: UPS-011, CLU-003 (ADR-251) — what this node holds as received when it runs less of it.
+    // REQ: OBS-015 (ADR-280) — and whether the merge with the settings saved from the web UI or API
+    // was refused at start-up: the load that made `cfg` says so, as every reload after it does. Both
+    // are stored with the running configuration below, by the function a reload stores them with.
+    let load_notes = crate::replication::notes_at_start(&own_files, files_unread);
+    let running_config = Arc::new(cfg.clone());
     let sources = Arc::new(http::Sources {
         metrics: Arc::clone(&pipeline.metrics),
         cache: Arc::clone(&cache),
@@ -1902,18 +1935,21 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
         readiness: Arc::clone(&readiness),
         maintenance,
         drills: Arc::default(),
+        failover_tests: Arc::default(),
         identify: Arc::new(crate::identify::Identifier::open(std::path::Path::new(
             cfg.node.data_dir.as_str(),
         ))),
         rollout: Arc::default(),
         started: std::time::Instant::now(),
-        allowed: cfg.access.allowed_networks.clone(),
         lists: ArcSwapOption::empty(),
         qlog: qlog_stats,
-        config: ArcSwap::from_pointee(cfg.clone()),
+        config: ArcSwap::new(Arc::clone(&running_config)),
+        // Both are empty here and set right after the value is built, by `set_running_checked`.
+        running: ArcSwapOption::empty(),
         file_config: ArcSwap::from_pointee(own_files),
         managed_base: ArcSwapOption::new(managed_base),
         files_unread: std::sync::atomic::AtomicBool::new(files_unread),
+        stored_refused: ArcSwapOption::empty(),
         config_files: files.clone(),
         update: Arc::new(std::sync::Mutex::new(crate::updates::initial(
             cfg.updates.check,
@@ -1947,6 +1983,9 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
         traces,
         client_history: Arc::clone(&client_history),
     });
+    // REQ: UPS-011, CLU-003, OBS-015 (ADR-251, ADR-280) — the running configuration with what its
+    // load says besides it; nothing reads `Sources` before this line.
+    sources.set_running_checked(running_config, load_notes);
     // REQ: FLT-005, CLU-002 (ADR-220) — the groups follow the site this node announces, read from its
     // identity file whenever a policy is built (at start and on every reload). A node that created or
     // joined the cluster while it started (the Helm chart's pods) built its first policy before the
@@ -2040,6 +2079,13 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
         http_stopped.clone(),
         cfg.cluster.ephemeral,
     ));
+    // REQ: FLT-006, API-010, T8.2 (ADR-267, issue #150) — device names from the lease files of a
+    // dnsmasq on this host (`[[dnsmasq_leases]]`). Always spawned, idle while nothing is
+    // configured, so a reload can add the first entry; never on the DNS path.
+    tokio::spawn(crate::routers::run_lease_files(
+        Arc::clone(&sources),
+        http_stopped.clone(),
+    ));
     // REQ: T8.3 — device names from mDNS announcements (read at startup).
     if cfg.clients.mdns {
         tokio::spawn(crate::mdns::run(
@@ -2054,6 +2100,9 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
         Arc::clone(&sources),
         http_stopped.clone(),
     ));
+    // REQ: API-015 (T48.1) — device names from reverse DNS. Always running: `[reverse_dns]` can be
+    // turned on from the UI; while it's off, nothing is asked for.
+    tokio::spawn(crate::rdns::run(Arc::clone(&sources), http_stopped.clone()));
     // REQ: FLT-017 — Kubernetes workloads: the watcher (on its own thread) or the table from
     // the cluster; never on the DNS path.
     tokio::spawn(crate::kubernetes::run(
@@ -2064,11 +2113,11 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
     crate::drill::spawn(Arc::clone(&sources), http_stopped.clone());
     // REQ: CLU-011 (T8.1) — warm the cache from the cluster's hot names.
     tokio::spawn(crate::warm::run(Arc::clone(&sources), http_stopped.clone()));
-    // REQ: OPS-004 (ADR-046) — a daily check of the signed release index (off: nothing leaves).
+    // REQ: OPS-004 (ADR-046, ADR-240) — a daily check of the signed release index (off: nothing leaves).
+    let update_sources = Arc::clone(&sources);
     tokio::spawn(crate::updates::run(
         Arc::clone(&sources.update),
-        cfg.updates.check,
-        cfg.updates.index_url.as_ref().map(ToString::to_string),
+        move || update_sources.config.load_full(),
         http_stopped.clone(),
     ));
     start_http(&cfg, &sources, &http_stopped).await?;
@@ -2097,13 +2146,19 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
     if let Some(c) = &sources.cluster
         && cfg.cluster.ephemeral
     {
-        let (c, readiness) = (Arc::clone(c), Arc::clone(&readiness));
+        let (c, readiness, sources) = (Arc::clone(c), Arc::clone(&readiness), Arc::clone(&sources));
         tokio::spawn(async move {
             while c.sync_status().applied_ms == 0 {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            info!("cluster configuration applied: ready");
+            info!("cluster configuration applied");
+            // REQ: FLT-017 (ADR-249) — with `[kubernetes]` on (the configuration applied says),
+            // ready once the workload table is in too, or after a bounded wait.
+            let waits = crate::kubernetes::hold_for_table(&sources);
             readiness.set_synced();
+            if waits {
+                crate::kubernetes::await_table(&sources).await;
+            }
         });
     }
 
@@ -2348,7 +2403,11 @@ async fn reload(
         error!("reload failed: configuration invalid; still serving the previous configuration");
         return false;
     };
-    let new = crate::replication::effective(&file);
+    // REQ: OBS-015 (ADR-280) — `notes` says whether the merge with the settings saved from the web
+    // UI or API was refused (the node then runs without them); it is stored with the configuration
+    // below, so a reload that doesn't refuse clears it, and one that fails before the swap leaves it
+    // as it was.
+    let (new, notes) = crate::replication::effective_received_checked(&file);
     // Unchanged upstream config keeps the running router: its health state, pooled
     // connections, and bootstrap cache survive the reload (T2.7).
     let same_upstreams = current.upstream == new.upstream
@@ -2360,9 +2419,7 @@ async fn reload(
     let (router, policy) = match built {
         Ok(v) => v,
         Err(errs) => {
-            for e in &errs {
-                error!("{e}");
-            }
+            log_config_errors("", &errs);
             error!("reload failed; still serving the previous configuration");
             return false;
         }
@@ -2445,7 +2502,10 @@ async fn reload(
     sources
         .files_unread
         .store(false, std::sync::atomic::Ordering::Release);
-    sources.config.store(Arc::new(new.clone()));
+    // REQ: UPS-011, CLU-003 (ADR-251) — what the node runs and the shared part it received go in
+    // as one value, so the publisher never reads one without the other; REQ: OBS-015 (ADR-280) —
+    // with the refusal, by the function the start-up stores them with.
+    sources.set_running_checked(Arc::new(new.clone()), notes);
     *current = new;
     // REQ: FLT-017 — a `[[kubernetes.map]]` rule or a group change reaches the workload table
     // before the next query, not on the watcher's next tick.
@@ -2540,6 +2600,44 @@ mod tests {
 
     use super::*;
     use crate::pipeline::{Handler, Policy};
+
+    /// REQ: API-002, UPS-011 (ADR-261) — the lines logged for a configuration that doesn't load,
+    /// build or reload name an address a reason quotes without its login and its token: one line
+    /// per reason, with the prefix, and a reason that quotes no address as it was.
+    #[test]
+    fn api_002_the_config_error_lines_name_no_credentials() {
+        let reasons = [
+            "upstreams: upstream `u`: `https://gu:SECRET_G1@dns.example:99999/dns-query?token=SECRET_G2`: invalid port `99999`".to_owned(),
+            "upstreams: upstream `v`: `tls://9.9.9.9:853`: no problem here".to_owned(),
+            "local records: `nas.home.arpa` is defined twice".to_owned(),
+        ];
+        let ((), lines) =
+            crate::test_log::said(|| log_config_errors("config made in the UI/API: ", &reasons));
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        for (level, line) in &lines {
+            assert_eq!(*level, tracing::Level::ERROR);
+            assert!(line.starts_with("config made in the UI/API: "), "{line}");
+            assert!(!line.contains("SECRET"), "{line}");
+        }
+        assert!(
+            lines[0]
+                .1
+                .contains("https://gu:(hidden)@dns.example:99999/dns-query?token=(hidden)"),
+            "{}",
+            lines[0].1
+        );
+        assert!(lines[0].1.ends_with("invalid port `99999`"));
+        assert!(lines[1].1.ends_with("tls://9.9.9.9:853`: no problem here"));
+        assert!(
+            lines[2]
+                .1
+                .ends_with("local records: `nas.home.arpa` is defined twice")
+        );
+        // With no prefix, a line is the reason.
+        let ((), lines) = crate::test_log::said(|| log_config_errors("", &["x".to_owned()]));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].1, "x");
+    }
 
     /// REQ: DNS-009, DNS-011 — a cache dump is loaded only under the DNSSEC setting it was taken
     /// under: the mode and the negative trust anchors are part of its fingerprint, and equal
@@ -2678,6 +2776,69 @@ mod tests {
             router,
             policy,
         )
+    }
+
+    // REQ: FLT-005 (GitHub issue #200) — a quick rule whose stored `expires` is not a time that exists
+    // counts as ended, and the node says so: once, with the rule's id and the text, by the build the
+    // node serves with (start, a reload), not by the candidate a simulation builds beside it (silent,
+    // one per request), and not again at the next reload while the rule and its text are the same.
+    #[test]
+    fn flt_005_an_expiry_that_does_not_exist_is_said_once_by_the_build_that_serves() {
+        let bad = "2099-02-31T00:00:00Z";
+        let mut cfg = config_of(
+            "[[rule]]\nid = \"r-said-bad\"\naction = \"block\"\ndomain = \"a.example\"\nexpires = \"2099-03-01T00:00:00Z\"\n\
+             [[rule]]\nid = \"r-said-fine\"\naction = \"block\"\ndomain = \"b.example\"\nexpires = \"2099-03-01T00:00:00Z\"\n",
+        );
+        let set = |cfg: &mut Config, id: usize, at: &str| {
+            cfg.rule[id].expires = Some(telltale_config::SafeString::new(at).unwrap());
+        };
+        set(&mut cfg, 0, bad);
+        // What the two builds said about a rule (the id is in the line, with the text).
+        let about = |lines: &[(tracing::Level, String)], id: &str| {
+            lines
+                .iter()
+                .filter(|(_, t)| t.contains(id))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        // A simulation's candidate: nothing, however many.
+        for _ in 0..2 {
+            let (built, lines) = crate::test_log::said(|| build_candidate(&cfg));
+            built.unwrap();
+            assert!(about(&lines, "r-said-").is_empty(), "{lines:?}");
+        }
+        // The first build the node serves with: one warning for the rule that cannot be read, none
+        // for the one that can.
+        let (built, lines) = crate::test_log::said(|| build_dynamic(&cfg, None));
+        built.unwrap();
+        let said = about(&lines, "r-said-");
+        assert_eq!(said.len(), 1, "{lines:?}");
+        assert_eq!(said[0].0, tracing::Level::WARN, "{said:?}");
+        assert!(
+            said[0].1.contains("r-said-bad") && said[0].1.contains(bad),
+            "the rule and its text: {said:?}"
+        );
+        // The next reloads, the rule unchanged: nothing more (every API write is a reload).
+        for _ in 0..2 {
+            let (built, lines) = crate::test_log::said(|| build_dynamic(&cfg, None));
+            built.unwrap();
+            assert!(about(&lines, "r-said-").is_empty(), "{lines:?}");
+        }
+        // Another text of the same rule is something new to say, and so is another rule.
+        set(&mut cfg, 0, "2099-04-31T00:00:00Z");
+        set(&mut cfg, 1, "2099-03-01T00:00:00+99:99");
+        let (built, lines) = crate::test_log::said(|| build_dynamic(&cfg, None));
+        built.unwrap();
+        let said = about(&lines, "r-said-");
+        assert_eq!(said.len(), 2, "{lines:?}");
+        assert!(
+            said.iter()
+                .any(|(_, t)| t.contains("r-said-bad") && t.contains("2099-04-31T00:00:00Z"))
+                && said
+                    .iter()
+                    .any(|(_, t)| t.contains("r-said-fine") && t.contains("+99:99")),
+            "{said:?}"
+        );
     }
 
     fn lease_at(last: u8, mac: &str) -> crate::devices::Lease {

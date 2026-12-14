@@ -55,7 +55,7 @@
     { key: 'tls_ca', label: t('Private CA (email)'), type: 'text', placeholder: '/etc/telltale/mail-ca.pem', advanced: true },
   ];
   const conditions = [
-    'upstream_down', 'node_down', 'sync_lag', 'list_failing', 'list_stale', 'servfail_rate', 'anomaly', 'new_device',
+    'upstream_down', 'group_on_backup', 'upstream_group_down', 'node_down', 'sync_lag', 'list_failing', 'list_stale', 'servfail_rate', 'anomaly', 'new_device',
     'disk_full', 'plan_pending', 'update_available', 'maintenance',
   ];
   const ruleFields = $derived<Field[]>([

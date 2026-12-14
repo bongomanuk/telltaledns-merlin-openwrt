@@ -257,6 +257,70 @@ test('api_012 pseudo locale leaves no literal text: anomalies', async ({ page })
   await clean(page, sent);
 });
 
+// REQ: API-014 (T47.3) — a settings file as the export writes it (a mock's answer), and two small files for the import: one
+// with an entry of every outcome the real server gives (add, conflict with a config file's list, refused for an unknown group,
+// needs a value, left out as expired), and one that can be applied.
+const SETTINGS_HEAD = (kinds: string) => `[telltale_settings]\nformat = 1\ncreated = "2026-12-11T00:00:00Z"\nfrom = "0.11.0"\nkinds = [${kinds}]\n`;
+const SETTINGS_EXPORT = `${SETTINGS_HEAD('"upstream", "list", "client", "record"')}inherited_left_out = true
+
+[[telltale_settings.left_out]]
+kind = "upstream"
+name = "i18n-path-upstream"
+reason = "path"
+
+[[telltale_settings.left_out]]
+kind = "list"
+name = "i18n-file-list"
+reason = "file"
+
+[[telltale_settings.values_removed]]
+kind = "upstream"
+name = "i18n-corp"
+fields = ["url", "headers.Authorization"]
+
+[[upstream]]
+name = "i18n-corp"
+url = "https://dns.example/dns-query?key="
+
+[[client]]
+name = "i18n-tv"
+match = ["aa:bb:cc:dd:ee:ff"]
+`;
+const SETTINGS_FILE = `${SETTINGS_HEAD('"upstream", "list", "client", "rule"')}
+[[telltale_settings.values_removed]]
+kind = "upstream"
+name = "i18n-corp"
+fields = ["url"]
+
+[[upstream]]
+name = "i18n-corp"
+url = "https://127.0.0.1:9/dns-query?key="
+
+[[list]]
+name = "e2e-block"
+rules = ["||i18n.example^"]
+
+[[client]]
+name = "i18n-new"
+match = ["192.0.2.71"]
+
+[[client]]
+name = "i18n-bad"
+match = ["192.0.2.72"]
+groups = ["no-such-group"]
+
+[[rule]]
+id = "i18n-old"
+action = "block"
+domain = "i18n-old.example.com"
+expires = "2020-01-01T00:00:00Z"
+`;
+const SETTINGS_ONE = `${SETTINGS_HEAD('"client"')}
+[[client]]
+name = "i18n-new"
+match = ["192.0.2.71"]
+`;
+
 test('api_012 pseudo locale leaves no literal text: settings', async ({ page }) => {
   const sent = await watch(page);
   await signIn(page);
@@ -264,6 +328,32 @@ test('api_012 pseudo locale leaves no literal text: settings', async ({ page }) 
   await page.getByTestId('support-preview').click();
   await expect(page.getByTestId('support-manifest')).toBeVisible();
   expect(await leftovers(page), 'the support package preview').toEqual([]);
+  // API-007 — the backup card has a tab of its own (and the tab strip shows its label).
+  await open(page, '/settings?tab=backup', '[data-testid="backup-tab"]');
+  await expect(page.getByTestId('settings-transfer')).toBeVisible();
+  expect(await leftovers(page), 'the Backup & restore tab').toEqual([]);
+  // API-014 (T47.3) — the export and import card. The export is the server's file as a mock sends it (the page shows names
+  // from its header, and the file is no JSON: the names stay under translate="no"); the import is the real server's preview of a
+  // small file that has one entry of every kind of outcome, then a file that can be applied, up to its confirmation.
+  await page.route('**/api/v1/settings/export**', (r) =>
+    r.fulfill({ status: 200, contentType: 'application/toml', headers: { 'content-disposition': 'attachment; filename="telltale-settings-2026-12-11.toml"' }, body: SETTINGS_EXPORT }),
+  );
+  await page.getByTestId('export-run').click();
+  await expect(page.getByTestId('export-result')).toBeVisible();
+  expect(await leftovers(page), 'the settings export, with what it left out and what it took out').toEqual([]);
+  await page.getByTestId('import-file').setInputFiles({ name: 'settings.toml', mimeType: 'application/toml', buffer: Buffer.from(SETTINGS_FILE) });
+  await page.getByTestId('import-preview').click();
+  await expect(page.getByTestId('import-result')).toBeVisible();
+  await expect(page.getByTestId('import-problems')).toBeVisible();
+  expect(await leftovers(page), 'the settings import preview, every outcome').toEqual([]);
+  await page.getByTestId('import-file').setInputFiles({ name: 'one.toml', mimeType: 'application/toml', buffer: Buffer.from(SETTINGS_ONE) });
+  await page.getByTestId('import-preview').click();
+  await expect(page.getByTestId('import-apply')).toBeEnabled();
+  await page.getByTestId('import-apply').click();
+  await expect(page.getByTestId('import-confirm')).toBeVisible();
+  expect(await leftovers(page), 'the settings import confirmation').toEqual([]);
+  // Nothing was imported: the confirmation is only looked at.
+  await page.getByTestId('import-confirm-cancel').click();
   await open(page, '/settings?tab=users', '[data-testid="wall-displays"]');
   await page.getByTestId('display-name').fill('i18n pseudo');
   await page.getByTestId('display-create').click();
@@ -487,9 +577,9 @@ test('api_012 pseudo locale leaves no literal text: service level, latency heatm
   await page.route('**/api/v1/stats/flow?**', (r) => r.fulfill({ json: FLOW }));
   await signIn(page);
   const drawn = () => page.evaluate(() => (window as unknown as { __i18aCanvas: string[] }).__i18aCanvas.length);
-  await open(page, '/?view=legacy', '[data-testid="slo-card"]');
+  await open(page, '/', '[data-testid="slo-card"]');
   await expect(page.getByTestId('slo-availability')).toBeVisible();
-  expect(await leftovers(page), 'the tiles with a change, and the service level card').toEqual([]);
+  expect(await leftovers(page), 'the numbers with a change, and the service level card').toEqual([]);
   const before = await drawn();
   await page.getByTestId('time-heatmap-tab').click();
   await expect(page.getByTestId('exemplar').first()).toBeVisible();
@@ -534,16 +624,14 @@ test('api_012 the service-level sentence is written by the ui for the two known 
   await signIn(page);
   const availability = pseudo("answers that aren't SERVFAIL");
   const latency = pseudo('answers sent within {ms} ms').replace('{ms}', '50');
-  for (const view of ['legacy', 'new']) {
-    await open(page, `/?view=${view}`, '[data-testid="slo-card"]');
-    const card = page.getByTestId('slo-card');
-    await expect(card.getByTestId('slo-availability'), view).toContainText(availability);
-    await expect(card.getByTestId('slo-availability'), view).not.toContainText('every answer except SERVFAIL');
-    await expect(card.getByTestId('slo-latency'), view).toContainText(latency);
-    await expect(card.getByTestId('slo-latency'), view).not.toContainText('every answer that was quick enough');
-    await expect(card.getByTestId('slo-custom-slo'), view).toContainText(CUSTOM_MEANS);
-    if (view === 'legacy') expect(await leftovers(page), 'the card with the sentence written by the UI').toEqual([]);
-  }
+  await open(page, '/', '[data-testid="slo-card"]');
+  const card = page.getByTestId('slo-card');
+  await expect(card.getByTestId('slo-availability')).toContainText(availability);
+  await expect(card.getByTestId('slo-availability')).not.toContainText('every answer except SERVFAIL');
+  await expect(card.getByTestId('slo-latency')).toContainText(latency);
+  await expect(card.getByTestId('slo-latency')).not.toContainText('every answer that was quick enough');
+  await expect(card.getByTestId('slo-custom-slo')).toContainText(CUSTOM_MEANS);
+  expect(await leftovers(page), 'the card with the sentence written by the UI').toEqual([]);
   await clean(page, sent);
 });
 
@@ -777,7 +865,7 @@ test('api_012 pseudo text never reaches a request or storage: the shared forms',
   expect(sent.some((s) => s.startsWith('PUT ') && s.includes('/api/v1/clients/')) || !(await form.count()), 'a device was saved').toBe(true);
 });
 
-// A1e: what the dashboards, the query log, the traffic map, the rhythm heatmap, the flow, Analyze,
+// A1e: what the dashboard, the query log, the traffic map, the rhythm heatmap, the flow, Analyze,
 // Explain and the anomalies show only with data a one-node test server does not have (a cluster,
 // groups, partial answers, a query log of every status, a heatmap of days, a flow that folds, a long
 // query's answers, a finding of every kind).
@@ -807,7 +895,7 @@ const DASH_TOP: Record<string, unknown[]> = {
 };
 const UPSTREAMS = { items: [{ id: 1, name: 'quad9', breaker: 'closed', requests: 600, latencyEwmaMs: 21, failures: 0 }, { id: 2, name: 'cloudflare', breaker: 'open', requests: 200, latencyEwmaMs: 48, failures: 12 }] };
 
-test('api_012 pseudo locale leaves no literal text: both dashboards, with a cluster, groups, partial answers and no data', async ({ page }) => {
+test('api_012 pseudo locale leaves no literal text: the dashboard, with a cluster, groups, partial answers and no data', async ({ page }) => {
   const sent = await watch(page);
   await page.addInitScript(() => localStorage.setItem('telltale.mode.admin', 'advanced'));
   type Phase = 'full' | 'partial' | 'empty' | 'error';
@@ -838,6 +926,7 @@ test('api_012 pseudo locale leaves no literal text: both dashboards, with a clus
   await expect(page.getByTestId('slo-availability')).toBeVisible();
   await expect(page.locator('table.times tbody tr').first()).toBeVisible();
   await expect(page.getByTestId('devices-by-type')).toBeVisible();
+  await expect(page.getByTestId('client-split').first()).toBeVisible();
   await expect(nodes).toBeVisible();
   expect(await leftovers(page), 'the dashboard, advanced: service level, where time goes, upstreams, lists, clients by type').toEqual([]);
   await nodes.selectOption('site:k8s');
@@ -848,9 +937,6 @@ test('api_012 pseudo locale leaves no literal text: both dashboards, with a clus
   await page.getByTestId('time-heatmap-tab').click();
   await expect(page.getByTestId('latency-heatmap')).toBeVisible();
   expect(await leftovers(page), 'another node chosen, internal names, the latency heatmap').toEqual([]);
-  await open(page, '/?view=legacy', '[data-testid="slo-card"]');
-  await expect(page.getByTestId('client-split').first()).toBeVisible();
-  expect(await leftovers(page), 'the previous dashboard, advanced').toEqual([]);
   const states: [Phase, string, string][] = [
     ['partial', '.notice.warn', 'partial answers'],
     ['empty', '.empty', 'no data'],
@@ -858,12 +944,10 @@ test('api_012 pseudo locale leaves no literal text: both dashboards, with a clus
   ];
   for (const [p, ready, what] of states) {
     phase = p;
-    for (const hash of ['/?view=legacy', '/?view=new']) {
-      await open(page, hash, '[data-testid="stat-queries"], .kpis');
-      await page.reload();
-      await expect(page.locator(ready).first()).toBeVisible();
-      expect(await leftovers(page), `${hash}: ${what}`).toEqual([]);
-    }
+    await open(page, '/', '[data-testid="stat-queries"]');
+    await page.reload();
+    await expect(page.locator(ready).first()).toBeVisible();
+    expect(await leftovers(page), `the dashboard: ${what}`).toEqual([]);
   }
   await clean(page, sent);
 });
@@ -1575,6 +1659,23 @@ test('api_012 pseudo locale leaves no literal text: the sign-in screens, first-r
   await expect(page.locator('.providers')).toBeVisible();
   await expect(page.locator('form')).toHaveCount(0);
   expect(await leftovers(page), 'password sign-in turned off').toEqual([]);
+  // REQ: API-004 (issue #193, ADR-263) — the automatic start: the line while the browser is on its way (the start address
+  // is made up and answers 204, which leaves the page where it is for the five seconds before it shows the button), the
+  // note after a try that did not take (another load of the page: this tab tried a moment ago), and the note under a refusal.
+  status = { json: STATUS({ oidc: [{ id: 'kc', name: 'Keycloak', autoStart: true }], localLogin: false }) };
+  await page.route('**/api/v1/auth/oidc/*/start*', (r) => r.fulfill({ status: 204 }));
+  await page.goto('/?lang=en-XA&auto=1#/');
+  await expect(page.getByTestId('autostart-going')).toBeVisible();
+  expect(await leftovers(page), 'on its way to the provider').toEqual([]);
+  await page.goto('/?lang=en-XA&auto=2#/');
+  await expect(page.getByTestId('autostart-paused')).toBeVisible();
+  await expect(page.getByRole('link', { name: /Keycloak/ })).toBeVisible();
+  expect(await leftovers(page), 'back without a session').toEqual([]);
+  await page.evaluate(() => (location.hash = '#/?loginError=Your%20account%20is%20in%20no%20group%20the%20server%20maps%20to%20a%20role.'));
+  await expect(page.locator('.provider-error')).toBeVisible();
+  await expect(page.getByTestId('autostart-paused')).toBeVisible();
+  expect(await leftovers(page), 'a refusal, with the automatic start paused').toEqual([]);
+  await page.unroute('**/api/v1/auth/oidc/*/start*');
   // The password form: a wrong password, then the two code steps.
   status = { json: STATUS() };
   await page.reload();
@@ -1956,12 +2057,26 @@ test('api_012 pseudo locale leaves no literal text: settings, API tokens of both
     return r.fulfill({ json: { items } });
   });
   await page.route('**/api/v1/tokens/*', (r) => r.fulfill({ status: 204 }));
+  // REQ: AGT-004, API-003 (ADR-279) — the list of permissions the form draws its checklist from: the server's own data, English.
+  await page.route('**/api/v1/tokens/scopes', (r) =>
+    r.fulfill({
+      json: {
+        scopes: [
+          { id: 'analytics:read', description: 'statistics and top lists, with the names a device asks most', needs: 'viewer', default: true, group: 'read' },
+          { id: 'config:read', description: 'lists, groups, devices and upstreams', needs: 'viewer', default: true, group: 'read' },
+          { id: 'config:write:records', description: 'add, change, and remove local names', needs: 'operator', default: false, group: 'change' },
+          { id: 'ops:failover_test', description: 'start and end a failover test of an upstream group', needs: 'admin', default: false, group: 'wide' },
+        ],
+      },
+    }),
+  );
   await signIn(page);
   await open(page, '/settings?tab=tokens', 'table');
   expect(await leftovers(page), 'tokens of every kind, the form for my scripts').toEqual([]);
   const form = page.locator('form.row').first();
   await form.locator('select').first().selectOption('agent');
   await expect(page.locator('fieldset.agent-scopes')).toBeVisible();
+  await expect(page.locator('fieldset.agent-scopes input[type="checkbox"]').first()).toBeVisible();
   expect(await leftovers(page), 'the form for an AI agent and its scopes').toEqual([]);
   await form.locator('input').first().fill('dashboards');
   await form.locator('button.primary').click();
@@ -1975,6 +2090,9 @@ test('api_012 pseudo locale leaves no literal text: settings, API tokens of both
   await expect(page.locator('[role="alert"]').first()).toBeVisible();
   expect(await leftovers(page), 'a token refused').toEqual([]);
   items = [];
+  // Revoke asks twice: the first click arms it, the second revokes.
+  await page.locator('table button.danger').first().click();
+  expect(await leftovers(page), 'a revoke that waits for a second click').toEqual([]);
   await page.locator('table button.danger').first().click();
   await expect(page.locator('p.empty')).toBeVisible();
   expect(await leftovers(page), 'no tokens yet').toEqual([]);
@@ -2175,6 +2293,18 @@ test('api_012 pseudo locale leaves no literal text: settings, the system tab wit
     await reopen(page, '[data-testid="updates"]');
     expect(await leftovers(page), name).toEqual([]);
   }
+  // A list that needs pages (OBS-033): 30 changes, 25 a page: the controls, the second page, a page of 50.
+  const longer = changes;
+  changes = { items: Array.from({ length: 30 }, (_, i) => ({ actor: 'admin', kind: 'config.applied', node: 'lab', summary: `Configuration version ${70 - i} applied`, t: T0, tUnixMs: (NOW - 60 * i) * 1000 })), truncated: false };
+  await reopen(page, '[data-testid="changes-pager"]');
+  expect(await leftovers(page), 'thirty changes: the first page and its controls').toEqual([]);
+  await page.getByTestId('changes-next').click();
+  await expect(page.getByTestId('changes-range')).toBeVisible();
+  expect(await leftovers(page), 'the second page').toEqual([]);
+  await page.getByTestId('changes-size').selectOption('50');
+  expect(await leftovers(page), 'a page of 50: one page, all of them').toEqual([]);
+  changes = longer;
+  await reopen(page, '[data-testid="changes-list"] table');
   // The changes: filtered by kind and by text, with nothing that matches, and none at all.
   await page.getByTestId('changes-list').locator('select').selectOption('note');
   await page.getByTestId('changes-list').locator('input[type="search"]').fill('zzzz');
