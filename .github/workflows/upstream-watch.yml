@@ -47,13 +47,25 @@ jobs:
           # OpenWrt packaging, the fork's workflows), keep this fork's version.
           # Everything else, including new upstream files and source changes, is
           # taken as upstream has it.
-          git merge --no-edit -X ours upstream/main
+          # -X ours resolves content conflicts in this fork's favour. A modify/delete
+          # conflict (an upstream-only workflow such as codeql.yml) still stops the merge,
+          # so ignore the exit status here; the workflow restore below resolves every
+          # `.github/workflows` conflict in this fork's favour.
+          if git merge --no-edit -X ours upstream/main; then
+            merged=1
+          else
+            merged=0
+          fi
           # The workflow token is not allowed to create or update workflow files, and this
           # fork does not want upstream's CI anyway. Restore our set before pushing.
           rm -rf .github/workflows
           git checkout ORIG_HEAD -- .github/workflows
-          git add .github/workflows
-          git commit --amend --no-edit
+          git add -A
+          if [ "$merged" = "1" ]; then
+            git commit --amend --no-edit
+          else
+            git commit --no-edit
+          fi
           git push origin main
           echo "Merged upstream main into this fork"
 
