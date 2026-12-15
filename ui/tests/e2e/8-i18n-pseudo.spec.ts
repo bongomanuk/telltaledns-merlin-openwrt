@@ -211,12 +211,111 @@ test('api_012 pseudo locale leaves no literal text: groups and upstreams', async
   await signIn(page);
   await open(page, '/upstreams', '[data-testid="entry-row"]');
   expect(await leftovers(page), 'upstreams').toEqual([]);
+  // REQ: UPS-004 — the suggested upstreams tab and a set, as the server's own catalog gives them (nothing is saved).
+  await page.getByTestId('tab-suggested').click();
+  await expect(page.getByTestId('suggested-set').first()).toBeVisible();
+  expect(await leftovers(page), 'the suggested upstreams tab').toEqual([]);
+  await page.getByTestId('suggested-set').first().getByRole('button').click();
+  await expect(page.getByTestId('suggested-row').first()).toBeVisible();
+  expect(await leftovers(page), 'a suggested set, against what the server stores').toEqual([]);
   await open(page, '/groups', '[data-testid="editor-group"]');
   await page.locator('[data-testid="editor-group"] .head > button').click();
   await page.locator('form.form input.mono').first().fill('i18n-pseudo');
   await page.locator('form.form button.primary').click();
   await expect(page.getByTestId('entry-preview')).toBeVisible();
   expect(await leftovers(page), 'a group checked').toEqual([]);
+  await clean(page, sent);
+});
+
+// REQ: UPS-004 (T54.3) — a catalog of the test's own (what the page shows of it is data), and what is stored.
+const SUGGESTED = {
+  sets: [
+    {
+      id: 'four-in-one', title: 'Four servers in one set', installerChoice: 1, strategy: 'fastest',
+      entries: ['alpha', 'beta', 'gamma', 'delta'].map((name, i) => ({ name, url: `tls://192.0.2.${i + 1}:853`, tls_server_name: `${name}.example` })),
+    },
+  ],
+  providers: [
+    {
+      id: 'plainco', name: 'Plainco', homepage: 'https://plainco.example/', filtering: 'none', dnssec: false, ecs: false,
+      protocols: [{ protocol: 'tls', entries: [{ name: 'plainco-tls-1', url: 'tls://192.0.2.7' }] }, { protocol: 'https', entries: [{ name: 'plainco-https-1', url: 'https://plainco.example/dns-query' }] }, { protocol: 'udp', entries: [{ name: 'plainco-udp-1', url: 'udp://192.0.2.7' }] }],
+    },
+  ],
+};
+
+test('api_012 pseudo locale leaves no literal text: suggested upstreams, the tab, a set, a provider and a save that stops part way', async ({ page }) => {
+  const sent = await watch(page);
+  let refuse: string | null = 'gamma';
+  let version = 7;
+  // `alpha` changes and has a setting of its own (a timeout), so the page's note that a replaced server's other settings go too is shown.
+  const upstreams: Record<string, unknown> = { alpha: { url: 'tls://198.51.100.1', timeout_ms: 900 }, beta: { url: 'tls://192.0.2.2', tls_server_name: 'beta.example' } };
+  const groups: Record<string, unknown> = { default: { members: ['a', 'b'], strategy: 'parallel', parallel_fanout: 5, backup: ['kept'] } };
+  const entriesOf = (of: Record<string, unknown>, kind: string) => ITEMS(Object.entries(of).map(([name, definition]) => ENTRY(kind, name, 'added', definition)));
+  await page.route('**/api/v1/presets/upstreams', (r) => r.fulfill({ json: SUGGESTED }));
+  await page.route('**/api/v1/rules', (r) => r.fulfill({ json: ITEMS([]), headers: { etag: `"${version}"` } }));
+  await page.route('**/api/v1/config/entries?**', (r) => {
+    const kind = new URL(r.request().url()).searchParams.get('kind');
+    return r.fulfill({ json: kind === 'upstream' ? entriesOf(upstreams, kind) : kind === 'upstream_group' ? entriesOf(groups, kind) : ITEMS([]) });
+  });
+  await page.route(/\/api\/v1\/(upstreams|upstream-groups)\/[^/]+$/, (r) => {
+    const req = r.request();
+    if (req.method() !== 'PUT') return r.fallback();
+    const [kind, name] = new URL(req.url()).pathname.split('/').slice(-2);
+    if (name === refuse) return r.fulfill(problem(422, `${name}: the address is refused`));
+    (kind === 'upstreams' ? upstreams : groups)[name] = req.postDataJSON();
+    return r.fulfill({ json: change({ configVersion: ++version }) });
+  });
+  // What the groups list shows of the stored group is the strategy and the members as they were stored ("parallel: a, b"): data.
+  const problems: string[] = [];
+  const look = async (what: string) => {
+    declare(`parallel: ${(groups.default as { members: string[] }).members.join(', ')}`);
+    for (const s of await leftovers(page)) problems.push(`${what}: ${s}`);
+  };
+  await signIn(page);
+  await open(page, '/upstreams', '[data-testid="entry-row"]');
+  await page.getByTestId('tab-suggested').click();
+  await expect(page.getByTestId('suggested-set').first()).toBeVisible();
+  await look('the tab: a set, your own server, the providers');
+  await page.getByTestId('suggested-set').first().getByRole('button').click();
+  await expect(page.getByTestId('suggested-row')).toHaveCount(4);
+  await expect(page.getByTestId('suggested-replaces')).toBeVisible();
+  await look('a set: one that changes, one already there, two new, and the group');
+  await page.locator('[data-testid="suggested-group-choice"] input').nth(1).check();
+  await expect(page.getByTestId('suggested-blocked')).toBeVisible();
+  await look('a parallel group that would have too few members');
+  await page.locator('[data-testid="suggested-group-choice"] input').first().check();
+  await page.locator('.drawer button.primary').click();
+  await expect(page.getByTestId('suggested-partial')).toBeVisible();
+  await look('a save that stopped part way');
+  refuse = null;
+  await page.locator('.drawer button.primary').click();
+  await expect(page.getByTestId('suggested-saved')).toBeVisible();
+  await look('a save that is done');
+  await page.keyboard.press('Escape');
+  await page.getByTestId('suggested-providers-toggle').click();
+  await look('the expanded providers directory');
+  await page.getByTestId('suggested-provider').first().getByRole('button').click();
+  await expect(page.getByTestId('suggested-protocol')).toBeVisible();
+  await page.locator('[data-testid="suggested-protocol"] input').last().check();
+  await expect(page.getByTestId('suggested-row')).toHaveCount(1);
+  await look('a provider, with plain DNS chosen');
+  expect(problems, 'English text the pseudo locale left').toEqual([]);
+  await clean(page, sent);
+});
+
+// REQ: UPS-004 — under a cluster whose configuration comes from Git the tab says so (and has no buttons), in the pseudo locale too.
+test('api_012 pseudo locale leaves no literal text: the suggested upstreams tab under Git', async ({ page }) => {
+  const sent = await watch(page);
+  declare('failover: router');
+  await page.route('**/api/v1/presets/upstreams', (r) => r.fulfill({ json: SUGGESTED }));
+  await signIn(page);
+  // After the sign-in: the dashboard reads the whole cluster view, which this answer is not.
+  await page.route('**/api/v1/cluster', (r) => r.fulfill({ json: { authority: 'gitops' } }));
+  await open(page, '/upstreams', '[data-testid="entry-row"]');
+  await page.getByTestId('tab-suggested').click();
+  await expect(page.getByTestId('suggested-git-note')).toBeVisible();
+  await expect(page.getByTestId('suggested-set').first().getByRole('button')).toHaveCount(0);
+  expect(await leftovers(page), 'the tab under Git').toEqual([]);
   await clean(page, sent);
 });
 

@@ -14,6 +14,90 @@
 # Addresses come from each provider's public documentation. The nightly online smoke test
 # (crates/telltale-upstream/tests/presets_online.rs) resolves example.com through every entry.
 
+# ------------------------------------------- Suggested sets (the installer's upstream choices)
+#
+# REQ: UPS-004 (ADR-281). Each [[set]] is one choice of the guided installer's upstream menu
+# (deploy/systemd/install.sh), written out as the explicit entries the installer writes: the same
+# names, URL text, TLS names and bootstrap servers, the strategy it picks (`failover` for one
+# member, `fastest` for several) and its English wording as `title`. Choice 8 ("your own") is the
+# Add form. The test `ups_004_sets_equal_the_installer` reads install.sh and holds the two equal, so
+# change both together. A set's `id` is never a provider's `id`.
+#   id, title            identity and the installer's English text
+#   installer_choice     its number in the installer's menu
+#   strategy             the group strategy the installer writes for it
+#   entry                the entries: name, url, and tls_server_name / bootstrap where it writes them
+
+[[set]]
+id = "cloudflare-quad9-tls"
+title = "Cloudflare and Quad9, encrypted (DNS over TLS), whichever is faster"
+installer_choice = 1
+strategy = "fastest"
+entry = [
+  { name = "cloudflare", url = "tls://1.1.1.1:853", tls_server_name = "cloudflare-dns.com" },
+  { name = "quad9", url = "tls://9.9.9.9:853", tls_server_name = "dns.quad9.net" },
+]
+
+[[set]]
+id = "cloudflare-tls"
+title = "Cloudflare, encrypted"
+installer_choice = 2
+strategy = "fastest"
+entry = [
+  { name = "cloudflare", url = "tls://1.1.1.1:853", tls_server_name = "cloudflare-dns.com" },
+  { name = "cloudflare-2", url = "tls://1.0.0.1:853", tls_server_name = "cloudflare-dns.com" },
+]
+
+[[set]]
+id = "quad9-tls"
+title = "Quad9, encrypted (also blocks known malware domains)"
+installer_choice = 3
+strategy = "fastest"
+entry = [
+  { name = "quad9", url = "tls://9.9.9.9:853", tls_server_name = "dns.quad9.net" },
+  { name = "quad9-2", url = "tls://149.112.112.112:853", tls_server_name = "dns.quad9.net" },
+]
+
+[[set]]
+id = "google-tls"
+title = "Google, encrypted"
+installer_choice = 4
+strategy = "fastest"
+entry = [
+  { name = "google", url = "tls://8.8.8.8:853", tls_server_name = "dns.google" },
+  { name = "google-2", url = "tls://8.8.4.4:853", tls_server_name = "dns.google" },
+]
+
+[[set]]
+id = "adguard-tls"
+title = "AdGuard, encrypted (also blocks ads)"
+installer_choice = 6
+strategy = "fastest"
+entry = [
+  { name = "adguard", url = "tls://94.140.14.14:853", tls_server_name = "dns.adguard-dns.com" },
+  { name = "adguard-2", url = "tls://94.140.15.15:853", tls_server_name = "dns.adguard-dns.com" },
+]
+
+[[set]]
+id = "cloudflare-quad9-plain"
+title = "Cloudflare and Quad9, plain DNS (for networks that block port 853)"
+installer_choice = 7
+strategy = "fastest"
+entry = [
+  { name = "cloudflare", url = "udp://1.1.1.1" },
+  { name = "quad9", url = "udp://9.9.9.9" },
+]
+
+[[set]]
+id = "alidns-dnspod"
+title = "Alibaba (AliDNS, plain DNS) and Tencent (DNSPod, encrypted), whichever is faster"
+installer_choice = 9
+strategy = "fastest"
+entry = [
+  { name = "alibaba", url = "udp://223.5.5.5" },
+  { name = "alibaba-2", url = "udp://223.6.6.6" },
+  { name = "tencent", url = "tls://dot.pub:853", bootstrap = ["119.29.29.29"] },
+]
+
 # ---------------------------------------------------------------- Pi-hole presets (all of them)
 
 [[preset]]
@@ -190,6 +274,7 @@ endpoint = [
   { url = "udp://94.140.14.14" },
   { url = "udp://94.140.15.15" },
   { url = "tls://94.140.14.14", tls_server_name = "dns.adguard-dns.com" },
+  { url = "tls://94.140.15.15", tls_server_name = "dns.adguard-dns.com" },
   { url = "https://dns.adguard-dns.com/dns-query" },
   { url = "quic://dns.adguard-dns.com" },
 ]
@@ -224,32 +309,6 @@ endpoint = [
   { url = "tls://94.140.14.140", tls_server_name = "unfiltered.adguard-dns.com" },
   { url = "https://unfiltered.adguard-dns.com/dns-query" },
   { url = "quic://unfiltered.adguard-dns.com" },
-]
-
-[[preset]]
-id = "mullvad"
-name = "Mullvad DNS (no filtering)"
-homepage = "https://mullvad.net/en/help/dns-over-https-and-dns-over-tls"
-sources = ["technitium"]
-filtering = "none"
-dnssec = true
-ecs = false
-endpoint = [
-  { url = "tls://194.242.2.2", tls_server_name = "dns.mullvad.net" },
-  { url = "https://dns.mullvad.net/dns-query" },
-]
-
-[[preset]]
-id = "mullvad-adblock"
-name = "Mullvad DNS (ads + trackers)"
-homepage = "https://mullvad.net/en/help/dns-over-https-and-dns-over-tls"
-sources = ["technitium"]
-filtering = "ads"
-dnssec = true
-ecs = false
-endpoint = [
-  { url = "tls://194.242.2.3", tls_server_name = "adblock.dns.mullvad.net" },
-  { url = "https://adblock.dns.mullvad.net/dns-query" },
 ]
 
 [[preset]]

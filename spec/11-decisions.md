@@ -6236,3 +6236,90 @@ The provenance chips (T53.1: what the file's entry says, beside the stored one) 
 **Checks that pin the decision:** `ops_005 every kind of entry says, under "overrides the file" and "hidden", ...`, `ops_005 the sentence is plain text under the badge, ...`, `ops_005 the real server: an override made in the web UI says it, ...`, `ops_005 pseudo locale leaves no literal text: ...`, and the two 360 px cases (`ui/tests/e2e/20-config-source-notes.spec.ts`); `obs_015_a_refused_merge_on_the_live_path_sets_the_reason_and_the_node_serves_its_files`, `obs_015_the_next_reload_that_is_not_refused_clears_the_reason`, `obs_015_a_read_of_the_pins_diff_neither_sets_nor_clears_the_reason`, `obs_015_the_reason_holds_no_value_and_no_address`, `obs_015_a_promoted_primary_that_carries_on_says_it_runs_without_its_stored_settings`, `obs_015_a_replica_that_applies_a_cluster_version_applies_no_stored_settings_so_it_refuses_none`, `obs_015_a_replica_without_a_usable_cluster_version_merges_the_stored_settings_and_can_say_so`, `obs_015_the_start_up_load_says_when_the_stored_settings_are_refused`, `obs_015_the_start_up_and_the_reload_put_their_configuration_in_force_through_one_function` (`api_backend_managed_base_tests.rs`); `obs_015_a_node_without_its_stored_settings_stays_ready` (`http_tests.rs`); `obs_015_stored_settings_not_applied_is_a_degraded_node_reason`, `obs_040_every_reason_carries_its_parameters`, `obs_040_the_reason_parameters_are_in_the_docs` (`health.rs`); `obs_010_every_health_reason_has_an_alert_kind_or_a_reason_not_to` (`alerts.rs`); `obs_015_a_refused_merge_names_the_key_path_of_its_first_error_and_nothing_else` (`managed.rs`); the Playwright cases of `12-health-says.spec.ts`; `deploy/helm/config-source-test.sh` (run by the CI helm job).
 
 REQ: OPS-005, OPS-002, API-002, OBS-015.
+
+## ADR-281 — Suggested upstreams in the web UI: the installer's choices as catalog data, one read route, saved with the existing write routes (Proposed)
+
+*The number ADR-281 is provisional: it may change when the work is merged with other batches.*
+
+**Context:** UPS-004, API-002, AGT-001, AGT-004, DOC-006, ADR-048, ADR-069, ADR-262. UPS-004 promised that a preset is one click in the UI and expands into explicit entries. The Upstream servers card only had a form for typing one server at a time, while the guided installer offers eight ready choices (its upstream menu, 1 to 7 and 9; 8 is "your own") that exist only as shell. The catalog (`presets/upstreams.toml`) holds the providers, not these choices. `telltale-api` does not depend on `telltale-upstream`, so a route that reads the catalog is implemented by the backend, like the services catalog. No write route takes several entries and may replace one that exists.
+
+**Decision:**
+- **The installer's choices are catalog data.** `[[set]]` tables in `presets/upstreams.toml` hold, for each choice, an `id` (never a preset's), the installer's English wording as `title`, `installer_choice`, `strategy` (`failover` for one member, `fastest` for several, as the installer writes) and explicit `entry` tables with the installer's own names (`cloudflare`, `cloudflare-2`, ...), URL text (`tls://1.1.1.1:853`), TLS names and bootstrap servers. The test `ups_004_sets_equal_the_installer` reads the English block and the `write_config` table of `deploy/systemd/install.sh` and holds the two equal as plain strings, so changing one without the other fails; a comment in the installer says so. The `adguard` preset gains `tls://94.140.15.15` (the installer already used it).
+- **Providers are computed, not copied.** The providers are the catalog presets without `params` (23 of 25). For each of `tls`, `https` and `udp` that a provider offers, the entries are what `Preset::expand` writes for that protocol (plain DNS: IPv4 addresses only, as the installer writes it), so names (`quad9-tls-1`) and bootstrap rules stay in one place and equal `telltale presets show`.
+- **One read route, no parameters:** `GET /api/v1/presets/upstreams`, beside `/presets/lists`, answers `{sets: [{id, title, installerChoice, strategy, entries}], providers: [{id, name, homepage, filtering, dnssec, ecs, protocols: [{protocol, entries}]}]}`. An entry is `{name, url, tls_server_name?, bootstrap?}`, with the keys of the body of `PUT /api/v1/upstreams/{name}` (snake case, as that body writes them); the other keys are camel case like their neighbours. Any signed-in role reads it; an API token needs `config:read`. The catalog is compiled in, so every node answers it from its own backend. The path is not `/upstreams/presets` (spec/07's earlier name): `PUT /upstreams/{name}` would make a request for an upstream named `presets` ambiguous.
+- **The page saves with the existing routes**, in sequence, with `If-Match` on every call (the configuration version of the last answer): each upstream not already there, then the group read again from `config/entries` and written back as `{...its definition, members}`, so its `backup`, `parallel_fanout` and `node_only` stay. What results is explicit entries; no set or preset id is stored.
+- **The tab's own behaviour.** On the Upstream servers card, **Suggested upstreams** lists the sets, a *Your own server* card (the usual form) and the providers; **Choose** opens a drawer with the exact entries (*New*, *Already there*, *Changes `<name>`*) and the group `default`: *Add to its members* (preselected), *Replace its members*, *No group*, or *Create the group* when it does not exist (with the set's strategy). Two checks block **Add** with a plain message: a `parallel` group left with fewer members than its fanout, and a new member that is also a backup. Viewers see the cards without buttons, and so does anyone where the cluster's configuration comes from Git; there an operator also sees one note above the cards that says so (nothing is added from this tab; add it to the configuration in the Git repository), and a viewer does not, because their reason is their role. While a save runs the choices are locked and the drawer stays open; what the save did is said once the preview shows it.
+
+**Alternatives considered:**
+- *A new write route that takes a set and applies it in one change:* all or nothing, but a second write path to keep in step with the first, with its own validation, audit and cluster forwarding. Left for later.
+- *`settings/import`:* atomic, but it never replaces an entry (it cannot change `default`) and agents cannot use it.
+- *Expanding in the page:* a second copy of the naming and bootstrap rules in TypeScript that drifts from the Rust one.
+- *Sets built from presets by a rule (`first two TLS endpoints of cloudflare`):* shorter data, but the installer's names (`cloudflare-2`) and mixed protocols (choice 9) would still need exceptions, and equality with the installer would be argued rather than tested.
+
+**Consequences:**
+- A node holds the entries of a set only if it was set up with that choice (the installer) or after the set was saved, so the page says "already there" by address (the same address with its default port written or not, and the same TLS name, under any name; the group then takes the name that is stored).
+- Replacing a same-named server is allowed after the preview says so: the *Changes `<name>`* chip shows the old address beside the new one, and a save replaces it. A replaced server keeps none of its other settings (weight, timeout, proxy, headers, pins and the rest are those of a new server, because `PUT /upstreams/{name}` writes the whole definition and the pins and CA belong to the old address); the preview says so under the row when the stored server has any.
+- Each saved upstream is its own change: N upstreams and a group are N+1 configuration versions, and each one rebuilds the upstream pool. A failure part way leaves the earlier upstreams stored and the page names what was and was not saved (nothing is rolled back); no answer uses an upstream no group lists (idle upstreams are still health-probed about every 30 seconds), and sending the same entries again changes nothing. The first `If-Match` is the configuration version read (the `ETag` of a small read) before the stored entries, so a change made after the preview is a 412 that stores nothing; a stale `If-Match` is refused the same way on every later call.
+- `docs/api/openapi.json` gains one path (131) and five schemas; the generated UI types follow. The release binary grows by the catalog data and one handler.
+
+**Not done:** an atomic one-change save; an MCP read tool and the `tls_server_name` and `bootstrap` fields of `plan_update_upstreams` (a tool and its plan fields together, as `presets/lists` has none); presets that need an ID of the person's own (`nextdns`, `controld`: the ID is never sent to the server in this design); IPv6 and DNS over QUIC choices; "Test these"; titles in other languages (they are the installer's English text, as the lists' titles are); a set of IPv6 addresses (the sets are IPv4 like the installer).
+
+**Checks that pin the decision:** `ups_004_sets_equal_the_installer`, `ups_004_set_ids_are_unique_and_never_a_preset_id`, `ups_004_every_set_and_provider_entry_is_valid_config`, `ups_004_providers_omit_the_presets_that_need_an_id`, `ups_004_provider_entries_follow_expand`, `ups_004_the_suggested_upstreams_are_a_viewers_read_and_have_the_ui_shape`, `ups_004_an_agent_reads_the_suggested_upstreams_with_config_read`, `ups_004_the_backend_answers_with_the_catalog`, `ups_004_a_suggested_set_is_saved_by_the_calls_the_web_ui_makes`, `clu_002_federated_covers_every_backend_read`, `api_001_openapi_is_served_and_documents_every_route`; in the browser, `ui/tests/e2e/upstream-presets.spec.ts` (the preview, the calls and their `If-Match`, a failure on an upstream or on the group, a close while a save runs, Add pressed twice, a 403, a lost connection, the 412 without its hint, a replace, a changed server's settings, the note under Git for an operator and none for a viewer or before the configuration source is known), and the tab and a chosen set in the pseudo-locale and 360 px specs (`8-i18n-pseudo.spec.ts`, `8-i18n-fit.spec.ts`).
+
+REQ: UPS-004, API-002, AGT-001, AGT-004, DOC-006.
+
+## ADR-282 — Retire the Mullvad preset, set and installer choice 5; the number 5 is not reused (Proposed)
+
+*The number ADR-282 is provisional: it may change when the work is merged with other batches.*
+
+**Context:** UPS-004, OPS-004, ADR-214, ADR-281. Mullvad announced that its public encrypted DNS service ends on 2 November 2026 (its help page for DNS over HTTPS and DNS over TLS and a post of 3 September 2026 say so). A probe on 14 December 2026 found TCP port 853 of `194.242.2.2` closed, while port 853 of a Quad9 address answered from the same machine, so the probe itself worked. The catalog listed two Mullvad presets (`mullvad`, `mullvad-adblock`), the guided installer offered it as choice 5 of its upstream menu, and ADR-281 made that choice a suggested set (`mullvad-tls`), so a person who picked any of them would get an upstream that does not answer. The installer's menu numbers stay as they are, because an answer stream fed with `--interactive` relies on them (ADR-214).
+
+**Decision:**
+- **The two presets, the set and choice 5 are removed.** `presets/upstreams.toml` has 23 presets (21 of them offer entries as providers; `nextdns` and `controld` need an ID) and seven sets. The English and Chinese messages `upstream_5` and the installer's `5)` arm of the config table are gone.
+- **The number 5 is not reused.** The menu lists 1, 2, 3, 4, 6, 7, 8 and 9; 6 to 9 keep their meaning. An answer of 5, also `05`, is refused like any other invalid answer: `choose` asks again with its usual wording, and after three tries keeps the default (1), so no empty group is written. `choose` takes an optional fifth argument that names the number; no new prompt or message is added.
+- **The checks follow.** The test `ups_004_sets_equal_the_installer` expects the menu `[1, 2, 3, 4, 6, 7, 9]` and seven sets; the counting tests say 21 providers; `guided-e2e.sh` keeps proving the numbers 6 to 9, checks 14 menu claims (seven choices, two languages) and that an answer of 5 is refused.
+- **Nothing else changes.** The guides and the specification no longer name a Mullvad choice. The catalog's schema gets no new key.
+
+**Alternatives considered:**
+- *Hide it only in the web UI, with a `retired` flag in the catalog:* the installer and `telltale presets list|show` would still offer it, and every reader of the catalog would have to learn the key. Rejected: a removed entry needs no flag.
+- *Keep it:* a ready choice that does not answer. Rejected.
+- *Renumber the menu so that 6 becomes 5:* an answer stream written for the old menu would pick another provider without a word. Rejected (ADR-214).
+- *Keep a line `5) no longer available` in the menu:* a dead line in two languages for every later reader. Rejected.
+- *A prompt of its own for an answer of 5:* new wording to translate and to keep. Rejected: the existing invalid-answer path says what is needed.
+
+**Consequences:**
+- An `--interactive` answer stream that answered 5 now takes the invalid-answer path: the question is asked again, so the stream is read one answer further along than it was written; the default (Cloudflare and Quad9, encrypted) is kept after three refusals. Such a stream is better rewritten with another number.
+- A config that already holds an upstream named `mullvad` is not touched: the installer and `telltale presets show` only write new entries, and nothing reads the catalog while the node runs.
+- ADR-281's counts (eight sets, 23 of 25 presets) are seven and 21 of 23 from here on; `GET /api/v1/presets/upstreams` answers seven sets and 21 providers.
+- The nightly online check of the catalog no longer asks those four endpoints.
+
+**Not done:** a notice on a node that still lists an upstream named `mullvad` (the upstream health already shows one that does not answer); a `retired` key in the catalog schema.
+
+**Checks that pin the decision:** `ups_004_sets_equal_the_installer`, `ups_004_providers_omit_the_presets_that_need_an_id`, `ups_004_provider_entries_follow_expand`, `ups_004_the_backend_answers_with_the_catalog`, and in `deploy/systemd/guided-e2e.sh` `ops_004_upstream_menu_numbers_are_stable`, `ops_004_retired_upstream_choice_is_refused` and `ops_004_menu_says_what_it_writes`.
+
+REQ: UPS-004, OPS-004.
+
+## ADR-283 — Core web UI bundle budget raised to 425 KiB gzipped; two-tier Suggested upstreams layout (Proposed)
+
+*The number ADR-283 is provisional: it may change when the work is merged with other batches.*
+
+**Context:** API-005, UPS-004, API-011, API-012, ADR-036, ADR-189, ADR-274, ADR-281. After ADR-274 removed the previous dashboard (dropping the core UI bundle from 396.6 to 388.0 KiB), subsequent features (`FailoverTest`, `UpstreamPresets`, dynamic token permissions, i18n) brought the core UI bundle on `main` to **399.7 KiB** of the 400.0 KiB gzipped limit (308 bytes remaining). Meanwhile, the **Suggested upstreams** tab (`UpstreamPresets.svelte`) stacked the 7 installer bundles and 21 individual providers in identical flat rows with no top heading, no provider attribute badges, no configured-state indicators, and an always-"Add" drawer CTA, making it hard to tell the two sections apart.
+
+**Decision:**
+- **Raise the core UI bundle budget from 400 KiB to 425 KiB gzipped** (`ui/scripts/postbuild.mjs`, `spec/07-api-and-ui.md`, `ui/README.md`, `ui/DESIGN-HANDOFF.md`). The other three budgets stay unchanged: each language ≤ 80 KiB, all languages together ≤ 400 KiB, and the translator template ≤ 64 KiB. Container image size remains within the 16 MiB gate (`NFR-001`).
+- **Two-tier Suggested upstreams UX (`docs/design/suggested-upstreams-ux.md`):**
+  - **Ready-made setups** (top, 2-column card grid): explicitly framed as the installer's complete combinations, with a `Recommended` badge on choice 1, transport/server summaries (raw `strategy: names` in Advanced mode only), and live `In default` / `Added` badges read from stored entries.
+  - **Individual providers** (bottom, collapsible disclosure): closed by default in Simple mode and open in Advanced mode (`ADR-036`), with category filter pills (`All`, `Unfiltered`, `Malware`, `Ads`, `Family`), an `Encrypted only` toggle, and protocol/filtering/`Plain DNS only` badges (plus `DNSSEC`/`ECS` in Advanced mode) rendered from the fields `GET /api/v1/presets/upstreams` already returns.
+  - **Custom server footer & drawer clarity:** Replace the inline `Your own server` row inside the sets list with a footer prompt mentioning NextDNS and Control D; show explicit removed members under `Replace`, an `Already configured — nothing to change.` note on no-op previews, and truthful primary button labels (`Add`, `Save changes`, `Replace in default`).
+  - **GitOps contract preserved:** ADR-281's GitOps warning note and hidden mutation buttons stay unchanged.
+
+**Alternatives considered:**
+- *Keep the 400 KiB core cap by removing or moving help topics (`docs/help/topics.json`, 26 KiB gz) or brand icons (`brands.ts`, 36 KiB gz) out of the core budget:* larger refactor touching unrelated subsystems; deferred unless the image size gate is threatened.
+- *Trim the Suggested upstreams redesign to fit in 308 bytes:* not feasible without leaving the UX confusion unresolved.
+
+**Consequences:**
+- Core UI gzipped size moves from 399.7 KiB to ~401.8 KiB (~23 KiB headroom under the new 425 KiB cap; ~2 KiB impact on the embedded binary).
+- Draft Simplified Chinese translations for the new `upstreamPresets` strings keep `zh-Hans` at 80% coverage (matching commit `5000323b`) pending review by the Chinese pack owner.
+- E2E tests in `ui/tests/e2e/upstream-presets.spec.ts` and `ui/tests/e2e/8-i18n-pseudo.spec.ts` cover the disclosure, status badges, provider filters, removal preview, and truthful CTA labels.
+
+REQ: API-005, UPS-004, API-011, API-012.

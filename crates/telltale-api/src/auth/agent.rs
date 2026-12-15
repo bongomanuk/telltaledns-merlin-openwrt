@@ -288,6 +288,8 @@ pub fn required(method: &Method, path: &str) -> Need {
             }
             "/api/v1/lists"
             | "/api/v1/presets/lists"
+            // REQ: UPS-004 (ADR-281) — the suggested upstreams read like the suggested lists.
+            | "/api/v1/presets/upstreams"
             | "/api/v1/services"
             | "/api/v1/groups"
             | "/api/v1/clients"

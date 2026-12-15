@@ -386,6 +386,9 @@ networkPolicy:
   dnsFrom: []
   apiFrom: []
   metricsFrom: []
+  # REQ: CLU-009 — extra CIDRs allowed to reach the cluster port (9443) in `mode: scaled`
+  # (e.g. nodes outside Kubernetes such as a Pi). Empty: only this release's own pods.
+  clusterFrom: []
 
 podAnnotations: {}
 podLabels: {}

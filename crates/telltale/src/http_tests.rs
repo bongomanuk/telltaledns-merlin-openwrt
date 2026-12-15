@@ -2201,3 +2201,173 @@ fn obs_011_metrics_include_upstream_won_total() {
         "{text}"
     );
 }
+
+/// REQ: OBS-005, API-005 (F-02) — both the standalone metrics router (`http::router`) and the
+/// API router (`http::api_router`) attach baseline browser security headers on every response
+/// (including `/metrics`, `/livez`, and `403` from `only_allowed`), and `/api/v1/*` carries
+/// `Cache-Control: no-store`.
+#[tokio::test]
+async fn obs_005_f02_metrics_and_api_routers_include_security_headers() {
+    use tower::ServiceExt as _;
+
+    let src = Arc::new(sources());
+    allow_only(&src, &["127.0.0.0/8"]);
+    let state = Arc::new(telltale_store::state::State::in_memory().unwrap());
+    let auth = Arc::new(telltale_api::auth::Auth::new(
+        state,
+        telltale_api::auth::Settings::default(),
+    ));
+
+    let send = |app: HttpRouter, uri: &'static str, peer: [u8; 4]| async move {
+        let req = axum::http::Request::builder()
+            .uri(uri)
+            .extension(ConnectInfo(SocketAddr::from((peer, 40000))))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        app.oneshot(req).await.unwrap()
+    };
+
+    let check_headers = |r: &Response, label: &str| {
+        assert_eq!(r.headers()["x-content-type-options"], "nosniff", "{label}");
+        assert_eq!(r.headers()["x-frame-options"], "DENY", "{label}");
+        assert_eq!(r.headers()["referrer-policy"], "no-referrer", "{label}");
+        assert_eq!(
+            r.headers()["content-security-policy"],
+            telltale_api::API_CSP,
+            "{label}"
+        );
+    };
+
+    // Standalone metrics listener: /metrics, /livez, and 403.
+    let r = send(router(Arc::clone(&src)), "/metrics", [127, 0, 0, 1]).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    check_headers(&r, "metrics /metrics");
+
+    let r = send(router(Arc::clone(&src)), "/livez", [127, 0, 0, 1]).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    check_headers(&r, "metrics /livez");
+
+    let r = send(router(Arc::clone(&src)), "/metrics", [10, 1, 2, 3]).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    check_headers(&r, "metrics 403");
+
+    // API listener: /livez, /api/v1/auth/status (with no-store), and 403.
+    let r = send(
+        api_router(Arc::clone(&src), Arc::clone(&auth)),
+        "/livez",
+        [127, 0, 0, 1],
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    check_headers(&r, "api /livez");
+
+    let r = send(
+        api_router(Arc::clone(&src), Arc::clone(&auth)),
+        "/api/v1/auth/status",
+        [127, 0, 0, 1],
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    check_headers(&r, "api /api/v1/auth/status");
+    assert_eq!(r.headers()["cache-control"], "no-store");
+
+    let r = send(
+        api_router(Arc::clone(&src), auth),
+        "/api/v1/auth/status",
+        [10, 1, 2, 3],
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    check_headers(&r, "api 403");
+}
+
+/// REQ: NFR-001, API-003 (F-03) — plain-HTTP `http::serve_with_limits` preserves
+/// `ConnectInfo<SocketAddr>`, enforces the concurrent connection cap (releasing permits on close),
+/// and closes slow-header connections after `header_timeout`.
+#[tokio::test]
+async fn nfr_001_f03_plain_http_caps_connections_and_times_out_slow_headers() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpStream;
+
+    let app = HttpRouter::new().route(
+        "/who",
+        get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.ip().to_string() }),
+    );
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let addr = serve_with_limits(
+        "127.0.0.1:0".parse().unwrap(),
+        app.clone(),
+        2,
+        Duration::from_secs(5),
+        async {
+            let _ = stop_rx.await;
+        },
+    )
+    .await
+    .unwrap();
+
+    // Hold 2 connections open with incomplete headers.
+    let mut h1 = TcpStream::connect(addr).await.unwrap();
+    h1.write_all(b"GET /who HTTP/1.1\r\n").await.unwrap();
+    let mut h2 = TcpStream::connect(addr).await.unwrap();
+    h2.write_all(b"GET /who HTTP/1.1\r\n").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 3rd connection exceeds cap and is closed immediately.
+    let mut over = TcpStream::connect(addr).await.unwrap();
+    let _ = over
+        .write_all(b"GET /who HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await;
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), over.read_to_end(&mut buf)).await;
+    assert!(
+        !String::from_utf8_lossy(&buf).contains("200 OK"),
+        "connection past cap must not be served: {:?}",
+        String::from_utf8_lossy(&buf)
+    );
+
+    // Closing one held connection frees a permit; ConnectInfo still reports 127.0.0.1.
+    drop(h1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut ok_conn = TcpStream::connect(addr).await.unwrap();
+    ok_conn
+        .write_all(b"GET /who HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), ok_conn.read_to_end(&mut resp))
+        .await
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&resp);
+    assert!(
+        text.contains("200 OK") && text.ends_with("127.0.0.1"),
+        "expected 200 OK with ConnectInfo IP: {text:?}"
+    );
+    drop(h2);
+    let _ = stop_tx.send(());
+
+    // Slow-header connection is closed once header_timeout elapses.
+    let (_stop_tx2, stop_rx2) = tokio::sync::oneshot::channel::<()>();
+    let slow_addr = serve_with_limits(
+        "127.0.0.1:0".parse().unwrap(),
+        app,
+        8,
+        Duration::from_millis(150),
+        async {
+            let _ = stop_rx2.await;
+        },
+    )
+    .await
+    .unwrap();
+    let mut slow = TcpStream::connect(slow_addr).await.unwrap();
+    slow.write_all(b"GET /who HTTP/1.1\r\n").await.unwrap();
+    let mut read_buf = [0u8; 64];
+    let closed = tokio::time::timeout(Duration::from_secs(2), slow.read(&mut read_buf))
+        .await
+        .expect("slow header connection timed out cleanly");
+    assert!(
+        matches!(closed, Ok(0) | Err(_)),
+        "expected EOF/reset: {closed:?}"
+    );
+}

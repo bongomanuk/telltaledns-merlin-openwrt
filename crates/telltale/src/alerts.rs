@@ -948,19 +948,36 @@ fn render(
         AlertKind::Ntfy => {
             let mut h = vec![
                 ("Title".to_owned(), title),
-                ("Priority".to_owned(), if n.firing { "high" } else { "default" }.to_owned()),
-                ("Tags".to_owned(), if n.firing { "warning" } else { "white_check_mark" }.to_owned()),
+                (
+                    "Priority".to_owned(),
+                    if n.firing { "high" } else { "default" }.to_owned(),
+                ),
+                (
+                    "Tags".to_owned(),
+                    if n.firing {
+                        "warning"
+                    } else {
+                        "white_check_mark"
+                    }
+                    .to_owned(),
+                ),
             ];
             if let Some(t) = token {
                 h.push(("Authorization".to_owned(), format!("Bearer {t}")));
             }
             (text, "text/plain", h)
         }
-        AlertKind::Gotify => (
-            serde_json::json!({ "title": title, "message": text, "priority": if n.firing { 8 } else { 4 } }).to_string(),
-            "application/json",
-            Vec::new(),
-        ),
+        AlertKind::Gotify => {
+            let mut h = Vec::new();
+            if let Some(t) = token {
+                h.push(("X-Gotify-Key".to_owned(), t.to_owned()));
+            }
+            (
+                serde_json::json!({ "title": title, "message": text, "priority": if n.firing { 8 } else { 4 } }).to_string(),
+                "application/json",
+                h,
+            )
+        }
         AlertKind::Telegram => (format!("{title}\n{text}"), "text/plain", Vec::new()),
         // REQ: OBS-010 — the `*` around the title are ours and stay markup; the text is escaped.
         AlertKind::Slack => (
@@ -983,15 +1000,13 @@ async fn deliver_email(
     n: &Notice,
     node: &str,
 ) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let (host, port, security) = crate::smtp::parse_url(d.url.as_str())?;
     let login = match (&d.username, &d.password_file) {
-        (Some(u), Some(f)) => Some((
-            u.to_string(),
-            std::fs::read_to_string(f.as_str())
-                .map_err(|e| format!("{}: {e}", f.as_str()))?
-                .trim()
-                .to_owned(),
-        )),
+        (Some(u), Some(f)) => {
+            let pw = read_secret_file_async(f.to_string(), "password_file", deadline).await?;
+            Some((u.to_string(), pw.trim().to_owned()))
+        }
         _ => None,
     };
     let extra_roots = match &d.tls_ca {
@@ -1033,7 +1048,7 @@ async fn deliver_email(
         subject,
         body,
     };
-    tokio::time::timeout(Duration::from_secs(60), crate::smtp::send(&server, &m))
+    tokio::time::timeout_at(deadline, crate::smtp::send(&server, &m))
         .await
         .map_err(|_| "timed out".to_owned())?
 }
@@ -1083,28 +1098,26 @@ fn telegram_url(api: &str, token: &str) -> Result<String, String> {
     Ok(format!("{api}/bot{token}/sendMessage"))
 }
 
-/// REQ: OBS-010 (ADR-209) — the most `bot_token_file` may hold, in bytes (a bot token is about 46).
-const BOT_TOKEN_FILE_MAX: u64 = 4096;
+/// REQ: OBS-010 (ADR-209) — the most a credential file (`bot_token_file`, `token_file`,
+/// `password_file`, `webhook_secret_file`) may hold, in bytes.
+pub(crate) const SECRET_FILE_MAX: u64 = 4096;
 
-/// REQ: OBS-010 (ADR-209) — what `bot_token_file` at `path` holds. It must be a regular file of
-/// at most [`BOT_TOKEN_FILE_MAX`] bytes, checked before it is opened, so a FIFO or a device is
-/// refused and never opened. The open never waits (what the name points at may change after the
-/// check), the file is checked again as opened, and at most one byte more than the limit is read.
-/// Blocking: the delivery calls it on a blocking thread. The errors name the path, never what the
-/// file holds.
-fn read_bot_token(path: &str) -> Result<String, String> {
+/// REQ: OBS-010 (ADR-209) — reads a credential file (`field`, e.g. `token_file`) at `path`.
+/// It must be a regular file of at most [`SECRET_FILE_MAX`] bytes, checked before it is opened,
+/// so a FIFO or a device is refused and never opened. The open never waits (what the name points
+/// at may change after the check), the file is checked again as opened, and at most one byte
+/// more than the limit is read. Blocking: async callers run it on a blocking thread via
+/// [`read_secret_file_async`]. The errors name the path and `field`, never what the file holds.
+pub(crate) fn read_secret_file(path: &str, field: &str) -> Result<String, String> {
     use std::io::Read as _;
-    let not_regular = || format!("{path}: not a regular file (`bot_token_file` must name one)");
-    let too_big = || {
-        format!(
-            "{path}: larger than {BOT_TOKEN_FILE_MAX} bytes (`bot_token_file` holds only the bot's token)"
-        )
-    };
+    let not_regular = || format!("{path}: not a regular file (`{field}` must name one)");
+    let too_big =
+        || format!("{path}: larger than {SECRET_FILE_MAX} bytes (`{field}` holds only a secret)");
     let meta = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
     if !meta.is_file() {
         return Err(not_regular());
     }
-    if meta.len() > BOT_TOKEN_FILE_MAX {
+    if meta.len() > SECRET_FILE_MAX {
         return Err(too_big());
     }
     let file = open_without_waiting(path).map_err(|e| format!("{path}: {e}"))?;
@@ -1116,13 +1129,28 @@ fn read_bot_token(path: &str) -> Result<String, String> {
         return Err(not_regular());
     }
     let mut held = Vec::new();
-    file.take(BOT_TOKEN_FILE_MAX + 1)
+    file.take(SECRET_FILE_MAX + 1)
         .read_to_end(&mut held)
         .map_err(|e| format!("{path}: {e}"))?;
-    if !u64::try_from(held.len()).is_ok_and(|n| n <= BOT_TOKEN_FILE_MAX) {
+    if !u64::try_from(held.len()).is_ok_and(|n| n <= SECRET_FILE_MAX) {
         return Err(too_big());
     }
     String::from_utf8(held).map_err(|_| format!("{path}: not UTF-8 text"))
+}
+
+/// REQ: OBS-010 (ADR-209) — reads a credential file on a blocking thread, never on an async
+/// runtime worker, bounded by `deadline`.
+async fn read_secret_file_async(
+    path: String,
+    field: &'static str,
+    deadline: tokio::time::Instant,
+) -> Result<String, String> {
+    let read = tokio::task::spawn_blocking(move || read_secret_file(&path, field));
+    match tokio::time::timeout_at(deadline, read).await {
+        Ok(Ok(held)) => held,
+        Ok(Err(_)) => Err(format!("reading `{field}` failed")),
+        Err(_) => Err(format!("timed out reading `{field}`")),
+    }
 }
 
 /// Opens `path` to read without waiting: a FIFO put there after the check opens at once (and is
@@ -1214,18 +1242,18 @@ async fn deliver_with(
     if d.kind == AlertKind::Email {
         return deliver_email(d, rule, n, node).await;
     }
+    // The delivery's 10 s: secret-file reads and the HTTP request share them.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     // REQ: OBS-010 — only ntfy and Gotify send a token: other kinds never read `token_file`.
     let token = match (&d.token_file, d.kind) {
         (Some(f), AlertKind::Ntfy | AlertKind::Gotify) => Some(
-            std::fs::read_to_string(f.as_str())
-                .map_err(|e| format!("{}: {e}", f.as_str()))?
+            read_secret_file_async(f.to_string(), "token_file", deadline)
+                .await?
                 .trim()
                 .to_owned(),
         ),
         _ => None,
     };
-    // The delivery's 10 s: Telegram's token read and the request share them.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let (mut body, mut ct, headers) = render(d, token.as_deref(), rule, n, node);
     let mut url = d.url.to_string();
     // Telegram's bot token, kept to leave it out of a refusal's text.
@@ -1240,22 +1268,14 @@ async fn deliver_with(
             .to_string();
         // REQ: OBS-010 (ADR-209) — read on a blocking thread, never on a runtime worker, and
         // within the delivery's time.
-        let read = tokio::task::spawn_blocking(move || read_bot_token(&path));
-        let secret = match tokio::time::timeout_at(deadline, read).await {
-            Ok(Ok(held)) => held?,
-            Ok(Err(_)) => return Err("reading `bot_token_file` failed".to_owned()),
-            Err(_) => return Err("timed out reading `bot_token_file`".to_owned()),
-        };
+        let secret = read_secret_file_async(path, "bot_token_file", deadline).await?;
         url = telegram_url(telegram_api, &secret)?;
         bot_token = secret;
         ct = "application/json";
     }
     if d.kind == AlertKind::Gotify {
-        url = format!(
-            "{}/message?token={}",
-            url.trim_end_matches('/'),
-            token.as_deref().unwrap_or_default()
-        );
+        // REQ: OBS-010 — Gotify's token goes in `X-Gotify-Key` (set by `render`), not `?token=`.
+        url = format!("{}/message", url.trim_end_matches('/'));
     }
     let mut req = http::Request::post(url)
         .header("content-type", ct)
@@ -3894,6 +3914,155 @@ mod tests {
                     "the form doesn't offer it and NOT_IN_PICKER doesn't say why"
                 }
             );
+        }
+    }
+
+    /// REQ: OBS-010 — Gotify's token is sent via the `X-Gotify-Key` header, never interpolated
+    /// into a `?token=` query string.
+    #[tokio::test]
+    async fn obs_010_f07_gotify_sends_token_in_x_gotify_key_header() {
+        let n = Notice {
+            rule: 0,
+            subject: "quad9".into(),
+            summary: "quad9 is down".into(),
+            firing: true,
+        };
+        let (_, _, h) = render(
+            &dest_of(AlertKind::Gotify),
+            Some("app&tok=1"),
+            "upstreams",
+            &n,
+            "pi",
+        );
+        assert!(
+            h.contains(&("X-Gotify-Key".into(), "app&tok=1".into())),
+            "{h:?}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gotify-token");
+        std::fs::write(&file, "app&tok=1\n").unwrap();
+        let (api, got) = bot_api_fake("200 OK", r#"{"id":1}"#.to_owned()).await;
+        let d = AlertDestination {
+            url: telltale_config::SafeString::new(api.as_str()).unwrap(),
+            token_file: Some(telltale_config::SafeString::new(file.to_str().unwrap()).unwrap()),
+            ..dest_of(AlertKind::Gotify)
+        };
+        let client = telltale_filter::fetch::Client::new(
+            Arc::new(telltale_filter::fetch::SystemResolver),
+            &[],
+        )
+        .unwrap();
+        deliver_with(&client, &d, "upstreams", &n, "pi", TELEGRAM_API)
+            .await
+            .unwrap();
+        let (head, body) = tokio::time::timeout(Duration::from_secs(10), got)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            head.starts_with("POST /message HTTP/1.1\r\n"),
+            "token must not be in query string: {head}"
+        );
+        assert!(!head.contains("?token="), "no query token: {head}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("x-gotify-key: app&tok=1\r\n"),
+            "missing X-Gotify-Key header: {head}"
+        );
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["title"], "upstreams: quad9");
+        assert_eq!(v["message"], "quad9 is down");
+    }
+
+    /// REQ: OBS-010 (ADR-209) — ntfy/Gotify `token_file` and Email `password_file` use the same
+    /// bounded, non-blocking regular-file secret reader as Telegram's `bot_token_file`.
+    #[tokio::test]
+    async fn obs_010_f07_ntfy_gotify_and_email_secret_files_are_bounded_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big-secret");
+        std::fs::write(&big, "S".repeat(5000)).unwrap();
+        let client = telltale_filter::fetch::Client::new(
+            Arc::new(telltale_filter::fetch::SystemResolver),
+            &[],
+        )
+        .unwrap();
+        let n = Notice {
+            rule: 0,
+            subject: "test".into(),
+            summary: "a test".into(),
+            firing: true,
+        };
+        let api = closed_api();
+        for kind in [AlertKind::Ntfy, AlertKind::Gotify] {
+            let d = AlertDestination {
+                url: telltale_config::SafeString::new(api.as_str()).unwrap(),
+                token_file: Some(telltale_config::SafeString::new(big.to_str().unwrap()).unwrap()),
+                ..dest_of(kind)
+            };
+            let err = deliver_with(&client, &d, "Test", &n, "pi", TELEGRAM_API)
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("4096") && err.contains("token_file") && !err.contains("SSSS"),
+                "{kind:?}: {err}"
+            );
+        }
+        let mail = AlertDestination {
+            kind: AlertKind::Email,
+            url: telltale_config::SafeString::new("smtp+insecure://127.0.0.1:9").unwrap(),
+            from: Some(telltale_config::SafeString::new("a@example.test").unwrap()),
+            to: vec![telltale_config::SafeString::new("b@example.test").unwrap()],
+            username: Some(telltale_config::SafeString::new("user").unwrap()),
+            password_file: Some(telltale_config::SafeString::new(big.to_str().unwrap()).unwrap()),
+            ..dest_of(AlertKind::Email)
+        };
+        let err = deliver_with(&client, &mail, "Test", &n, "pi", TELEGRAM_API)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("4096") && err.contains("password_file") && !err.contains("SSSS"),
+            "email: {err}"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{CWD, FileType, Mode};
+            let fifo = dir.path().join("fifo-secret");
+            rustix::fs::mknodat(CWD, &fifo, FileType::Fifo, Mode::from_raw_mode(0o600), 0).unwrap();
+            for path in [
+                fifo.as_path(),
+                std::path::Path::new("/dev/null"),
+                dir.path(),
+            ] {
+                let p = telltale_config::SafeString::new(path.to_str().unwrap()).unwrap();
+                let ntfy = AlertDestination {
+                    url: telltale_config::SafeString::new(api.as_str()).unwrap(),
+                    token_file: Some(p.clone()),
+                    ..dest_of(AlertKind::Ntfy)
+                };
+                let err = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    deliver_with(&client, &ntfy, "Test", &n, "pi", TELEGRAM_API),
+                )
+                .await
+                .expect("must not block on non-regular file")
+                .unwrap_err();
+                assert!(err.contains("regular file"), "{}: {err}", path.display());
+
+                let email = AlertDestination {
+                    password_file: Some(p),
+                    ..mail.clone()
+                };
+                let err = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    deliver_with(&client, &email, "Test", &n, "pi", TELEGRAM_API),
+                )
+                .await
+                .expect("must not block on non-regular file")
+                .unwrap_err();
+                assert!(err.contains("regular file"), "{}: {err}", path.display());
+            }
         }
     }
 

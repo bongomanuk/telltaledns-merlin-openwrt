@@ -1546,6 +1546,10 @@ impl Backend for Federated {
     fn services(&self) -> Vec<telltale_api::model::ServiceInfo> {
         self.local.services()
     }
+    // REQ: UPS-004 (ADR-281) — the suggested upstreams are compiled in too.
+    fn upstream_presets(&self) -> Result<telltale_api::model::UpstreamPresets, Problem> {
+        self.local.upstream_presets()
+    }
     // Updates are per node: the one serving the UI checks.
     fn check_updates(
         &self,

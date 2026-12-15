@@ -501,6 +501,51 @@
           "type": "object"
         }
       }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "description": "REQ: OPS-002, CLU-009 \u2014 NetworkPolicy ingress rules for DNS, UI/API, metrics, and the scaled cluster port.",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "dnsFrom": {
+          "type": "array",
+          "description": "CIDRs allowed to query DNS. Empty: anyone.",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(\\d{1,3}\\.){3}\\d{1,3}/([0-9]|[12][0-9]|3[0-2])$|^[0-9a-fA-F]*:[0-9a-fA-F:.]*/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$"
+          }
+        },
+        "apiFrom": {
+          "type": "array",
+          "description": "CIDRs allowed to reach the UI and API. Empty: anyone.",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(\\d{1,3}\\.){3}\\d{1,3}/([0-9]|[12][0-9]|3[0-2])$|^[0-9a-fA-F]*:[0-9a-fA-F:.]*/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$"
+          }
+        },
+        "metricsFrom": {
+          "type": "array",
+          "description": "CIDRs allowed to scrape Prometheus metrics. Empty: anyone.",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(\\d{1,3}\\.){3}\\d{1,3}/([0-9]|[12][0-9]|3[0-2])$|^[0-9a-fA-F]*:[0-9a-fA-F:.]*/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$"
+          }
+        },
+        "clusterFrom": {
+          "type": "array",
+          "description": "REQ: CLU-009 \u2014 extra CIDRs allowed to reach the cluster port (9443) in mode: scaled (for nodes outside Kubernetes). Empty: only this release's own pods.",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(\\d{1,3}\\.){3}\\d{1,3}/([0-9]|[12][0-9]|3[0-2])$|^[0-9a-fA-F]*:[0-9a-fA-F:.]*/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$"
+          }
+        }
+      }
     }
   }
 }

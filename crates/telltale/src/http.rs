@@ -223,6 +223,9 @@ pub(crate) fn router(src: Arc<Sources>) -> HttpRouter {
             Arc::clone(&src),
             only_allowed,
         ))
+        .layer(middleware::from_fn(
+            telltale_api::security_headers_middleware,
+        ))
         .with_state(src)
 }
 
@@ -254,7 +257,18 @@ pub(crate) fn api_router(src: Arc<Sources>, auth: Arc<telltale_api::auth::Auth>)
         .route("/healthz", get(|| async { "ok\n" }))
         .route("/readyz", get(readyz).with_state(Arc::clone(&src)))
         .layer(middleware::from_fn_with_state(src, only_allowed))
+        .layer(middleware::from_fn(
+            telltale_api::security_headers_middleware,
+        ))
 }
+
+/// REQ: NFR-001, API-003 — maximum concurrent accepted TCP connections on the API and metrics
+/// HTTP listeners, bounding memory and file descriptors on Pi-class hosts.
+pub(crate) const MAX_HTTP_CONNS: usize = 256;
+
+/// REQ: API-003, NFR-001 — how long a plain-HTTP connection may take to send its request headers
+/// (matching `api_tls`).
+pub(crate) const HTTP_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Serves `app` until `shutdown` resolves.
 pub(crate) async fn serve(
@@ -262,13 +276,84 @@ pub(crate) async fn serve(
     app: HttpRouter,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<SocketAddr> {
+    serve_with_limits(addr, app, MAX_HTTP_CONNS, HTTP_HEADER_TIMEOUT, shutdown).await
+}
+
+/// Serves `app` over HTTP/1.1 with a concurrent connection cap, header read timeout,
+/// `ConnectInfo<SocketAddr>` extraction, and graceful shutdown.
+pub(crate) async fn serve_with_limits(
+    addr: SocketAddr,
+    app: HttpRouter,
+    max_conns: usize,
+    header_timeout: std::time::Duration,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<SocketAddr> {
+    use std::convert::Infallible;
+    use std::time::Duration;
+
+    use axum::body::Body;
+    use hyper::body::Incoming;
+    use hyper::service::Service as _;
+    use hyper_util::rt::{TokioIo, TokioTimer};
+    use hyper_util::service::TowerToHyperService;
+    use tokio::sync::{Semaphore, watch};
+
+    async fn stopped(stop: &mut watch::Receiver<bool>) {
+        let _ = stop.wait_for(|s| *s).await;
+    }
+
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
-    let app = app.into_make_service_with_connect_info::<SocketAddr>();
+    let slots = Arc::new(Semaphore::new(max_conns.max(1)));
+    let (stop_tx, stop) = watch::channel(false);
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown)
-            .await;
+        shutdown.await;
+        let _ = stop_tx.send(true);
+    });
+    tokio::spawn(async move {
+        let mut stopping = stop.clone();
+        loop {
+            let accepted = tokio::select! {
+                r = listener.accept() => r,
+                () = stopped(&mut stopping) => return,
+            };
+            let Ok((tcp, peer)) = accepted else {
+                // Out of file descriptors and the like: don't spin.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            };
+            let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                tracing::debug!(%peer, max_conns, "http: connection limit reached; closing");
+                drop(tcp);
+                continue;
+            };
+            let _ = tcp.set_nodelay(true);
+            let (app, mut conn_stop) = (app.clone(), stop.clone());
+            tokio::spawn(async move {
+                let _permit = permit;
+                let svc =
+                    hyper::service::service_fn(move |mut req: axum::http::Request<Incoming>| {
+                        let app = TowerToHyperService::new(app.clone());
+                        async move {
+                            req.extensions_mut().insert(ConnectInfo(peer));
+                            let resp = app.call(req.map(Body::new)).await?;
+                            Ok::<_, Infallible>(resp)
+                        }
+                    });
+                let conn = hyper::server::conn::http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(header_timeout)
+                    .serve_connection(TokioIo::new(tcp), svc);
+                tokio::pin!(conn);
+                tokio::select! {
+                    _ = conn.as_mut() => {}
+                    () = stopped(&mut conn_stop) => {
+                        conn.as_mut().graceful_shutdown();
+                        let _ = conn.await;
+                    }
+                }
+            });
+        }
     });
     Ok(bound)
 }

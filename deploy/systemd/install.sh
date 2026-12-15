@@ -150,7 +150,6 @@ msg_en() {
     upstream_2) printf '%s' 'Cloudflare, encrypted' ;;
     upstream_3) printf '%s' 'Quad9, encrypted (also blocks known malware domains)' ;;
     upstream_4) printf '%s' 'Google, encrypted' ;;
-    upstream_5) printf '%s' 'Mullvad, encrypted' ;;
     upstream_6) printf '%s' 'AdGuard, encrypted (also blocks ads)' ;;
     upstream_7) printf '%s' 'Cloudflare and Quad9, plain DNS (for networks that block port 853)' ;;
     upstream_8) printf 'your own: %s' "$2" ;;
@@ -336,7 +335,6 @@ msg_zh_hans() {
     upstream_2) printf '%s' 'Cloudflare，加密' ;;
     upstream_3) printf '%s' 'Quad9，加密（也会拦截已知的恶意域名）' ;;
     upstream_4) printf '%s' 'Google，加密' ;;
-    upstream_5) printf '%s' 'Mullvad，加密' ;;
     upstream_6) printf '%s' 'AdGuard，加密（也会拦截广告）' ;;
     upstream_7) printf '%s' 'Cloudflare 和 Quad9，明文 DNS（适用于封锁 853 端口的网络）' ;;
     upstream_8) printf '你自己的：%s' "$2" ;;
@@ -685,15 +683,17 @@ plain_number() {
 }
 
 # A number from 1 to max (or 0 when zero is allowed); asks again on anything else, then gives up
-# on the default after three tries (so piped answers can't loop).
-choose() { # prompt default max [allow-zero]
+# on the default after three tries (so piped answers can't loop). A fifth argument names one number
+# of that range that is not offered any more (REQ: OPS-004, ADR-282): it is refused like any other
+# invalid answer.
+choose() { # prompt default max [allow-zero] [retired]
   _tries=0
   while :; do
     ask "$1" "$2"
     plain_number
     case "$REPLY" in
       *[!0123456789]*|'') ;;
-      *) if [ "$REPLY" -le "$3" ] && { [ "$REPLY" -ge 1 ] || [ "${4:-}" = zero ]; }; then return; fi ;;
+      *) if [ "$REPLY" -le "$3" ] && { [ "$REPLY" -ge 1 ] || [ "${4:-}" = zero ]; } && [ "$REPLY" != "${5:-}" ]; then return; fi ;;
     esac
     _tries=$((_tries + 1))
     if [ "$_tries" -ge 3 ]; then REPLY="$2"; return; fi
@@ -824,11 +824,13 @@ guided() {
   echo
   msg upstreams_title
   # REQ: OPS-004 — the numbers stay as they are (answer streams fed with --interactive rely on
-  # them): a new choice takes the next number, after "your own server".
-  for i in 1 2 3 4 5 6 7; do printf '   %s) %s\n' "$i" "$(upstream_label "$i")"; done
+  # them): a new choice takes the next number, after "your own server". Choice 5 was retired
+  # (ADR-282) and its number is not reused: it is not listed, and an answer of 5 is refused like any
+  # other invalid answer (`choose` asks again, then keeps the default).
+  for i in 1 2 3 4 6 7; do printf '   %s) %s\n' "$i" "$(upstream_label "$i")"; done
   printf '   8) %s\n' "$(msg upstream_own)"
   printf '   9) %s\n' "$(upstream_label 9)"
-  choose ask_which_indented "$UPSTREAMS" 9
+  choose ask_which_indented "$UPSTREAMS" 9 "" 5
   UPSTREAMS=$REPLY
   if [ "$UPSTREAMS" = 8 ]; then
     ask ask_address "udp://192.168.1.1"
@@ -964,12 +966,14 @@ write_config() { # file
       fi
       echo
     }
+    # The suggested sets in presets/upstreams.toml (the web UI's "Suggested upstreams") are held equal
+    # to the choices below by the test ups_004_sets_equal_the_installer: change them together.
     case "$UPSTREAMS" in
       1) up cloudflare "tls://1.1.1.1:853" cloudflare-dns.com; up quad9 "tls://9.9.9.9:853" dns.quad9.net; M='"cloudflare", "quad9"' ;;
       2) up cloudflare "tls://1.1.1.1:853" cloudflare-dns.com; up cloudflare-2 "tls://1.0.0.1:853" cloudflare-dns.com; M='"cloudflare", "cloudflare-2"' ;;
       3) up quad9 "tls://9.9.9.9:853" dns.quad9.net; up quad9-2 "tls://149.112.112.112:853" dns.quad9.net; M='"quad9", "quad9-2"' ;;
       4) up google "tls://8.8.8.8:853" dns.google; up google-2 "tls://8.8.4.4:853" dns.google; M='"google", "google-2"' ;;
-      5) up mullvad "tls://194.242.2.2:853" dns.mullvad.net; M='"mullvad"' ;;
+      # 5 was retired (ADR-282): the menu refuses it, and its number is not reused.
       6) up adguard "tls://94.140.14.14:853" dns.adguard-dns.com; up adguard-2 "tls://94.140.15.15:853" dns.adguard-dns.com; M='"adguard", "adguard-2"' ;;
       7) up cloudflare "udp://1.1.1.1"; up quad9 "udp://9.9.9.9"; M='"cloudflare", "quad9"' ;;
       8) up mine "$CUSTOM_URL" "$CUSTOM_SNI"; M='"mine"' ;;

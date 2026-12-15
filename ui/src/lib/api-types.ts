@@ -2368,6 +2368,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/presets/upstreams": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Suggested upstreams.
+         * @description The upstream servers the guided installer offers, as sets with its own wording, and the public
+         *     resolvers of the built-in catalog by protocol (`tls`, `https`, `udp`), each as the entries to
+         *     create: a name and the body of `PUT /api/v1/upstreams/{name}`. Nothing is stored by this call;
+         *     a set is applied by sending its entries to the upstream routes and then the group.
+         */
+        get: operations["upstream_presets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/queries": {
         parameters: {
             query?: never;
@@ -10085,6 +10108,84 @@ export interface components {
             /** Format: int64 */
             requests: number;
         };
+        /**
+         * @description One upstream to create: its name, and the body of `PUT /api/v1/upstreams/{name}` (keys as that
+         *     body writes them).
+         */
+        UpstreamPresetEntry: {
+            /**
+             * @description Given when `url` holds a host name: the addresses of the servers that resolve it. Absent
+             *     otherwise.
+             */
+            bootstrap?: string[];
+            /** @example cloudflare */
+            name: string;
+            /**
+             * @description The certificate name to check, for a TLS address given as an IP address.
+             * @example cloudflare-dns.com
+             */
+            tls_server_name?: string | null;
+            /** @example tls://1.1.1.1:853 */
+            url: string;
+        };
+        /** @description A provider's entries in one protocol. */
+        UpstreamPresetProtocol: {
+            entries: components["schemas"]["UpstreamPresetEntry"][];
+            /**
+             * @description `tls`, `https` or `udp`.
+             * @example tls
+             */
+            protocol: string;
+        };
+        /** @description A public resolver of the catalog. */
+        UpstreamPresetProvider: {
+            dnssec: boolean;
+            /** @description Whether the service forwards EDNS Client Subnet. */
+            ecs: boolean;
+            /** @description `none`, `malware`, `family` or `ads`. */
+            filtering: string;
+            homepage: string;
+            /** @example quad9 */
+            id: string;
+            /** @example Quad9 (filtered, DNSSEC) */
+            name: string;
+            /**
+             * @description The protocols it offers among `tls`, `https` and `udp` (plain DNS), in that order, with the
+             *     entries for each: IPv4 addresses only.
+             */
+            protocols: components["schemas"]["UpstreamPresetProtocol"][];
+        };
+        /** @description One of the installer's upstream choices. */
+        UpstreamPresetSet: {
+            entries: components["schemas"]["UpstreamPresetEntry"][];
+            /**
+             * @description Never a provider's ID.
+             * @example cloudflare-quad9-tls
+             */
+            id: string;
+            /**
+             * Format: int32
+             * @description Its number in the installer's menu.
+             */
+            installerChoice: number;
+            /**
+             * @description The group strategy the installer writes for it: `failover` for one member, else `fastest`.
+             * @example fastest
+             */
+            strategy: string;
+            /** @description The installer's English wording for the choice. */
+            title: string;
+        };
+        /**
+         * @description REQ: UPS-004 (ADR-281) — the upstreams the web UI suggests: the installer's sets and the
+         *     providers of the built-in catalog, as the entries to create.
+         */
+        UpstreamPresets: {
+            /** @description The providers that need no ID of the person's own, in catalog order. */
+            providers: components["schemas"]["UpstreamPresetProvider"][];
+            /** @description The installer's choices, in its menu order. */
+            sets: components["schemas"]["UpstreamPresetSet"][];
+        };
         /** @description REQ: OBS-019 — one upstream's answers since start. */
         UpstreamQuality: {
             /** Format: int64 */
@@ -15414,6 +15515,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ListPreset"][];
+                };
+            };
+        };
+    };
+    upstream_presets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The suggested sets and providers. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpstreamPresets"];
                 };
             };
         };

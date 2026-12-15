@@ -743,6 +743,13 @@ pub trait Backend: Send + Sync + 'static {
     fn services(&self) -> Vec<crate::model::ServiceInfo> {
         Vec::new()
     }
+    /// REQ: UPS-004 (ADR-281) — the suggested upstreams: the installer's sets and the catalog's
+    /// providers, as the entries to create. Compiled in, so the same on every node.
+    fn upstream_presets(&self) -> Result<model::UpstreamPresets, Problem> {
+        Err(Problem::unavailable(
+            "suggested upstreams aren't available on this node",
+        ))
+    }
     /// REQ: OPS-004 (ADR-046) — checks the signed release index now instead of waiting for the
     /// daily check, and returns the new status. At most one check a minute: sooner, the
     /// current status comes back without a fetch.
@@ -1321,7 +1328,50 @@ pub fn router(backend: Shared, auth: Arc<auth::Auth>) -> Router {
             auth,
             auth::routes::authenticate,
         ));
-    api.merge(mcp_routes).merge(well_known)
+    api.merge(mcp_routes)
+        .merge(well_known)
+        .layer(axum::middleware::from_fn(security_headers_middleware))
+}
+
+/// REQ: API-003, API-005 — default Content Security Policy for non-UI responses (API, MCP,
+/// metrics, probes, errors). Embedded UI responses set [`ui::CSP`] instead.
+pub const API_CSP: &str = "default-src 'none'; frame-ancestors 'none'";
+
+/// REQ: API-003, API-005 — attaches baseline browser security headers to `resp` without
+/// overwriting headers a handler already set (such as [`ui::CSP`] on UI pages or `Cache-Control`
+/// on `/health/overview` and immutable UI assets). When `no_store` is true and `Cache-Control`
+/// is absent, sets `Cache-Control: no-store`.
+pub fn apply_security_headers(resp: &mut Response, no_store: bool) {
+    use axum::http::{HeaderValue, header};
+    let h = resp.headers_mut();
+    h.entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    h.entry(header::X_FRAME_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("DENY"));
+    h.entry(header::REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    h.entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert_with(|| HeaderValue::from_static(API_CSP));
+    if no_store {
+        h.entry(header::CACHE_CONTROL)
+            .or_insert_with(|| HeaderValue::from_static("no-store"));
+    }
+}
+
+/// REQ: API-003, API-005 — outer middleware that applies baseline security headers to every
+/// response and `Cache-Control: no-store` by default on `/api/v1/*` and `/mcp` responses.
+pub async fn security_headers_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path();
+    let no_store = path == "/api/v1"
+        || path.starts_with("/api/v1/")
+        || path == "/mcp"
+        || path.starts_with("/mcp/");
+    let mut resp = next.run(req).await;
+    apply_security_headers(&mut resp, no_store);
+    resp
 }
 
 /// RFC 9728 metadata for `/mcp`: the resource, its authorization server (the configured OIDC
@@ -1369,6 +1419,7 @@ fn rest_router(backend: Shared, auth: Arc<auth::Auth>) -> Router {
         .route("/api/v1/queries/stream", get(queries_stream))
         .route("/api/v1/explain", get(explain))
         .route("/api/v1/presets/lists", get(list_presets))
+        .route("/api/v1/presets/upstreams", get(upstream_presets))
         .route("/api/v1/lists", get(lists))
         .route("/api/v1/groups", get(groups))
         .route("/api/v1/services", get(services))
@@ -1614,7 +1665,7 @@ async fn fallback(
     paths(
         system_info, system_health, health_overview::health_overview, system_probes, system_interfaces, maintenance_api::start, maintenance_api::end, update_api::node_update_status, update_api::node_update_request, drill_api::start, drill_api::end, drill_api::active, drill_api::list, drill_api::report, drill_api::affinity, failover_test_api::start, failover_test_api::end, failover_test_api::status, upstream_checks, shadow_lists, overblocking, update_check, plans::list, plans::approve, plans::reject, cluster, compare::cluster_compare, rhythm_api::client_rhythm, timeline::client_timeline, config_api::cluster_promote, config_api::backup_download, support_api::make, support_api::map, git_hook, stats_summary, stats_timeseries, stats_top, stats_latency, stats_slo, attribution::slo_attribution, heatmap::stats_heatmap, flow::stats_flow, latency_heatmap::latency_heatmap, latency_heatmap::latency_exemplars, queries,
         queries_stream,
-        explain, lists, list_presets, groups, services, clients, upstreams,
+        explain, lists, list_presets, upstream_presets, groups, services, clients, upstreams,
         auth::routes::status, auth::routes::setup, auth::routes::login, auth::routes::logout,
         auth::routes::get_me, auth::routes::change_password, auth::routes::totp_setup,
         auth::routes::totp_enable, auth::routes::totp_disable, auth::routes::list_tokens, auth::routes::token_scopes,
@@ -1627,7 +1678,7 @@ async fn fallback(
         config_api::put_forward, config_api::delete_forward
     ),
     components(schemas(
-        Problem, problem::Code, model::NodeUpdate, model::NodeUpdateRequest, model::NodeUpdatePending, model::NodeUpdateRun, model::NodeUpdateHeld, SystemInfo, MaskedClients, ClusterInfo, ClusterPeer, ClusterView, ClusterNode, ClusterEvent, ClusterCheck, ClusterConflict, ClusterFailover, ClusterSource, HostReport, HostInfo, HostPoint, model::RuleInput, model::RuleInfo, model::CacheNodeStats, model::AnswerRecord, model::CacheEntry, model::CacheLookup, model::CacheFlushRequest, model::CacheFlushNode, model::CacheFlushResult, model::CacheSettings, model::CacheWarmStart, model::CachePoint, model::CacheSizing, model::CacheSizingStep, model::CacheMakeup, model::CacheTopEntry, model::CacheNodeEntries, model::BlockingRequest, model::BlockingNode, model::PauseInfo, model::ConfigEntry, plans::Plan, model::ServiceInfo, PromoteRequest, model::PromotePlan, Summary, TimeBucket, TopItem, model::ClientStatusCounts, LatencyRow, QueryPage, QueryRow,
+        Problem, problem::Code, model::NodeUpdate, model::NodeUpdateRequest, model::NodeUpdatePending, model::NodeUpdateRun, model::NodeUpdateHeld, SystemInfo, MaskedClients, ClusterInfo, ClusterPeer, ClusterView, ClusterNode, ClusterEvent, ClusterCheck, ClusterConflict, ClusterFailover, ClusterSource, HostReport, HostInfo, HostPoint, model::RuleInput, model::RuleInfo, model::CacheNodeStats, model::AnswerRecord, model::CacheEntry, model::CacheLookup, model::CacheFlushRequest, model::CacheFlushNode, model::CacheFlushResult, model::CacheSettings, model::CacheWarmStart, model::CachePoint, model::CacheSizing, model::CacheSizingStep, model::CacheMakeup, model::CacheTopEntry, model::CacheNodeEntries, model::BlockingRequest, model::BlockingNode, model::PauseInfo, model::ConfigEntry, plans::Plan, model::ServiceInfo, model::UpstreamPresets, model::UpstreamPresetSet, model::UpstreamPresetProvider, model::UpstreamPresetProtocol, model::UpstreamPresetEntry, PromoteRequest, model::PromotePlan, Summary, TimeBucket, TopItem, model::ClientStatusCounts, LatencyRow, QueryPage, QueryRow,
         TailDropped,
         ScanStats, Explanation, ExplainClient, ExplainBlock, ExplainFilter, ExplainRule,
         ExplainLine, ExplainRoute, ListPreset, ListInfo, GroupInfo, ClientInfo, ClientInput, ClientChange, LocalName, RecordInput, RecordsInput, ForwardInfo, ForwardInput, ConfigChange, model::SettingsImport, model::SettingsImportEntry, AnomalyFinding, model::AnomalyAckInfo, model::AnomalyAckRequest, model::AnomalyAckResult, model::Annotation, model::AnnotationPage, model::NoteRequest, model::Health, model::HealthReason, health_overview::OverviewAnswer, health_overview::HealthOverview, health_overview::HealthSummary, health_overview::SummaryEvent, health_overview::SummaryText, health_overview::Coded, health_overview::CodedParam, health_overview::OverviewStatus, health_overview::OverviewIncident, health_overview::OverviewSignals, health_overview::ResolutionSignal, health_overview::LatencySignal, health_overview::NodesSignal, health_overview::UpstreamsSignal, health_overview::ClientsSignal, health_overview::OverviewSeries, health_overview::CauseSeries, health_overview::NodeRow, health_overview::NodeRun, health_overview::UpstreamRow, health_overview::OverviewEvent, health_overview::OverviewCheck, health_overview::MissingNode, model::NodeMaintenance, model::MaintenanceRequest, model::MaintenanceResult, model::DrillAll, model::DrillTargets, model::DrillRequest, model::DrillMode, model::DrillCheck, model::DrillTargetDevice, model::DrillStart, model::ActiveDrill, model::DrillDevice, model::DrillNodeCount, model::DrillSummary, model::DrillReport, model::DrillPage, model::AffinityNode, model::AffinityRow, model::AffinityPage, model::FailoverTestRequest, model::FailoverTestCheck, model::FailoverTestStart, model::FailoverTestProbe, model::ActiveFailoverTest, model::FailoverTestUpstream, model::FailoverTestResult, model::FailoverTestState, model::GuardReadings, model::ClusterPin, model::ClusterRollout, model::RolloutFailure, model::RolloutNode, model::RolloutStatus, model::ClusterVersion, model::ClusterVersions, model::PinRequest, model::RolloutAction, model::NodeRemoval, model::SupportPackageRequest, model::DeviceIdentity, model::IdentityEvidence, model::WorkloadEvidence, model::ExplainWorkload, model::WorkloadInfo, model::WorkloadPod, model::WorkloadPage, model::KubernetesStatus, model::MatchedDomain, model::IdentityRunnerUp, model::Simulation, model::SimulatedClass, model::SimulatedName, model::SimulatedDevice, model::SimulatedGroup, model::SimulateRequest, model::SloStatus, attribution::SloAttribution, attribution::AttributionBudget, attribution::AttributionPoint, attribution::AttributionRow, attribution::AttributionCoverage, heatmap::Heatmap, flow::QueryFlow, flow::FlowNode, flow::FlowLink, compare::NodeCompare, compare::NodeNumbers, compare::NodeSeries, compare::NodeFinding, rhythm_api::ClientRhythm, rhythm_api::RhythmDomain, timeline::DeviceTimeline, timeline::TimelineLane, timeline::TimelineEvent, latency_heatmap::LatencyHeatmap, latency_heatmap::LatencyExemplar, latency_heatmap::LatencyExemplars, model::SloObjective, model::SloBurn, model::ProbeResult, model::NetworkInterface, model::UpstreamChecks, model::UpstreamQuality, model::EdeCount, model::UpstreamDisagreement, model::ShadowListStats, model::NameCount, model::OverblockSuspect, NewDomain, VqlogResult, VqlogCost, ZoneInfo, model::RewriteInfo, model::AlertsStatus, model::FiringAlert, model::AlertDelivery, model::AlertTest, model::CheckResult, model::ListNowResult, ListShare, DhcpLease, model::DhcpLeasePush, model::DhcpLeaseIn, model::DhcpLeasePushed, UpstreamInfo, Step, TopKind,
@@ -2007,7 +2058,8 @@ async fn git_hook(
         .get("x-hub-signature-256")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    b.git_hook(sig, body.to_vec())?;
+    let body = body.to_vec();
+    blocking(move || b.git_hook(sig, body)).await?;
     Ok(axum::http::StatusCode::ACCEPTED)
 }
 
@@ -2559,6 +2611,21 @@ async fn list_presets() -> Result<Json<Vec<ListPreset>>, Problem> {
     toml::from_str::<Catalog>(include_str!("../../../presets/lists.toml"))
         .map(|c| Json(c.list))
         .map_err(|e| Problem::internal(format!("invalid built-in list catalog: {e}")))
+}
+
+/// Suggested upstreams.
+///
+/// The upstream servers the guided installer offers, as sets with its own wording, and the public
+/// resolvers of the built-in catalog by protocol (`tls`, `https`, `udp`), each as the entries to
+/// create: a name and the body of `PUT /api/v1/upstreams/{name}`. Nothing is stored by this call;
+/// a set is applied by sending its entries to the upstream routes and then the group.
+#[utoipa::path(get, path = "/api/v1/presets/upstreams", tag = "config",
+    responses((status = 200, body = model::UpstreamPresets, description = "The suggested sets and providers.")))]
+// REQ: UPS-004 (ADR-281)
+async fn upstream_presets(
+    State(b): State<Shared>,
+) -> Result<Json<model::UpstreamPresets>, Problem> {
+    b.upstream_presets().map(Json)
 }
 
 /// Filter lists and their download state.
@@ -3129,3 +3196,257 @@ async fn upstreams(State(b): State<Shared>) -> Json<Items<UpstreamInfo>> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod security_headers_tests {
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{HeaderMap, Request, StatusCode};
+    use tower::ServiceExt as _;
+
+    use super::*;
+
+    struct MinimalBackend;
+
+    impl Backend for MinimalBackend {
+        fn system_info(&self) -> SystemInfo {
+            unreachable!("not called in security_headers_tests")
+        }
+        fn timeseries(&self, _: Step, _: u64, _: u64) -> Vec<TimeBucket> {
+            Vec::new()
+        }
+        fn top(&self, _: TopKind, _: Hour, _: usize, _: Option<IpAddr>) -> Vec<TopItem> {
+            Vec::new()
+        }
+        fn latency(&self, _: LatencyBy, _: Hour) -> Vec<LatencyRow> {
+            Vec::new()
+        }
+        fn queries(&self, _: &QueryParams, _: u64, _: u64, _: usize) -> Result<QueryPage, Problem> {
+            Ok(QueryPage::default())
+        }
+        fn explain(&self, _: &ExplainParams) -> Result<Explanation, Problem> {
+            Err(Problem::unavailable("unused"))
+        }
+        fn lists(&self) -> Vec<ListInfo> {
+            Vec::new()
+        }
+        fn groups(&self) -> Vec<GroupInfo> {
+            Vec::new()
+        }
+        fn clients(&self) -> Vec<ClientInfo> {
+            Vec::new()
+        }
+        fn upstreams(&self) -> Vec<UpstreamInfo> {
+            Vec::new()
+        }
+        fn health_overview(
+            &self,
+            range: health_overview::Range,
+            detail: health_overview::Detail,
+        ) -> Result<health_overview::HealthOverview, Problem> {
+            Ok(health_overview::HealthOverview {
+                range: range.label().into(),
+                detail: detail.label().into(),
+                ..health_overview::HealthOverview::default()
+            })
+        }
+    }
+
+    fn assert_baseline_headers(h: &HeaderMap, expected_csp: &str, label: &str) {
+        assert_eq!(
+            h.get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff"),
+            "{label}: x-content-type-options"
+        );
+        assert_eq!(
+            h.get("x-frame-options").and_then(|v| v.to_str().ok()),
+            Some("DENY"),
+            "{label}: x-frame-options"
+        );
+        assert_eq!(
+            h.get("referrer-policy").and_then(|v| v.to_str().ok()),
+            Some("no-referrer"),
+            "{label}: referrer-policy"
+        );
+        assert_eq!(
+            h.get("content-security-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_csp),
+            "{label}: content-security-policy"
+        );
+    }
+
+    fn test_app() -> (Router, String) {
+        let state = Arc::new(telltale_store::state::State::in_memory().unwrap());
+        let auth = Arc::new(auth::Auth::new(state, auth::Settings::default()));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let admin = auth
+            .create_user(
+                "alice",
+                "correct horse battery staple",
+                auth::Role::Admin,
+                false,
+                now,
+            )
+            .unwrap();
+        let (tok_id, tok_secret) = (auth::crypto::random_id(), auth::crypto::random_secret());
+        auth.state()
+            .create_token(
+                &tok_id,
+                admin.id,
+                "cli",
+                &auth::crypto::secret_hash(&tok_secret),
+                "admin",
+                None,
+                now,
+            )
+            .unwrap();
+        let bearer = format!("tt_{tok_id}_{tok_secret}");
+        (router(Arc::new(MinimalBackend), auth), bearer)
+    }
+
+    /// REQ: API-003, API-005 (F-02) — API, auth, secret-creating, and API 404 responses carry
+    /// baseline browser security headers and `Cache-Control: no-store`.
+    #[tokio::test]
+    async fn api_005_f02_api_and_secret_routes_set_security_headers_and_no_store() {
+        let (app, _) = test_app();
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/auth/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_baseline_headers(r.headers(), API_CSP, "/api/v1/auth/status");
+        assert_eq!(r.headers()["cache-control"], "no-store");
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"username":"alice","password":"correct horse battery staple"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_baseline_headers(r.headers(), API_CSP, "/api/v1/auth/login");
+        assert_eq!(r.headers()["cache-control"], "no-store");
+        let cookie = r.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let login_body: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap())
+                .unwrap();
+        let csrf = login_body["csrfToken"].as_str().unwrap().to_owned();
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/tokens")
+                    .header("cookie", &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"secret-tok","scope":"read"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+        assert_baseline_headers(r.headers(), API_CSP, "POST /api/v1/tokens");
+        assert_eq!(r.headers()["cache-control"], "no-store");
+
+        let r = app
+            .oneshot(
+                Request::get("/api/v1/does-not-exist")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        assert_baseline_headers(r.headers(), API_CSP, "/api/v1/does-not-exist");
+        assert_eq!(r.headers()["cache-control"], "no-store");
+    }
+
+    /// REQ: API-003, API-005 (F-02) — `/health/overview` preserves `private, max-age=10`, `/mcp`
+    /// gets `no-store`, `.well-known` and UI 404 get baseline headers, and `/` preserves `ui::CSP`
+    /// and `Cache-Control: no-cache`.
+    #[tokio::test]
+    async fn api_005_f02_overview_mcp_and_ui_preserve_intended_headers() {
+        let (app, bearer) = test_app();
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/health/overview?range=1h&detail=summary")
+                    .header("authorization", format!("Bearer {bearer}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_baseline_headers(r.headers(), API_CSP, "/api/v1/health/overview");
+        assert_eq!(r.headers()["cache-control"], "private, max-age=10");
+
+        let r = app
+            .clone()
+            .oneshot(Request::get("/mcp").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_baseline_headers(r.headers(), API_CSP, "/mcp");
+        assert_eq!(r.headers()["cache-control"], "no-store");
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/.well-known/oauth-protected-resource")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_baseline_headers(
+            r.headers(),
+            API_CSP,
+            "/.well-known/oauth-protected-resource",
+        );
+
+        let r = app
+            .clone()
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_baseline_headers(r.headers(), ui::CSP, "/");
+        assert_eq!(r.headers()["cache-control"], "no-cache");
+
+        let r = app
+            .oneshot(
+                Request::get("/missing-asset.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        assert_baseline_headers(r.headers(), API_CSP, "/missing-asset.js");
+    }
+}

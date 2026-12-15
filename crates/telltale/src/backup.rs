@@ -401,11 +401,30 @@ fn cstr(b: &[u8]) -> String {
 /// manifest. Each entry's size and hash are checked against the manifest at the end.
 fn read_archive(
     archive: &Path,
+    sink: impl FnMut(&str, &mut dyn Read) -> Result<(), String>,
+) -> Result<Manifest, String> {
+    read_archive_with_limits(
+        archive,
+        MAX_ARCHIVE_ENTRIES,
+        MAX_ARCHIVE_BYTES,
+        MAX_TRAILING_BYTES,
+        sink,
+    )
+}
+
+/// REQ: API-007 — [`read_archive`] with explicit caps on entry count, cumulative decompressed
+/// bytes, and trailing bytes after the tar EOF block.
+fn read_archive_with_limits(
+    archive: &Path,
+    max_entries: usize,
+    max_bytes: u64,
+    max_trailing: u64,
     mut sink: impl FnMut(&str, &mut dyn Read) -> Result<(), String>,
 ) -> Result<Manifest, String> {
     let f = File::open(archive).map_err(|e| format!("{}: {e}", archive.display()))?;
-    let mut r = zstd::stream::Decoder::new(BufReader::new(f))
+    let dec = zstd::stream::Decoder::new(BufReader::new(f))
         .map_err(|e| format!("{}: not a TelltaleDNS backup ({e})", archive.display()))?;
+    let mut r = LimitedReader::new(dec, max_bytes);
     let mut seen: BTreeMap<String, (u64, String)> = BTreeMap::new();
     let mut manifest: Option<Manifest> = None;
     let mut long: Option<String> = None;
@@ -418,9 +437,15 @@ fn read_archive(
         }
         let size = u64::from_str_radix(cstr(&h[124..136]).trim(), 8).map_err(|_| bad("size"))?;
         let pad = (512 - size % 512) % 512;
+        if size > r.remaining || pad > r.remaining.saturating_sub(size) {
+            return Err(bad("archive exceeds maximum decompressed size"));
+        }
         let mut body = (&mut r).take(size);
         match h[156] {
             b'L' => {
+                if long.is_some() {
+                    return Err(bad("unexpected long name"));
+                }
                 // T10.7 — bounded: a path, not a way to fill memory.
                 if size > MAX_LONG_NAME {
                     return Err(bad("path too long"));
@@ -436,6 +461,9 @@ fn read_archive(
                     return Err(bad(&format!("unexpected path `{name}`")));
                 }
                 if name == "manifest.json" {
+                    if manifest.is_some() {
+                        return Err(bad("duplicate manifest"));
+                    }
                     if size > MAX_MANIFEST {
                         return Err(bad("manifest too large"));
                     }
@@ -445,6 +473,12 @@ fn read_archive(
                     manifest =
                         Some(serde_json::from_slice(&json).map_err(|e| bad(&e.to_string()))?);
                 } else {
+                    if seen.len() >= max_entries {
+                        return Err(bad("too many entries"));
+                    }
+                    if seen.contains_key(&name) {
+                        return Err(bad(&format!("duplicate entry `{name}`")));
+                    }
                     let mut hashing = HashingReader {
                         inner: &mut body,
                         hasher: blake3::Hasher::new(),
@@ -466,8 +500,30 @@ fn read_archive(
         io::copy(&mut body, &mut io::sink()).map_err(|e| bad(&e.to_string()))?;
         io::copy(&mut (&mut r).take(pad), &mut io::sink()).map_err(|e| bad(&e.to_string()))?;
     }
-    // Reading to the end lets zstd check its frame checksum.
-    io::copy(&mut r, &mut io::sink()).map_err(|e| bad(&e.to_string()))?;
+    // Reading to the end lets zstd check its frame checksum, bounded against trailing bombs.
+    drain_trailing(&mut r, max_trailing).map_err(|w| bad(&w))?;
+    verify_manifest(archive, manifest, &seen, max_entries)
+}
+
+fn drain_trailing<R: Read>(r: &mut R, max_trailing: u64) -> Result<(), String> {
+    let trailing =
+        io::copy(&mut r.take(max_trailing), &mut io::sink()).map_err(|e| e.to_string())?;
+    if trailing == max_trailing {
+        let mut extra = [0u8; 1];
+        if r.read(&mut extra).map_err(|e| e.to_string())? > 0 {
+            return Err("unexpected trailing data".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn verify_manifest(
+    archive: &Path,
+    manifest: Option<Manifest>,
+    seen: &BTreeMap<String, (u64, String)>,
+    max_entries: usize,
+) -> Result<Manifest, String> {
+    let bad = |what: &str| format!("{}: corrupt backup ({what})", archive.display());
     let m = manifest.ok_or_else(|| bad("no manifest"))?;
     if m.format != FORMAT {
         return Err(bad("not a TelltaleDNS backup"));
@@ -479,15 +535,57 @@ fn read_archive(
             m.version
         ));
     }
+    if m.entries.len() > max_entries {
+        return Err(bad("too many entries in manifest"));
+    }
     let want: BTreeMap<String, (u64, String)> = m
         .entries
         .iter()
         .map(|e| (e.path.clone(), (e.size, e.blake3.clone())))
         .collect();
-    if want != seen {
+    if want != *seen {
         return Err(bad("contents don't match the manifest"));
     }
     Ok(m)
+}
+
+/// Bounds total bytes read from a decompressed stream so a crafted archive cannot expand
+/// without limit (REQ: API-007).
+struct LimitedReader<R: Read> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> LimitedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            remaining: limit,
+        }
+    }
+}
+
+impl<R: Read> Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut probe = [0u8; 1];
+            return match self.inner.read(&mut probe)? {
+                0 => Ok(0),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    "archive exceeds maximum decompressed size",
+                )),
+            };
+        }
+        let max = usize::try_from(self.remaining).unwrap_or(usize::MAX);
+        let cap = buf.len().min(max);
+        let n = self.inner.read(&mut buf[..cap])?;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
 }
 
 struct HashingReader<'a, R: Read> {
@@ -512,9 +610,17 @@ pub(crate) fn show(archive: &Path) -> Result<Manifest, String> {
 
 // ------------------------------------------------------------------ restore
 
-/// The longest path entry and manifest an archive may hold (T10.7).
+/// The longest path entry, manifest, entry count, and cumulative decompressed size an archive
+/// may hold (T10.7; REQ: API-007).
 const MAX_LONG_NAME: u64 = 4096;
 const MAX_MANIFEST: u64 = 16 << 20;
+/// Generous enough for a year of hourly query log segments across multiple cluster nodes,
+/// while bounding in-memory manifest/entry maps against crafted archives.
+const MAX_ARCHIVE_ENTRIES: usize = 65_536;
+/// Accommodates large query logs (`--include-qlog`) while bounding zstd decompression bombs.
+const MAX_ARCHIVE_BYTES: u64 = 64 << 30;
+/// Trailing padding allowed after the tar zero-block EOF before zstd EOF.
+const MAX_TRAILING_BYTES: u64 = 1 << 20;
 
 /// REQ: API-007 (T10.7) — a directory the archive recorded (where it came from), used when
 /// the command doesn't name one: only an absolute path below the root, with no `..`. An archive
@@ -656,17 +762,207 @@ fn restore_staged(
             fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
         let from = stage.join(path);
-        if fs::rename(&from, &to).is_err() {
-            // Config files may live on another filesystem.
-            fs::copy(&from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
-        }
         #[cfg(unix)]
         if let Some((uid, gid)) = owner {
-            let _ = std::os::unix::fs::chown(&to, Some(uid), Some(gid));
+            let _ = std::os::unix::fs::chown(&from, Some(uid), Some(gid));
+        }
+        if fs::rename(&from, &to).is_err() {
+            // Config files may live on another filesystem: copy into a fresh 0o600 sibling
+            // temp file and rename atomically over `to` so symlinks are never followed.
+            copy_atomic_0600(
+                &from,
+                &to,
+                #[cfg(unix)]
+                owner,
+            )?;
         }
     }
     Ok(staged.len())
 }
 
+/// REQ: API-007 — cross-filesystem restore helper: creates a fresh `0o600` sibling temp file
+/// (`create_new(true)`), copies `from` into it, applies `owner` before replacement, and
+/// atomically renames over `to` (never following an existing symlink at `to`). Cleans up the
+/// temp file on any error.
+fn copy_atomic_0600(
+    from: &Path,
+    to: &Path,
+    #[cfg(unix)] owner: Option<(u32, u32)>,
+) -> Result<(), String> {
+    let parent = to.parent().unwrap_or_else(|| Path::new("."));
+    let base = to
+        .file_name()
+        .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned());
+    let pid = std::process::id();
+    let (tmp, mut dst) = {
+        let mut created = None;
+        for attempt in 0u32..1024 {
+            let candidate = parent.join(format!(".{base}.restore-{pid}-{attempt}"));
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            match opts.open(&candidate) {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("{}: {e}", candidate.display())),
+            }
+        }
+        created.ok_or_else(|| format!("{}: could not create temporary file", to.display()))?
+    };
+
+    let res = (|| -> Result<(), String> {
+        let mut src = File::open(from).map_err(|e| format!("{}: {e}", from.display()))?;
+        io::copy(&mut src, &mut dst).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        dst.flush().map_err(|e| format!("{}: {e}", tmp.display()))?;
+        drop(dst);
+        #[cfg(unix)]
+        if let Some((uid, gid)) = owner {
+            let _ = std::os::unix::fs::chown(&tmp, Some(uid), Some(gid));
+        }
+        fs::rename(&tmp, to).map_err(|e| format!("{}: {e}", to.display()))
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    fn make_archive(path: &Path, files: &[(&str, &[u8])], extra_trailing: usize) {
+        let file = File::create(path).unwrap();
+        let mut enc = zstd::stream::Encoder::new(BufWriter::new(file), 3).unwrap();
+        enc.include_checksum(true).unwrap();
+        let mut tar = TarWriter {
+            out: enc,
+            entries: Vec::new(),
+        };
+        for (name, data) in files {
+            tar.head(name, data.len() as u64).unwrap();
+            tar.out.write_all(data).unwrap();
+            tar.pad(data.len() as u64).unwrap();
+            tar.entries.push(Entry {
+                path: (*name).to_owned(),
+                size: data.len() as u64,
+                blake3: blake3::hash(data).to_hex().to_string(),
+            });
+        }
+        let manifest = Manifest {
+            format: FORMAT.into(),
+            version: VERSION,
+            telltale_version: "0.1.0".into(),
+            created: 1,
+            node: "test".into(),
+            data_dir: "/var/lib/telltale".into(),
+            config_files: Vec::new(),
+            includes_qlog: false,
+            cluster_member: false,
+            entries: tar.entries.clone(),
+        };
+        let json = serde_json::to_vec(&manifest).unwrap();
+        tar.bytes("manifest.json", &json).unwrap();
+        let mut enc = tar.finish().unwrap();
+        if extra_trailing > 0 {
+            enc.write_all(&vec![0u8; extra_trailing]).unwrap();
+        }
+        let mut w = enc.finish().unwrap();
+        w.flush().unwrap();
+    }
+
+    // REQ: API-007 — cross-filesystem restore writes a 0o600 sibling temp file and atomically
+    // renames over the destination without following symlinks, and cleans up on error.
+    #[test]
+    fn api_007_f05_cross_fs_atomic_0600_restore_does_not_follow_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let from = tmp.path().join("staged.toml");
+        fs::write(&from, b"restored = true\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let victim = tmp.path().join("victim");
+            fs::write(&victim, b"do not touch").unwrap();
+            let link = tmp.path().join("telltale.toml");
+            symlink(&victim, &link).unwrap();
+
+            copy_atomic_0600(&from, &link, None).unwrap();
+
+            assert_eq!(fs::read(&victim).unwrap(), b"do not touch");
+            let meta = fs::symlink_metadata(&link).unwrap();
+            assert!(
+                !meta.file_type().is_symlink(),
+                "symlink replaced, not followed"
+            );
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::read(&link).unwrap(), b"restored = true\n");
+
+            // Overwriting a looser-permission file produces a 0o600 file.
+            let loose = tmp.path().join("loose.toml");
+            fs::write(&loose, b"old").unwrap();
+            fs::set_permissions(&loose, fs::Permissions::from_mode(0o644)).unwrap();
+            copy_atomic_0600(&from, &loose, None).unwrap();
+            assert_eq!(
+                fs::metadata(&loose).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(fs::read(&loose).unwrap(), b"restored = true\n");
+
+            // On error (destination is a directory), temp file is cleaned up.
+            let dir_target = tmp.path().join("as_dir");
+            fs::create_dir(&dir_target).unwrap();
+            assert!(copy_atomic_0600(&from, &dir_target, None).is_err());
+            let leftovers: Vec<_> = fs::read_dir(tmp.path())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".restore-"))
+                .collect();
+            assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+        }
+    }
+
+    // REQ: API-007 — archive reading bounds entry count, cumulative decompressed bytes, and
+    // trailing data after the tar EOF block.
+    #[test]
+    fn api_007_f05_read_archive_enforces_entry_and_decompressed_byte_bounds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("multi.ttbk");
+        make_archive(
+            &archive,
+            &[
+                ("config/a.toml", b"a"),
+                ("config/b.toml", b"b"),
+                ("data/anomaly.json", b"{}"),
+                ("data/state.db", &[1u8; 2048]),
+            ],
+            0,
+        );
+        // Within limits: succeeds.
+        let m = read_archive_with_limits(&archive, 4, 1 << 20, 4096, |_, _| Ok(())).unwrap();
+        assert_eq!(m.entries.len(), 4);
+
+        // Exceeds entry cap: refused.
+        let err = read_archive_with_limits(&archive, 3, 1 << 20, 4096, |_, _| Ok(())).unwrap_err();
+        assert!(err.contains("too many entries"), "{err}");
+
+        // Exceeds cumulative decompressed byte cap: refused.
+        let err = read_archive_with_limits(&archive, 10, 1024, 4096, |_, _| Ok(())).unwrap_err();
+        assert!(err.contains("maximum decompressed size"), "{err}");
+
+        // Excessive trailing bytes after tar EOF block: refused.
+        let trailing = tmp.path().join("trailing.ttbk");
+        make_archive(&trailing, &[("config/a.toml", b"a")], 8192);
+        let err =
+            read_archive_with_limits(&trailing, 10, 1 << 20, 4096, |_, _| Ok(())).unwrap_err();
+        assert!(err.contains("trailing data"), "{err}");
+    }
+}

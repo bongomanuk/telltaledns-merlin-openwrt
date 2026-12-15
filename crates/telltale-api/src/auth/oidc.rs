@@ -350,6 +350,30 @@ fn with_causes(e: &(dyn std::error::Error + 'static)) -> String {
     out
 }
 
+/// REQ: API-004 — `end_session_endpoint` is sent to the browser on sign-out, so accept only an
+/// `https` URL (or `http` when the configured issuer itself is plain `http`, for local testing)
+/// with a host and no embedded credentials; reject `javascript:`, `data:`, control characters, and
+/// malformed values.
+fn validate_end_session_endpoint(raw: &str, allow_http: bool) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = openidconnect::url::Url::parse(raw).ok()?;
+    let scheme_ok = match parsed.scheme() {
+        "https" => true,
+        "http" => allow_http,
+        _ => false,
+    };
+    if !scheme_ok
+        || !parsed.has_host()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    Some(parsed.into())
+}
+
 /// Asks the provider (3 requests); the failure says what to tell a person and what to log.
 async fn fetch_provider(
     fetch: &Fetch,
@@ -361,6 +385,7 @@ async fn fetch_provider(
         class: CLASS_BAD_ISSUER,
         cause: e.to_string(),
     })?;
+    let allow_http = issuer.url().scheme() == "http";
     let metadata = CoreProviderMetadata::discover_async(issuer, &http)
         .await
         .map_err(|e| FetchFailure {
@@ -376,7 +401,7 @@ async fn fetch_provider(
         "{}/.well-known/openid-configuration",
         p.issuer.trim_end_matches('/')
     );
-    let end_session = match axum::http::Request::get(&doc_url).body(Vec::new()) {
+    let raw_end_session = match axum::http::Request::get(&doc_url).body(Vec::new()) {
         Ok(req) => fetch(req)
             .await
             .ok()
@@ -384,6 +409,16 @@ async fn fetch_provider(
             .and_then(|v| v.get("end_session_endpoint")?.as_str().map(str::to_owned)),
         Err(_) => None,
     };
+    let end_session = raw_end_session.and_then(|raw| {
+        let valid = validate_end_session_endpoint(&raw, allow_http);
+        if valid.is_none() {
+            tracing::warn!(
+                provider = %p.id,
+                "ignoring OIDC end_session_endpoint with disallowed scheme or invalid URL"
+            );
+        }
+        valid
+    });
     Ok(Discovered {
         metadata,
         end_session,
@@ -1260,5 +1295,54 @@ mod tests {
             assert_eq!(safe_return(Some(bad)), "/#/", "{bad}");
         }
         assert_eq!(safe_return(None), "/#/");
+    }
+
+    // REQ: API-004 — `end_session_endpoint` only accepts `https` (or `http` when the configured
+    // issuer itself is plain `http`); unsafe schemes, userinfo, control characters, and malformed
+    // URLs are dropped.
+    #[test]
+    fn api_004_end_session_endpoint_rejects_unsafe_schemes() {
+        assert_eq!(
+            validate_end_session_endpoint("https://idp.example/logout", false).as_deref(),
+            Some("https://idp.example/logout")
+        );
+        assert_eq!(
+            validate_end_session_endpoint("https://idp.example/logout?foo=1", false).as_deref(),
+            Some("https://idp.example/logout?foo=1")
+        );
+        // Plain http is rejected unless the configured issuer allows http.
+        assert_eq!(
+            validate_end_session_endpoint("http://idp.example/logout", false),
+            None
+        );
+        assert_eq!(
+            validate_end_session_endpoint("http://idp.example/logout", true).as_deref(),
+            Some("http://idp.example/logout")
+        );
+        for bad in [
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "file:///etc/passwd",
+            "//evil.example/logout",
+            "/relative/logout",
+            "https://user:pass@idp.example/logout",
+            "https://idp.example/logout\r\nX-Test: 1",
+            "https://",
+            "not a url",
+            "",
+        ] {
+            assert_eq!(
+                validate_end_session_endpoint(bad, false),
+                None,
+                "reject (https only): {bad:?}"
+            );
+            assert_eq!(
+                validate_end_session_endpoint(bad, true),
+                None,
+                "reject (http allowed): {bad:?}"
+            );
+        }
     }
 }

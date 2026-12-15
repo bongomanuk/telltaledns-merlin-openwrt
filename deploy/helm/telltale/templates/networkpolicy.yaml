@@ -58,9 +58,17 @@ spec:
               app.kubernetes.io/component: upgrade-hook
     {{- end }}
     {{- if include "telltale.scaled" . }}
-    # REQ: CLU-009 — the cluster port: resolver pods and nodes outside Kubernetes join here.
+    # REQ: CLU-009 — the cluster port: only this release's pods may join, plus any extra CIDRs
+    # in `networkPolicy.clusterFrom` (for nodes outside Kubernetes).
     - ports:
         - { port: cluster, protocol: TCP }
+      from:
+        - podSelector:
+            matchLabels:
+              {{- include "telltale.podLabels" . | nindent 14 }}
+        {{- range $np.clusterFrom }}
+        - ipBlock: { cidr: {{ . | quote }} }
+        {{- end }}
     {{- end }}
     - ports:
         - { port: metrics, protocol: TCP }

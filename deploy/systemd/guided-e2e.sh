@@ -39,7 +39,8 @@ cmp -s "$f" deploy/compose/telltale.toml || fail "Enter at the first question di
 # lists, listen [+ address], resolved, admin [+ user, password, again], days, detail, confirm.
 f=$(run guided-defaults '2\n\n\n\n\n\n\n\n\n\ny\n')
 grep -q 'url = "tls://1.1.1.1:853"' "$f" && grep -q 'name = "hagezi-pro"' "$f" || { cat "$f"; fail "guided defaults"; }
-for up in 1 2 3 4 5 6 7; do
+# (5 was retired and is not a choice any more: it is refused, below.)
+for up in 1 2 3 4 6 7; do
   run "up-$up" "2\n1\n$up\n\n\n\n\n\n\ny\n" >/dev/null
 done
 # The mainland-China pair (9): AliDNS as plain DNS (its provider documents the free service as UDP and
@@ -62,9 +63,13 @@ f=$(run custom-plain '2\n\n8\n192.168.1.1\n1 2 3 4 5 6\n\n\n\n\n\ny\n')
 grep -q 'url = "udp://192.168.1.1"' "$f" || { cat "$f"; fail "plain custom upstream"; }
 [ "$(grep -c '^\[\[list\]\]' "$f")" = 6 ] || { cat "$f"; fail "six lists"; }
 # REQ: OPS-004 — the upstream menu keeps its numbers from one version to the next, so an answer
-# stream fed with --interactive gets the choice it was written for: 7 is plain Cloudflare and Quad9
-# and 8 your own server, as before; a choice added later takes the next number (9: AliDNS and
-# DNSPod). The menu says so in both languages.
+# stream fed with --interactive gets the choice it was written for: 6 is AdGuard, 7 is plain
+# Cloudflare and Quad9 and 8 your own server, as before; a choice added later takes the next number
+# (9: AliDNS and DNSPod). The menu says so in both languages.
+f=$(run menu-6 '2\n1\n6\n\n\n\n\n\n\ny\n')
+{ grep -q 'url = "tls://94.140.14.14:853"' "$f" && grep -q 'url = "tls://94.140.15.15:853"' "$f" \
+  && [ "$(grep -c '^\[\[upstream\]\]' "$f")" = 2 ]; } \
+  || { cat "$f"; fail "ops_004_upstream_menu_numbers_are_stable: 6 isn't AdGuard"; }
 f=$(run menu-7 '2\n1\n7\n\n\n\n\n\n\ny\n')
 { grep -q 'url = "udp://1.1.1.1"' "$f" && grep -q 'url = "udp://9.9.9.9"' "$f" \
   && [ "$(grep -c '^\[\[upstream\]\]' "$f")" = 2 ]; } \
@@ -77,15 +82,47 @@ f=$(run menu-9 '2\n1\n9\n\n\n\n\n\n\ny\n')
   && [ "$(grep -c '^\[\[upstream\]\]' "$f")" = 3 ]; } \
   || { cat "$f"; fail "ops_004_upstream_menu_numbers_are_stable: 9 isn't AliDNS and DNSPod"; }
 # REQ: OPS-004 — and 9 says which of the two is plain DNS and which is encrypted.
-for line in '   7) Cloudflare and Quad9, plain DNS' '   8) Your own server' '   9) Alibaba (AliDNS, plain DNS) and Tencent (DNSPod, encrypted), whichever is faster'; do
+for line in '   6) AdGuard, encrypted' '   7) Cloudflare and Quad9, plain DNS' '   8) Your own server' '   9) Alibaba (AliDNS, plain DNS) and Tencent (DNSPod, encrypted), whichever is faster'; do
   grep -qF -- "$line" "$E/menu-9.out" || { cat "$E/menu-9.out"; fail "ops_004_upstream_menu_numbers_are_stable: the menu has no '$line'"; }
 done
 printf '2\n1\n9\n\n\n\n\n\n\nn\n' | sh deploy/systemd/install.sh --lang zh-Hans --interactive --config-only "$E/menu-zh.toml" > "$E/menu-zh.out" 2>&1 \
   || { cat "$E/menu-zh.out"; fail "ops_004_upstream_menu_numbers_are_stable: zh-Hans: install.sh exited non-zero"; }
-for line in '   7) Cloudflare 和 Quad9，明文 DNS' '   8) 你自己的服务器' '   9) 阿里（AliDNS，明文 DNS）和腾讯（DNSPod，加密），取较快的一个'; do
+for line in '   6) AdGuard，加密' '   7) Cloudflare 和 Quad9，明文 DNS' '   8) 你自己的服务器' '   9) 阿里（AliDNS，明文 DNS）和腾讯（DNSPod，加密），取较快的一个'; do
   grep -qF -- "$line" "$E/menu-zh.out" || { cat "$E/menu-zh.out"; fail "ops_004_upstream_menu_numbers_are_stable: the zh-Hans menu has no '$line'"; }
 done
 echo "ok ops_004_upstream_menu_numbers_are_stable"
+# REQ: OPS-004 (ADR-282) — choice 5 was retired and its number is not reused: the menu doesn't list it,
+# and an answer of 5 (or 05) is refused like any other invalid answer: the question is asked again
+# (here, answered with Enter: the default, 1), and after three tries the default is kept, the same
+# config as an answer of 10 (out of range) gives. No upstream is written for the retired number.
+for lang_out in "$E/menu-9.out" "$E/menu-zh.out"; do
+  # (the upstream menu is step 2; step 3, the lists, has a 5 of its own)
+  if sed -n '/^2\. /,/^3\. /p' "$lang_out" | grep -q '^   5) '; then cat "$lang_out"; fail "ops_004_retired_upstream_choice_is_refused: the menu still lists 5 ($lang_out)"; fi
+done
+f10=$(run menu-10 '2\n1\n10\n\n\n\n\n\n\n\ny\n')
+[ "$(grep -o 'Please type a number from 1 to 9\.' "$E/menu-10.out" | wc -l)" = 1 ] \
+  || { cat "$E/menu-10.out"; fail "ops_004_retired_upstream_choice_is_refused: an answer of 10 wasn't asked again once"; }
+f5=$(run menu-5 '2\n1\n5\n\n\n\n\n\n\n\ny\n')
+[ "$(grep -o 'Please type a number from 1 to 9\.' "$E/menu-5.out" | wc -l)" = 1 ] \
+  || { cat "$E/menu-5.out"; fail "ops_004_retired_upstream_choice_is_refused: an answer of 5 wasn't asked again once, as 10 is"; }
+f05=$(run menu-05 '2\n1\n05\n\n\n\n\n\n\n\ny\n')
+[ "$(grep -o 'Please type a number from 1 to 9\.' "$E/menu-05.out" | wc -l)" = 1 ] \
+  || { cat "$E/menu-05.out"; fail "ops_004_retired_upstream_choice_is_refused: an answer of 05 wasn't asked again once"; }
+f5x3=$(run menu-5-three '2\n1\n5\n5\n5\n\n\n\n\n\n\ny\n')
+[ "$(grep -o 'Please type a number from 1 to 9\.' "$E/menu-5-three.out" | wc -l)" = 2 ] \
+  || { cat "$E/menu-5-three.out"; fail "ops_004_retired_upstream_choice_is_refused: three answers of 5 weren't asked again twice, then the default"; }
+for c in "$f5" "$f05" "$f5x3"; do
+  cmp -s "$f10" "$c" || { diff "$f10" "$c" || true; fail "ops_004_retired_upstream_choice_is_refused: $c isn't the config an invalid answer gives"; }
+done
+{ grep -q 'url = "tls://1.1.1.1:853"' "$f5" && grep -q 'url = "tls://9.9.9.9:853"' "$f5" \
+  && grep -q 'members = \["cloudflare", "quad9"\]' "$f5" && [ "$(grep -c '^\[\[upstream\]\]' "$f5")" = 2 ] \
+  && ! grep -q '194\.242\.' "$f5"; } \
+  || { cat "$f5"; fail "ops_004_retired_upstream_choice_is_refused: an answer of 5 didn't keep the default upstreams"; }
+printf '2\n1\n5\n\n\n\n\n\n\n\nn\n' | sh deploy/systemd/install.sh --lang zh-Hans --interactive --config-only "$E/menu-5-zh.toml" > "$E/menu-5-zh.out" 2>&1 \
+  || { cat "$E/menu-5-zh.out"; fail "ops_004_retired_upstream_choice_is_refused: zh-Hans: install.sh exited non-zero"; }
+[ "$(grep -o '请输入 1 到 9 之间的编号。' "$E/menu-5-zh.out" | wc -l)" = 1 ] \
+  || { cat "$E/menu-5-zh.out"; fail "ops_004_retired_upstream_choice_is_refused: zh-Hans: an answer of 5 wasn't asked again once"; }
+echo "ok ops_004_retired_upstream_choice_is_refused"
 # REQ: OPS-004 — the upstream menu says what the installer writes, in English and in Chinese. For each
 # choice but 8 (your own server: what was typed), the menu line is held against the upstreams written:
 #   - a line that says "encrypted" (加密) and not "plain" (明文) writes only tls://, https://, h3:// or
@@ -104,7 +141,7 @@ menu_claims_check() { # install.sh: prints each claim that doesn't hold and, if 
   [ "$(wc -l < "$E/preset-endpoints")" -ge 40 ] || { echo "the preset endpoints couldn't be read"; return 1; }
   for lang in en zh-Hans; do
     if [ "$lang" = en ]; then enc=encrypted pl=plain; else enc=加密 pl=明文; fi
-    for n in 1 2 3 4 5 6 7 9; do
+    for n in 1 2 3 4 6 7 9; do
       cfg="$E/claims-$lang-$n.toml"; out="$E/claims-$lang-$n.out"
       printf '2\n1\n%s\n\n\n\n\n\n\ny\n' "$n" | sh "$inst" --lang "$lang" --interactive --config-only "$cfg" > "$out" 2>&1 \
         || { cat "$out"; echo "$lang $n: install.sh exited non-zero"; return 1; }
@@ -146,7 +183,7 @@ menu_claims_check() { # install.sh: prints each claim that doesn't hold and, if 
 }
 menu_claims_check deploy/systemd/install.sh > "$E/claims.out" 2>&1 \
   || { cat "$E/claims.out"; fail "ops_004_menu_says_what_it_writes: a menu line says something the installer doesn't write"; }
-grep -qx 'checked 16 choices' "$E/claims.out" || { cat "$E/claims.out"; fail "ops_004_menu_says_what_it_writes: not every choice was checked"; }
+grep -qx 'checked 14 choices' "$E/claims.out" || { cat "$E/claims.out"; fail "ops_004_menu_says_what_it_writes: not every choice was checked"; }
 # The check itself, on copies of install.sh that break each claim in turn, which must fail naming it:
 # the menu 9 this installer once had (AliDNS over TLS, as its documentation doesn't define it), a plain
 # choice that calls itself encrypted, and a mixed choice that doesn't say which part is plain.

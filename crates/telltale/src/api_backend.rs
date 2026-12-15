@@ -4590,6 +4590,63 @@ impl Backend for ApiBackend {
             .collect()
     }
 
+    // REQ: UPS-004 (ADR-281) — the suggested upstreams: the catalog's sets as written, and each
+    // provider's entries per protocol as `Preset::expand` makes them.
+    fn upstream_presets(&self) -> Result<telltale_api::model::UpstreamPresets, Problem> {
+        use telltale_api::model::{
+            UpstreamPresetEntry as Entry, UpstreamPresetProtocol, UpstreamPresetProvider,
+            UpstreamPresetSet,
+        };
+        use telltale_upstream::presets::{ExpandedUpstream, catalog, sets};
+        let entries = |from: &[ExpandedUpstream]| -> Vec<Entry> {
+            from.iter()
+                .map(|u| Entry {
+                    name: u.name.clone(),
+                    url: u.url.clone(),
+                    tls_server_name: u.tls_server_name.clone(),
+                    bootstrap: u.bootstrap.clone(),
+                })
+                .collect()
+        };
+        let invalid = |e: String| Problem::internal(format!("invalid built-in catalog: {e}"));
+        Ok(telltale_api::model::UpstreamPresets {
+            sets: sets()
+                .map_err(invalid)?
+                .iter()
+                .map(|s| UpstreamPresetSet {
+                    id: s.id.clone(),
+                    title: s.title.clone(),
+                    installer_choice: s.installer_choice,
+                    strategy: s.strategy.clone(),
+                    entries: entries(&s.entry),
+                })
+                .collect(),
+            providers: catalog()
+                .map_err(invalid)?
+                .iter()
+                .filter_map(|p| {
+                    let protocols: Vec<UpstreamPresetProtocol> = p
+                        .suggestions()
+                        .into_iter()
+                        .map(|(protocol, from)| UpstreamPresetProtocol {
+                            protocol: protocol.to_string(),
+                            entries: entries(&from),
+                        })
+                        .collect();
+                    (!protocols.is_empty()).then(|| UpstreamPresetProvider {
+                        id: p.id.clone(),
+                        name: p.name.clone(),
+                        homepage: p.homepage.clone(),
+                        filtering: p.filtering.as_str().to_owned(),
+                        dnssec: p.dnssec,
+                        ecs: p.ecs,
+                        protocols,
+                    })
+                })
+                .collect(),
+        })
+    }
+
     // REQ: FLT-009 (T7.1) — this node's pauses.
     fn blocking_state(&self) -> Vec<telltale_api::model::BlockingNode> {
         let now = crate::pipeline::unix_now();

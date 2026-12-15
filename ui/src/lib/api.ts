@@ -127,7 +127,7 @@ async function manifestOf(archive: Blob): Promise<SupportManifest> {
 }
 
 /** A request whose answer is a file: the response, once it is known to be a success. */
-async function callFile(method: string, path: string, body: unknown): Promise<Response> {
+async function callFile(method: string, path: string, body: unknown, opts: { cache?: RequestCache } = {}): Promise<Response> {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
   if (method !== 'GET' && csrf) headers['x-csrf-token'] = csrf;
   let res: Response;
@@ -136,6 +136,7 @@ async function callFile(method: string, path: string, body: unknown): Promise<Re
       method,
       headers,
       credentials: 'same-origin',
+      cache: opts.cache,
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {
@@ -149,7 +150,10 @@ async function callFile(method: string, path: string, body: unknown): Promise<Re
     } catch {
       // Not problem+json: the status text will do.
     }
-    throw new ApiError({ ...p, status: res.status, detail: p.detail ?? (text || res.statusText) });
+    const err = new ApiError({ ...p, status: res.status, detail: p.detail ?? (text || res.statusText) });
+    // As `call` does: a session that is gone signs the page out (REQ: UPS-004, a read of the configuration version that finds it so).
+    if (res.status === 401 && err.code === 'unauthorized' && !path.startsWith('/auth/')) onSignedOut?.();
+    throw err;
   }
   return res;
 }
@@ -316,6 +320,8 @@ export const api = {
   queries: (q: Query) => get<S['QueryPage']>('/queries', q),
   explain: (q: { name: string; client?: string; qtype?: string }) => get<S['Explanation']>('/explain', q),
   listPresets: () => get<S['ListPreset'][]>('/presets/lists'),
+  // REQ: UPS-004 (ADR-281) — the installer's sets and the catalog's providers, as the upstreams to create.
+  upstreamPresets: () => get<S['UpstreamPresets']>('/presets/upstreams'),
   lists: () => get<S['Items_ListInfo']>('/lists'),
   groups: () => get<S['Items_GroupInfo']>('/groups'),
   // REQ: FLT-012 (T7.9) — the blockable services.
@@ -474,12 +480,24 @@ export const api = {
     }),
   // REQ: API-002 (T7.5, ADR-069) — upstreams, upstream groups, lists, and groups.
   configEntries: (kind?: string) => get<S['Items_ConfigEntry']>('/config/entries', { kind }),
-  putEntry: (path: EntryPath, name: string, body: Record<string, unknown>, dryRun = false, simulate?: string) =>
+  // `ifMatch` (REQ: UPS-004): the configuration version the change is made on; the server refuses it if the configuration moved since.
+  putEntry: (path: EntryPath, name: string, body: Record<string, unknown>, dryRun = false, simulate?: string, ifMatch?: number) =>
     call<S['ConfigChange']>('PUT', `/${path}/${encodeURIComponent(name)}`, {
       body,
       query: { dryRun: dryRun || undefined, simulate: dryRun ? simulate : undefined },
-      headers: dryRun ? {} : { 'idempotency-key': newKey() },
+      headers: dryRun ? {} : { 'idempotency-key': newKey(), ...(ifMatch === undefined ? {} : { 'if-match': `"${ifMatch}"` }) },
     }),
+  // REQ: UPS-004 (ADR-281) — the configuration version now (the ETag of a small read): the `If-Match` of the first change of a saved sequence.
+  configVersion: async () => {
+    const res = await callFile('GET', '/rules', undefined, { cache: 'no-store' });
+    const etag = res.headers.get('etag') ?? '';
+    // Only the header is wanted: the list in the body (every quick rule) is not read, so the connection is let go.
+    void res.body?.cancel().catch(() => undefined);
+    const version = /^(?:W\/)?"?(\d+)"?$/.exec(etag)?.[1];
+    // An answer without a version cannot be written on: said as the other failure to read (no new message for a case a server never has).
+    if (version === undefined) throw new ApiError({ status: 0, code: 'unavailable', detail: t('cannot reach the server') });
+    return Number(version);
+  },
   deleteEntry: (path: EntryPath, name: string) =>
     call<S['ConfigChange']>('DELETE', `/${path}/${encodeURIComponent(name)}`, { headers: { 'idempotency-key': newKey() } }),
   deleteRule: (id: string) =>

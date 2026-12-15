@@ -23,6 +23,18 @@ pub enum Filtering {
     Ads,
 }
 
+impl Filtering {
+    /// The word the catalog and the API use (`none`, `malware`, `family`, `ads`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Malware => "malware",
+            Self::Family => "family",
+            Self::Ads => "ads",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PresetEndpoint {
@@ -48,23 +60,51 @@ pub struct Preset {
     pub endpoint: Vec<PresetEndpoint>,
 }
 
+/// REQ: UPS-004 (ADR-281) — one suggested set: a choice of the installer's upstream menu, written
+/// out as the entries it creates (its names, URL text, TLS names and bootstrap servers exactly as
+/// `deploy/systemd/install.sh` writes them; the test `ups_004_sets_equal_the_installer` holds the two
+/// equal).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PresetSet {
+    /// Unique, and never a provider's ID (`Preset::id`).
+    pub id: String,
+    /// The installer's English text for the choice.
+    pub title: String,
+    /// The number of the choice in the installer's menu (8, "your own", has no set).
+    pub installer_choice: u8,
+    /// What the installer writes: `failover` for one member, `fastest` for several.
+    pub strategy: String,
+    pub entry: Vec<ExpandedUpstream>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Catalog {
+    set: Vec<PresetSet>,
     preset: Vec<Preset>,
+}
+
+/// The compiled-in catalog, parsed once. Errors only if the shipped file is malformed (caught by
+/// tests).
+fn parsed() -> Result<&'static Catalog, String> {
+    static PARSED: OnceLock<Result<Catalog, String>> = OnceLock::new();
+    PARSED
+        .get_or_init(|| {
+            toml::from_str::<Catalog>(CATALOG).map_err(|e| format!("presets/upstreams.toml: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 /// The compiled-in catalog. Errors only if the shipped file is malformed (caught by tests).
 pub fn catalog() -> Result<&'static [Preset], String> {
-    static PARSED: OnceLock<Result<Vec<Preset>, String>> = OnceLock::new();
-    PARSED
-        .get_or_init(|| {
-            toml::from_str::<Catalog>(CATALOG)
-                .map(|c| c.preset)
-                .map_err(|e| format!("presets/upstreams.toml: {e}"))
-        })
-        .as_deref()
-        .map_err(Clone::clone)
+    parsed().map(|c| c.preset.as_slice())
+}
+
+/// REQ: UPS-004 (ADR-281) — the suggested sets, in the installer's menu order.
+pub fn sets() -> Result<&'static [PresetSet], String> {
+    parsed().map(|c| c.set.as_slice())
 }
 
 /// Looks a preset up by ID.
@@ -72,14 +112,15 @@ pub fn find(id: &str) -> Option<&'static Preset> {
     catalog().ok()?.iter().find(|p| p.id == id)
 }
 
-/// One expanded `[[upstream]]` entry.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// One expanded `[[upstream]]` entry (also read from the catalog's `[[set]]` tables).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExpandedUpstream {
     pub name: String,
     pub url: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_server_name: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bootstrap: Vec<String>,
 }
 
@@ -123,6 +164,10 @@ pub struct ExpandOptions {
     /// Group name (default: the preset ID).
     pub group: Option<String>,
 }
+
+/// REQ: UPS-004 (ADR-281) — the protocols the web UI offers for a provider, in the order it shows
+/// them: DNS over TLS, DNS over HTTPS, then plain DNS (QUIC is left out for now).
+pub const SUGGESTED_PROTOCOLS: [Protocol; 3] = [Protocol::Tls, Protocol::Https, Protocol::Udp];
 
 fn valid_param(v: &str) -> bool {
     !v.is_empty()
@@ -244,6 +289,29 @@ impl Preset {
         })
     }
 
+    /// REQ: UPS-004 (ADR-281) — what the web UI offers of this provider: for each of
+    /// [`SUGGESTED_PROTOCOLS`] the provider has endpoints in, those entries as [`Preset::expand`]
+    /// writes them (so the names and bootstrap servers follow the same rules as `telltale presets
+    /// show`), IPv4 addresses only in every protocol, as the installer writes them. A provider that
+    /// needs an ID of the person's own (`params`) offers nothing.
+    pub fn suggestions(&self) -> Vec<(Protocol, Vec<ExpandedUpstream>)> {
+        if !self.params.is_empty() {
+            return Vec::new();
+        }
+        SUGGESTED_PROTOCOLS
+            .into_iter()
+            .filter_map(|protocol| {
+                let opts = ExpandOptions {
+                    protocols: vec![protocol],
+                    no_ipv6: true,
+                    ..ExpandOptions::default()
+                };
+                let expansion = self.expand(&opts).ok()?;
+                Some((protocol, expansion.upstream))
+            })
+            .collect()
+    }
+
     /// Protocols this preset offers (whether or not TelltaleDNS supports them yet).
     pub fn protocols(&self) -> Vec<String> {
         let mut v: Vec<String> = self
@@ -299,7 +367,6 @@ mod tests {
             "quad9",
             "adguard",
             "nextdns",
-            "mullvad",
             "controld",
         ] {
             assert!(find(id).is_some(), "missing {id}");
@@ -596,5 +663,325 @@ mod tests {
             };
             assert_eq!(p.expand(&v4).unwrap().upstream.len(), 4);
         }
+    }
+
+    // ---- REQ: UPS-004 (ADR-281) — the suggested sets and the providers the web UI lists
+
+    const INSTALLER: &str = include_str!("../../../deploy/systemd/install.sh");
+
+    /// The words of one installer command, as the shell reads them: double quotes group a word.
+    fn shell_words(command: &str) -> Vec<String> {
+        let (mut words, mut word) = (Vec::new(), String::new());
+        let (mut quoted, mut started) = (false, false);
+        for c in command.chars() {
+            match c {
+                '"' => {
+                    quoted = !quoted;
+                    started = true;
+                }
+                c if c.is_whitespace() && !quoted => {
+                    if started {
+                        words.push(std::mem::take(&mut word));
+                        started = false;
+                    }
+                }
+                c => {
+                    word.push(c);
+                    started = true;
+                }
+            }
+        }
+        if started {
+            words.push(word);
+        }
+        words
+    }
+
+    /// What the installer's `write_config` writes for each choice of its upstream menu (but 8, "your
+    /// own"): the entries of its `up name url [tls name] [bootstrap]` commands, and the strategy of
+    /// the group, which it works out from `M` (the quoted member names).
+    fn installer_choices() -> BTreeMap<u8, (Vec<ExpandedUpstream>, String)> {
+        assert!(
+            INSTALLER.contains(r#"case "$M" in *,*) S=fastest ;; *) S=failover ;; esac"#),
+            "the installer's strategy rule moved: fastest for several members, else failover"
+        );
+        let mut out = BTreeMap::new();
+        for line in INSTALLER.lines() {
+            let Some((choice, commands)) = line.trim_start().split_once(") ") else {
+                continue;
+            };
+            let (Ok(choice), true) = (choice.parse::<u8>(), commands.starts_with("up ")) else {
+                continue;
+            };
+            if choice == 8 {
+                continue;
+            }
+            let commands = commands.trim_end().trim_end_matches(";;");
+            let (mut entries, mut members) = (Vec::new(), None);
+            for command in commands.split(';').map(str::trim) {
+                if let Some(args) = command.strip_prefix("up ") {
+                    let words = shell_words(args);
+                    assert!((2..=4).contains(&words.len()), "choice {choice}: {words:?}");
+                    entries.push(ExpandedUpstream {
+                        name: words[0].clone(),
+                        url: words[1].clone(),
+                        tls_server_name: words.get(2).filter(|w| !w.is_empty()).cloned(),
+                        bootstrap: words
+                            .get(3)
+                            .map(|w| w.split_whitespace().map(str::to_owned).collect())
+                            .unwrap_or_default(),
+                    });
+                } else if command.starts_with("M=") {
+                    members = Some(command.to_owned());
+                }
+            }
+            let names: Vec<String> = entries.iter().map(|e| format!("\"{}\"", e.name)).collect();
+            let m = members.unwrap_or_else(|| panic!("choice {choice}: no members"));
+            assert_eq!(m, format!("M='{}'", names.join(", ")), "choice {choice}");
+            let strategy = if m.contains(',') {
+                "fastest"
+            } else {
+                "failover"
+            };
+            out.insert(choice, (entries, strategy.to_owned()));
+        }
+        out
+    }
+
+    /// The English wording of the installer's menu line for `choice` (its first `upstream_N`
+    /// message, in `msg_en`; the Chinese block comes after it).
+    fn installer_title(choice: u8) -> String {
+        let start = INSTALLER.find("\nmsg_en() {\n").expect("the English block");
+        let block = &INSTALLER[start..start + INSTALLER[start..].find("\n}\n").expect("its end")];
+        let key = format!("    upstream_{choice}) printf '%s' '");
+        let line = block
+            .lines()
+            .find(|l| l.starts_with(&key))
+            .unwrap_or_else(|| panic!("no English title for choice {choice}"));
+        line[key.len()..]
+            .strip_suffix("' ;;")
+            .unwrap_or_else(|| panic!("choice {choice}: {line}"))
+            .to_owned()
+    }
+
+    /// The catalog's sets are the installer's choices, as data: the same names, URL text, TLS names,
+    /// bootstrap servers, strategy and English wording, compared as plain strings, in menu order, one
+    /// set for each choice but "your own". The installer can't change without this saying so.
+    #[test]
+    fn ups_004_sets_equal_the_installer() {
+        let installer = installer_choices();
+        let all = sets().unwrap();
+        let wanted: Vec<u8> = installer.keys().copied().collect();
+        // 5 is retired and its number is not reused (ADR-282).
+        assert_eq!(wanted, [1, 2, 3, 4, 6, 7, 9], "the installer's menu");
+        let have: Vec<u8> = all.iter().map(|s| s.installer_choice).collect();
+        assert_eq!(have, wanted, "one set for each choice, in menu order");
+        for set in all {
+            let (entries, strategy) = &installer[&set.installer_choice];
+            let id = &set.id;
+            assert_eq!(&set.entry, entries, "{id}: entries");
+            assert_eq!(&set.strategy, strategy, "{id}: strategy");
+            assert_eq!(
+                set.title,
+                installer_title(set.installer_choice),
+                "{id}: title"
+            );
+        }
+    }
+
+    #[test]
+    fn ups_004_set_ids_are_unique_and_never_a_preset_id() {
+        let all = sets().unwrap();
+        let mut ids: Vec<&str> = all.iter().map(|s| s.id.as_str()).collect();
+        ids.sort_unstable();
+        let n = ids.len();
+        ids.dedup();
+        assert_eq!(ids.len(), n, "duplicate set ids");
+        for s in all {
+            assert!(find(&s.id).is_none(), "`{}` is also a preset id", s.id);
+            // Each set names its upstreams once, and has a group's worth of them.
+            let mut names: Vec<&str> = s.entry.iter().map(|e| e.name.as_str()).collect();
+            names.sort_unstable();
+            let n = names.len();
+            names.dedup();
+            assert_eq!(names.len(), n, "{}: duplicate entry names", s.id);
+        }
+    }
+
+    /// `entries` as the config files would hold them (one group, `default`), through the loader the
+    /// running config uses; the upstream names come back.
+    fn loads_as_config(what: &str, entries: &[ExpandedUpstream], strategy: &str) {
+        let exp = Expansion {
+            upstream: entries.to_vec(),
+            upstream_group: vec![ExpandedGroup {
+                name: "default".into(),
+                members: entries.iter().map(|e| e.name.clone()).collect(),
+                strategy: strategy.into(),
+            }],
+            skipped: Vec::new(),
+        };
+        let text = exp.to_toml().unwrap();
+        let loaded = telltale_config::Loader::new()
+            .toml_str("suggested.toml", text.clone())
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap_or_else(|e| panic!("{what}: {e:?}\n{text}"));
+        let names: Vec<&str> = loaded
+            .config
+            .upstream
+            .iter()
+            .map(|u| u.name.as_str())
+            .collect();
+        let want: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, want, "{what}");
+        for e in entries {
+            let parsed =
+                Endpoint::parse(&e.url).unwrap_or_else(|err| panic!("{what}: {}: {err}", e.url));
+            // A host name needs servers to look it up with: the installer writes them for
+            // `dot.pub`, and `expand` for every provider's host names.
+            if matches!(parsed.host, Host::Name(_)) {
+                assert!(
+                    !e.bootstrap.is_empty(),
+                    "{what}: {} is a host name and has no bootstrap servers",
+                    e.url
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ups_004_every_set_and_provider_entry_is_valid_config() {
+        for s in sets().unwrap() {
+            loads_as_config(&s.id, &s.entry, &s.strategy);
+        }
+        for p in catalog().unwrap() {
+            for (protocol, entries) in p.suggestions() {
+                loads_as_config(&format!("{} {protocol}", p.id), &entries, "fastest");
+            }
+        }
+    }
+
+    #[test]
+    fn ups_004_providers_omit_the_presets_that_need_an_id() {
+        let offered: Vec<&str> = catalog()
+            .unwrap()
+            .iter()
+            .filter(|p| !p.suggestions().is_empty())
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(offered.len(), 21, "{offered:?}");
+        for id in ["nextdns", "controld"] {
+            assert!(
+                !offered.contains(&id),
+                "{id} needs an ID of the person's own"
+            );
+            let none: Vec<Protocol> = find(id)
+                .unwrap()
+                .suggestions()
+                .into_iter()
+                .map(|(pr, _)| pr)
+                .collect();
+            assert_eq!(none, Vec::<Protocol>::new(), "{id}");
+        }
+        // Every other preset offers at least one protocol, in the order the web UI shows them.
+        for p in catalog().unwrap().iter().filter(|p| p.params.is_empty()) {
+            let protocols: Vec<Protocol> = p.suggestions().into_iter().map(|(pr, _)| pr).collect();
+            let order = |pr: &Protocol| SUGGESTED_PROTOCOLS.iter().position(|s| s == pr);
+            assert!(!protocols.is_empty(), "{}", p.id);
+            assert!(
+                protocols.windows(2).all(|w| order(&w[0]) < order(&w[1])),
+                "{}: {protocols:?}",
+                p.id
+            );
+        }
+    }
+
+    #[test]
+    fn ups_004_provider_entries_follow_expand() {
+        let protocols = |id: &str| -> Vec<(Protocol, Vec<String>)> {
+            find(id)
+                .unwrap()
+                .suggestions()
+                .into_iter()
+                .map(|(p, e)| (p, e.into_iter().map(|u| u.url).collect()))
+                .collect()
+        };
+        // A provider offers the protocols it has: OpenDNS has no DNS over TLS, AliDNS only plain DNS.
+        let kinds =
+            |id: &str| -> Vec<Protocol> { protocols(id).into_iter().map(|(p, _)| p).collect() };
+        assert_eq!(kinds("cloudflare"), SUGGESTED_PROTOCOLS);
+        assert_eq!(kinds("opendns"), [Protocol::Https, Protocol::Udp]);
+        assert_eq!(kinds("alidns"), [Protocol::Udp]);
+        // Plain DNS is IPv4 only, as the installer writes it; the names are `expand`'s.
+        let cloudflare = find("cloudflare").unwrap().suggestions();
+        let (_, plain) = &cloudflare[2];
+        assert_eq!(
+            plain
+                .iter()
+                .map(|u| (u.name.as_str(), u.url.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("cloudflare-udp-1", "udp://1.1.1.1"),
+                ("cloudflare-udp-2", "udp://1.0.0.1")
+            ]
+        );
+        // A host name carries the provider's own IPv4 addresses as bootstrap servers.
+        let (_, https) = &cloudflare[1];
+        assert_eq!(https[0].url, "https://cloudflare-dns.com/dns-query");
+        assert_eq!(https[0].bootstrap, ["1.1.1.1", "1.0.0.1"]);
+        // AdGuard offers both of its encrypted addresses, like the installer's choice 6.
+        assert_eq!(
+            protocols("adguard")[0],
+            (
+                Protocol::Tls,
+                vec!["tls://94.140.14.14".into(), "tls://94.140.15.15".into()]
+            )
+        );
+    }
+
+    /// Every protocol is IPv4 only, as the installer writes its choices: no endpoint of the
+    /// catalog has an IPv6 address in DNS over TLS or HTTPS today, so a provider that gets one
+    /// later is held to the same rule, shown here on a made-up provider.
+    #[test]
+    fn ups_004_suggestions_are_ipv4_only_in_every_protocol() {
+        let endpoint = |url: &str| PresetEndpoint {
+            url: url.to_owned(),
+            tls_server_name: None,
+        };
+        let probe = Preset {
+            id: "probe".into(),
+            name: "Probe".into(),
+            homepage: "https://example.com/".into(),
+            sources: Vec::new(),
+            filtering: Filtering::None,
+            dnssec: false,
+            ecs: false,
+            params: Vec::new(),
+            endpoint: [
+                "udp://192.0.2.1",
+                "udp://[2001:db8::1]",
+                "tls://192.0.2.1",
+                "tls://[2001:db8::1]",
+                "https://dns.example.net/dns-query",
+            ]
+            .map(endpoint)
+            .into(),
+        };
+        let urls: Vec<(Protocol, Vec<String>)> = probe
+            .suggestions()
+            .into_iter()
+            .map(|(p, e)| (p, e.into_iter().map(|u| u.url).collect()))
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                (Protocol::Tls, vec!["tls://192.0.2.1".to_owned()]),
+                (
+                    Protocol::Https,
+                    vec!["https://dns.example.net/dns-query".to_owned()]
+                ),
+                (Protocol::Udp, vec!["udp://192.0.2.1".to_owned()]),
+            ]
+        );
     }
 }

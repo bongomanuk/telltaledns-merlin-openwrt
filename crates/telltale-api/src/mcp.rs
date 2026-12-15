@@ -2461,26 +2461,48 @@ pub fn catalog() -> Value {
     Value::Array(out)
 }
 
+/// Most MCP sessions kept in memory at once (REQ: AGT-009).
+const MAX_SESSIONS: usize = 1000;
+
+#[derive(Debug, Default)]
+struct SessionTable {
+    entries: HashMap<String, (String, u64)>,
+    seq: u64,
+}
+
 /// MCP sessions: the client software named at `initialize` (AGT-005 attribution).
 #[derive(Debug, Default)]
-pub struct Sessions(Mutex<HashMap<String, String>>);
+pub struct Sessions(Mutex<SessionTable>);
 
 impl Sessions {
+    /// REQ: AGT-005, AGT-009 — registers a new session, evicting only the least-recently-used
+    /// entry when at [`MAX_SESSIONS`] so repeated `initialize` calls never wipe active sessions.
     fn start(&self, client: String) -> String {
         let id = crate::auth::crypto::random_id();
-        let mut m = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if m.len() > 1000 {
-            m.clear();
+        let mut t = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        while t.entries.len() >= MAX_SESSIONS && !t.entries.contains_key(&id) {
+            let Some(oldest) = t
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, seen))| *seen)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            t.entries.remove(&oldest);
         }
-        m.insert(id.clone(), client);
+        t.seq = t.seq.saturating_add(1);
+        let seq = t.seq;
+        t.entries.insert(id.clone(), (client, seq));
         id
     }
     fn client(&self, id: &str) -> Option<String> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(id)
-            .cloned()
+        let mut t = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        t.seq = t.seq.saturating_add(1);
+        let seq = t.seq;
+        let (client, seen) = t.entries.get_mut(id)?;
+        *seen = seq;
+        Some(client.clone())
     }
 }
 
@@ -4317,5 +4339,64 @@ mod clu_014_tests {
             (r.calls)(&json!({"id": "d1-ab"})).unwrap()[0].1,
             "/api/v1/drills/d1-ab"
         );
+    }
+}
+
+#[cfg(test)]
+mod session_eviction_tests {
+    use super::*;
+
+    // REQ: AGT-005, AGT-009 — exceeding `MAX_SESSIONS` evicts only the oldest idle session(s)
+    // instead of wiping the table; active sessions touched via `client()` and recent sessions are
+    // preserved.
+    #[test]
+    fn agt_009_sessions_evict_bounded_lru_without_wiping_active() {
+        let sessions = Sessions::default();
+        let active = sessions.start("active-agent/1.0".into());
+        let idle_first = sessions.start("idle-0/1.0".into());
+        let mut others = Vec::with_capacity(MAX_SESSIONS - 2);
+        for i in 2..MAX_SESSIONS {
+            others.push(sessions.start(format!("client-{i}/1.0")));
+        }
+        assert_eq!(sessions.0.lock().unwrap().entries.len(), MAX_SESSIONS);
+
+        // Touch `active` so its last-seen sequence is newer than `idle_first` and all `others`.
+        assert_eq!(
+            sessions.client(&active).as_deref(),
+            Some("active-agent/1.0")
+        );
+
+        // Starting 50 more sessions evicts `idle_first` and the oldest 49 entries from `others`,
+        // keeping `active` and all newer sessions intact.
+        let mut newer = Vec::new();
+        for i in 0..50 {
+            newer.push(sessions.start(format!("burst-{i}/1.0")));
+        }
+        assert_eq!(sessions.0.lock().unwrap().entries.len(), MAX_SESSIONS);
+        assert_eq!(
+            sessions.client(&active).as_deref(),
+            Some("active-agent/1.0"),
+            "active session must survive burst eviction"
+        );
+        assert_eq!(
+            sessions.client(&idle_first),
+            None,
+            "oldest idle session should be evicted"
+        );
+        for id in &others[..49] {
+            assert_eq!(sessions.client(id), None, "older idle session evicted");
+        }
+        for id in &others[49..] {
+            assert!(
+                sessions.client(id).is_some(),
+                "recent session must not be wiped"
+            );
+        }
+        for id in &newer {
+            assert!(
+                sessions.client(id).is_some(),
+                "newly created session must be retained"
+            );
+        }
     }
 }

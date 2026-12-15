@@ -1150,6 +1150,86 @@ pub struct ServiceInfo {
     pub domains: Vec<String>,
 }
 
+/// REQ: UPS-004 (ADR-281) — the upstreams the web UI suggests: the installer's sets and the
+/// providers of the built-in catalog, as the entries to create.
+// (`Deserialize` is for the tests that read the answer back.)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[cfg_attr(test, derive(Deserialize))]
+pub struct UpstreamPresets {
+    /// The installer's choices, in its menu order.
+    pub sets: Vec<UpstreamPresetSet>,
+    /// The providers that need no ID of the person's own, in catalog order.
+    pub providers: Vec<UpstreamPresetProvider>,
+}
+
+/// One of the installer's upstream choices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[cfg_attr(test, derive(Deserialize))]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamPresetSet {
+    /// Never a provider's ID.
+    #[schema(example = "cloudflare-quad9-tls")]
+    pub id: String,
+    /// The installer's English wording for the choice.
+    pub title: String,
+    /// Its number in the installer's menu.
+    pub installer_choice: u8,
+    /// The group strategy the installer writes for it: `failover` for one member, else `fastest`.
+    #[schema(example = "fastest")]
+    pub strategy: String,
+    pub entries: Vec<UpstreamPresetEntry>,
+}
+
+/// A public resolver of the catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[cfg_attr(test, derive(Deserialize))]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamPresetProvider {
+    #[schema(example = "quad9")]
+    pub id: String,
+    #[schema(example = "Quad9 (filtered, DNSSEC)")]
+    pub name: String,
+    pub homepage: String,
+    /// `none`, `malware`, `family` or `ads`.
+    pub filtering: String,
+    pub dnssec: bool,
+    /// Whether the service forwards EDNS Client Subnet.
+    pub ecs: bool,
+    /// The protocols it offers among `tls`, `https` and `udp` (plain DNS), in that order, with the
+    /// entries for each: IPv4 addresses only.
+    pub protocols: Vec<UpstreamPresetProtocol>,
+}
+
+/// A provider's entries in one protocol.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[cfg_attr(test, derive(Deserialize))]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamPresetProtocol {
+    /// `tls`, `https` or `udp`.
+    #[schema(example = "tls")]
+    pub protocol: String,
+    pub entries: Vec<UpstreamPresetEntry>,
+}
+
+/// One upstream to create: its name, and the body of `PUT /api/v1/upstreams/{name}` (keys as that
+/// body writes them).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[cfg_attr(test, derive(Deserialize))]
+pub struct UpstreamPresetEntry {
+    #[schema(example = "cloudflare")]
+    pub name: String,
+    #[schema(example = "tls://1.1.1.1:853")]
+    pub url: String,
+    /// The certificate name to check, for a TLS address given as an IP address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = "cloudflare-dns.com")]
+    pub tls_server_name: Option<String>,
+    /// Given when `url` holds a host name: the addresses of the servers that resolve it. Absent
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bootstrap: Vec<String>,
+}
+
 /// A configured client (device).
 #[derive(Debug, Clone, Serialize, ToSchema, Deserialize)]
 #[serde(rename_all = "camelCase")]

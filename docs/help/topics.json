@@ -312,6 +312,17 @@
       "docs": "encrypted-upstreams"
     },
     {
+      "id": "suggested-upstreams",
+      "title": "Pick ready-made upstream servers",
+      "term": "Upstream presets",
+      "summary": "The choices the guided installer offers, and the public resolvers of the built-in catalog, saved as ordinary upstream servers in one step, and put in the default group if you want.",
+      "when": "You want encrypted upstreams without typing their addresses, or you set this node up by hand and want what the installer would have chosen.",
+      "example": "Choose the installer's Cloudflare and Quad9 over TLS, read the preview and press Add: two upstream servers are saved and become members of the default group.",
+      "caution": "Changes: a server of that name has another address, and saving replaces the whole server, so it keeps none of its other settings. Servers are saved one after another, then the group; if one fails, the earlier ones stay saved and you press Add again. Plain DNS is not encrypted. NextDNS and Control D need an ID of your own: add them by hand. On a cluster whose configuration comes from Git the tab only lists the choices; add them in your Git repository.",
+      "diagram": "upstream",
+      "docs": "upstream-presets"
+    },
+    {
       "id": "routes",
       "title": "Send a domain to another server",
       "term": "Conditional forwarding (routes)",

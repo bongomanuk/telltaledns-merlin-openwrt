@@ -299,7 +299,7 @@ pub(crate) fn is_https(auth: &Auth, req_ext: &axum::http::Extensions, headers: &
     }
     req_ext.get::<ConnectInfo<SocketAddr>>().is_some_and(|c| {
         let ip = c.0.ip();
-        ip.is_loopback()
+        is_loopback(ip)
             || auth
                 .settings()
                 .trusted_proxies
@@ -557,8 +557,14 @@ fn session_cookie(s: &NewSession, ttl: u64, https: bool) -> HeaderValue {
     .unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
-fn clear_cookie() -> HeaderValue {
-    HeaderValue::from_static("telltale_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+fn clear_cookie(https: bool) -> HeaderValue {
+    if https {
+        HeaderValue::from_static(
+            "telltale_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Secure",
+        )
+    } else {
+        HeaderValue::from_static("telltale_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+    }
 }
 
 // ---- types
@@ -1646,6 +1652,9 @@ pub(crate) async fn revoke_display(
 ) -> Result<StatusCode, Problem> {
     auth.identity_writable()?;
     let p = principal(&req_ext)?;
+    // REQ: API-003, OBS-035 (ADR-142) — intentionally open to admin tokens (no `require_session`):
+    // revoking a display only takes access away; agent tokens, display sessions, and non-admins
+    // are still refused by the auth middleware.
     let (ip, why) = (remote(&auth, &req_ext, &headers), reason(&headers));
     blocking(move || {
         let name = auth.state().token(&id).map_err(db)?.map(|t| t.name);
@@ -1672,12 +1681,14 @@ pub(crate) async fn revoke_display(
         (status = 200, body = LogoutResult, description = "Signed out of an OIDC session: send the browser to `logoutUrl` to sign out at the provider too.")))]
 pub(crate) async fn logout(
     State(auth): State<AuthState>,
+    headers: HeaderMap,
     req_ext: axum::http::Extensions,
 ) -> Result<Response, Problem> {
     let p = principal(&req_ext)?;
     let Via::Session { id_hash, .. } = p.via else {
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
+    let https = is_https(&auth, &req_ext, &headers);
     let logout_url = blocking(move || {
         let provider = auth
             .state()
@@ -1688,7 +1699,7 @@ pub(crate) async fn logout(
         Ok(provider.and_then(|id| auth.oidc()?.logout_url(&id)))
     })
     .await?;
-    let cookie = [(header::SET_COOKIE, clear_cookie())];
+    let cookie = [(header::SET_COOKIE, clear_cookie(https))];
     Ok(match logout_url {
         // REQ: API-004 — RP-initiated logout: the UI sends the browser on to the provider.
         Some(url) => (
@@ -2320,6 +2331,9 @@ pub(crate) async fn revoke_user_token(
     // REQ: CLU-003 (T9.1) — on a replica, identities come from the primary.
     auth.identity_writable()?;
     let p = principal(&req_ext)?;
+    // REQ: API-003 (ADR-254) — intentionally open to admin tokens (no `require_session`):
+    // revoking another user's leaked token only takes access away; agent tokens, display sessions,
+    // and non-admins are still refused by the auth middleware.
     let (ip, why) = (remote(&auth, &req_ext, &headers), reason(&headers));
     blocking(move || {
         let who = auth.actor(&p, ip, why);
@@ -2573,5 +2587,212 @@ mod group_tests {
             super::with_group(&bare, "kids").unwrap().to_string(),
             "/api/v1/stats/top?group=kids"
         );
+    }
+
+    // REQ: API-003 — logout's Set-Cookie carries `; Secure` when the request arrived over HTTPS,
+    // and `is_https` recognizes IPv4-mapped loopback (`::ffff:127.0.0.1`) like `127.0.0.1`.
+    #[test]
+    fn api_003_clear_cookie_and_ipv4_mapped_loopback_https() {
+        let secure = super::clear_cookie(true).to_str().unwrap().to_owned();
+        assert!(secure.contains("; Secure"), "{secure}");
+        assert!(secure.contains("Max-Age=0"), "{secure}");
+        let plain = super::clear_cookie(false).to_str().unwrap().to_owned();
+        assert!(!plain.contains("; Secure"), "{plain}");
+
+        let st = std::sync::Arc::new(telltale_store::state::State::in_memory().unwrap());
+        let auth = std::sync::Arc::new(super::Auth::new(st, super::super::Settings::default()));
+        let mut headers = super::HeaderMap::new();
+        headers.insert(
+            "x-forwarded-proto",
+            super::HeaderValue::from_static("https"),
+        );
+        for (addr, want) in [
+            ("127.0.0.1", true),
+            ("::1", true),
+            ("::ffff:127.0.0.1", true),
+            ("192.168.1.50", false),
+            ("::ffff:192.168.1.50", false),
+        ] {
+            let mut ext = axum::http::Extensions::new();
+            let ip: std::net::IpAddr = addr.parse().unwrap();
+            ext.insert(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+                ip, 44300,
+            )));
+            assert_eq!(super::is_https(&auth, &ext, &headers), want, "{addr}");
+        }
+    }
+
+    // REQ: API-003 — `POST /api/v1/auth/logout` sets `; Secure` on the cleared cookie over HTTPS
+    // (including via an IPv4-mapped loopback TLS terminator) and omits it over plain HTTP.
+    #[tokio::test]
+    async fn api_003_logout_sets_secure_clear_cookie_over_https() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode, header};
+        use tower::ServiceExt as _;
+
+        let st = std::sync::Arc::new(telltale_store::state::State::in_memory().unwrap());
+        let auth = std::sync::Arc::new(super::Auth::new(st, super::super::Settings::default()));
+        let now = super::now();
+        let user = auth
+            .create_user(
+                "root",
+                "correct horse battery",
+                super::Role::Admin,
+                false,
+                now,
+            )
+            .unwrap();
+        let app = super::self_service(std::sync::Arc::clone(&auth)).layer(
+            axum::middleware::from_fn_with_state(std::sync::Arc::clone(&auth), super::authenticate),
+        );
+
+        let logout_req = |cookie: &str, csrf: &str, https_via_mapped_loopback: bool| {
+            let mut b = Request::post("/api/v1/auth/logout")
+                .header(header::COOKIE, format!("{}={cookie}", super::COOKIE))
+                .header("x-csrf-token", csrf);
+            if https_via_mapped_loopback {
+                b = b.header("x-forwarded-proto", "https");
+            }
+            let mut req = b.body(Body::empty()).unwrap();
+            let ip: std::net::IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+                    ip, 40000,
+                )));
+            req
+        };
+
+        let s1 = auth
+            .start_session(
+                &user,
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                now,
+            )
+            .unwrap();
+        let resp = app
+            .clone()
+            .oneshot(logout_req(&s1.cookie, &s1.csrf, true))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        let sc = resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(sc.contains("; Secure"), "https logout: {sc}");
+
+        let s2 = auth
+            .start_session(
+                &user,
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                now,
+            )
+            .unwrap();
+        let resp = app
+            .oneshot(logout_req(&s2.cookie, &s2.csrf, false))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        let sc = resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(!sc.contains("; Secure"), "http logout: {sc}");
+    }
+
+    // REQ: API-003, OBS-035 (ADR-142, ADR-254) — revoking a display or another user's token stays
+    // open to an admin user token (it only takes access away), while agent tokens and non-admins
+    // are refused with 403.
+    #[tokio::test]
+    async fn api_003_revocation_allows_admin_token_and_refuses_agent_and_non_admin() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode, header};
+        use tower::ServiceExt as _;
+
+        let st = std::sync::Arc::new(telltale_store::state::State::in_memory().unwrap());
+        let auth = std::sync::Arc::new(super::Auth::new(st, super::super::Settings::default()));
+        let now = super::now();
+        let admin = auth
+            .create_user(
+                "root",
+                "correct horse battery",
+                super::Role::Admin,
+                false,
+                now,
+            )
+            .unwrap();
+        let op = auth
+            .create_user(
+                "ana",
+                "another long password",
+                super::Role::Operator,
+                false,
+                now,
+            )
+            .unwrap();
+        let make_token = |uid: i64, name: &str, scope: &str| {
+            let (id, secret) = (super::crypto::random_id(), super::crypto::random_secret());
+            auth.state()
+                .create_token(
+                    &id,
+                    uid,
+                    name,
+                    &super::crypto::secret_hash(&secret),
+                    scope,
+                    None,
+                    now,
+                )
+                .unwrap();
+            (id.clone(), format!("tt_{id}_{secret}"))
+        };
+        let (_, admin_tok) = make_token(admin.id, "admtok", "admin");
+        let (_, op_tok) = make_token(op.id, "optok", "write");
+        let (agent_id, agent_tok) = make_token(admin.id, "agttok", "admin");
+        auth.state()
+            .set_token_agent(&agent_id, "analytics:read config:read", None, None)
+            .unwrap();
+        // Target display and target user token to revoke.
+        let (disp_id, _) = make_token(admin.id, "disp1", "read");
+        auth.state().set_token_display(&disp_id, None).unwrap();
+        let (leaked_id, _) = make_token(op.id, "leaked1", "write");
+
+        let app = super::admin(std::sync::Arc::clone(&auth))
+            .layer(axum::middleware::from_fn(super::require_admin))
+            .layer(axum::middleware::from_fn_with_state(
+                std::sync::Arc::clone(&auth),
+                super::authenticate,
+            ));
+
+        let del = |uri: &str, bearer: &str| {
+            Request::delete(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header("x-telltale-reason", "revoke leaked credential")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let disp_uri = format!("/api/v1/displays/{disp_id}");
+        let user_tok_uri = format!("/api/v1/users/{}/tokens/{leaked_id}", op.id);
+
+        // Agent token and non-admin operator token are refused on both endpoints.
+        for (who, tok) in [("agent", &agent_tok), ("operator", &op_tok)] {
+            let r = app.clone().oneshot(del(&disp_uri, tok)).await.unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{who} display revoke");
+            let r = app.clone().oneshot(del(&user_tok_uri, tok)).await.unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{who} user token revoke");
+        }
+
+        // Admin user token succeeds on both endpoints (ADR-142, ADR-254).
+        let r = app
+            .clone()
+            .oneshot(del(&disp_uri, &admin_tok))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
+        let r = app.oneshot(del(&user_tok_uri, &admin_tok)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
     }
 }

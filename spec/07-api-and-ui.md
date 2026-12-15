@@ -19,7 +19,7 @@
 | Groups | `/groups` CRUD, `/groups/{id}/pause` (POST `{minutes}`), `/groups/{id}/schedules` |
 | Lists | `/lists` CRUD, `POST /lists/refresh`, `/lists/{id}/stats`, `/lists/overlap` |
 | Rules | `/rules` (manual allow/deny, regex), bulk import/export |
-| Upstreams | `/upstreams`, `/upstream-groups`, `/routes`, `/upstreams/presets`, `/upstreams/{id}/health`, `POST /upstreams/test` (run a query through a candidate upstream) |
+| Upstreams | `/upstreams`, `/upstream-groups`, `/routes`, `GET /presets/upstreams` (the installer's sets and the catalog's providers as the entries to create, `config:read`; not `/upstreams/presets`, which an upstream named `presets` would shadow: ADR-281), `/upstreams/{id}/health`, `POST /upstreams/test` (run a query through a candidate upstream) |
 | Local DNS | `/records`, `/zones`, `/rewrites`, `/safesearch`, `/services` |
 | Cache | `GET /cache/stats`, `POST /cache/flush` (`{name?, subtree?}`) |
 | Blocking | `POST /blocking/pause`, `POST /blocking/resume` (global) |
@@ -30,7 +30,7 @@
 | Ops | `/backup`, `/restore`, `/import/pihole`, `/import/technitium`, `/audit`, `/system/info`, `/system/health` (healthy, degraded, or severe, and why; OBS-015), `/healthz`, `/readyz`, `/livez`, `/metrics` |
 
 ## 3. UI scope (API-005)
-Tech: Svelte 5 + Vite + TypeScript, uPlot for charts (fast, tiny), no CSS framework (design tokens + CSS variables), embedded in the binary. Budget: the UI with English (everything outside `assets/locales/`) ≤ 400 KiB gzipped, each further language ≤ 80 KiB gzipped and all of them together ≤ 400 KiB (API-012, ADR-189); the pair-file template for translators (`assets/locales/template-<hash>.json`, API-013, ADR-190) ≤ 64 KiB gzipped, on its own line, outside both; first paint < 1 s on a Pi-served LAN. Responsive down to 360 px (phone use is common for "pause blocking").
+Tech: Svelte 5 + Vite + TypeScript, uPlot for charts (fast, tiny), no CSS framework (design tokens + CSS variables), embedded in the binary. Budget: the UI with English (everything outside `assets/locales/`) ≤ 425 KiB gzipped (ADR-283), each further language ≤ 80 KiB gzipped and all of them together ≤ 400 KiB (API-012, ADR-189); the pair-file template for translators (`assets/locales/template-<hash>.json`, API-013, ADR-190) ≤ 64 KiB gzipped, on its own line, outside both; first paint < 1 s on a Pi-served LAN. Responsive down to 360 px (phone use is common for "pause blocking").
 
 | Page | Must show |
 |---|---|

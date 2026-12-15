@@ -14,6 +14,7 @@
   import FailoverTest from '../lib/components/FailoverTest.svelte';
   import { href } from '../lib/router.svelte';
   import ConfigEditor, { type Field } from '../lib/components/ConfigEditor.svelte';
+  import UpstreamPresets from '../lib/components/UpstreamPresets.svelte';
   import LatencyHeatmap from '../lib/components/LatencyHeatmap.svelte';
   import { own, tr } from '../lib/i18n';
   import T from '../lib/i18n/T.svelte';
@@ -118,6 +119,14 @@
   const anyQuality = $derived(checks.some((c) => c.upstreams.length > 0));
   const reload = async () => {
     upstreams = (await api.upstreams()).items;
+  };
+  // REQ: UPS-004 (ADR-281) — the "Suggested upstreams" tab saves entries itself: both editors read their lists again, and
+  // "Your own server" opens the form of the first.
+  let editorRevision = $state(0);
+  let upstreamEditor = $state<ConfigEditor | null>(null);
+  const saved = () => {
+    editorRevision++;
+    void reload();
   };
   // REQ: API-002 (T9.12) — ask the draft upstream before saving it.
   const tryUpstream = {
@@ -271,9 +280,13 @@
       </ul>
     {/each}
   </section>
-  <ConfigEditor kind="upstream" path="upstreams" title={t('Upstream servers')} noun={t('upstream')} fields={upstreamFields}
+  {#snippet suggestedTab()}
+    <UpstreamPresets onown={() => upstreamEditor?.openDraft('', {})} onsaved={saved} />
+  {/snippet}
+  <ConfigEditor bind:this={upstreamEditor} revision={editorRevision} kind="upstream" path="upstreams" title={t('Upstream servers')} noun={t('upstream')} fields={upstreamFields}
+    extraTab={{ id: 'suggested', label: t('Suggested upstreams'), content: suggestedTab }}
     summary={(d) => String(d.url ?? '')} onchanged={reload} formAction={tryUpstream} />
-  <ConfigEditor kind="upstream_group" path="upstream-groups" title={t('Upstream groups')} noun={t('upstream group')} fields={groupFields}
+  <ConfigEditor revision={editorRevision} kind="upstream_group" path="upstream-groups" title={t('Upstream groups')} noun={t('upstream group')} fields={groupFields}
     summary={(d) => `${String(d.strategy ?? 'failover')}: ${((d.members as string[]) ?? []).join(', ')}`} detail={backups} onchanged={reload}>
     {#snippet caption()}
       {t('Backups are asked only while every regular member is benched, in the order they were chosen.')}

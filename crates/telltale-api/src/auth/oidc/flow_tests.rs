@@ -2515,3 +2515,74 @@ async fn api_004_the_cause_of_a_failed_fetch_goes_to_the_log_and_has_a_class() {
         );
     }
 }
+
+/// REQ: API-004 — `fetch_provider` drops `end_session_endpoint` values that aren't valid `https`
+/// URLs (allowing `http` only when the configured issuer itself uses `http`).
+#[tokio::test]
+async fn api_004_fetch_provider_validates_end_session_endpoint_scheme() {
+    let clock: super::Clock = Arc::new(std::time::Instant::now);
+    let make_fetch = |issuer: &'static str, end_session: &'static str| -> Fetch {
+        let m = CoreProviderMetadata::new(
+            IssuerUrl::new(issuer.into()).unwrap(),
+            AuthUrl::new(format!("{issuer}/authorize")).unwrap(),
+            JsonWebKeySetUrl::new(format!("{issuer}/jwks")).unwrap(),
+            vec![ResponseTypes::new(vec![CoreResponseType::Code])],
+            vec![CoreSubjectIdentifierType::Public],
+            vec![CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256],
+            EmptyAdditionalProviderMetadata {},
+        )
+        .set_token_endpoint(Some(TokenUrl::new(format!("{issuer}/token")).unwrap()));
+        let mut doc = serde_json::to_value(&m).unwrap();
+        doc["end_session_endpoint"] = end_session.into();
+        let doc_bytes = serde_json::to_vec(&doc).unwrap();
+        let jwks_bytes = serde_json::to_vec(&serde_json::json!({ "keys": [] })).unwrap();
+        Arc::new(move |req: Request<Vec<u8>>| {
+            let body = if req.uri().path().ends_with("/jwks") {
+                jwks_bytes.clone()
+            } else {
+                doc_bytes.clone()
+            };
+            Box::pin(async move {
+                Ok(axum::http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(body)
+                    .unwrap())
+            })
+        })
+    };
+
+    let tls_provider = fake_provider();
+    for bad in [
+        "javascript:alert(1)",
+        "data:text/html,bye",
+        "http://idp.test/logout",
+    ] {
+        let f = make_fetch(ISSUER, bad);
+        let d = super::fetch_provider(&f, &clock, &tls_provider)
+            .await
+            .unwrap();
+        assert_eq!(d.end_session, None, "https issuer must drop {bad}");
+    }
+    let f = make_fetch(ISSUER, "https://idp.test/logout");
+    let d = super::fetch_provider(&f, &clock, &tls_provider)
+        .await
+        .unwrap();
+    assert_eq!(d.end_session.as_deref(), Some("https://idp.test/logout"));
+
+    // A plain-http issuer (local testing) allows an http end_session_endpoint, still rejecting
+    // non-http(s) schemes like javascript:.
+    let mut plain_provider = fake_provider();
+    plain_provider.issuer = "http://idp.test".into();
+    let f = make_fetch("http://idp.test", "http://idp.test/logout");
+    let d = super::fetch_provider(&f, &clock, &plain_provider)
+        .await
+        .unwrap();
+    assert_eq!(d.end_session.as_deref(), Some("http://idp.test/logout"));
+
+    let f = make_fetch("http://idp.test", "javascript:alert(1)");
+    let d = super::fetch_provider(&f, &clock, &plain_provider)
+        .await
+        .unwrap();
+    assert_eq!(d.end_session, None);
+}

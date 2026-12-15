@@ -92,12 +92,44 @@ pub(crate) fn how(install: &str, channel: &str) -> String {
     }
 }
 
+/// REQ: OPS-004 — release notes URLs must be valid `https://` URLs with a host (no embedded
+/// credentials or control characters), as defense-in-depth alongside minisign verification.
+fn valid_notes_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed.starts_with("https://")
+        || trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ')
+    {
+        return None;
+    }
+    let (before_frag, frag) = match trimmed.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (trimmed, None),
+    };
+    if let Some(f) = frag
+        && !f.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return None;
+    }
+    let uri: http::Uri = before_frag.parse().ok()?;
+    if uri.scheme_str() != Some("https") {
+        return None;
+    }
+    let authority = uri.authority()?;
+    if authority.host().is_empty() || authority.as_str().contains('@') {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 /// Parses and verifies an index and its `.minisig` with `key`.
 pub(crate) fn verified(key: &str, index: &[u8], sig: &[u8]) -> Result<Index, String> {
     verify_signature(key, index, sig).map_err(|_| {
         "the release index's signature doesn't verify with the release key: ignored".to_owned()
     })?;
-    serde_json::from_slice(index).map_err(|e| format!("release index: {e}"))
+    let mut ix: Index = serde_json::from_slice(index).map_err(|e| format!("release index: {e}"))?;
+    ix.notes = ix.notes.as_deref().and_then(valid_notes_url);
+    Ok(ix)
 }
 
 /// The status before any check.
@@ -197,6 +229,23 @@ pub(crate) async fn run(
     }
 }
 
+/// Applies a verified [`Index`] onto `s`, dropping any `notes` URL that is not a valid
+/// `https://` URL (REQ: OPS-004).
+fn apply_index(s: &mut UpdateStatus, ix: Index, now: u64) {
+    let state = compare(build_info::VERSION, &ix.version);
+    if state == "available" && s.state != "available" {
+        info!(latest = %ix.version, "a newer TelltaleDNS build is available");
+    }
+    debug!(latest = %ix.version, state, "update check");
+    s.state = state.into();
+    s.latest = Some(ix.version);
+    s.latest_commit = Some(ix.commit);
+    s.latest_date = Some(ix.date);
+    s.notes_url = ix.notes.as_deref().and_then(valid_notes_url);
+    s.checked_unix_seconds = Some(now);
+    s.error = None;
+}
+
 /// One check, recorded in `status`; false when it failed.
 async fn check_and_record(
     status: &Mutex<UpdateStatus>,
@@ -210,18 +259,7 @@ async fn check_and_record(
     let mut s = status.lock().unwrap_or_else(PoisonError::into_inner);
     match result {
         Ok(ix) => {
-            let state = compare(build_info::VERSION, &ix.version);
-            if state == "available" && s.state != "available" {
-                info!(latest = %ix.version, "a newer TelltaleDNS build is available");
-            }
-            debug!(latest = %ix.version, state, "update check");
-            s.state = state.into();
-            s.latest = Some(ix.version);
-            s.latest_commit = Some(ix.commit);
-            s.latest_date = Some(ix.date);
-            s.notes_url = ix.notes;
-            s.checked_unix_seconds = Some(now);
-            s.error = None;
+            apply_index(&mut s, ix, now);
             true
         }
         Err(e) => {
@@ -265,3 +303,63 @@ pub(crate) async fn check_now(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    /// REQ: OPS-004 — `notesUrl` accepts only valid `https://` URLs and drops non-HTTPS or
+    /// malformed values before surfacing them in `UpdateStatus`.
+    #[test]
+    fn ops_004_i03_notes_url_requires_valid_https() {
+        for ok in [
+            "https://github.com/paimonsoror/telltaledns/releases/tag/v1.0.0",
+            "https://github.com/paimonsoror/telltaledns/releases/tag/v1.0.0#changes",
+            "https://releases.example:8443/notes?v=1",
+        ] {
+            assert_eq!(valid_notes_url(ok).as_deref(), Some(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "   ",
+            "http://github.com/paimonsoror/telltaledns/releases",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "ftp://example.com/notes",
+            "//github.com/paimonsoror/telltaledns/releases",
+            "https://",
+            "https:///path",
+            "https://user:pass@github.com/notes",
+            "https://github.com/notes\nfoo",
+            "https://github.com/notes with spaces",
+        ] {
+            assert_eq!(valid_notes_url(bad), None, "{bad:?}");
+        }
+
+        let mut st = initial(true);
+        let ix = Index {
+            channel: "stable".into(),
+            version: "99.0.0".into(),
+            commit: "deadbeef".into(),
+            date: "2026-12-14T00:00:00Z".into(),
+            notes: Some("javascript:alert(1)".into()),
+            assets: std::collections::BTreeMap::new(),
+        };
+        apply_index(&mut st, ix, 1234);
+        assert_eq!(st.notes_url, None);
+
+        let ix_ok = Index {
+            channel: "stable".into(),
+            version: "99.0.0".into(),
+            commit: "deadbeef".into(),
+            date: "2026-12-14T00:00:00Z".into(),
+            notes: Some("https://github.com/paimonsoror/telltaledns/releases/tag/v99.0.0".into()),
+            assets: std::collections::BTreeMap::new(),
+        };
+        apply_index(&mut st, ix_ok, 1234);
+        assert_eq!(
+            st.notes_url.as_deref(),
+            Some("https://github.com/paimonsoror/telltaledns/releases/tag/v99.0.0")
+        );
+    }
+}

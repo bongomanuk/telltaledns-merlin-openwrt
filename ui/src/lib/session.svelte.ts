@@ -54,6 +54,20 @@ export function signOut() {
   return (out ??= leave().finally(() => (out = undefined)));
 }
 
+/** REQ: API-004 — accept only http(s) logout redirects from the server (defense in depth). */
+function safeLogoutUrl(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = new URL(raw, location.origin);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.href;
+    }
+  } catch {
+    // Malformed URL: ignore and stay on the sign-in page.
+  }
+  return undefined;
+}
+
 async function leave() {
   let next: string | undefined;
   // REQ: API-004 (issue #193, ADR-263) — a deliberate sign-out: the sign-in page waits for a click from now on, in every
@@ -64,7 +78,7 @@ async function leave() {
   devpack.leaving = true;
   try {
     // REQ: API-004 — OIDC sessions also sign out at the provider.
-    next = (await api.logout())?.logoutUrl ?? undefined;
+    next = safeLogoutUrl((await api.logout())?.logoutUrl ?? undefined);
   } finally {
     setCsrf(undefined);
     // Set before the user is cleared: a test pack's code never reloads a page that leaves for the provider, and

@@ -11,8 +11,19 @@ failOnPageErrors(test);
 const ADMIN = { user: 'admin', pass: 'correct horse battery' };
 const WIDTH = 360;
 
-/** [name, route, an element that shows the page is ready]. */
-const PAGES: [string, string, string][] = [
+/** REQ: UPS-004 (T54.3) — the Upstreams page with its suggested upstreams tab opened, and with a set chosen (the drawer). */
+const suggested = async (page: Page) => {
+  await page.getByTestId('tab-suggested').click();
+  await expect(page.getByTestId('suggested-set').first()).toBeVisible();
+};
+const suggestedSet = async (page: Page) => {
+  await suggested(page);
+  await page.getByTestId('suggested-set').first().getByRole('button').click();
+  await expect(page.getByTestId('suggested-row').first()).toBeVisible();
+};
+
+/** [name, route, an element that shows the page is ready, and what to do on the page before it is measured]. */
+const PAGES: [string, string, string, ((page: Page) => Promise<void>)?][] = [
   ['Dashboard', '/', '[data-testid="stat-queries"]'],
   ['Service health', '/health', 'h1'],
   ['Traffic map', '/traffic', 'h1'],
@@ -27,6 +38,8 @@ const PAGES: [string, string, string][] = [
   ['Lists', '/lists', 'h1'],
   ['Quick rules', '/rules', '[data-testid="quick-rule-form"]'],
   ['Upstreams', '/upstreams', '[data-testid="entry-row"]'],
+  ['Upstreams: suggested upstreams', '/upstreams', '[data-testid="entry-row"]', suggested],
+  ['Upstreams: a suggested set chosen', '/upstreams', '[data-testid="entry-row"]', suggestedSet],
   ['Names on my network', '/local-dns', 'h1'],
   ['Cluster', '/cluster', 'h1'],
   ['Alerts', '/alerts', 'h1'],
@@ -57,9 +70,10 @@ type Fit = { over: number; wide: string[] };
 
 /** How far the page reaches past the window, and the first elements that stick out and are not inside a box
  * that scrolls or clips (a table in its own scroll area is not the page overflowing). */
-async function fit(page: Page, url: string, ready: string): Promise<Fit> {
+async function fit(page: Page, url: string, ready: string, steps?: (page: Page) => Promise<void>): Promise<Fit> {
   await page.goto(url);
   await expect(page.locator(ready).first()).toBeVisible();
+  await steps?.(page);
   return page.evaluate(async () => {
     // Fonts, and frames until the width has held for six of them, so the layout the page settles into is
     // what is measured (the page's data arrives after its first paint).
@@ -96,12 +110,12 @@ async function fit(page: Page, url: string, ready: string): Promise<Fit> {
   });
 }
 
-for (const [name, route, ready] of PAGES) {
+for (const [name, route, ready, steps] of PAGES) {
   test(`api_012 pseudo locale fits 360 px: ${name}`, async ({ page }) => {
     await page.setViewportSize({ width: WIDTH, height: 740 });
     await signIn(page);
-    const english = await fit(page, `/#${route}`, ready);
-    const pseudo = await fit(page, `/?lang=en-XA#${route}`, ready);
+    const english = await fit(page, `/#${route}`, ready, steps);
+    const pseudo = await fit(page, `/?lang=en-XA#${route}`, ready, steps);
     const word = (f: Fit) => (f.over > 0 ? `overflows by ${f.over} px (${f.wide.join(', ') || 'no single element found'})` : 'fits');
     const line = `FIT360 ${name}: english ${word(english)}; pseudo ${word(pseudo)}`;
     console.log(line);

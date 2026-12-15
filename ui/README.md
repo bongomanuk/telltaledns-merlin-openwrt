@@ -12,7 +12,7 @@ npm ci
 npm run dev        # http://localhost:5173, proxies /api to a server on 127.0.0.1:8053 (TELLTALE_API=...)
 npm run check      # svelte-check (types, a11y)
 npm run check:i18n # messages, contexts, locale files and the text ratchets (ADR-189)
-npm run build      # dist/ + .gz files; fails over the budgets: the UI with English 400 KiB
+npm run build      # dist/ + .gz files; fails over the budgets: the UI with English 425 KiB
                    # gzipped (everything outside assets/locales/), each language 80, all of them 400
 npm run types      # regenerate src/lib/api-types.ts from ../docs/api/openapi.json (CI checks it's current)
 ```

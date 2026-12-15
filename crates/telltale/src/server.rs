@@ -1696,7 +1696,7 @@ async fn start_http(
         let tls = match &cfg.api.tls {
             None => None,
             Some(t) => match crate::api_tls::setup(cfg, t) {
-                Ok(s) => Some(s),
+                Ok(s) => Some(s.with_sources(Arc::clone(sources))),
                 Err(e) => {
                     error!("api disabled: its TLS certificate ([api] tls): {e}");
                     return Ok(());

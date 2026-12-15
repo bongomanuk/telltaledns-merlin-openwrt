@@ -6647,6 +6647,28 @@
         }
       }
     },
+    "/api/v1/presets/upstreams": {
+      "get": {
+        "tags": [
+          "config"
+        ],
+        "summary": "Suggested upstreams.",
+        "description": "The upstream servers the guided installer offers, as sets with its own wording, and the public\nresolvers of the built-in catalog by protocol (`tls`, `https`, `udp`), each as the entries to\ncreate: a name and the body of `PUT /api/v1/upstreams/{name}`. Nothing is stored by this call;\na set is applied by sending its entries to the upstream routes and then the group.",
+        "operationId": "upstream_presets",
+        "responses": {
+          "200": {
+            "description": "The suggested sets and providers.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpstreamPresets"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/queries": {
       "get": {
         "tags": [
@@ -25412,6 +25434,167 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "UpstreamPresetEntry": {
+        "type": "object",
+        "description": "One upstream to create: its name, and the body of `PUT /api/v1/upstreams/{name}` (keys as that\nbody writes them).",
+        "required": [
+          "name",
+          "url"
+        ],
+        "properties": {
+          "bootstrap": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Given when `url` holds a host name: the addresses of the servers that resolve it. Absent\notherwise."
+          },
+          "name": {
+            "type": "string",
+            "example": "cloudflare"
+          },
+          "tls_server_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The certificate name to check, for a TLS address given as an IP address.",
+            "example": "cloudflare-dns.com"
+          },
+          "url": {
+            "type": "string",
+            "example": "tls://1.1.1.1:853"
+          }
+        }
+      },
+      "UpstreamPresetProtocol": {
+        "type": "object",
+        "description": "A provider's entries in one protocol.",
+        "required": [
+          "protocol",
+          "entries"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UpstreamPresetEntry"
+            }
+          },
+          "protocol": {
+            "type": "string",
+            "description": "`tls`, `https` or `udp`.",
+            "example": "tls"
+          }
+        }
+      },
+      "UpstreamPresetProvider": {
+        "type": "object",
+        "description": "A public resolver of the catalog.",
+        "required": [
+          "id",
+          "name",
+          "homepage",
+          "filtering",
+          "dnssec",
+          "ecs",
+          "protocols"
+        ],
+        "properties": {
+          "dnssec": {
+            "type": "boolean"
+          },
+          "ecs": {
+            "type": "boolean",
+            "description": "Whether the service forwards EDNS Client Subnet."
+          },
+          "filtering": {
+            "type": "string",
+            "description": "`none`, `malware`, `family` or `ads`."
+          },
+          "homepage": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "example": "quad9"
+          },
+          "name": {
+            "type": "string",
+            "example": "Quad9 (filtered, DNSSEC)"
+          },
+          "protocols": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UpstreamPresetProtocol"
+            },
+            "description": "The protocols it offers among `tls`, `https` and `udp` (plain DNS), in that order, with the\nentries for each: IPv4 addresses only."
+          }
+        }
+      },
+      "UpstreamPresetSet": {
+        "type": "object",
+        "description": "One of the installer's upstream choices.",
+        "required": [
+          "id",
+          "title",
+          "installerChoice",
+          "strategy",
+          "entries"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UpstreamPresetEntry"
+            }
+          },
+          "id": {
+            "type": "string",
+            "description": "Never a provider's ID.",
+            "example": "cloudflare-quad9-tls"
+          },
+          "installerChoice": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Its number in the installer's menu.",
+            "minimum": 0
+          },
+          "strategy": {
+            "type": "string",
+            "description": "The group strategy the installer writes for it: `failover` for one member, else `fastest`.",
+            "example": "fastest"
+          },
+          "title": {
+            "type": "string",
+            "description": "The installer's English wording for the choice."
+          }
+        }
+      },
+      "UpstreamPresets": {
+        "type": "object",
+        "description": "REQ: UPS-004 (ADR-281) — the upstreams the web UI suggests: the installer's sets and the\nproviders of the built-in catalog, as the entries to create.",
+        "required": [
+          "sets",
+          "providers"
+        ],
+        "properties": {
+          "providers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UpstreamPresetProvider"
+            },
+            "description": "The providers that need no ID of the person's own, in catalog order."
+          },
+          "sets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UpstreamPresetSet"
+            },
+            "description": "The installer's choices, in its menu order."
           }
         }
       },

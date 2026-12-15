@@ -198,10 +198,10 @@ impl telltale_git::Transport for Https {
 }
 
 /// `Authorization` from a credentials file: `user:password`, or a bare token (GitHub's
-/// `x-access-token` user).
+/// `x-access-token` user). Uses the bounded, non-blocking regular-file secret reader.
 fn auth_header(path: &str) -> Result<String, String> {
     use base64::Engine as _;
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let text = crate::alerts::read_secret_file(path, "credentials_file")?;
     let text = text.trim();
     let pair = if text.contains(':') {
         text.to_owned()
@@ -276,12 +276,17 @@ async fn fetch_and_keep(cfg: &Config, g: &GitSourceConfig) -> Result<bool, (Stri
             true,
         ));
     }
-    let auth = g
-        .credentials_file
-        .as_ref()
-        .map(|f| auth_header(f.as_str()))
-        .transpose()
-        .map_err(|e| (e, false))?;
+    let auth = match &g.credentials_file {
+        Some(f) => {
+            let path = f.to_string();
+            let header = tokio::task::spawn_blocking(move || auth_header(&path))
+                .await
+                .map_err(|e| (format!("reading `credentials_file` failed: {e}"), false))?
+                .map_err(|e| (e, false))?;
+            Some(header)
+        }
+        None => None,
+    };
     let signers = if g.require_signed {
         let file = g
             .allowed_signers_file
@@ -375,6 +380,11 @@ pub(crate) async fn run(
         let Some(g) = cfg.cluster.git.clone() else {
             return;
         };
+        // REQ: CLU-003 — pre-warm/refresh the cached webhook secret off the async worker so
+        // incoming `POST /api/v1/hooks/git` requests verify in memory without disk I/O.
+        if let Some(f) = &g.webhook_secret_file {
+            refresh_webhook_secret(PathBuf::from(f.as_str())).await;
+        }
         if !first {
             tokio::select! {
                 _ = stop.changed() => return,
@@ -491,6 +501,172 @@ pub(crate) fn view(cfg: &Config, primary: bool) -> Option<telltale_api::model::C
     })
 }
 
+/// Minimum interval between filesystem checks for the same `webhook_secret_file`, so repeated
+/// unauthenticated `POST /api/v1/hooks/git` calls cannot drive disk I/O (REQ: CLU-003).
+const WEBHOOK_SECRET_RECHECK: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileStamp {
+    fn from_meta(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt as _;
+            (meta.dev(), meta.ino())
+        };
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedSecret {
+    path: PathBuf,
+    stamp: Option<FileStamp>,
+    value: Result<String, String>,
+    checked_at: std::time::Instant,
+}
+
+/// Lightweight in-memory mtime/size-checked cache for `webhook_secret_file` (REQ: CLU-003).
+#[derive(Debug)]
+struct WebhookSecretCache {
+    entry: std::sync::Mutex<Option<CachedSecret>>,
+}
+
+impl WebhookSecretCache {
+    const fn new() -> Self {
+        Self {
+            entry: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn get(&self, path: &Path) -> Result<String, String> {
+        self.get_with(path, std::time::Instant::now(), WEBHOOK_SECRET_RECHECK)
+    }
+
+    fn get_with(
+        &self,
+        path: &Path,
+        now: std::time::Instant,
+        recheck: Duration,
+    ) -> Result<String, String> {
+        let (prev_stamp, prev_ok) = {
+            let guard = self
+                .entry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(c) = guard.as_ref()
+                && c.path == path
+            {
+                if now.saturating_duration_since(c.checked_at) < recheck {
+                    return c.value.clone();
+                }
+                (c.stamp.clone(), c.value.as_ref().ok().cloned())
+            } else {
+                (None, None)
+            }
+        };
+
+        let (stamp, value) = load_webhook_secret(path, prev_stamp.as_ref(), prev_ok);
+        let mut guard = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(CachedSecret {
+            path: path.to_path_buf(),
+            stamp,
+            value: value.clone(),
+            checked_at: now,
+        });
+        value
+    }
+}
+
+fn load_webhook_secret(
+    path: &Path,
+    prev_stamp: Option<&FileStamp>,
+    prev_ok: Option<String>,
+) -> (Option<FileStamp>, Result<String, String>) {
+    let display = path.to_string_lossy();
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) => return (None, Err(format!("{display}: {e}"))),
+    };
+    if !meta.is_file() {
+        return (
+            None,
+            Err(format!(
+                "{display}: not a regular file (`webhook_secret_file` must name one)"
+            )),
+        );
+    }
+    if meta.len() > crate::alerts::SECRET_FILE_MAX {
+        return (
+            None,
+            Err(format!(
+                "{display}: larger than {} bytes (`webhook_secret_file` holds only a secret)",
+                crate::alerts::SECRET_FILE_MAX
+            )),
+        );
+    }
+    let stamp = FileStamp::from_meta(&meta);
+    if prev_stamp == Some(&stamp)
+        && let Some(secret) = prev_ok
+    {
+        return (Some(stamp), Ok(secret));
+    }
+    match crate::alerts::read_secret_file(&display, "webhook_secret_file") {
+        Ok(secret) => (Some(stamp), Ok(secret.trim().to_owned())),
+        Err(e) => (None, Err(e)),
+    }
+}
+
+static WEBHOOK_SECRET_CACHE: WebhookSecretCache = WebhookSecretCache::new();
+
+/// REQ: CLU-003 — refreshes [`WEBHOOK_SECRET_CACHE`] off the async worker thread.
+async fn refresh_webhook_secret(path: PathBuf) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = WEBHOOK_SECRET_CACHE.get(&path);
+    })
+    .await;
+}
+
+/// REQ: CLU-003 — decodes `X-Hub-Signature-256` (`sha256=<64 hex digits>`). Rejects missing
+/// prefix, odd/short/long lengths, non-ASCII, and non-hex characters (including leading `+`).
+fn decode_sha256_sig(signature: Option<&str>) -> Result<[u8; 32], String> {
+    let sig = signature
+        .and_then(|s| s.strip_prefix("sha256="))
+        .ok_or_else(|| "missing X-Hub-Signature-256".to_owned())?;
+    if sig.len() != 64 || !sig.is_ascii() {
+        return Err("bad signature".to_owned());
+    }
+    let mut want = [0u8; 32];
+    for (i, b) in want.iter_mut().enumerate() {
+        let pair = sig
+            .get(i * 2..i * 2 + 2)
+            .ok_or_else(|| "bad signature".to_owned())?;
+        if !pair.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err("bad signature".to_owned());
+        }
+        *b = u8::from_str_radix(pair, 16).map_err(|_| "bad signature".to_owned())?;
+    }
+    Ok(want)
+}
+
 /// Checks a webhook's `X-Hub-Signature-256` (`sha256=<hex HMAC of the body>`).
 pub(crate) fn webhook_ok(cfg: &Config, signature: Option<&str>, body: &[u8]) -> Result<(), String> {
     let g = cfg
@@ -502,16 +678,10 @@ pub(crate) fn webhook_ok(cfg: &Config, signature: Option<&str>, body: &[u8]) -> 
         .webhook_secret_file
         .as_ref()
         .ok_or("no webhook_secret_file is set")?;
-    let secret = std::fs::read_to_string(file.as_str()).map_err(|e| format!("{file}: {e}"))?;
-    let sig = signature
-        .and_then(|s| s.strip_prefix("sha256="))
-        .ok_or("missing X-Hub-Signature-256")?;
-    let mut want = vec![0u8; sig.len() / 2];
-    for (i, b) in want.iter_mut().enumerate() {
-        *b = u8::from_str_radix(sig.get(i * 2..i * 2 + 2).unwrap_or("zz"), 16)
-            .map_err(|_| "bad signature")?;
-    }
-    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret.trim().as_bytes());
+    // Validate syntax before touching the cache or filesystem.
+    let want = decode_sha256_sig(signature)?;
+    let secret = WEBHOOK_SECRET_CACHE.get(Path::new(file.as_str()))?;
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret.as_bytes());
     aws_lc_rs::hmac::verify(&key, body, &want).map_err(|_| "the signature doesn't match".to_owned())
 }
 
@@ -851,5 +1021,105 @@ mod tests {
         assert!(webhook_ok(&cfg, Some(sig), b"Hello, World!").is_ok());
         assert!(webhook_ok(&cfg, Some(sig), b"Hello, World?").is_err());
         assert!(webhook_ok(&cfg, Some(&sig.replace("7571", "7572")), b"Hello, World!").is_err());
+    }
+
+    /// REQ: CLU-003 — `webhook_ok` requires exact 64-character ASCII hex after `sha256=`,
+    /// rejecting odd-length (63/65), short, overlong, `+`-prefixed, and non-ASCII signatures.
+    #[test]
+    fn clu_003_f07_webhook_rejects_short_odd_long_and_non_hex_signatures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret = tmp.path().join("hook-hex");
+        std::fs::write(&secret, "It's a Secret to Everybody\n").unwrap();
+        let mut cfg = Config::default();
+        cfg.cluster.git = Some(GitSourceConfig {
+            repo: "https://example.com/r".into(),
+            git_ref: "main".into(),
+            path: "t.toml".into(),
+            credentials_file: None,
+            poll_secs: 60,
+            require_signed: false,
+            allowed_signers_file: None,
+            allow_rewind: false,
+            max_bytes: telltale_config::ByteSize::mib(1),
+            webhook_secret_file: Some(
+                telltale_config::SafeString::new(secret.to_string_lossy().into_owned()).unwrap(),
+            ),
+        });
+        let valid_hex = "757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
+        // Uppercase 64-char hex is valid.
+        let upper = format!("sha256={}", valid_hex.to_ascii_uppercase());
+        assert!(webhook_ok(&cfg, Some(&upper), b"Hello, World!").is_ok());
+
+        for bad in [
+            "sha256=".to_owned(),
+            "sha256=75".to_owned(),
+            format!("sha256={}", &valid_hex[..62]),
+            format!("sha256={}", &valid_hex[..63]),
+            // 65 hex chars: previously `65 / 2 == 32` silently ignored the trailing char.
+            format!("sha256={valid_hex}0"),
+            format!("sha256={valid_hex}00"),
+            // Leading `+` accepted by `u8::from_str_radix` if not guarded.
+            format!("sha256=+a{}", &valid_hex[2..]),
+            // 64 UTF-8 bytes of non-ASCII characters.
+            format!("sha256={}", "é".repeat(32)),
+        ] {
+            let err = webhook_ok(&cfg, Some(&bad), b"Hello, World!").unwrap_err();
+            assert_eq!(err, "bad signature", "{bad}");
+        }
+    }
+
+    /// REQ: CLU-003 — `webhook_secret_file` uses the mtime/size-checked in-memory cache and
+    /// bounded regular-file reader so repeated webhook calls don't hammer disk I/O.
+    #[test]
+    fn clu_003_f08a_webhook_secret_cache_bounds_reads_and_reloads_on_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("hook-cache");
+        std::fs::write(&path, "first-secret\n").unwrap();
+
+        let cache = WebhookSecretCache::new();
+        let t0 = std::time::Instant::now();
+        let recheck = Duration::from_secs(2);
+
+        assert_eq!(cache.get_with(&path, t0, recheck).unwrap(), "first-secret");
+
+        // Within the recheck window, removing the file does not fail because the cache serves it
+        // purely from memory with zero filesystem syscalls.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            cache
+                .get_with(&path, t0 + Duration::from_secs(1), recheck)
+                .unwrap(),
+            "first-secret"
+        );
+
+        // Once the recheck window passes and a new secret is written, the cache reloads it.
+        std::fs::write(&path, "second-secret-longer\n").unwrap();
+        assert_eq!(
+            cache
+                .get_with(&path, t0 + Duration::from_secs(3), recheck)
+                .unwrap(),
+            "second-secret-longer"
+        );
+
+        // Oversized (> 4 KiB) secret file is refused without leaking its content.
+        let big = tmp.path().join("hook-big");
+        std::fs::write(&big, "X".repeat(5000)).unwrap();
+        let err = cache.get_with(&big, t0, recheck).unwrap_err();
+        assert!(
+            err.contains("4096") && err.contains("webhook_secret_file") && !err.contains("XXXX"),
+            "{err}"
+        );
+
+        // Non-regular files (FIFO, /dev/null, directory) are refused immediately.
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{CWD, FileType, Mode};
+            let fifo = tmp.path().join("hook-fifo");
+            rustix::fs::mknodat(CWD, &fifo, FileType::Fifo, Mode::from_raw_mode(0o600), 0).unwrap();
+            for p in [fifo.as_path(), Path::new("/dev/null"), tmp.path()] {
+                let err = cache.get_with(p, t0, recheck).unwrap_err();
+                assert!(err.contains("regular file"), "{}: {err}", p.display());
+            }
+        }
     }
 }

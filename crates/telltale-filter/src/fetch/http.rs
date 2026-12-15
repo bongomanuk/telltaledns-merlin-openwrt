@@ -132,13 +132,36 @@ pub(super) fn link_local(ip: IpAddr) -> bool {
     }
 }
 
+/// REQ: API-002, AGT-009 — unspecified ("this network") addresses (`0.0.0.0/8`, `::`, and
+/// IPv4-mapped `::ffff:0.0.0.0/104`) that no remote host uses and that Linux routes to localhost.
+pub(super) fn is_unspecified_addr(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.octets()[0] == 0,
+        IpAddr::V6(v6) => {
+            v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(|v4| v4.octets()[0] == 0)
+        }
+    }
+}
+
 /// REQ: OBS-010, API-002 (ADR-255) — whether `ip` is of the class a fetcher or a mail client
-/// that takes its host from the configuration or an API doesn't connect to (the one [`Client`]
-/// refuses unless `allow_link_local`): link-local, and the cloud metadata address. Loopback and
-/// private ranges are not in it.
+/// that takes its host from the configuration or an API doesn't connect to: link-local, the
+/// cloud metadata address, or an unspecified address (`0.0.0.0/8`, `::`, `::ffff:0.0.0.0/104`).
+/// Loopback and private ranges are not in it.
 #[must_use]
 pub fn is_link_local_or_metadata(ip: IpAddr) -> bool {
-    link_local(ip)
+    link_local(ip) || is_unspecified_addr(ip)
+}
+
+/// REQ: API-002 — builds the HTTP `Host` header strictly from the bare host (bracketed when
+/// IPv6) and optional explicit port, never from `uri.authority()` which may carry `userinfo@`.
+fn host_header(bare_host: &str, port: Option<u16>) -> String {
+    let is_v6 = bare_host.contains(':');
+    match (is_v6, port) {
+        (true, Some(p)) => format!("[{bare_host}]:{p}"),
+        (true, None) => format!("[{bare_host}]"),
+        (false, Some(p)) => format!("{bare_host}:{p}"),
+        (false, None) => bare_host.to_owned(),
+    }
 }
 
 impl Client {
@@ -362,9 +385,9 @@ impl Client {
         let tcp = self.connect(bare_host, port).await?;
 
         let path = uri.path_and_query().map_or("/", |p| p.as_str());
-        let authority = uri.authority().map_or(host, |a| a.as_str());
+        let host_hdr = host_header(bare_host, uri.port_u16());
         let mut req = Request::get(path)
-            .header(HOST, authority)
+            .header(HOST, host_hdr)
             .header(USER_AGENT, &self.user_agent)
             // Lists are text; asking for identity keeps the size cap meaningful.
             .header(ACCEPT_ENCODING, "identity");
@@ -492,13 +515,13 @@ impl Client {
         let port = uri.port_u16().unwrap_or(if https { 443 } else { 80 });
         let tcp = self.connect(bare_host, port).await?;
         let path = uri.path_and_query().map_or("/", |p| p.as_str());
-        let authority = uri.authority().map_or(host, |a| a.as_str()).to_owned();
+        let host_hdr = host_header(bare_host, uri.port_u16());
         let mut out = Request::builder().method(parts.method).uri(path);
         for (k, v) in &parts.headers {
             out = out.header(k, v);
         }
         let req = out
-            .header(HOST, authority)
+            .header(HOST, host_hdr)
             .header(USER_AGENT, &self.user_agent)
             .body(http_body_util::Full::new(Bytes::from(body)))
             .map_err(|e| HttpError::fatal(format!("bad request: {e}")))?;
@@ -528,6 +551,11 @@ impl Client {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         if let Some(proxy) = proxy {
+            if host.parse::<IpAddr>().is_ok_and(is_unspecified_addr) {
+                return Err(HttpError::fatal(format!(
+                    "{host} is an unspecified address: refused"
+                )));
+            }
             if !self.link_local && host.parse::<IpAddr>().is_ok_and(link_local) {
                 return Err(HttpError::fatal(format!(
                     "{host} is a link-local or cloud-metadata address: refused (set [filter] allow_link_local_urls = true for a list hosted there)"
@@ -571,6 +599,14 @@ impl Client {
         };
         if ips.is_empty() {
             return Err(HttpError::retry(format!("{host} has no addresses")));
+        }
+        // REQ: API-002, AGT-009 — unspecified addresses (`0.0.0.0/8`, `::`, `::ffff:0.0.0.0/104`)
+        // are always refused, even when `allow_link_local` is enabled.
+        ips.retain(|ip| !is_unspecified_addr(*ip));
+        if ips.is_empty() {
+            return Err(HttpError::fatal(format!(
+                "{host} is an unspecified address: refused"
+            )));
         }
         // REQ: API-002, AGT-009 (review 06 q5) — checked on the resolved address, at every
         // redirect hop, so neither a name nor a redirect gets around it.
@@ -801,6 +837,141 @@ mod tests {
                 .is_err(),
             "a pinned certificate still has to name the server"
         );
+    }
+
+    struct FixedIp(IpAddr);
+
+    impl Resolve for FixedIp {
+        fn resolve<'a>(
+            &'a self,
+            _host: &'a str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<IpAddr>, String>> + Send + 'a>,
+        > {
+            let ip = self.0;
+            Box::pin(async move { Ok(vec![ip]) })
+        }
+    }
+
+    /// REQ: API-002, AGT-009 — `Host` header is built from host (bracketed for IPv6) and
+    /// optional port, never leaking `userinfo@` from the URI authority.
+    #[tokio::test]
+    async fn api_002_f06_host_header_strips_userinfo_and_brackets_ipv6() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        assert_eq!(host_header("example.com", None), "example.com");
+        assert_eq!(host_header("example.com", Some(8443)), "example.com:8443");
+        assert_eq!(host_header("::1", None), "[::1]");
+        assert_eq!(host_header("::1", Some(8080)), "[::1]:8080");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut heads = Vec::new();
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = s.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                heads.push(String::from_utf8(buf).unwrap());
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await
+                    .unwrap();
+            }
+            heads
+        });
+
+        let client = Client::new(Arc::new(SystemResolver), &[]).unwrap();
+        let url_get = format!("http://alice:s3cret@127.0.0.1:{}/list.txt", addr.port());
+        let resp = client
+            .get(&url_get, &Conditional::default(), 1024)
+            .await
+            .unwrap();
+        assert!(matches!(resp, Response::Body { data, .. } if data == b"ok"));
+
+        let req = Request::get(format!("http://bob:p4ss@127.0.0.1:{}/api", addr.port()))
+            .body(Vec::new())
+            .unwrap();
+        let resp = client.request(req, 1024).await.unwrap();
+        assert_eq!(resp.body(), b"ok");
+
+        let heads = server.await.unwrap();
+        let expected_host = format!("host: 127.0.0.1:{}", addr.port());
+        for head in heads {
+            let lower = head.to_ascii_lowercase();
+            assert!(lower.contains(&expected_host), "{head}");
+            assert!(
+                !head.contains("alice")
+                    && !head.contains("s3cret")
+                    && !head.contains("bob")
+                    && !head.contains("p4ss")
+                    && !head.contains('@'),
+                "userinfo leaked into request headers: {head}"
+            );
+        }
+    }
+
+    /// REQ: API-002, AGT-009 — unspecified addresses (`0.0.0.0/8`, `::`, `::ffff:0.0.0.0/104`)
+    /// are always refused, even when `allow_link_local` is enabled.
+    #[tokio::test]
+    async fn api_002_f06_unspecified_addresses_are_refused() {
+        for bad in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "0.255.255.255",
+            "::",
+            "::ffff:0.0.0.0",
+            "::ffff:0.1.2.3",
+        ] {
+            let ip: IpAddr = bad.parse().unwrap();
+            assert!(is_unspecified_addr(ip), "{bad}");
+            assert!(is_link_local_or_metadata(ip), "{bad}");
+
+            let client = Client::new(Arc::new(FixedIp(ip)), &[])
+                .unwrap()
+                .allow_link_local(true);
+            let err = client
+                .get("http://unspec.example/list", &Conditional::default(), 1024)
+                .await
+                .unwrap_err();
+            assert!(
+                !err.retryable && err.message.contains("unspecified"),
+                "{bad}: {err:?}"
+            );
+        }
+        for ok in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "192.168.1.1",
+            "::1",
+            "::ffff:127.0.0.1",
+        ] {
+            let ip: IpAddr = ok.parse().unwrap();
+            assert!(!is_unspecified_addr(ip), "{ok}");
+        }
+        let client = Client::new(Arc::new(SystemResolver), &[])
+            .unwrap()
+            .allow_link_local(true);
+        for url in [
+            "http://0.0.0.0:80/x",
+            "http://0.42.0.1:80/x",
+            "http://[::]:80/x",
+        ] {
+            let err = client
+                .get(url, &Conditional::default(), 1024)
+                .await
+                .unwrap_err();
+            assert!(
+                !err.retryable && err.message.contains("unspecified"),
+                "{url}: {err:?}"
+            );
+        }
     }
 }
 
