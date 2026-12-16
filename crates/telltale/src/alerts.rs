@@ -3858,38 +3858,10 @@ mod tests {
         assert!(differs.2.starts_with("covered, differs"), "{differs:?}");
     }
 
-    /// The kinds the form on the Alerts page doesn't offer yet, and why: a follow-up offers them
-    /// (ADR-278, "Not done").
-    const NOT_IN_PICKER: [(AlertWhen, &str); 7] = [
-        (
-            AlertWhen::SloBurn,
-            "offered by a later change that adds the other kinds",
-        ),
-        (
-            AlertWhen::ProbeFailing,
-            "offered by a later change that adds the other kinds",
-        ),
-        (
-            AlertWhen::CertExpiring,
-            "its threshold is days, and the form's field says percent: it needs its own label first",
-        ),
-        (
-            AlertWhen::RolloutFailed,
-            "offered by a later change that adds the other kinds",
-        ),
-        (
-            AlertWhen::ClusterPinned,
-            "offered by a later change that adds the other kinds",
-        ),
-        (
-            AlertWhen::ChattyLoop,
-            "offered by a later change that adds the other kinds",
-        ),
-        (
-            AlertWhen::DrillReport,
-            "offered by a later change that adds the other kinds",
-        ),
-    ];
+    /// The kinds the form on the Alerts page doesn't offer, and why. The form offers every kind
+    /// since the config-to-UI parity work (a kind with its own threshold label, such as
+    /// `cert_expiring`, shows it); a kind that is left out later is listed here with the reason.
+    const NOT_IN_PICKER: [(AlertWhen, &str); 0] = [];
 
     /// REQ: OBS-010, API-004 (ADR-278) — every alert kind is an option of the rule form on the
     /// Alerts page, or is listed with the reason it isn't (yet).

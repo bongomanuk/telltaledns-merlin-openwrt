@@ -60,6 +60,38 @@ pub(crate) const LISTEN_INTERFACES: &str = "listen_interfaces";
 /// REQ: OPS-004, FLT-004 (ADR-240) — `[outbound]` proxy: one entry, `default`, replacing
 /// `[outbound]`. Shared across a cluster.
 pub(crate) const OUTBOUND_PROXY: &str = "outbound_proxy";
+/// REQ: API-002, DNS-011 — `[dnssec]` (preserves `trust_anchors_file` from config file).
+pub(crate) const DNSSEC: &str = "dnssec";
+/// REQ: API-002, DNS-019 — `[special]`.
+pub(crate) const SPECIAL: &str = "special";
+/// REQ: API-002, OBS-026 — `[slo]`.
+pub(crate) const SLO: &str = "slo";
+/// REQ: API-002, OBS-019 — `[upstream_check]`.
+pub(crate) const UPSTREAM_CHECK: &str = "upstream_check";
+/// REQ: API-002 — `[local]` (preserves `hosts_files` from config file).
+pub(crate) const LOCAL: &str = "local";
+/// REQ: API-002, OBS-025 — `[identify]` (preserves `signatures_file` from config file).
+pub(crate) const IDENTIFY: &str = "identify";
+/// REQ: API-002, OBS-010 — `[alerts]` `interval_secs` (preserves destinations and rules).
+pub(crate) const ALERTS_SETTINGS: &str = "alerts_settings";
+/// REQ: API-002, DNS-018 — `[[zone]]` inline zones.
+pub(crate) const ZONE: &str = "zone";
+/// REQ: API-002 — `[access]`.
+pub(crate) const ACCESS: &str = "access";
+/// REQ: API-002, AGT-009 — `[agents]`.
+pub(crate) const AGENTS: &str = "agents";
+/// REQ: API-002, OPS-004 — `[updates]`.
+pub(crate) const UPDATES: &str = "updates";
+/// REQ: API-002, OBS-020 — `[probe]`.
+pub(crate) const PROBE: &str = "probe";
+/// REQ: API-002, CLU-014 — `[drill]`.
+pub(crate) const DRILL: &str = "drill";
+/// REQ: API-002, FLT-006 — `[clients]`.
+pub(crate) const CLIENTS_SETTINGS: &str = "clients_settings";
+/// REQ: API-002, FLT-004 — `[filter]` (preserves `compile_threads`, `compile_memory`, `fsync`).
+pub(crate) const FILTER_SETTINGS: &str = "filter_settings";
+/// REQ: API-002, FLT-017 — `[kubernetes]` settings (preserves `enabled` and `map`).
+pub(crate) const KUBERNETES_SETTINGS: &str = "kubernetes_settings";
 
 /// An API entry for a kind that can override the files (ADR-069): a definition, or the
 /// files' entry of that name left out.
@@ -119,6 +151,48 @@ impl Named for telltale_config::AnomalyMuteConfig {
 impl Named for telltale_config::AlertRule {
     fn name(&self) -> &str {
         self.name.as_str()
+    }
+}
+impl Named for telltale_config::ZoneConfig {
+    fn name(&self) -> &str {
+        self.name.as_str()
+    }
+}
+
+/// REQ: API-002, OBS-010 — managed subset of `[alerts]` (`interval_secs` only, preserving
+/// `destination` and `rule`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct AlertsSettings {
+    pub(crate) interval_secs: u32,
+}
+
+impl Default for AlertsSettings {
+    fn default() -> Self {
+        Self { interval_secs: 30 }
+    }
+}
+
+/// REQ: API-002, FLT-017 — managed subset of `[kubernetes]` (preserves file-only `enabled` and
+/// `[[kubernetes.map]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct KubernetesSettings {
+    pub(crate) namespaces: Vec<SafeString>,
+    pub(crate) exclude_namespaces: Vec<SafeString>,
+    pub(crate) default_group: SafeString,
+    pub(crate) label: SafeString,
+}
+
+impl Default for KubernetesSettings {
+    fn default() -> Self {
+        let d = telltale_config::KubernetesConfig::default();
+        Self {
+            namespaces: d.namespaces,
+            exclude_namespaces: d.exclude_namespaces,
+            default_group: d.default_group,
+            label: d.label,
+        }
     }
 }
 
@@ -252,6 +326,38 @@ pub(crate) struct Entries {
     pub(crate) listen_interfaces: Option<ListenInterfaces>,
     /// REQ: OPS-004, FLT-004 (ADR-240) — `[outbound]` set through the API or UI.
     pub(crate) outbound_proxy: Option<telltale_config::OutboundConfig>,
+    /// REQ: API-002, DNS-011 — `[dnssec]` (without file-only `trust_anchors_file`).
+    pub(crate) dnssec: Option<telltale_config::DnssecConfig>,
+    /// REQ: API-002, DNS-019 — `[special]`.
+    pub(crate) special: Option<telltale_config::SpecialConfig>,
+    /// REQ: API-002, OBS-026 — `[slo]`.
+    pub(crate) slo: Option<telltale_config::SloConfig>,
+    /// REQ: API-002, OBS-019 — `[upstream_check]`.
+    pub(crate) upstream_check: Option<telltale_config::UpstreamCheckConfig>,
+    /// REQ: API-002 — `[local]` (without file-only `hosts_files`).
+    pub(crate) local: Option<telltale_config::LocalConfig>,
+    /// REQ: API-002, OBS-025 — `[identify]` (without file-only `signatures_file`).
+    pub(crate) identify: Option<telltale_config::IdentifyConfig>,
+    /// REQ: API-002, OBS-010 — `[alerts]` `interval_secs`.
+    pub(crate) alerts_settings: Option<AlertsSettings>,
+    /// REQ: API-002, DNS-018 — `[[zone]]` inline zones.
+    pub(crate) zones: Vec<(String, Ovr<telltale_config::ZoneConfig>)>,
+    /// REQ: API-002 — `[access]`.
+    pub(crate) access: Option<telltale_config::AccessConfig>,
+    /// REQ: API-002, AGT-009 — `[agents]`.
+    pub(crate) agents: Option<telltale_config::AgentsConfig>,
+    /// REQ: API-002, OPS-004 — `[updates]`.
+    pub(crate) updates: Option<telltale_config::UpdatesConfig>,
+    /// REQ: API-002, OBS-020 — `[probe]`.
+    pub(crate) probe: Option<telltale_config::ProbeConfig>,
+    /// REQ: API-002, CLU-014 — `[drill]`.
+    pub(crate) drill: Option<telltale_config::DrillConfig>,
+    /// REQ: API-002, FLT-006 — `[clients]`.
+    pub(crate) clients_settings: Option<telltale_config::ClientsConfig>,
+    /// REQ: API-002, FLT-004 — `[filter]` (without file-only compile tuning).
+    pub(crate) filter_settings: Option<telltale_config::FilterConfig>,
+    /// REQ: API-002, FLT-017 — `[kubernetes]` settings (without `enabled` or `map`).
+    pub(crate) kubernetes_settings: Option<KubernetesSettings>,
 }
 
 /// Where the state database lives.
@@ -309,6 +415,7 @@ pub(crate) fn apply_ovr<T: Named + Clone>(items: &mut Vec<T>, over: &[(String, O
 }
 
 /// Everything stored through the API, decoded (bad rows are skipped with a warning).
+#[allow(clippy::too_many_lines)] // decodes every managed kind from state.db
 pub(crate) fn entries(state: &State) -> Entries {
     Entries {
         clients: decode_ovr(state, CLIENT),
@@ -350,6 +457,67 @@ pub(crate) fn entries(state: &State) -> Entries {
             .next()
             .map(|(_, x)| x),
         outbound_proxy: decode::<telltale_config::OutboundConfig>(state, OUTBOUND_PROXY)
+            .into_iter()
+            .next()
+            .map(|(_, x)| x),
+        dnssec: decode::<telltale_config::DnssecConfig>(state, DNSSEC)
+            .into_iter()
+            .next()
+            .map(|(_, x)| x),
+        special: decode::<telltale_config::SpecialConfig>(state, SPECIAL)
+            .into_iter()
+            .next()
+            .map(|(_, x)| x),
+        slo: decode::<telltale_config::SloConfig>(state, SLO)
+            .into_iter()
+            .next()
+            .map(|(_, x)| x),
+        upstream_check: decode::<telltale_config::UpstreamCheckConfig>(state, UPSTREAM_CHECK)
+            .into_iter()
+            .next()
+            .map(|(_, x)| x),
+        local: decode::<telltale_config::LocalConfig>(state, LOCAL)
+            .into_iter()
+            .next()
+            .map(|(_, x)| x),
+        identify: decode::<telltale_config::IdentifyConfig>(state, IDENTIFY)
+            .into_iter()
+            .next()
+            .map(|(_, x)| x),
+        alerts_settings: decode::<AlertsSettings>(state, ALERTS_SETTINGS)
+            .into_iter()
+            .next()
+            .map(|(_, x)| x),
+        zones: decode_ovr(state, ZONE),
+        access: decode::<telltale_config::AccessConfig>(state, ACCESS)
+            .into_iter()
+            .next()
+            .map(|(_, x)| x),
+        agents: decode::<telltale_config::AgentsConfig>(state, AGENTS)
+            .into_iter()
+            .next()
+            .map(|(_, x)| x),
+        updates: decode::<telltale_config::UpdatesConfig>(state, UPDATES)
+            .into_iter()
+            .next()
+            .map(|(_, x)| x),
+        probe: decode::<telltale_config::ProbeConfig>(state, PROBE)
+            .into_iter()
+            .next()
+            .map(|(_, x)| x),
+        drill: decode::<telltale_config::DrillConfig>(state, DRILL)
+            .into_iter()
+            .next()
+            .map(|(_, x)| x),
+        clients_settings: decode::<telltale_config::ClientsConfig>(state, CLIENTS_SETTINGS)
+            .into_iter()
+            .next()
+            .map(|(_, x)| x),
+        filter_settings: decode::<telltale_config::FilterConfig>(state, FILTER_SETTINGS)
+            .into_iter()
+            .next()
+            .map(|(_, x)| x),
+        kubernetes_settings: decode::<KubernetesSettings>(state, KUBERNETES_SETTINGS)
             .into_iter()
             .next()
             .map(|(_, x)| x),
@@ -809,6 +977,68 @@ fn apply_one_of(cfg: &mut Config, e: &Entries) {
     if let Some(x) = &e.outbound_proxy {
         cfg.outbound = x.clone();
     }
+    if let Some(x) = &e.dnssec {
+        let trust_anchors_file = cfg.dnssec.trust_anchors_file.clone();
+        cfg.dnssec = x.clone();
+        cfg.dnssec.trust_anchors_file = trust_anchors_file;
+    }
+    if let Some(x) = &e.special {
+        cfg.special = x.clone();
+    }
+    if let Some(x) = &e.slo {
+        cfg.slo = x.clone();
+    }
+    if let Some(x) = &e.upstream_check {
+        cfg.upstream_check = x.clone();
+    }
+    if let Some(x) = &e.local {
+        let hosts_files = cfg.local.hosts_files.clone();
+        cfg.local = x.clone();
+        cfg.local.hosts_files = hosts_files;
+    }
+    if let Some(x) = &e.identify {
+        let signatures_file = cfg.identify.signatures_file.clone();
+        cfg.identify = x.clone();
+        cfg.identify.signatures_file = signatures_file;
+    }
+    if let Some(x) = &e.alerts_settings {
+        cfg.alerts.interval_secs = x.interval_secs;
+    }
+    if let Some(x) = &e.access {
+        cfg.access = x.clone();
+    }
+    if let Some(x) = &e.agents {
+        cfg.agents = x.clone();
+    }
+    if let Some(x) = &e.updates {
+        cfg.updates = x.clone();
+    }
+    if let Some(x) = &e.probe {
+        cfg.probe = x.clone();
+    }
+    if let Some(x) = &e.drill {
+        cfg.drill = x.clone();
+    }
+    if let Some(x) = &e.clients_settings {
+        cfg.clients = x.clone();
+    }
+    if let Some(x) = &e.filter_settings {
+        let compile_threads = cfg.filter.compile_threads;
+        let compile_memory = cfg.filter.compile_memory;
+        let fsync = cfg.filter.fsync;
+        cfg.filter = x.clone();
+        cfg.filter.compile_threads = compile_threads;
+        cfg.filter.compile_memory = compile_memory;
+        cfg.filter.fsync = fsync;
+    }
+    if let Some(x) = &e.kubernetes_settings {
+        cfg.kubernetes.namespaces.clone_from(&x.namespaces);
+        cfg.kubernetes
+            .exclude_namespaces
+            .clone_from(&x.exclude_namespaces);
+        cfg.kubernetes.default_group = x.default_group.clone();
+        cfg.kubernetes.label = x.label.clone();
+    }
 }
 
 /// REQ: API-011, CLU-003 (ADR-243) — whether `cfg` has a per-group or per-qtype `[[route]]`
@@ -909,6 +1139,7 @@ pub(crate) fn merge_with(
     apply_ovr(&mut cfg.schedule, &e.schedules);
     apply_ovr(&mut cfg.anomaly_mute, &e.anomaly_mutes);
     apply_ovr(&mut cfg.router, &e.routers);
+    apply_ovr(&mut cfg.zone, &e.zones);
     apply_kubernetes_map(&mut cfg, &e.kubernetes_map);
     apply_one_of(&mut cfg, e);
     if override_base {

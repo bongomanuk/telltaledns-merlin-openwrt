@@ -3223,6 +3223,10 @@ impl Backend for Federated {
         }
         self.local.config_version()
     }
+    // REQ: API-002, OPS-009 (ADR-284) — this node's files (the list a revert goes back to).
+    fn access_in_files(&self) -> Option<telltale_config::AccessConfig> {
+        self.local.access_in_files()
+    }
     // REQ: API-002 (ADR-069), CLU-002 — the settings editors list the entries in force, and the
     // configuration is the primary's: a replica asks it (so every node shows the same rows, and
     // what the API changed on the primary). Without a reachable primary, or with one too old to

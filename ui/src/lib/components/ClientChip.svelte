@@ -5,9 +5,9 @@
   import T from '../i18n/T.svelte';
   const { t, m } = tr('clientChip');
 
-  const kinds = ['phone', 'tablet', 'laptop', 'desktop', 'tv', 'streaming', 'speaker', 'console', 'camera', 'doorbell', 'plug', 'bulb', 'thermostat', 'hub', 'vacuum', 'printer', 'nas', 'network', 'appliance', 'wearable', 'car', 'other', 'unknown'];
+  export const DEVICE_KINDS = ['phone', 'tablet', 'laptop', 'desktop', 'tv', 'streaming', 'speaker', 'console', 'camera', 'doorbell', 'plug', 'bulb', 'thermostat', 'hub', 'vacuum', 'printer', 'nas', 'network', 'appliance', 'wearable', 'car', 'other', 'unknown'] as const;
   /** How each kind is named in the list (the value sent stays the kind). */
-  const KIND_TEXT: Record<string, Msg> = {
+  export const DEVICE_KIND_TEXT: Record<string, Msg> = {
     phone: m('phone'),
     tablet: m('tablet'),
     laptop: m('laptop'),
@@ -51,8 +51,11 @@
   import { api, ApiError, type S } from '../api';
   import { href } from '../router.svelte';
   import { session } from '../session.svelte';
+  import { gitops, refreshGitops } from '../gitops.svelte';
   import Drawer from './Drawer.svelte';
+  import GitopsNotice from './GitopsNotice.svelte';
   import HelpButton from './HelpButton.svelte';
+  import KeepInGit from './KeepInGit.svelte';
   import ChangePreview from './ChangePreview.svelte';
   import Icon from './Icon.svelte';
   import { groupFromText, loadWorkloads, podAt, workloadOf } from '../workloads.svelte';
@@ -165,8 +168,10 @@
   let loading = $state(false);
   let error = $state('');
   let done = $state('');
+  let keepInGit = $state('');
 
-  const canEdit = $derived(session.user?.role === 'admin' || session.user?.role === 'operator');
+  // REQ: OPS-005 (ADR-048) — under cluster GitOps authority, device/workload edits are disabled.
+  const canEdit = $derived((session.user?.role === 'admin' || session.user?.role === 'operator') && gitops.writable);
 
   function close() {
     open = false;
@@ -186,8 +191,10 @@
     editing = 'workload';
     error = '';
     done = '';
+    keepInGit = '';
     preview = null;
     loading = true;
+    void refreshGitops();
     try {
       groups = (await api.groups()).items;
       wGroup = workload?.group ?? '';
@@ -217,7 +224,8 @@
     busy = true;
     error = '';
     try {
-      await api.putWorkloadGroup(workload.name, wGroup);
+      const r = await api.putWorkloadGroup(workload.name, wGroup);
+      keepInGit = r.keepInGit ?? '';
       done = t("Saved. {name}'s next query uses {group}.", { name: workload.name, group: wGroup });
       void loadWorkloads(true);
       onchanged?.(workload.name);
@@ -233,7 +241,9 @@
     editing = mode;
     error = '';
     done = '';
+    keepInGit = '';
     loading = true;
+    void refreshGitops();
     try {
       // REQ: API-010 (T8.6) — suggest the name the device gave DHCP, the router, or mDNS.
       const [c, g, leases, id] = await Promise.all([
@@ -347,6 +357,7 @@
         groups: chosen.length ? chosen : ['default'],
         kind: kind || undefined,
       });
+      keepInGit = (r as S['ClientChange'] & { keepInGit?: string | null }).keepInGit ?? '';
       done =
         r.recentQueries > 0
           ? t('Saved. {n} recent queries now show “{name}”.', { n: r.recentQueries, name: n })
@@ -380,6 +391,7 @@
     onclick={(e) => {
       e.stopPropagation();
       open = !open;
+      if (open) void refreshGitops();
     }}
     >{#if workload}<span class="glyph" aria-label={t('Kubernetes workload')}><Icon name="workload" size={14} /></span>{/if}{display ?? label}</button
   >
@@ -404,6 +416,7 @@
       <p class="muted" role="status" aria-live="polite">{t('Loading…')}</p>
     {:else}
       <form class="stack" onsubmit={saveWorkload} data-testid="workload-group-form">
+        <GitopsNotice mode="node" />
         <p class="muted small">
           <T ctx="clientChip" msg={'<b>{name}</b> is a Kubernetes workload: its name comes from Kubernetes.'} params={{ name: workload.name }}
             >{#snippet b(text: string)}<b translate="no">{text}</b>{/snippet}</T
@@ -432,6 +445,7 @@
         {/if}
         {#if error}<p class="notice bad" role="alert">{error}</p>{/if}
         {#if done}<p class="notice ok" role="status">{done}</p>{/if}
+        {#if keepInGit}<KeepInGit toml={keepInGit} />{/if}
         <div class="row">
           {#if !preview}
             <button type="button" class="primary" disabled={busy || !wGroup} onclick={previewWorkload}>{busy ? t('Checking…') : t('Preview')}</button>
@@ -455,6 +469,7 @@
       </p>
     {:else}
       <form class="stack" onsubmit={save}>
+        <GitopsNotice mode="node" />
         <p class="muted small">
           {#if macChosen}
             <T
@@ -487,7 +502,7 @@
           {t('What it is')}
           <select bind:value={kind} aria-label={t('What it is')}>
             <option value="">{t('Let TelltaleDNS guess')}</option>
-            {#each kinds as k (k)}<option value={k}>{k === 'unknown' ? t('unknown (stop guessing)') : tk(KIND_TEXT[k])}</option>{/each}
+            {#each DEVICE_KINDS as k (k)}<option value={k}>{k === 'unknown' ? t('unknown (stop guessing)') : tk(DEVICE_KIND_TEXT[k])}</option>{/each}
           </select>
         </label>
         <fieldset>
@@ -557,6 +572,7 @@
         {/if}
         {#if error}<p class="notice bad" role="alert">{error}</p>{/if}
         {#if done}<p class="notice ok" role="status">{done}</p>{/if}
+        {#if keepInGit}<KeepInGit toml={keepInGit} />{/if}
         <div class="row">
           <button type="submit" class="primary" disabled={busy}>{busy ? t('Saving…') : t('Save')}</button>
           <button type="button" onclick={() => (editing = null)}>{t('Close')}</button>

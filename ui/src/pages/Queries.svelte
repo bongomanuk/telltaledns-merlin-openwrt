@@ -16,6 +16,7 @@
   import SortTh from '../lib/components/SortTh.svelte';
   import { sortBy, toggleSort, type SortState } from '../lib/sort';
   import { can } from '../lib/session.svelte';
+  import { gitops } from '../lib/gitops.svelte';
   import { mayBeAt } from '../lib/deviceKeys';
   import { relabelRows } from '../lib/queryRows';
   import DomainIcon from '../lib/icons/DomainIcon.svelte';
@@ -104,7 +105,7 @@
     nodesAsked = true;
     api
       .cluster()
-      .then((v) => (nodes = v.enabled ? v.nodes.filter((n) => !n.witness) : []))
+      .then((v) => (nodes = v.enabled ? (v.nodes ?? []).filter((n) => !n.witness) : []))
       .catch(() => {
         nodesFailed = true;
         nodes = [];
@@ -388,6 +389,8 @@
 
   const maxMs = $derived(Math.max(1, ...rows.map((r) => r.totalMs)));
   const canOperate = $derived(can('operator'));
+  // REQ: OPS-005 — Allow writes a rule, so under a cluster whose configuration comes from Git it is not offered.
+  const canAllow = $derived(canOperate && gitops.writable);
   // REQ: FLT-005 (ADR-245, GitHub issue #151) — one-click global Allow on blocked rows, with inline
   // status feedback and one-click Undo.
   let allowBusy = $state<Record<string, boolean>>({});
@@ -650,7 +653,7 @@
                 <td class="nowrap">
                   <span class="row-actions">
                     <button class="link" onclick={() => explain(r)}>{whyText}</button>
-                    {#if canOperate && r.status === 'blocked'}
+                    {#if canAllow && r.status === 'blocked'}
                       {#if allowedIds[r.name]}
                         <span class="badge ok" data-testid="quick-allowed">{allowedText}</span>
                       {:else}

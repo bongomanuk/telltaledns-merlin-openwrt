@@ -656,6 +656,12 @@ pub trait Backend: Send + Sync + 'static {
     fn config_version(&self) -> u64 {
         0
     }
+    /// REQ: API-002, OPS-009 (ADR-284) — `[access]` as the configuration files make it: the list
+    /// that applies once a stored `[access]` is reverted (`DELETE /api/v1/access/default`). `None`:
+    /// not known here.
+    fn access_in_files(&self) -> Option<telltale_config::AccessConfig> {
+        None
+    }
     /// REQ: OBS-025 (T13.3) — what each device seen lately looks like.
     fn identities(&self) -> Vec<model::DeviceIdentity> {
         Vec::new()
@@ -1205,6 +1211,57 @@ pub enum ManagedKind {
     /// checks and URL blocklist downloads through an HTTP CONNECT or SOCKS5 proxy. Credentials are
     /// never shown back through the API or UI. Admins only.
     OutboundProxy,
+    /// REQ: API-002, DNS-011 — `[dnssec]` (`/dnssec/default`): DNSSEC validation mode, negative
+    /// trust anchors, aggressive NSEC, and prefetching (`trust_anchors_file` stays file-only).
+    /// Admins only (ADR-284).
+    Dnssec,
+    /// REQ: API-002, DNS-019 — `[special]` (`/special/default`): built-in handling of special
+    /// names (`localhost`, Firefox canary, private PTRs, CHAOS, `resolver.arpa`).
+    Special,
+    /// REQ: API-002, OBS-026 — `[slo]` (`/slo-settings/default`): the SLO targets for answered
+    /// queries and for latency, the threshold, and the budget window.
+    Slo,
+    /// REQ: API-002, OBS-019 — `[upstream_check]` (`/upstream-check/default`): sampled second
+    /// opinions across upstreams.
+    UpstreamCheck,
+    /// REQ: API-002 — `[local]` (`/local-settings/default`): `auto_ptr` and `default_ttl`
+    /// (`hosts_files` stays file-only).
+    Local,
+    /// REQ: API-002, OBS-025 — `[identify]` (`/identify-settings/default`): device identification
+    /// toggle and client cap (`signatures_file` stays file-only).
+    Identify,
+    /// REQ: API-002, OBS-010 — `[alerts]` interval (`/alerts/settings/default`): how often alert
+    /// rules are checked (preserves destinations and rules).
+    AlertsSettings,
+    /// REQ: API-002, DNS-018 — `[[zone]]` (`/zones/{name}`): authoritative inline zone (file-backed
+    /// zones stay file-only).
+    Zone,
+    /// REQ: API-002 — `[access]` (`/access/default`): networks allowed to query this resolver.
+    /// Admins only.
+    Access,
+    /// REQ: API-002, AGT-009 — `[agents]` (`/agents-settings/default`): agent kill switch, rate
+    /// limit, and approval requirement. Strictly human admins only.
+    Agents,
+    /// REQ: API-002, OPS-004 — `[updates]` (`/updates-settings/default`): update-check toggle and
+    /// optional release index mirror URL. Admins only.
+    Updates,
+    /// REQ: API-002, OBS-020 — `[probe]` (`/probe-settings/default`): synthetic DNS listener
+    /// probes and certificate expiry warning threshold. Admins only.
+    Probe,
+    /// REQ: API-002, CLU-014 — `[drill]` (`/drill-settings/default`): scheduled failover drills.
+    /// Admins only.
+    Drill,
+    /// REQ: API-002, FLT-006 — `[clients]` (`/clients-settings/default`): client identification,
+    /// trusted EDNS forwarders, infrastructure CIDRs, mDNS, and neighbor table settings. Admins only.
+    ClientsSettings,
+    /// REQ: API-002, FLT-004 — `[filter]` (`/filter-settings/default`): list download schedule,
+    /// limits, and safety thresholds (`compile_threads`, `compile_memory`, `fsync` stay file-only).
+    /// Admins only.
+    FilterSettings,
+    /// REQ: API-002, FLT-017 — `[kubernetes]` (`/kubernetes-settings/default`): watched/excluded
+    /// namespaces, default group, and group label (`enabled` and `[[kubernetes.map]]` preserved).
+    /// Admins only.
+    KubernetesSettings,
 }
 
 impl ManagedKind {
@@ -1218,6 +1275,8 @@ impl ManagedKind {
             Self::List => Some("list"),
             Self::Forward => Some("forward"),
             Self::AlertDestination => Some("alert_destination"),
+            // REQ: OPS-004, API-002 (ADR-284) — a release index mirror's address.
+            Self::Updates => Some("updates"),
             _ => None,
         }
     }
@@ -1531,6 +1590,13 @@ fn rest_router(backend: Shared, auth: Arc<auth::Auth>) -> Router {
             config_api::outbound_proxy_routes(Arc::clone(&backend), Arc::clone(&auth))
                 .route_layer(from_fn(auth::routes::require_admin)),
         )
+        // REQ: API-002 — cluster-shared admin-only settings (`[dnssec]`, `[access]`, `[agents]`,
+        // `[updates]`, `[probe]`, `[drill]`, `[clients]`, `[filter]`, `[kubernetes]`): human admins only,
+        // never for agents.
+        .merge(
+            config_api::admin_settings_routes(Arc::clone(&backend), Arc::clone(&auth))
+                .route_layer(from_fn(auth::routes::require_admin)),
+        )
         // REQ: CLU-013 — the rollout settings decide what every node serves: admin (agents:
         // cluster:admin).
         .merge(
@@ -1675,7 +1741,23 @@ async fn fallback(
         auth::routes::audit_log, auth::routes::audit_verify, auth::routes::oidc_start,
         auth::routes::oidc_callback, config_api::put_client, config_api::delete_client,
         local_names, zones, alerts_status, config_api::put_alert_destination, config_api::delete_alert_destination, config_api::put_alert_rule, config_api::delete_alert_rule, config_api::test_alert_destination, config_api::check_upstream, config_api::check_list, lists_api::check_now, lists_api::refresh_now, settings_api::settings_export, settings_api::settings_import, config_api::put_schedule, config_api::delete_schedule, config_api::put_router, config_api::delete_router, config_api::put_anomaly_mute, config_api::delete_anomaly_mute, config_api::put_ratelimit, config_api::delete_ratelimit, config_api::put_exclusions, config_api::delete_exclusions, config_api::put_simulate_settings, config_api::delete_simulate_settings, config_api::put_reverse_dns, config_api::delete_reverse_dns, config_api::put_rollout_settings, config_api::delete_rollout_settings, config_api::put_listen_interfaces, config_api::delete_listen_interfaces, config_api::put_outbound_proxy, config_api::delete_outbound_proxy, rollout_api::rollout_status, rollout_api::cluster_versions, rollout_api::rollout_promote, rollout_api::rollout_abort, rollout_api::pin_version, rollout_api::unpin_cluster, cluster_nodes_api::remove_node, simulate_api::simulate, identify_api::identities, identify_api::identity, kubernetes_api::workloads, kubernetes_api::status, config_api::put_kubernetes_map, config_api::delete_kubernetes_map, forwards, rules, anomalies, annotations_api::list_annotations, annotations_api::add_note, anomaly_api::acknowledge, anomaly_api::unacknowledge, new_domains, vqlog_query, dhcp_leases, dhcp_api::push, cache_api::stats, cache_api::lookup, cache_api::entries, cache_api::flush, blocking_api::state, blocking_api::pause, blocking_api::resume, config_entries, config_api::put_upstream, config_api::delete_upstream, config_api::put_upstream_group, config_api::delete_upstream_group, config_api::put_list, config_api::delete_list, config_api::put_group, config_api::delete_group, config_api::put_records, config_api::delete_records, config_api::put_rule, config_api::delete_rule,
-        config_api::put_forward, config_api::delete_forward
+        config_api::put_forward, config_api::delete_forward,
+        config_api::put_dnssec, config_api::delete_dnssec,
+        config_api::put_special, config_api::delete_special,
+        config_api::put_slo_settings, config_api::delete_slo_settings,
+        config_api::put_upstream_check, config_api::delete_upstream_check,
+        config_api::put_local_settings, config_api::delete_local_settings,
+        config_api::put_identify_settings, config_api::delete_identify_settings,
+        config_api::put_alerts_settings, config_api::delete_alerts_settings,
+        config_api::put_zone, config_api::delete_zone,
+        config_api::put_access, config_api::delete_access,
+        config_api::put_agents_settings, config_api::delete_agents_settings,
+        config_api::put_updates_settings, config_api::delete_updates_settings,
+        config_api::put_probe_settings, config_api::delete_probe_settings,
+        config_api::put_drill_settings, config_api::delete_drill_settings,
+        config_api::put_clients_settings, config_api::delete_clients_settings,
+        config_api::put_filter_settings, config_api::delete_filter_settings,
+        config_api::put_kubernetes_settings, config_api::delete_kubernetes_settings
     ),
     components(schemas(
         Problem, problem::Code, model::NodeUpdate, model::NodeUpdateRequest, model::NodeUpdatePending, model::NodeUpdateRun, model::NodeUpdateHeld, SystemInfo, MaskedClients, ClusterInfo, ClusterPeer, ClusterView, ClusterNode, ClusterEvent, ClusterCheck, ClusterConflict, ClusterFailover, ClusterSource, HostReport, HostInfo, HostPoint, model::RuleInput, model::RuleInfo, model::CacheNodeStats, model::AnswerRecord, model::CacheEntry, model::CacheLookup, model::CacheFlushRequest, model::CacheFlushNode, model::CacheFlushResult, model::CacheSettings, model::CacheWarmStart, model::CachePoint, model::CacheSizing, model::CacheSizingStep, model::CacheMakeup, model::CacheTopEntry, model::CacheNodeEntries, model::BlockingRequest, model::BlockingNode, model::PauseInfo, model::ConfigEntry, plans::Plan, model::ServiceInfo, model::UpstreamPresets, model::UpstreamPresetSet, model::UpstreamPresetProvider, model::UpstreamPresetProtocol, model::UpstreamPresetEntry, PromoteRequest, model::PromotePlan, Summary, TimeBucket, TopItem, model::ClientStatusCounts, LatencyRow, QueryPage, QueryRow,
@@ -2929,13 +3011,24 @@ async fn alerts_status(
 ///
 /// The zones from `[[zone]]` in the configuration files: TelltaleDNS answers everything under
 /// each one itself (NXDOMAIN for names it doesn't have), for the listed groups only when
-/// `groups` is set (split horizon). Read-only here; zones live in the files.
+/// `groups` is set (split horizon). Read-only here: `PUT /api/v1/zones/{name}` and
+/// `DELETE /api/v1/zones/{name}` (operator) add, replace, or hide a zone; a zone's `file` is set
+/// in the configuration file only. A zone's `file` path is shown to an administrator only.
 #[utoipa::path(get, path = "/api/v1/zones", tag = "config",
     responses((status = 200, body = Items<ZoneInfo>, description = "The result.")))]
-async fn zones(State(b): State<Shared>) -> Json<Items<ZoneInfo>> {
+async fn zones(State(b): State<Shared>, ext: axum::http::Extensions) -> Json<Items<ZoneInfo>> {
+    // REQ: API-002, AGT-004 (ADR-284) — the path of a zone's `file` on the host is an
+    // administrator's to read, as in `GET /api/v1/config/entries`.
+    let admin = auth::routes::principal(&ext).is_ok_and(|p| config_api::by_admin(&p));
+    let mut items = b.zones();
+    if !admin {
+        for z in &mut items {
+            z.file = None;
+        }
+    }
     Json(Items {
         missing_nodes: Vec::new(),
-        items: b.zones(),
+        items,
     })
 }
 
@@ -2999,7 +3092,10 @@ async fn forwards(State(b): State<Shared>) -> Result<impl IntoResponse, Problem>
 /// added or renamed by writing the hidden values again); a `(hidden)` with nothing stored to keep, or in a definition that moved, is
 /// refused (422) and the answer names the field. A
 /// router's key-file paths and `username` are shown to an administrator only (their own sign-in or
-/// an admin API token); everyone gets each router's `credentials` status.
+/// an admin API token); everyone gets each router's `credentials` status. The sections only an
+/// administrator changes (`access`, `agents`, `updates`, `probe`, `drill`, `clients_settings`) are
+/// listed for administrators only, and a zone's `file` path is too; an agent token and the
+/// `telltale://config` resource see neither.
 #[utoipa::path(get, path = "/api/v1/config/entries", tag = "config",
     params(EntriesQuery),
     responses((status = 200, body = Items<ConfigEntry>, description = "The entries, by kind and name.")))]
@@ -3013,7 +3109,12 @@ async fn config_entries(
     // REQ: CLU-004 (ADR-174) — a replica asks the primary for the entries: off the worker.
     let mut items = blocking(move || Ok(b.config_entries(q.kind.as_deref()))).await?;
     if !admin {
+        // REQ: API-002, AGT-004 (ADR-284) — the sections an administrator alone changes are shown
+        // to administrators alone (not to a viewer, an operator, an agent token, or the MCP
+        // `telltale://config` resource, which reads through here); a zone's `file` path too.
+        items.retain(|e| !ADMIN_ONLY_ENTRY_KINDS.contains(&e.kind.as_str()));
         items.iter_mut().for_each(redact_router);
+        items.iter_mut().for_each(redact_zone_file);
     }
     // REQ: OPS-004, FLT-004 (ADR-240) — proxy credentials are never shown back through the API or UI.
     items.iter_mut().for_each(redact_outbound_entry);
@@ -3029,6 +3130,34 @@ async fn config_entries(
         missing_nodes: Vec::new(),
         items,
     }))
+}
+
+/// REQ: API-002, AGT-004 (ADR-284) — the kinds of `GET /api/v1/config/entries` that only an
+/// administrator reads: who may use the resolver and the API (`access`, `clients_settings`), the
+/// agent guardrails (`agents`), the update mirror (`updates`), the probe targets (`probe`), and the
+/// failover drill (`drill`). Each is also written by an administrator alone.
+pub(crate) const ADMIN_ONLY_ENTRY_KINDS: [&str; 6] = [
+    "access",
+    "agents",
+    "updates",
+    "probe",
+    "drill",
+    "clients_settings",
+];
+
+/// REQ: API-002, AGT-004 (ADR-284) — a zone as a caller below admin sees it: without the path of
+/// its `file` on the host (its source still reads `file`).
+fn redact_zone_file(e: &mut ConfigEntry) {
+    if e.kind != "zone" {
+        return;
+    }
+    if let Some(o) = e
+        .definition
+        .as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        o.remove("file");
+    }
 }
 
 /// The router fields a caller below admin isn't shown: where its keys are, who it signs in as.
@@ -3072,6 +3201,27 @@ pub(crate) fn mask_router_diff(ops: &mut [serde_json::Value]) {
             None => hide_in(value),
             Some(field) if router_hidden(field) => *value = "(hidden)".into(),
             Some(_) => {}
+        }
+    }
+}
+
+/// REQ: API-002, AGT-004 (ADR-284) — a pin's diff as a caller below admin sees it, for the sections
+/// only an administrator reads ([`ADMIN_ONLY_ENTRY_KINDS`]: `access`, `agents`, `updates`, `probe`,
+/// `drill`, and `clients` for `clients_settings`): an operation on one of them keeps its kind and its
+/// path, and its value reads "(hidden)". Every other operation is as it was.
+pub(crate) fn mask_admin_only_diff(ops: &mut [serde_json::Value]) {
+    for op in ops {
+        let section = op
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|p| p.trim_start_matches('/').split('/').next())
+            .unwrap_or("");
+        // The kind `clients_settings` is the `[clients]` section; the others are named as their section.
+        let held = ADMIN_ONLY_ENTRY_KINDS
+            .iter()
+            .any(|k| k.strip_suffix("_settings").unwrap_or(*k) == section);
+        if held && let Some(value) = op.get_mut("value") {
+            *value = "(hidden)".into();
         }
     }
 }

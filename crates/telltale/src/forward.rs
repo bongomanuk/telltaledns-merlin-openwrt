@@ -195,6 +195,22 @@ fn managed_action(kind: ManagedKind) -> &'static str {
         ManagedKind::Router => "router",
         ManagedKind::ListenInterfaces => "listen_interfaces",
         ManagedKind::OutboundProxy => "outbound_proxy",
+        ManagedKind::Dnssec => "dnssec",
+        ManagedKind::Special => "special",
+        ManagedKind::Slo => "slo",
+        ManagedKind::UpstreamCheck => "upstream_check",
+        ManagedKind::Local => "local",
+        ManagedKind::Identify => "identify",
+        ManagedKind::AlertsSettings => "alerts_settings",
+        ManagedKind::Zone => "zone",
+        ManagedKind::Access => "access",
+        ManagedKind::Agents => "agents",
+        ManagedKind::Updates => "updates",
+        ManagedKind::Probe => "probe",
+        ManagedKind::Drill => "drill",
+        ManagedKind::ClientsSettings => "clients_settings",
+        ManagedKind::FilterSettings => "filter_settings",
+        ManagedKind::KubernetesSettings => "kubernetes_settings",
     }
 }
 

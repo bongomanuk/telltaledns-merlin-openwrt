@@ -1883,6 +1883,13 @@ impl Backend for ApiBackend {
                     .current(now)
                     .map(|w| crate::maintenance::api_window(&w.cluster_window(), now, None))
             },
+            // REQ: OPS-005 (ADR-048, ADR-280) — tell the UI when this node's config comes from Git,
+            // even on standalone (non-clustered) Helm/Argo CD installs.
+            config_source: Some(if crate::replication::gitops_capable(&cfg) {
+                "gitops".into()
+            } else {
+                "file".into()
+            }),
         }
     }
 
@@ -3362,6 +3369,12 @@ impl Backend for ApiBackend {
             .unwrap_or(0)
     }
 
+    // REQ: API-002, OPS-009 (ADR-284) — the `[access]` of the files (on a primary promoted from
+    // replica, of the inherited version): what applies once a stored `[access]` is reverted.
+    fn access_in_files(&self) -> Option<telltale_config::AccessConfig> {
+        Some(write_base(&self.src).base.access.clone())
+    }
+
     // REQ: OBS-013 — device anomalies with evidence.
     fn anomalies(&self, since_s: u64) -> Vec<telltale_api::model::AnomalyFinding> {
         let Some(a) = &self.src.anomalies else {
@@ -4555,6 +4568,127 @@ impl Backend for ApiBackend {
                 &e.alert_rules,
                 &mut out,
             );
+        }
+        // REQ: FLT-017, API-002 — Kubernetes workload-to-group mapping rules (`[[kubernetes.map]]`).
+        if want("kubernetes_map") {
+            let in_file = |k: &str| file.kubernetes.map.iter().any(|f| f.key() == k);
+            for r in &cfg.kubernetes.map {
+                let k = r.key();
+                let api = e.kubernetes_map.iter().any(|(s, _)| s == &k);
+                out.push(telltale_api::model::ConfigEntry {
+                    kind: "kubernetes_map".to_owned(),
+                    name: k.clone(),
+                    source: match (api, in_file(&k)) {
+                        (true, true) => "override",
+                        (true, false) => "added",
+                        _ => "file",
+                    }
+                    .to_owned(),
+                    definition: serde_json::to_value(r).ok(),
+                    credentials: None,
+                });
+            }
+            for (k, o) in &e.kubernetes_map {
+                if matches!(o, Ovr::Hidden) {
+                    out.push(telltale_api::model::ConfigEntry {
+                        kind: "kubernetes_map".to_owned(),
+                        name: k.clone(),
+                        source: "hidden".to_owned(),
+                        definition: None,
+                        credentials: None,
+                    });
+                }
+            }
+        }
+        // REQ: API-002 (ADR-284) — Wave 2 cluster-shared configuration sections.
+        let mut push_singleton = |k: &str, overridden: bool, def: serde_json::Value| {
+            if want(k) {
+                out.push(telltale_api::model::ConfigEntry {
+                    kind: k.to_owned(),
+                    name: "default".to_owned(),
+                    source: if overridden { "override" } else { "file" }.to_owned(),
+                    definition: Some(def),
+                    credentials: None,
+                });
+            }
+        };
+        push_singleton(
+            "dnssec",
+            e.dnssec.is_some(),
+            singleton_section(ManagedKind::Dnssec, &cfg),
+        );
+        push_singleton(
+            "special",
+            e.special.is_some(),
+            singleton_section(ManagedKind::Special, &cfg),
+        );
+        push_singleton(
+            "slo",
+            e.slo.is_some(),
+            singleton_section(ManagedKind::Slo, &cfg),
+        );
+        push_singleton(
+            "upstream_check",
+            e.upstream_check.is_some(),
+            singleton_section(ManagedKind::UpstreamCheck, &cfg),
+        );
+        push_singleton(
+            "local",
+            e.local.is_some(),
+            singleton_section(ManagedKind::Local, &cfg),
+        );
+        push_singleton(
+            "identify",
+            e.identify.is_some(),
+            singleton_section(ManagedKind::Identify, &cfg),
+        );
+        push_singleton(
+            "alerts_settings",
+            e.alerts_settings.is_some(),
+            singleton_section(ManagedKind::AlertsSettings, &cfg),
+        );
+        push_singleton(
+            "access",
+            e.access.is_some(),
+            singleton_section(ManagedKind::Access, &cfg),
+        );
+        push_singleton(
+            "agents",
+            e.agents.is_some(),
+            singleton_section(ManagedKind::Agents, &cfg),
+        );
+        push_singleton(
+            "updates",
+            e.updates.is_some(),
+            singleton_section(ManagedKind::Updates, &cfg),
+        );
+        push_singleton(
+            "probe",
+            e.probe.is_some(),
+            singleton_section(ManagedKind::Probe, &cfg),
+        );
+        push_singleton(
+            "drill",
+            e.drill.is_some(),
+            singleton_section(ManagedKind::Drill, &cfg),
+        );
+        push_singleton(
+            "clients_settings",
+            e.clients_settings.is_some(),
+            singleton_section(ManagedKind::ClientsSettings, &cfg),
+        );
+        push_singleton(
+            "filter_settings",
+            e.filter_settings.is_some(),
+            singleton_section(ManagedKind::FilterSettings, &cfg),
+        );
+        push_singleton(
+            "kubernetes_settings",
+            e.kubernetes_settings.is_some(),
+            singleton_section(ManagedKind::KubernetesSettings, &cfg),
+        );
+        if want("zone") {
+            rows("zone", &cfg.zone, &file.zone, &e.zones, &mut out);
         }
         out
     }
@@ -6004,6 +6138,22 @@ fn kind_name(k: ManagedKind) -> &'static str {
         ManagedKind::Router => crate::managed::ROUTER,
         ManagedKind::ListenInterfaces => crate::managed::LISTEN_INTERFACES,
         ManagedKind::OutboundProxy => crate::managed::OUTBOUND_PROXY,
+        ManagedKind::Dnssec => crate::managed::DNSSEC,
+        ManagedKind::Special => crate::managed::SPECIAL,
+        ManagedKind::Slo => crate::managed::SLO,
+        ManagedKind::UpstreamCheck => crate::managed::UPSTREAM_CHECK,
+        ManagedKind::Local => crate::managed::LOCAL,
+        ManagedKind::Identify => crate::managed::IDENTIFY,
+        ManagedKind::AlertsSettings => crate::managed::ALERTS_SETTINGS,
+        ManagedKind::Zone => crate::managed::ZONE,
+        ManagedKind::Access => crate::managed::ACCESS,
+        ManagedKind::Agents => crate::managed::AGENTS,
+        ManagedKind::Updates => crate::managed::UPDATES,
+        ManagedKind::Probe => crate::managed::PROBE,
+        ManagedKind::Drill => crate::managed::DRILL,
+        ManagedKind::ClientsSettings => crate::managed::CLIENTS_SETTINGS,
+        ManagedKind::FilterSettings => crate::managed::FILTER_SETTINGS,
+        ManagedKind::KubernetesSettings => crate::managed::KUBERNETES_SETTINGS,
     }
 }
 
@@ -6586,6 +6736,7 @@ fn reverse_dns_impact(cfg: &telltale_config::Config, set: bool) -> String {
 
 /// AGT-002 impact of a local-name or forward change: recent queries for the name (or names
 /// under the domain), and a sentence.
+#[allow(clippy::too_many_lines)] // one impact sentence per managed kind
 fn managed_impact(src: &Sources, kind: ManagedKind, name: &str, setting: bool) -> (u64, String) {
     let agg = src.pipeline.telemetry.aggregates();
     let under = format!(".{name}");
@@ -6685,6 +6836,102 @@ fn managed_impact(src: &Sources, kind: ManagedKind, name: &str, setting: bool) -
         }
         (ManagedKind::KubernetesMap, false) => {
             "The workloads it matched take the next rule, the default group, or their network's group from their next query, and on the other nodes within a few seconds.".into()
+        }
+        (ManagedKind::Dnssec, true) => {
+            "Applies to DNSSEC validation on the next query across every node (cached answers keep their previous verdict until they expire).".into()
+        }
+        (ManagedKind::Dnssec, false) => {
+            "The config file's [dnssec] settings (or the defaults) apply again from the next query.".into()
+        }
+        (ManagedKind::Special, true) => {
+            "Applies to special-name handling (Firefox canary, private PTRs, localhost, CHAOS, resolver.arpa) on the next query across every node.".into()
+        }
+        (ManagedKind::Special, false) => {
+            "The config file's [special] settings (or the defaults) apply again from the next query.".into()
+        }
+        (ManagedKind::Slo, true) => {
+            "Applies to SLO targets and error-budget calculations right away on every node. DNS answers aren't affected.".into()
+        }
+        (ManagedKind::Slo, false) => {
+            "The config file's [slo] settings (or the defaults) apply again right away.".into()
+        }
+        (ManagedKind::UpstreamCheck, true) => {
+            "Applies to upstream second-opinion sampling right away on every node. DNS answers aren't affected.".into()
+        }
+        (ManagedKind::UpstreamCheck, false) => {
+            "The config file's [upstream_check] settings (or off by default) apply again right away.".into()
+        }
+        (ManagedKind::Local, true) => {
+            "Applies to local records' default TTL and auto-PTR generation on the next query across every node.".into()
+        }
+        (ManagedKind::Local, false) => {
+            "The config file's [local] settings (or the defaults) apply again from the next query.".into()
+        }
+        (ManagedKind::Identify, true) => {
+            "Applies to device identification right away on every node. DNS answers aren't affected.".into()
+        }
+        (ManagedKind::Identify, false) => {
+            "The config file's [identify] settings (or the defaults) apply again right away.".into()
+        }
+        (ManagedKind::AlertsSettings, true) => {
+            "Applies to the alert evaluation loop on the primary right away. DNS answers aren't affected.".into()
+        }
+        (ManagedKind::AlertsSettings, false) => {
+            "The config file's [alerts] check interval (or 30 seconds by default) applies again.".into()
+        }
+        (ManagedKind::Zone, true) => format!(
+            "TelltaleDNS answers every name under `{name}` authoritatively from the next query across every node."
+        ),
+        (ManagedKind::Zone, false) => format!(
+            "Authoritative zone `{name}` is removed or reverted to the config file from the next query."
+        ),
+        (ManagedKind::Access, true) => {
+            "Applies to client access control on the next query across every node; clients outside allowed_networks receive REFUSED.".into()
+        }
+        (ManagedKind::Access, false) => {
+            "The config file's [access] allowed_networks (or private networks by default) apply again from the next query.".into()
+        }
+        (ManagedKind::Agents, true) => {
+            "Applies to all agent tokens right away across every node. Human users and DNS answers aren't affected.".into()
+        }
+        (ManagedKind::Agents, false) => {
+            "The config file's [agents] settings (or the defaults) apply again right away.".into()
+        }
+        (ManagedKind::Updates, true) => {
+            "Applies to release update checks right away on every node. DNS answers aren't affected.".into()
+        }
+        (ManagedKind::Updates, false) => {
+            "The config file's [updates] settings (or the defaults) apply again right away.".into()
+        }
+        (ManagedKind::Probe, true) => {
+            "Applies at the next synthetic probe round on every node. DNS answers aren't affected.".into()
+        }
+        (ManagedKind::Probe, false) => {
+            "The config file's [probe] settings (or the defaults) apply again at the next probe round.".into()
+        }
+        (ManagedKind::Drill, true) => {
+            "Applies to scheduled failover drills across the cluster. DNS answers aren't affected until a drill runs.".into()
+        }
+        (ManagedKind::Drill, false) => {
+            "The config file's [drill] settings (or off by default) apply again.".into()
+        }
+        (ManagedKind::ClientsSettings, true) => {
+            "Applies to client identification policy (MAC/EDNS trust and infrastructure networks) on the next query; mDNS and neighbor-table switches apply after a restart.".into()
+        }
+        (ManagedKind::ClientsSettings, false) => {
+            "The config file's [clients] settings (or the defaults) apply again.".into()
+        }
+        (ManagedKind::FilterSettings, true) => {
+            "Applies to filter list downloads and limits on the next refresh (or after a restart).".into()
+        }
+        (ManagedKind::FilterSettings, false) => {
+            "The config file's [filter] settings (or the defaults) apply again.".into()
+        }
+        (ManagedKind::KubernetesSettings, true) => {
+            "Applies to Kubernetes workload watching and default group assignment right away across the cluster.".into()
+        }
+        (ManagedKind::KubernetesSettings, false) => {
+            "The config file's [kubernetes] settings (or the defaults) apply again.".into()
         }
     };
     (recent_queries, impact)
@@ -6794,6 +7041,21 @@ fn plan_managed_with(
             | ManagedKind::Rollout
             | ManagedKind::ListenInterfaces
             | ManagedKind::OutboundProxy
+            | ManagedKind::Dnssec
+            | ManagedKind::Special
+            | ManagedKind::Slo
+            | ManagedKind::UpstreamCheck
+            | ManagedKind::Local
+            | ManagedKind::Identify
+            | ManagedKind::AlertsSettings
+            | ManagedKind::Access
+            | ManagedKind::Agents
+            | ManagedKind::Updates
+            | ManagedKind::Probe
+            | ManagedKind::Drill
+            | ManagedKind::ClientsSettings
+            | ManagedKind::FilterSettings
+            | ManagedKind::KubernetesSettings
     ) {
         return plan_singleton(src, state, w);
     }
@@ -6809,6 +7071,7 @@ fn plan_managed_with(
             | ManagedKind::AnomalyMute
             | ManagedKind::KubernetesMap
             | ManagedKind::Router
+            | ManagedKind::Zone
     ) {
         return plan_override(src, state, w, restored);
     }
@@ -7021,7 +7284,7 @@ fn redacted_outbound_json(o: &telltale_config::OutboundConfig) -> serde_json::Va
 
 /// The section a one-of kind replaces, as JSON.
 fn singleton_section(kind: ManagedKind, cfg: &telltale_config::Config) -> serde_json::Value {
-    match kind {
+    let mut val = match kind {
         ManagedKind::Exclusions => serde_json::to_value(&cfg.exclusions),
         ManagedKind::Simulate => serde_json::to_value(&cfg.simulate),
         ManagedKind::ReverseDns => serde_json::to_value(&cfg.reverse_dns),
@@ -7030,10 +7293,59 @@ fn singleton_section(kind: ManagedKind, cfg: &telltale_config::Config) -> serde_
             serde_json::to_value(crate::managed::effective_listen_interfaces(cfg))
         }
         ManagedKind::OutboundProxy => return redacted_outbound_json(&cfg.outbound),
+        ManagedKind::Dnssec => serde_json::to_value(&cfg.dnssec),
+        ManagedKind::Special => serde_json::to_value(&cfg.special),
+        ManagedKind::Slo => serde_json::to_value(&cfg.slo),
+        ManagedKind::UpstreamCheck => serde_json::to_value(&cfg.upstream_check),
+        ManagedKind::Local => serde_json::to_value(&cfg.local),
+        ManagedKind::Identify => serde_json::to_value(&cfg.identify),
+        ManagedKind::AlertsSettings => serde_json::to_value(crate::managed::AlertsSettings {
+            interval_secs: cfg.alerts.interval_secs,
+        }),
+        ManagedKind::Access => serde_json::to_value(&cfg.access),
+        ManagedKind::Agents => serde_json::to_value(&cfg.agents),
+        ManagedKind::Updates => serde_json::to_value(&cfg.updates),
+        ManagedKind::Probe => serde_json::to_value(&cfg.probe),
+        ManagedKind::Drill => serde_json::to_value(&cfg.drill),
+        ManagedKind::ClientsSettings => serde_json::to_value(&cfg.clients),
+        ManagedKind::FilterSettings => serde_json::to_value(&cfg.filter),
+        ManagedKind::KubernetesSettings => {
+            serde_json::to_value(crate::managed::KubernetesSettings {
+                namespaces: cfg.kubernetes.namespaces.clone(),
+                exclude_namespaces: cfg.kubernetes.exclude_namespaces.clone(),
+                default_group: cfg.kubernetes.default_group.clone(),
+                label: cfg.kubernetes.label.clone(),
+            })
+        }
         _ => serde_json::to_value(&cfg.ratelimit),
     }
-    .unwrap_or_default()
+    .unwrap_or_default();
+    // REQ: API-002 (ADR-284) — strip file-only fields from API responses & keepInGit snapshots so
+    // the UI/API never echoes or re-submits host file paths or host-local compile tuning.
+    if let Some(o) = val.as_object_mut() {
+        match kind {
+            ManagedKind::Dnssec => {
+                o.remove("trust_anchors_file");
+            }
+            ManagedKind::Local => {
+                o.remove("hosts_files");
+            }
+            ManagedKind::Identify => {
+                o.remove("signatures_file");
+            }
+            ManagedKind::FilterSettings => {
+                o.remove("compile_threads");
+                o.remove("compile_memory");
+                o.remove("fsync");
+            }
+            _ => {}
+        }
+    }
+    val
 }
+
+/// REQ: OBS-010, API-002 (ADR-284) — the longest `[alerts] interval_secs` a write sets: one day.
+const MAX_ALERTS_INTERVAL_SECS: u32 = 86_400;
 
 /// What a one-of kind is called in messages.
 fn singleton_noun(kind: ManagedKind) -> &'static str {
@@ -7044,17 +7356,59 @@ fn singleton_noun(kind: ManagedKind) -> &'static str {
         ManagedKind::Rollout => "rollout settings",
         ManagedKind::ListenInterfaces => "listening interfaces",
         ManagedKind::OutboundProxy => "outbound proxy",
+        ManagedKind::Dnssec => "DNSSEC settings",
+        ManagedKind::Special => "special-name settings",
+        ManagedKind::Slo => "SLO settings",
+        ManagedKind::UpstreamCheck => "upstream check settings",
+        ManagedKind::Local => "local DNS settings",
+        ManagedKind::Identify => "device identification settings",
+        ManagedKind::AlertsSettings => "alert settings",
+        ManagedKind::Access => "access control settings",
+        ManagedKind::Agents => "agent settings",
+        ManagedKind::Updates => "update check settings",
+        ManagedKind::Probe => "probe settings",
+        ManagedKind::Drill => "drill settings",
+        ManagedKind::ClientsSettings => "client identification settings",
+        ManagedKind::FilterSettings => "filter settings",
+        ManagedKind::KubernetesSettings => "Kubernetes settings",
         _ => "rate limit",
     }
 }
 
 /// Parses and stores `v` as the kind's section; returns it as stored.
+#[allow(clippy::too_many_lines)] // one branch per singleton configuration section
 fn singleton_store(
     kind: ManagedKind,
     entries: &mut crate::managed::Entries,
     v: &serde_json::Value,
 ) -> Result<String, Problem> {
     let bad = |e: serde_json::Error| Problem::new(Code::InvalidConfig, format!("{e}"));
+    let reject_file_field = |field: &str| -> Result<(), Problem> {
+        if let Some(val) = v.get(field) {
+            let nonempty = match val {
+                serde_json::Value::Null => false,
+                serde_json::Value::String(s) => !s.trim().is_empty(),
+                serde_json::Value::Array(a) => !a.is_empty(),
+                _ => true,
+            };
+            if nonempty {
+                return Err(Problem::new(
+                    Code::InvalidConfig,
+                    format!("`{field}` can only be set in the configuration file"),
+                ));
+            }
+        }
+        Ok(())
+    };
+    let drop_empty_str = |obj: &mut serde_json::Map<String, serde_json::Value>, key: &str| {
+        if obj
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            obj.remove(key);
+        }
+    };
     Ok(if kind == ManagedKind::Exclusions {
         let x: telltale_config::ExclusionsConfig =
             serde_json::from_value(v.clone()).map_err(bad)?;
@@ -7115,16 +7469,166 @@ fn singleton_store(
         text
     } else if kind == ManagedKind::OutboundProxy {
         let mut normalized = v.clone();
-        if let Some(o) = normalized.as_object_mut()
-            && o.get("proxy")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|s| s.trim().is_empty())
-        {
-            o.remove("proxy");
+        if let Some(o) = normalized.as_object_mut() {
+            drop_empty_str(o, "proxy");
         }
         let x: telltale_config::OutboundConfig = serde_json::from_value(normalized).map_err(bad)?;
         let text = serde_json::to_string(&x).unwrap_or_default();
         entries.outbound_proxy = Some(x);
+        text
+    } else if kind == ManagedKind::Dnssec {
+        reject_file_field("trust_anchors_file")?;
+        let mut normalized = v.clone();
+        if let Some(o) = normalized.as_object_mut() {
+            o.remove("trust_anchors_file");
+        }
+        let mut x: telltale_config::DnssecConfig =
+            serde_json::from_value(normalized).map_err(bad)?;
+        x.trust_anchors_file = None;
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.dnssec = Some(x);
+        text
+    } else if kind == ManagedKind::Special {
+        let x: telltale_config::SpecialConfig = serde_json::from_value(v.clone()).map_err(bad)?;
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.special = Some(x);
+        text
+    } else if kind == ManagedKind::Slo {
+        let x: telltale_config::SloConfig = serde_json::from_value(v.clone()).map_err(bad)?;
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.slo = Some(x);
+        text
+    } else if kind == ManagedKind::UpstreamCheck {
+        let mut normalized = v.clone();
+        if let Some(o) = normalized.as_object_mut() {
+            drop_empty_str(o, "reference");
+        }
+        let x: telltale_config::UpstreamCheckConfig =
+            serde_json::from_value(normalized).map_err(bad)?;
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.upstream_check = Some(x);
+        text
+    } else if kind == ManagedKind::Local {
+        reject_file_field("hosts_files")?;
+        let mut normalized = v.clone();
+        if let Some(o) = normalized.as_object_mut() {
+            o.remove("hosts_files");
+        }
+        let mut x: telltale_config::LocalConfig =
+            serde_json::from_value(normalized).map_err(bad)?;
+        x.hosts_files.clear();
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.local = Some(x);
+        text
+    } else if kind == ManagedKind::Identify {
+        reject_file_field("signatures_file")?;
+        let mut normalized = v.clone();
+        if let Some(o) = normalized.as_object_mut() {
+            o.remove("signatures_file");
+        }
+        let mut x: telltale_config::IdentifyConfig =
+            serde_json::from_value(normalized).map_err(bad)?;
+        x.signatures_file = telltale_config::SafeString::default();
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.identify = Some(x);
+        text
+    } else if kind == ManagedKind::AlertsSettings {
+        let x: crate::managed::AlertsSettings = serde_json::from_value(v.clone()).map_err(bad)?;
+        // REQ: OBS-010, API-002 (ADR-284) — the lower bound is the configuration's; a check
+        // interval is also at most a day.
+        if x.interval_secs > MAX_ALERTS_INTERVAL_SECS {
+            return Err(Problem::new(
+                Code::InvalidConfig,
+                format!("`interval_secs`: at most {MAX_ALERTS_INTERVAL_SECS} seconds (24 hours)"),
+            ));
+        }
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.alerts_settings = Some(x);
+        text
+    } else if kind == ManagedKind::Access {
+        let x: telltale_config::AccessConfig = serde_json::from_value(v.clone()).map_err(bad)?;
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.access = Some(x);
+        text
+    } else if kind == ManagedKind::Agents {
+        let x: telltale_config::AgentsConfig = serde_json::from_value(v.clone()).map_err(bad)?;
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.agents = Some(x);
+        text
+    } else if kind == ManagedKind::Updates {
+        let mut normalized = v.clone();
+        if let Some(o) = normalized.as_object_mut() {
+            drop_empty_str(o, "index_url");
+        }
+        let x: telltale_config::UpdatesConfig = serde_json::from_value(normalized).map_err(bad)?;
+        // REQ: OPS-004, API-002 (ADR-284) — the release index is read over http or https, from an
+        // address that carries no user name or password.
+        if let Some(u) = x.index_url.as_ref() {
+            let text = u.as_str();
+            let scheme_ok = text.split_once("://").is_some_and(|(s, _)| {
+                s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https")
+            });
+            let has_userinfo =
+                telltale_config::url_secrets::split(text, telltale_config::url_secrets::Shape::Web)
+                    .is_some_and(|p| p.userinfo.is_some());
+            if !scheme_ok || has_userinfo {
+                return Err(Problem::new(
+                    Code::InvalidConfig,
+                    "`index_url`: an http:// or https:// address without a user name or password",
+                ));
+            }
+        }
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.updates = Some(x);
+        text
+    } else if kind == ManagedKind::Probe {
+        let x: telltale_config::ProbeConfig = serde_json::from_value(v.clone()).map_err(bad)?;
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.probe = Some(x);
+        text
+    } else if kind == ManagedKind::Drill {
+        let mut normalized = v.clone();
+        if let Some(o) = normalized.as_object_mut() {
+            drop_empty_str(o, "group");
+            drop_empty_str(o, "tz");
+        }
+        let x: telltale_config::DrillConfig = serde_json::from_value(normalized).map_err(bad)?;
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.drill = Some(x);
+        text
+    } else if kind == ManagedKind::ClientsSettings {
+        let x: telltale_config::ClientsConfig = serde_json::from_value(v.clone()).map_err(bad)?;
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.clients_settings = Some(x);
+        text
+    } else if kind == ManagedKind::FilterSettings {
+        reject_file_field("compile_threads")?;
+        reject_file_field("compile_memory")?;
+        reject_file_field("fsync")?;
+        let mut normalized = v.clone();
+        if let Some(o) = normalized.as_object_mut() {
+            o.remove("compile_threads");
+            o.remove("compile_memory");
+            o.remove("fsync");
+        }
+        let x: telltale_config::FilterConfig = serde_json::from_value(normalized).map_err(bad)?;
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.filter_settings = Some(x);
+        text
+    } else if kind == ManagedKind::KubernetesSettings {
+        reject_file_field("enabled")?;
+        reject_file_field("map")?;
+        let mut normalized = v.clone();
+        if let Some(o) = normalized.as_object_mut() {
+            o.remove("enabled");
+            o.remove("map");
+            drop_empty_str(o, "default_group");
+            drop_empty_str(o, "label");
+        }
+        let x: crate::managed::KubernetesSettings =
+            serde_json::from_value(normalized).map_err(bad)?;
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.kubernetes_settings = Some(x);
         text
     } else {
         let r: telltale_config::RateLimitConfig = serde_json::from_value(v.clone()).map_err(bad)?;
@@ -7168,32 +7672,28 @@ fn singleton_change_with(
             ManagedKind::Rollout => entries.rollout.take().is_some(),
             ManagedKind::ListenInterfaces => entries.listen_interfaces.take().is_some(),
             ManagedKind::OutboundProxy => entries.outbound_proxy.take().is_some(),
+            ManagedKind::Dnssec => entries.dnssec.take().is_some(),
+            ManagedKind::Special => entries.special.take().is_some(),
+            ManagedKind::Slo => entries.slo.take().is_some(),
+            ManagedKind::UpstreamCheck => entries.upstream_check.take().is_some(),
+            ManagedKind::Local => entries.local.take().is_some(),
+            ManagedKind::Identify => entries.identify.take().is_some(),
+            ManagedKind::AlertsSettings => entries.alerts_settings.take().is_some(),
+            ManagedKind::Access => entries.access.take().is_some(),
+            ManagedKind::Agents => entries.agents.take().is_some(),
+            ManagedKind::Updates => entries.updates.take().is_some(),
+            ManagedKind::Probe => entries.probe.take().is_some(),
+            ManagedKind::Drill => entries.drill.take().is_some(),
+            ManagedKind::ClientsSettings => entries.clients_settings.take().is_some(),
+            ManagedKind::FilterSettings => entries.filter_settings.take().is_some(),
+            ManagedKind::KubernetesSettings => entries.kubernetes_settings.take().is_some(),
             _ => entries.ratelimit.take().is_some(),
         };
         if !had {
-            return Err(Problem::not_found(match kind {
-                ManagedKind::Exclusions => {
-                    "the exclusions weren't changed through the API or UI: the config file's are in effect"
-                }
-                ManagedKind::Simulate => {
-                    "the simulation settings weren't changed through the API or UI: the config file's are in effect"
-                }
-                ManagedKind::ReverseDns => {
-                    "the reverse-DNS settings weren't changed through the API or UI: the config file's are in effect"
-                }
-                ManagedKind::Rollout => {
-                    "the rollout settings weren't changed through the API or UI: the config file's are in effect"
-                }
-                ManagedKind::ListenInterfaces => {
-                    "listening interfaces weren't changed through the API or UI: the config file's [[listen]] entries are in effect"
-                }
-                ManagedKind::OutboundProxy => {
-                    "the outbound proxy wasn't changed through the API or UI: the config file's [outbound] setting is in effect"
-                }
-                _ => {
-                    "the rate limit wasn't changed through the API or UI: the config file's is in effect"
-                }
-            }));
+            return Err(Problem::not_found(format!(
+                "the {} weren't changed through the API or UI: the config file's are in effect",
+                singleton_noun(kind)
+            )));
         }
         None
     };
@@ -7273,7 +7773,43 @@ fn plan_singleton(
         crate::managed::entries(state)
     };
     let change = singleton_change_with(w.kind, &file, &mut entries, w.body.as_ref(), inherited)?;
-    let warnings = telltale_config::validate_config(&change.merged).unwrap_or_default();
+    let mut warnings = telltale_config::validate_config(&change.merged).unwrap_or_default();
+    // REQ: API-002 (ADR-284) — safety and restart warnings for sensitive Wave 2 settings.
+    if change.body.is_some() {
+        if w.kind == ManagedKind::Access
+            && change
+                .merged
+                .access
+                .allowed_networks
+                .iter()
+                .any(|c| matches!(c.to_string().as_str(), "0.0.0.0/0" | "::/0"))
+        {
+            warnings.push(
+                "0.0.0.0/0 or ::/0 opens this DNS resolver to the entire internet (open resolver)."
+                    .into(),
+            );
+        }
+        if w.kind == ManagedKind::ClientsSettings {
+            let before_c = &src.config.load().clients;
+            let after_c = &change.merged.clients;
+            if before_c.mdns != after_c.mdns
+                || before_c.mdns_port != after_c.mdns_port
+                || before_c.neighbor_table != after_c.neighbor_table
+                || before_c.neighbor_refresh_secs != after_c.neighbor_refresh_secs
+            {
+                warnings.push(
+                    "Changes to mDNS or neighbor table settings take effect after a restart."
+                        .into(),
+                );
+            }
+        }
+        if w.kind == ManagedKind::FilterSettings {
+            warnings.push(
+                "Filter download and limit settings take effect on the next list refresh (or after a restart)."
+                    .into(),
+            );
+        }
+    }
     let (recent_queries, mut impact) =
         managed_impact(src, w.kind, "default", change.body.is_some());
     if w.kind == ManagedKind::ReverseDns {
@@ -7292,6 +7828,28 @@ fn plan_singleton(
         base: file,
         inherited,
     })
+}
+
+/// REQ: DNS-018, API-002 (ADR-284) — the name a zone is kept under for a write to `name`: the
+/// spelling of a zone that already exists (in the files, in effect, or stored through the API) when
+/// it matches without regard to case and to a trailing dot; otherwise `name` in lower case, without
+/// the trailing dot.
+fn zone_key(
+    name: &str,
+    file: &telltale_config::Config,
+    in_effect: &telltale_config::Config,
+    entries: &crate::managed::Entries,
+) -> String {
+    // A trailing dot is the root label: `lab.example.com.` is the zone `lab.example.com`.
+    let bare = name.trim_end_matches('.');
+    let same = |n: &str| n.trim_end_matches('.').eq_ignore_ascii_case(bare);
+    file.zone
+        .iter()
+        .map(|z| z.name.as_str())
+        .chain(in_effect.zone.iter().map(|z| z.name.as_str()))
+        .chain(entries.zones.iter().map(|(n, _)| n.as_str()))
+        .find(|n| same(n))
+        .map_or_else(|| bare.to_ascii_lowercase(), str::to_owned)
 }
 
 /// REQ: OBS-038, FLT-005 (GitHub issue #200) — the end of a mute being written has to be a time
@@ -7989,6 +8547,13 @@ fn plan_override(
         crate::managed::merge_with(&file, &entries, true).unwrap_or_else(|_| (*file).clone())
     });
     let before_cfg = base_cfg.as_ref().unwrap_or(&own_cfg);
+    // REQ: DNS-018, API-002 (ADR-284) — zone names compare without regard to case: a write under
+    // `Home.Example.COM` finds the zone `home.example.com` (a new zone is stored in lower case).
+    let name = if w.kind == ManagedKind::Zone {
+        zone_key(&name, &file, before_cfg, &entries)
+    } else {
+        name
+    };
     // REQ: API-002, T8.2 (ADR-181) — routers are an administrator's (checked again here, where
     // every write is planned; `do_write_managed` checks before a body's keys are looked at).
     router_guard(w)?;
@@ -8149,6 +8714,27 @@ fn plan_override(
         ManagedKind::KubernetesMap => {
             kubernetes_map_step(&name, w.body.as_ref(), &file, before_cfg, &mut entries)?
         }
+        // REQ: DNS-018, API-002 (ADR-284) — inline authoritative zones (`[[zone]]`); a zone's
+        // `file` is set in the configuration file only.
+        ManagedKind::Zone => {
+            if let Some(b) = w.body.as_ref()
+                && b.get("file").is_some_and(|v| {
+                    !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty())
+                })
+            {
+                return Err(Problem::new(
+                    Code::InvalidConfig,
+                    "zone `file` can only be set in the configuration file",
+                ));
+            }
+            override_step(
+                &name,
+                w.body.as_ref(),
+                file.zone.iter().any(|u| u.name() == name),
+                before_cfg.zone.iter().find(|u| u.name() == name),
+                &mut entries.zones,
+            )?
+        }
         _ => override_step(
             &name,
             w.body.as_ref(),
@@ -8178,6 +8764,15 @@ fn plan_override(
             };
             Problem::new(Code::InvalidConfig, errs.join("; "))
         })?;
+    // REQ: DNS-018, API-002 (ADR-284) — the zone's records are read as the reload reads them (a
+    // value of the type, a CNAME alone at its name), so a record that wouldn't load is refused
+    // here, before anything is stored.
+    if w.kind == ManagedKind::Zone && w.body.is_some() {
+        let mut only = merged.clone();
+        only.zone.retain(|z| z.name.as_str() == name);
+        crate::server::load_zones(&only)
+            .map_err(|errs| Problem::new(Code::InvalidConfig, errs.join("; ")))?;
+    }
     // REQ: UPS-007, API-002 (ADR-273) — a shared `default` is not kept on one node only. A `default`
     // the config file itself keeps on one node (none shared before the write) is edited as before,
     // and a DELETE that reverts to the files' entry is not a write of one.
@@ -8207,9 +8802,24 @@ fn plan_override(
             .iter()
             .find(|r| r.key() == name)
             .map(|r| serde_json::to_value(r).unwrap_or_default()),
+        ManagedKind::Zone => named_json(&merged.zone, &name),
         _ => named_json(&merged.group, &name),
     };
     let mut warnings = telltale_config::validate_config(&merged).unwrap_or_default();
+    // REQ: DNS-018, API-002 (ADR-284) — a zone the configuration loads from a zone file is replaced
+    // whole by a write (the file is dropped, and its records are not shown by the editors): said
+    // before it is applied, a dry run too.
+    if w.kind == ManagedKind::Zone
+        && w.body.is_some()
+        && before_cfg
+            .zone
+            .iter()
+            .any(|z| z.name() == name && z.file.is_some())
+    {
+        warnings.push(format!(
+            "The zone `{name}` is loaded from a zone file on the node: this replaces the whole zone with the records written here, so the file's records are no longer answered until the change is reverted to the file."
+        ));
+    }
     // REQ: FLT-005, CLU-010 (ADR-220) — a group that sets `nodes` is refused by a member on an
     // earlier version (it keeps serving its last version): the write says which. It also says when
     // a site the selectors name has no member now.
@@ -8999,6 +9609,22 @@ fn keep_in_git(
         ManagedKind::Router => "router",
         ManagedKind::ListenInterfaces => "listen",
         ManagedKind::OutboundProxy => "outbound",
+        ManagedKind::Dnssec => "dnssec",
+        ManagedKind::Special => "special",
+        ManagedKind::Slo => "slo",
+        ManagedKind::UpstreamCheck => "upstream_check",
+        ManagedKind::Local => "local",
+        ManagedKind::Identify => "identify",
+        ManagedKind::AlertsSettings => "alerts",
+        ManagedKind::Zone => "zone",
+        ManagedKind::Access => "access",
+        ManagedKind::Agents => "agents",
+        ManagedKind::Updates => "updates",
+        ManagedKind::Probe => "probe",
+        ManagedKind::Drill => "drill",
+        ManagedKind::ClientsSettings => "clients",
+        ManagedKind::FilterSettings => "filter",
+        ManagedKind::KubernetesSettings => "kubernetes",
     };
     let head = "# Add to the configuration in Git (with the Helm chart: under `config:`).\n";
     // REQ: FLT-017 — a map rule: `[[kubernetes.map]]`, or a label on the namespace or pod.
@@ -9060,6 +9686,21 @@ fn keep_in_git(
             | ManagedKind::ReverseDns
             | ManagedKind::Rollout
             | ManagedKind::OutboundProxy
+            | ManagedKind::Dnssec
+            | ManagedKind::Special
+            | ManagedKind::Slo
+            | ManagedKind::UpstreamCheck
+            | ManagedKind::Local
+            | ManagedKind::Identify
+            | ManagedKind::AlertsSettings
+            | ManagedKind::Access
+            | ManagedKind::Agents
+            | ManagedKind::Updates
+            | ManagedKind::Probe
+            | ManagedKind::Drill
+            | ManagedKind::ClientsSettings
+            | ManagedKind::FilterSettings
+            | ManagedKind::KubernetesSettings
     ) {
         return singleton_in_git(head, section, body.is_some(), after);
     }
@@ -10112,6 +10753,231 @@ mod ratelimit_tests {
             parsed["reverse_dns"]["networks"].as_array().map(Vec::len),
             Some(2)
         );
+    }
+
+    /// REQ: API-002, OPS-005 (ADR-284) — Wave 2 singleton sections override, revert, preserve
+    /// file-only fields (`trust_anchors_file`, `hosts_files`, `signatures_file`, `compile_*`,
+    /// `kubernetes.enabled`, `alerts.rule`), and emit valid `[section]` TOML for `keepInGit`. One
+    /// fixture covers all 15 Wave 2 singletons.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn api_002_wave2_singletons_override_preserve_file_fields_and_keep_in_git() {
+        let f = file(
+            r#"[dnssec]
+mode = "off"
+trust_anchors_file = "/etc/telltale/root.key"
+
+[local]
+default_ttl = 300
+hosts_files = ["/etc/hosts"]
+
+[identify]
+enabled = true
+signatures_file = "/etc/telltale/sigs.toml"
+
+[filter]
+refresh_secs = 86400
+compile_threads = 2
+fsync = false
+
+[kubernetes]
+enabled = true
+label = "telltaledns.io/group"
+
+[alerts]
+interval_secs = 30
+"#,
+        );
+        let mut entries = crate::managed::Entries::default();
+
+        // 1. [dnssec]: preserves trust_anchors_file, refuses attempts to change it via API.
+        assert!(
+            singleton_change(
+                ManagedKind::Dnssec,
+                &f,
+                &mut entries,
+                Some(
+                    &serde_json::json!({ "mode": "validate", "trust_anchors_file": "/data/other.key" })
+                ),
+            )
+            .is_err()
+        );
+        let d = singleton_change(
+            ManagedKind::Dnssec,
+            &f,
+            &mut entries,
+            Some(
+                &serde_json::json!({ "mode": "validate", "negative_trust_anchors": ["home.arpa"] }),
+            ),
+        )
+        .unwrap();
+        assert_eq!(d.merged.dnssec.mode, telltale_config::DnssecMode::Validate);
+        assert_eq!(
+            d.merged.dnssec.trust_anchors_file.as_deref(),
+            Some("/etc/telltale/root.key")
+        );
+        assert!(d.after.get("trust_anchors_file").is_none());
+        let toml = keep_in_git(
+            ManagedKind::Dnssec,
+            "default",
+            Some(&d.after),
+            Some(&d.after),
+        );
+        let parsed: toml::Table = toml::from_str(&toml).unwrap();
+        assert_eq!(parsed["dnssec"]["mode"].as_str(), Some("validate"));
+        assert!(parsed["dnssec"].get("trust_anchors_file").is_none());
+        let back = singleton_change(ManagedKind::Dnssec, &f, &mut entries, None).unwrap();
+        assert_eq!(back.merged.dnssec.mode, telltale_config::DnssecMode::Off);
+
+        // 2. [local]: preserves hosts_files, refuses setting hosts_files via API.
+        assert!(
+            singleton_change(
+                ManagedKind::Local,
+                &f,
+                &mut entries,
+                Some(&serde_json::json!({ "hosts_files": ["/data/other-hosts"] })),
+            )
+            .is_err()
+        );
+        let l = singleton_change(
+            ManagedKind::Local,
+            &f,
+            &mut entries,
+            Some(&serde_json::json!({ "default_ttl": 120, "auto_ptr": false })),
+        )
+        .unwrap();
+        assert_eq!(l.merged.local.default_ttl, 120);
+        assert!(!l.merged.local.auto_ptr);
+        assert_eq!(l.merged.local.hosts_files.len(), 1);
+
+        // 3. [identify]: preserves signatures_file.
+        assert!(
+            singleton_change(
+                ManagedKind::Identify,
+                &f,
+                &mut entries,
+                Some(&serde_json::json!({ "signatures_file": "/data/other.toml" })),
+            )
+            .is_err()
+        );
+        let id = singleton_change(
+            ManagedKind::Identify,
+            &f,
+            &mut entries,
+            Some(&serde_json::json!({ "enabled": false, "max_clients": 512 })),
+        )
+        .unwrap();
+        assert!(!id.merged.identify.enabled);
+        assert_eq!(
+            id.merged.identify.signatures_file.as_str(),
+            "/etc/telltale/sigs.toml"
+        );
+
+        // 4. [filter]: preserves compile_threads & fsync.
+        assert!(
+            singleton_change(
+                ManagedKind::FilterSettings,
+                &f,
+                &mut entries,
+                Some(&serde_json::json!({ "compile_threads": 4 })),
+            )
+            .is_err()
+        );
+        let flt = singleton_change(
+            ManagedKind::FilterSettings,
+            &f,
+            &mut entries,
+            Some(&serde_json::json!({ "refresh_secs": 3600, "max_regexes": 500 })),
+        )
+        .unwrap();
+        assert_eq!(flt.merged.filter.refresh_secs, 3600);
+        assert_eq!(flt.merged.filter.compile_threads, 2);
+        assert!(!flt.merged.filter.fsync);
+
+        // 5. [kubernetes]: preserves enabled from file.
+        let k = singleton_change(
+            ManagedKind::KubernetesSettings,
+            &f,
+            &mut entries,
+            Some(&serde_json::json!({ "default_group": "default", "namespaces": ["media"] })),
+        )
+        .unwrap();
+        assert!(k.merged.kubernetes.enabled);
+        assert_eq!(k.merged.kubernetes.default_group.as_str(), "default");
+        assert_eq!(k.merged.kubernetes.namespaces.len(), 1);
+
+        // 6. [alerts]: updates interval_secs and emits [alerts] TOML.
+        let al = singleton_change(
+            ManagedKind::AlertsSettings,
+            &f,
+            &mut entries,
+            Some(&serde_json::json!({ "interval_secs": 15 })),
+        )
+        .unwrap();
+        assert_eq!(al.merged.alerts.interval_secs, 15);
+        let toml = keep_in_git(
+            ManagedKind::AlertsSettings,
+            "default",
+            Some(&al.after),
+            Some(&al.after),
+        );
+        let parsed: toml::Table = toml::from_str(&toml).unwrap();
+        assert_eq!(parsed["alerts"]["interval_secs"].as_integer(), Some(15));
+
+        // 7. [access], [agents], [special], [slo], [updates], [probe], [drill], [upstream_check], [clients].
+        for (kind, body, section) in [
+            (
+                ManagedKind::Special,
+                serde_json::json!({ "block_firefox_canary": false }),
+                "special",
+            ),
+            (
+                ManagedKind::Slo,
+                serde_json::json!({ "enabled": true, "availability_target": 99.5, "latency_target": 98.0, "latency_ms": 100, "window_days": 14 }),
+                "slo",
+            ),
+            (
+                ManagedKind::UpstreamCheck,
+                serde_json::json!({ "sample_every": 500, "keep": 50 }),
+                "upstream_check",
+            ),
+            (
+                ManagedKind::Access,
+                serde_json::json!({ "allowed_networks": ["10.0.0.0/8"] }),
+                "access",
+            ),
+            (
+                ManagedKind::Agents,
+                serde_json::json!({ "enabled": false, "require_approval": true, "rate_per_minute": 60 }),
+                "agents",
+            ),
+            (
+                ManagedKind::Updates,
+                serde_json::json!({ "check": false }),
+                "updates",
+            ),
+            (
+                ManagedKind::Probe,
+                serde_json::json!({ "enabled": true, "interval_secs": 60, "cert_warn_days": 21 }),
+                "probe",
+            ),
+            (
+                ManagedKind::Drill,
+                serde_json::json!({ "schedule": "monthly", "nodes": ["site:homelab"], "for_secs": 30, "hour": 4, "mode": "drop" }),
+                "drill",
+            ),
+            (
+                ManagedKind::ClientsSettings,
+                serde_json::json!({ "router_macs": false, "mdns": true }),
+                "clients",
+            ),
+        ] {
+            let res = singleton_change(kind, &f, &mut entries, Some(&body)).unwrap();
+            let toml = keep_in_git(kind, "default", Some(&res.after), Some(&res.after));
+            let parsed: toml::Table = toml::from_str(&toml).unwrap();
+            assert!(parsed.contains_key(section), "{kind:?}: {toml}");
+            assert!(singleton_change(kind, &f, &mut entries, None).is_ok());
+        }
     }
 }
 

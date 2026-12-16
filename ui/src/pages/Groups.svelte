@@ -8,9 +8,9 @@
   import HelpButton from '../lib/components/HelpButton.svelte';
   import { currentMode } from '../lib/mode.svelte';
   import ConfigEditor, { type Field } from '../lib/components/ConfigEditor.svelte';
-  import ClientChip from '../lib/components/ClientChip.svelte';
+  import ClientChip, { DEVICE_KIND_TEXT } from '../lib/components/ClientChip.svelte';
   import { loadWorkloads, workloads } from '../lib/workloads.svelte';
-  import { tr } from '../lib/i18n';
+  import { tk, tr } from '../lib/i18n';
   // REQ: API-005 — a group's top names are keyed by the name and its occurrence: two names can read alike.
   import { keyed } from '../lib/keys';
   import T from '../lib/i18n/T.svelte';
@@ -81,6 +81,29 @@
     on: t('on'),
   };
 
+  type Rewrite = { domain: string; answer: string };
+  const rewriteText = (v: unknown) =>
+    ((v as Rewrite[] | undefined) ?? []).map((r) => `${r.domain} ${r.answer}`).join('\n');
+  function rewritesFrom(s: string): Rewrite[] {
+    const out: Rewrite[] = [];
+    for (const line of s.split('\n').map((x) => x.trim()).filter(Boolean)) {
+      const parts = line.split(/\s+/);
+      if (parts.length !== 2) {
+        throw new Error(t('"{line}": write a domain and an answer separated by a space, like "nas.example.com 192.168.1.10"', { line }));
+      }
+      out.push({ domain: parts[0], answer: parts[1] });
+    }
+    return out;
+  }
+  // REQ: OBS-025 (T13.3) — valid DeviceClass values for group suggestions (`unknown` is rejected by validation).
+  const deviceClasses = [
+    'phone', 'tablet', 'laptop', 'desktop', 'tv', 'streaming', 'speaker', 'console',
+    'camera', 'doorbell', 'plug', 'bulb', 'thermostat', 'hub', 'vacuum', 'printer',
+    'nas', 'network', 'appliance', 'wearable', 'car', 'other',
+  ];
+  // The kinds are named as the device drawer names them (one set of words for the same thing).
+  const deviceClassLabels: Record<string, string> = Object.fromEntries(deviceClasses.map((k) => [k, tk(DEVICE_KIND_TEXT[k])]));
+
   // REQ: API-002 (T7.5) — add and change groups here.
   const groupFields = $derived<Field[]>([
     { key: 'networks', label: t('Networks'), type: 'lines', placeholder: '192.168.2.0/24',
@@ -88,8 +111,8 @@
     // REQ: FLT-005 (ADR-220)
     { key: 'nodes', label: t('Only at sites'), type: 'lines', placeholder: 'site:home1', advanced: true,
       help: t('One per line, as site:<name>: the site a node announced when it joined (the Cluster page shows each node’s). The group then applies only at nodes of these sites; with no networks it is the default group of these sites. Two sites that reuse one network can each have a group for it. Set it only once every node runs a version that has it.') },
-    { key: 'lists', label: t('Lists'), type: 'multi', options: listNames,
-      help: t('Leave all unticked on a new group to use every enabled list.') },
+    { key: 'lists', label: t('Lists'), type: 'multi', options: listNames, nullableLabel: t('Use every enabled list'),
+      help: t('Tick "Use every enabled list" for all active lists, or untick it to pick specific lists (none selected leaves the group unfiltered).') },
     // REQ: UPS-007 (T9.25)
     { key: 'upstreams', label: t('Upstream servers'), type: 'select', options: upstreamGroupNames,
       help: t('The upstream group this group’s questions go to. (default) uses the default group; routes for a domain still win.') },
@@ -103,8 +126,13 @@
     // REQ: FLT-014 (T7.20), DNS-016 (T7.21) — answer filtering and DNS64 (T8.6).
     { key: 'rebinding_protection', label: t('Rebinding protection'), type: 'bool', advanced: true,
       help: t('Block answers from the internet that point at private addresses (DNS rebinding).') },
+    { key: 'rebinding_allow', label: t('Rebinding allowlist'), type: 'lines', placeholder: 'plex.direct', advanced: true,
+      help: t('One domain per line. Domains exempt from rebinding protection (allowed to answer with private addresses).') },
     { key: 'block_answer_ips', label: t('Block answers in'), type: 'lines', placeholder: '203.0.113.0/24', advanced: true,
       help: t('Answers with an address in these networks are blocked, whatever the name.') },
+    { key: 'rewrite', label: t('Rewrites'), type: 'lines', placeholder: 'nas.example.com 192.168.1.10\n*.local.example 192.168.1.20', advanced: true,
+      help: t('One per line, as "domain answer" (an IP address or another domain; *.example.com matches subdomains).'),
+      toText: rewriteText, fromText: rewritesFrom },
     { key: 'dns64', label: t('DNS64'), type: 'bool', advanced: true,
       help: t('Make IPv6 addresses for IPv4-only names, for IPv6-only networks with NAT64.') },
     { key: 'dns64_prefix', label: t('DNS64 prefix'), type: 'text', placeholder: '64:ff9b::/96', advanced: true },
@@ -117,7 +145,19 @@
     // REQ: FLT-010 (T9.7)
     { key: 'schedules', label: t('Schedules'), type: 'multi', options: scheduleNames,
       help: t('Schedules this group follows (make them under Schedules, below).') },
+    // REQ: FLT-008
     { key: 'block_mode', label: t('Blocked answer'), type: 'select', options: ['null_ip', 'nxdomain', 'nodata', 'refused', 'custom_ip'], advanced: true },
+    { key: 'block_ips', label: t('Custom block addresses'), type: 'lines', placeholder: '192.0.2.1\n2001:db8::1', advanced: true,
+      help: t('One IPv4 or IPv6 address per line. Required when Blocked answer is custom_ip.') },
+    { key: 'block_ttl', label: t('Block answer TTL (seconds)'), type: 'number', placeholder: '60', advanced: true,
+      help: t('How long clients may cache a blocked answer (0 to 86400 seconds).') },
+    { key: 'ede', label: t('Extended DNS Error code'), type: 'select', options: ['blocked', 'filtered'], advanced: true,
+      help: t('blocked (15): policy block. filtered (17): blocked at the client’s request, such as parental controls.') },
+    { key: 'ede_text', label: t('Include block reason in EDE text'), type: 'bool', initial: true, advanced: true,
+      help: t('Include which list blocked the name in the Extended DNS Error text.') },
+    // REQ: OBS-025 (T13.3)
+    { key: 'device_classes', label: t('Device kinds'), type: 'multi', options: deviceClasses, optionLabels: deviceClassLabels, omitEmpty: true, advanced: true,
+      help: t('Identified devices of these kinds get this group suggested (nothing moves automatically). Each kind can belong to one group.') },
     { key: 'priority', label: t('Priority'), type: 'number', placeholder: '0', advanced: true,
       help: t('When a device matches several groups, the highest priority wins.') },
     { key: 'color', label: t('Color'), type: 'text', placeholder: t('#4f8cff'), advanced: true },

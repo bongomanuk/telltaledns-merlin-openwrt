@@ -7,9 +7,13 @@
   import { href } from '../lib/router.svelte';
   import { session } from '../lib/session.svelte';
   import { currentMode } from '../lib/mode.svelte';
+  import { gitops, refreshGitops } from '../lib/gitops.svelte';
   import ErrorNote from '../lib/components/ErrorNote.svelte';
+  import GitopsNotice from '../lib/components/GitopsNotice.svelte';
+  import KeepInGit from '../lib/components/KeepInGit.svelte';
   import HelpButton from '../lib/components/HelpButton.svelte';
   import ChangePreview from '../lib/components/ChangePreview.svelte';
+  import ConfigEditor, { type Field } from '../lib/components/ConfigEditor.svelte';
   import Drawer from '../lib/components/Drawer.svelte';
   import { own, tr } from '../lib/i18n';
   import { occurrenceKeys } from '../lib/keys';
@@ -20,10 +24,57 @@
   let forwards = $state<S['ForwardInfo'][]>([]);
   // REQ: DNS-018 (T7.22) — zones from the config files (shown since T8.6).
   let zones = $state<S['ZoneInfo'][]>([]);
+  let groupNames = $state<string[]>([]);
+  // REQ: API-002 (ADR-284) — `[local]` defaults and inline `[[zone]]` management.
+  const localSettingsFields: Field[] = [
+    { key: 'default_ttl', label: t('Default TTL (seconds)'), type: 'number', placeholder: '300',
+      help: t('TTL for local records that do not specify one.') },
+    { key: 'auto_ptr', label: t('Automatic reverse DNS (PTR)'), type: 'bool', initial: true,
+      help: t('Generate PTR records for every local A and AAAA record.') },
+  ];
+  // REQ: DNS-018, API-002 (ADR-284) — a zone the config file defines may load its records from a file on the node: the server does not
+  // show that path to everyone, so the editor lists the inline records only, and a save replaces the whole zone with them.
+  const zoneNotice = (e: S['ConfigEntry']): string | null =>
+    e.source === 'file' ? t('This zone comes from the config file. If it loads its records from a file on the node, they are not shown here, and saving replaces the zone with the records listed.') : null;
+  type ZoneRec = { name: string; type: string; value: string; ttl?: number | null; node_only?: boolean };
+  // REQ: API-002, DNS-018 — the zone's records are edited as text, one "name TYPE value" per line. The text carries no TTL and no
+  // "this node only" mark: a line that is left as it was keeps what its record had (found again by name, type and value), so saving a
+  // zone that was not changed sends it back as it was; a new line gets the zone's default TTL.
+  let zoneOriginal: ZoneRec[] = [];
+  const zoneKey = (r: { name: string; type: string; value: string }) => `${r.name.toLowerCase()}\n${r.type.toUpperCase()}\n${r.value}`;
+  function zoneRecordsToText(v: unknown): string {
+    zoneOriginal = Array.isArray(v) ? (v as ZoneRec[]) : [];
+    return zoneOriginal.map((r) => `${r.name} ${r.type} ${r.value}`).join('\n');
+  }
+  function zoneRecordsFromText(s: string): ZoneRec[] {
+    const left = new Map<string, ZoneRec[]>();
+    for (const r of zoneOriginal) left.set(zoneKey(r), [...(left.get(zoneKey(r)) ?? []), r]);
+    const out: ZoneRec[] = [];
+    for (const raw of s.split('\n').map((x) => x.trim()).filter(Boolean)) {
+      const m = /^(\S+)\s+(A|AAAA|CNAME|PTR|TXT|MX|SRV)\s+(.+)$/i.exec(raw);
+      if (!m) throw new Error(t('"{line}": write "name TYPE value" (for example "nas.home.arpa A 192.168.1.10").', { line: raw }));
+      const rec: ZoneRec = { name: m[1], type: m[2].toUpperCase(), value: m[3].trim() };
+      const was = left.get(zoneKey(rec))?.shift();
+      if (was?.ttl != null) rec.ttl = was.ttl;
+      if (was?.node_only) rec.node_only = was.node_only;
+      out.push(rec);
+    }
+    return out;
+  }
+  const zoneFields = $derived<Field[]>([
+    { key: 'groups', label: t('Seen only by groups'), type: 'multi', omitEmpty: true, options: groupNames,
+      help: t('Leave all unticked so every device sees this zone (split horizon when restricted).') },
+    { key: 'negative_ttl', label: t('Negative TTL (seconds)'), type: 'number', placeholder: '300', advanced: true },
+    { key: 'record', label: t('Records (one per line: name TYPE value)'), type: 'lines',
+      placeholder: 'nas.home.arpa A 192.168.1.10\n*.home.arpa A 192.168.1.20',
+      toText: zoneRecordsToText, fromText: zoneRecordsFromText },
+  ]);
   let error = $state<unknown>(null);
-  const canEdit = $derived(session.user?.role === 'admin' || session.user?.role === 'operator');
+  // REQ: OPS-005 (ADR-048) — under cluster GitOps authority, editing in the UI is disabled.
+  const canEdit = $derived((session.user?.role === 'admin' || session.user?.role === 'operator') && gitops.writable);
   const advanced = $derived(currentMode() === 'advanced');
   const types = $derived(advanced ? ['A', 'AAAA', 'CNAME', 'PTR', 'TXT', 'MX', 'SRV'] : ['A', 'AAAA', 'CNAME']);
+  const rowTypes = (rt: string) => (types.includes(rt) ? types : [...types, rt]);
   // The words of the rows and the forms are read once, here: language is fixed for the life of the page.
   // A record type comes from the form's own list: read with `Object.hasOwn`, and one without a note shows as it is.
   const typeText: Record<string, string> = { A: t('A (IPv4 address)'), AAAA: t('AAAA (IPv6 address)'), CNAME: t('CNAME (alias of another name)') };
@@ -32,6 +83,10 @@
     byFile: t('config file'),
     everyone: t('everyone'),
     ttl: t('default'),
+    ttlSeconds: t('TTL (seconds)'),
+    type: t('Type'),
+    addRecord: t('+ Add record'),
+    removeRecord: t('Remove'),
     save: t('Save'),
     saving: t('Saving…'),
     testIt: t('Test it'),
@@ -57,8 +112,15 @@
       .zones()
       .then((z) => (zones = z.items))
       .catch(() => (zones = []));
+    api
+      .groups()
+      .then((g) => (groupNames = g.items.map((x) => x.name)))
+      .catch(() => {});
   }
-  $effect(load);
+  $effect(() => {
+    load();
+    void refreshGitops();
+  });
 
   /** Names grouped by their domain (everything after the first label). */
   const groups = $derived.by(() => {
@@ -72,30 +134,47 @@
   });
 
   // ---- one form for "add a name", "edit", and the home-domain wizard
-  type Editor = { title: string; edit: boolean; name: string; rtype: string; value: string; existing: S['RecordInput'][]; wizard: boolean; step: number; domain: string; label: string };
+  type RecordDraft = { type: string; value: string; ttl: string | number | null };
+  type Editor = { title: string; edit: boolean; name: string; records: RecordDraft[]; wizard: boolean; step: number; domain: string; label: string };
   let ed = $state<Editor | null>(null);
   let busy = $state(false);
   let formError = $state('');
   let done = $state('');
+  let keepInGit = $state<string | null>(null);
+  let pageKeepInGit = $state<string | null>(null);
 
   function openAdd() {
-    ed = { title: t('Add a name'), edit: false, name: '', rtype: 'A', value: '', existing: [], wizard: false, step: 1, domain: '', label: '' };
+    ed = { title: t('Add a name'), edit: false, name: '', records: [{ type: 'A', value: '', ttl: '' }], wizard: false, step: 1, domain: '', label: '' };
     formError = done = '';
+    keepInGit = pageKeepInGit = null;
   }
   function openEdit(n: S['LocalName']) {
-    const r = n.records[0];
-    ed = { title: t('Edit {name}', { name: n.name }), edit: true, name: n.name, rtype: r?.type ?? 'A', value: r?.value ?? '', existing: n.records.slice(1), wizard: false, step: 1, domain: '', label: '' };
+    const records: RecordDraft[] = n.records.length
+      ? n.records.map((r) => ({ type: r.type, value: r.value, ttl: r.ttl != null ? String(r.ttl) : '' }))
+      : [{ type: 'A', value: '', ttl: '' }];
+    ed = { title: t('Edit {name}', { name: n.name }), edit: true, name: n.name, records, wizard: false, step: 1, domain: '', label: '' };
     formError = done = '';
+    keepInGit = pageKeepInGit = null;
   }
   function openWizard() {
-    ed = { title: t('Set up my home domain'), edit: false, name: '', rtype: 'A', value: '', existing: [], wizard: true, step: 1, domain: 'home.arpa', label: '' };
+    ed = { title: t('Set up my home domain'), edit: false, name: '', records: [{ type: 'A', value: '', ttl: '' }], wizard: true, step: 1, domain: 'home.arpa', label: '' };
     formError = done = '';
+    keepInGit = pageKeepInGit = null;
+  }
+  function addRecord() {
+    if (!ed) return;
+    ed.records = [...ed.records, { type: 'A', value: '', ttl: '' }];
+  }
+  function removeRecord(index: number) {
+    if (!ed || ed.records.length <= 1) return;
+    ed.records = ed.records.filter((_, i) => i !== index);
   }
 
   const fullName = $derived(ed ? (ed.wizard ? `${ed.label.trim().toLowerCase()}.${ed.domain.trim().toLowerCase()}` : ed.name.trim().toLowerCase()) : '');
   const sentence = $derived.by(() => {
-    if (!ed) return '';
-    const v = ed.value.trim() || '…';
+    const first = ed?.records[0];
+    if (!ed || !first) return '';
+    const v = first.value.trim() || '…';
     // What the answer is, by the record's type (a type is read with `Object.hasOwn`; one without a phrase shows the value).
     const what: Record<string, () => string> = {
       A: () => t('the address {value}', { value: v }),
@@ -106,8 +185,8 @@
       MX: () => t('mail server {value}', { value: v }),
       SRV: () => t('service {value}', { value: v }),
     };
-    const params = { name: fullName || '…', what: own(what, ed.rtype)?.() ?? v };
-    return ed.rtype === 'A' || ed.rtype === 'AAAA'
+    const params = { name: fullName || '…', what: own(what, first.type)?.() ?? v };
+    return first.type === 'A' || first.type === 'AAAA'
       ? t('Every device that asks for {name} gets {what}, answered by TelltaleDNS itself, and a reverse lookup of the address finds the name.', params)
       : t('Every device that asks for {name} gets {what}, answered by TelltaleDNS itself.', params);
   });
@@ -119,11 +198,31 @@
       formError = t('Give the name, like nas.home.arpa.');
       return;
     }
+    const records: S['RecordInput'][] = [];
+    for (const r of ed.records) {
+      const value = r.value.trim();
+      if (!value) continue;
+      const ttlRaw = String(r.ttl ?? '').trim();
+      let ttl: number | undefined;
+      if (ttlRaw !== '') {
+        const parsed = Number(ttlRaw);
+        if (!Number.isInteger(parsed) || parsed < 0) {
+          formError = t('TTL must be a whole number of seconds (0 or more).');
+          return;
+        }
+        ttl = parsed;
+      }
+      records.push(ttl !== undefined ? { type: r.type, value, ttl } : { type: r.type, value });
+    }
+    if (!records.length) {
+      formError = t('Add at least one record.');
+      return;
+    }
     busy = true;
     formError = '';
     try {
-      const records = [{ type: ed.rtype, value: ed.value.trim() }, ...ed.existing];
-      await api.putRecords(fullName, { records });
+      const res = await api.putRecords(fullName, { records });
+      keepInGit = res.keepInGit ?? null;
       done = t('Saved. {name} now answers on every device.', { name: fullName });
       load();
     } catch (e) {
@@ -135,7 +234,8 @@
 
   async function removeName(n: string) {
     try {
-      await api.deleteRecords(n);
+      const res = await api.deleteRecords(n);
+      pageKeepInGit = res.keepInGit ?? null;
       load();
     } catch (e) {
       error = e;
@@ -160,7 +260,8 @@
     formError = '';
     try {
       const servers = fw.servers.split(/[\s,]+/).filter(Boolean);
-      await api.putForward(fw.domain.trim().toLowerCase(), { servers, stub: fw.stub });
+      const res = await api.putForward(fw.domain.trim().toLowerCase(), { servers, stub: fw.stub });
+      keepInGit = res.keepInGit ?? null;
       done = t('Saved. Names under {domain} now go to {servers}.', { domain: fw.domain.trim(), servers: servers.join(', ') });
       load();
     } catch (e) {
@@ -173,7 +274,8 @@
   const forwardKeys = $derived(occurrenceKeys(forwards.map((f) => f.domain)));
   async function removeForward(d: string) {
     try {
-      await api.deleteForward(d);
+      const res = await api.deleteForward(d);
+      pageKeepInGit = res.keepInGit ?? null;
       load();
     } catch (e) {
       error = e;
@@ -194,12 +296,14 @@
     <span class="muted small">{t('Local DNS')}</span>
   </div>
   <ErrorNote {error} />
+  <GitopsNotice />
+  {#if pageKeepInGit}<div class="keep-wrap"><KeepInGit toml={pageKeepInGit} /></div>{/if}
 
   {#if canEdit}
     <div class="row actions">
       <button class="primary" onclick={openWizard}>{t('Set up my home domain')}</button>
       <button onclick={openAdd}>{t('Add a name')}</button>
-      <button onclick={() => ((fw = { domain: '', servers: '', stub: false }), (formError = done = ''))}>{t('Send a domain to another server')}</button>
+      <button onclick={() => ((fw = { domain: '', servers: '', stub: false }), (formError = done = ''), (keepInGit = pageKeepInGit = null))}>{t('Send a domain to another server')}</button>
     </div>
   {/if}
 
@@ -293,11 +397,35 @@
       </div>
     {/if}
   </section>
+  <ConfigEditor
+    kind="zone"
+    path="zones"
+    title={t('Manage zones')}
+    noun={t('zone')}
+    nameLabel={t('Zone apex')}
+    namePlaceholder="home.example.com"
+    fields={zoneFields}
+    omit={['file']}
+    entryNotice={zoneNotice}
+    summary={(d) => `${Array.isArray(d.record) ? t('{n} records', { n: d.record.length }) : d.file ? String(d.file) : t('{n} records', { n: 0 })}${Array.isArray(d.groups) && d.groups.length ? ` · ${(d.groups as string[]).join(', ')}` : ''}`}
+    onchanged={load}
+  />
+  <ConfigEditor
+    kind="local"
+    path="local-settings"
+    singleton
+    title={t('Local DNS defaults')}
+    noun={t('local DNS settings')}
+    fields={localSettingsFields}
+    summary={(d) => t('TTL {ttl} s · auto PTR {state}', { ttl: String(d.default_ttl ?? 300), state: d.auto_ptr === false ? t('off') : t('on') })}
+    onchanged={load}
+  />
 </div>
 
 {#if ed}
   <Drawer title={ed.title} onclose={() => (ed = null)}>
     <form class="stack" onsubmit={saveName}>
+      <GitopsNotice mode="node" />
       {#if ed.wizard && ed.step === 1}
         <p>
           <T ctx="localDns" msg={"Pick the domain your devices' names end with. <homearpa/> is reserved for exactly this (RFC 8375), so it never clashes with the internet; use a domain you own if you have one."} {homearpa} />
@@ -314,22 +442,38 @@
         {:else}
           <label>{t('Name')} <input name="name" bind:value={ed.name} placeholder={words.example} required readonly={ed.edit} /></label>
         {/if}
-        <label>
-          {t('Type')}
-          <select name="type" bind:value={ed.rtype}>
-            {#each types as rt (rt)}<option value={rt} translate={own(typeText, rt) ? undefined : 'no'}>{own(typeText, rt) ?? rt}</option>{/each}
-          </select>
-        </label>
-        <label>
-          {ed.rtype === 'A' || ed.rtype === 'AAAA' ? words.address : words.value}
-          <input name="value" bind:value={ed.value} placeholder={ed.rtype === 'A' ? '192.168.1.10' : ed.rtype === 'CNAME' ? words.example : ''} required />
-        </label>
-        {#if ed.existing.length}<p class="muted small">{t('Also keeps: {records}.', { records: ed.existing.map((r) => `${r.type} ${r.value}`).join(', ') })}</p>{/if}
-        {#if fullName && ed.value.trim()}
+        {#each ed.records as r, i (i)}
+          <div class="rec-row" class:rec-extra={i > 0}>
+            <label>
+              {words.type}
+              <select name={i === 0 ? 'type' : `type-${i}`} bind:value={r.type}>
+                {#each rowTypes(r.type) as rt (rt)}<option value={rt} translate={own(typeText, rt) ? undefined : 'no'}>{own(typeText, rt) ?? rt}</option>{/each}
+              </select>
+            </label>
+            <label>
+              {r.type === 'A' || r.type === 'AAAA' ? words.address : words.value}
+              <input name={i === 0 ? 'value' : `value-${i}`} bind:value={r.value} placeholder={r.type === 'A' ? '192.168.1.10' : r.type === 'CNAME' ? words.example : ''} required />
+            </label>
+            {#if advanced}
+              <label>
+                {words.ttlSeconds}
+                <input type="number" min="0" step="1" name={i === 0 ? 'ttl' : `ttl-${i}`} bind:value={r.ttl} placeholder={words.ttl} />
+              </label>
+            {/if}
+            {#if !ed.wizard && i > 0}
+              <div><button type="button" class="link small" onclick={() => removeRecord(i)}>{words.removeRecord}</button></div>
+            {/if}
+          </div>
+        {/each}
+        {#if !ed.wizard}
+          <div><button type="button" onclick={addRecord}>{words.addRecord}</button></div>
+        {/if}
+        {#if fullName && ed.records[0]?.value.trim()}
           <ChangePreview highlight="local" device={t('Any device')} name={fullName} {sentence} />
         {/if}
         {#if formError}<p class="notice bad" role="alert">{formError}</p>{/if}
         {#if done}<p class="notice ok" role="status">{done} <a href={href('/explain', { name: fullName, client: '127.0.0.1' })}>{words.testIt}</a></p>{/if}
+        {#if keepInGit}<KeepInGit toml={keepInGit} />{/if}
         <div class="row">
           {#if ed.wizard}<button type="button" onclick={() => ed && (ed.step = 1)}>{t('Back')}</button>{/if}
           <button type="submit" class="primary" disabled={busy}>{busy ? words.saving : words.save}</button>
@@ -342,6 +486,7 @@
 {#if fw}
   <Drawer title={t('Send a domain to another server')} onclose={() => (fw = null)}>
     <form class="stack" onsubmit={saveForward}>
+      <GitopsNotice mode="node" />
       <p>{t('For names that only another DNS server knows: a work network over VPN, your router\'s own names, another lab.')}</p>
       <label>{t('Domain')} <input name="domain" bind:value={fw.domain} placeholder={t('corp.example')} required /></label>
       <label>{t('Server address')} <input name="servers" bind:value={fw.servers} placeholder="10.0.0.53" required /></label>
@@ -357,6 +502,7 @@
       {/if}
       {#if formError}<p class="notice bad" role="alert">{formError}</p>{/if}
       {#if done}<p class="notice ok" role="status">{done}</p>{/if}
+      {#if keepInGit}<KeepInGit toml={keepInGit} />{/if}
       <div class="row"><button type="submit" class="primary" disabled={busy}>{busy ? words.saving : words.save}</button></div>
     </form>
   </Drawer>
@@ -368,8 +514,16 @@
     flex-wrap: wrap;
     gap: 8px;
   }
-  .stack {
+  .stack,
+  .rec-row {
     display: grid;
     gap: 12px;
+  }
+  .rec-extra {
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+  }
+  .keep-wrap {
+    margin-bottom: 12px;
   }
 </style>

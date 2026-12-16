@@ -63,7 +63,7 @@
       <p><b>Good for:</b> a Raspberry Pi or a home server you look after in the browser.</p>
       <ol class="guide">
         <li>The install's config file holds the basics: where to listen and which upstreams to ask. Leave it as it is.</li>
-        <li>Add and change everything else on its page in the web UI: upstreams, lists, groups and schedules, devices, local names, quick rules, and alerts.</li>
+        <li>Add and change everything else on its page in the web UI: upstreams, lists, groups and schedules, devices, local names and zones, quick rules, anomaly mutes, alerts, and the settings the file holds (DNSSEC, special names, access, and more).</li>
         <li>Each change shows what it will do first. Changes are stored in <code>state.db</code> next to users and the audit log, and they're included in backups.</li>
       </ol>
       <p>Each editor's <b>Manage</b> table says where every entry comes from:</p>
@@ -96,17 +96,16 @@ sudo systemctl reload telltale                       # applied with no dropped q
       <p><b>Good for:</b> Kubernetes, where Argo CD or Flux applies the Helm values from your repository.</p>
       <ol class="guide">
         <li>Put your settings under <code>config:</code> in the Helm values. The chart writes them after its own (listeners, data directory, ports).</li>
-        <li>Tell TelltaleDNS the file comes from Git, so the UI can help you keep the repository in step:</li>
+        <li>Tell TelltaleDNS the file comes from Git, so the UI can help you keep the repository in step — set <code>configSource: gitops</code> in the Helm values (it writes <code>[cluster] config_source = "gitops"</code> for every pod), or put it directly under <code>config:</code>:</li>
       </ol>
-<pre><code>config: |
-  [cluster]
-  config_source = "gitops"
-
+<pre><code>configSource: gitops
+config: |
   [[upstream]]
   name = "quad9"
   url = "tls://9.9.9.9"
   tls_server_name = "dns.quad9.net"</code></pre>
       <p><b>Changes in the UI still work, at once.</b> After <b>Apply</b>, the UI shows the TOML to add to your repository (under <code>config:</code>) with a <b>Copy</b> button. Once Git has it, <b>Revert to the file</b> removes the UI's copy, so the next rebuild from Git doesn't lose anything. The API returns the same text as <code>keepInGit</code>. A credential in an upstream, a list or a forwarded domain reads <code>(hidden)</code> in it: write the real value in when you add it to the repository.</p>
+      <p>The page asks the node where its configuration comes from before it draws a button that writes it, so an editor never shows <b>Add</b> or <b>Edit</b> and then takes it away. On a Git-managed node it warns before you save: changes saved in the UI override the Git file on this node and can drift on sync until you copy them into your repository.</p>
       <p class="muted">The <a href="guide-kubernetes.html">Kubernetes guide</a> covers the rest of the chart.</p>
     </div>
 
@@ -131,6 +130,7 @@ path = "telltale/shared.toml"
       </ul>
       <p><b>Option 2: only Git-managed nodes may publish.</b> On the primary: <code>telltale cluster set-authority gitops</code> (or <code>telltale cluster init --config-authority gitops</code>), then restart. Only nodes with <code>[cluster] config_source = "gitops"</code> may publish the cluster's configuration. Any other node can only take over as an <i>emergency</i> primary, which keeps the last version until a Git-managed node is back. When one is back it takes the role again by itself after about a minute: with automatic failover it asks the emergency primary to hand over and is elected, with manual failover it promotes itself.</p>
       <div class="callout warn"><p>In both cases the UI and API stop changing shared settings: they answer <b>409 <code>gitops_managed</code></b>, and every change goes through your repository.</p></div>
+      <p>In both cases each editor in the UI is read-only and says why, with no <b>Add</b>, <b>Edit</b>, <b>Remove</b> or <b>Revert</b> button. What stores nothing stays: <b>Send test</b>, <b>Check now</b> and <b>Acknowledge</b>.</p>
     </div>
   </div>
 </section>
@@ -156,7 +156,7 @@ path = "telltale/shared.toml"
   <div class="two">
     <div class="card">
       <h3>Shared by the cluster</h3>
-      <p>Upstreams and routes, local names and zones, lists, groups and schedules, devices, quick rules, access and rate limits, special names, what's kept out of the log, change simulation, alerts, and the staged-rollout settings. Users and API tokens are the primary's too.</p>
+      <p>Upstreams, backup upstreams, and routes; local names, defaults, and inline zones; lists and filter limits; groups, schedules, and Kubernetes workload rules; devices, routers, identification, and client discovery/trust; quick rules and anomaly mutes; DNSSEC, access networks, rate limits, special names, reverse DNS, log exclusions, change simulation, SLOs, upstream second opinions, alerts and check interval, agent policy, update checks, listener probes, failover drills, and staged-rollout settings. Users and API tokens are the primary's too.</p>
     </div>
     <div class="card">
       <h3>Each node's own</h3>
@@ -176,22 +176,25 @@ path = "telltale/shared.toml"
   <div class="table-wrap"><table class="std wrap">
     <thead><tr><th>Setting</th><th>Web UI</th><th>Config file</th><th>API</th></tr></thead>
     <tbody>
-      <tr><td>Upstream servers and groups</td><td>Upstreams</td><td><code>[[upstream]]</code>, <code>[[upstream_group]]</code></td><td><code>/api/v1/upstreams/{name}</code>, <code>/api/v1/upstream-groups/{name}</code></td></tr>
-      <tr><td>Blocklists</td><td>Lists</td><td><code>[[list]]</code></td><td><code>/api/v1/lists/{name}</code></td></tr>
+      <tr><td>Upstream servers and groups</td><td>Upstreams (including <b>Suggested upstreams</b>)</td><td><code>[[upstream]]</code>, <code>[[upstream_group]]</code></td><td><code>/api/v1/upstreams/{name}</code>, <code>/api/v1/upstream-groups/{name}</code></td></tr>
+      <tr><td>Upstream second opinions</td><td>Upstreams → Second opinions</td><td><code>[upstream_check]</code></td><td><code>/api/v1/upstream-check/default</code></td></tr>
+      <tr><td>Blocklists and filter defaults</td><td>Lists (<b>Manage lists</b>, <b>Suggested lists</b>, <b>Download and limit defaults</b>, admin)</td><td><code>[[list]]</code>, <code>[filter]</code></td><td><code>/api/v1/lists/{name}</code>, <code>/api/v1/filter-settings/default</code></td></tr>
       <tr><td>Groups</td><td>Groups</td><td><code>[[group]]</code></td><td><code>/api/v1/groups/{name}</code></td></tr>
       <tr><td>Schedules</td><td>Groups → Schedules</td><td><code>[[schedule]]</code></td><td><code>/api/v1/schedules/{name}</code></td></tr>
-      <tr><td>Devices</td><td>Click any address → Name this device…</td><td><code>[[client]]</code></td><td><code>/api/v1/clients/{name}</code></td></tr>
-      <tr><td>Local names</td><td>Names on my network</td><td><code>[[record]]</code>, <code>[[zone]]</code></td><td><code>/api/v1/records/{name}</code></td></tr>
+      <tr><td>Devices</td><td>Clients (<b>Add</b> / <b>Edit</b> drawer, or click any address → <b>Name this device…</b>)</td><td><code>[[client]]</code></td><td><code>/api/v1/clients/{name}</code></td></tr>
+      <tr><td>Routers, device identification, and client trust</td><td>Clients → Discovered (<b>Routers</b>, admin; <b>Device identification</b>; <b>Client discovery &amp; trust</b>, admin)</td><td><code>[[router]]</code>, <code>[identify]</code>, <code>[clients]</code></td><td><code>/api/v1/routers/{name}</code>, <code>/api/v1/identify-settings/default</code>, <code>/api/v1/clients-settings/default</code></td></tr>
+      <tr><td>Kubernetes workload rules and settings</td><td>Clients → Workloads (<b>Workload group rules</b>; <b>Kubernetes settings</b>, admin)</td><td><code>[[kubernetes.map]]</code>, <code>[kubernetes]</code></td><td><code>/api/v1/kubernetes/map/{key}</code>, <code>/api/v1/kubernetes-settings/default</code></td></tr>
+      <tr><td>Local names, inline zones, and defaults</td><td>Names on my network (records, <b>Manage zones</b>, <b>Local DNS defaults</b>)</td><td><code>[[record]]</code>, <code>[[zone]]</code>, <code>[local]</code></td><td><code>/api/v1/records/{name}</code>, <code>/api/v1/zones/{name}</code>, <code>/api/v1/local-settings/default</code></td></tr>
       <tr><td>A domain sent to another server</td><td>Names on my network → Send a domain to another server</td><td><code>[[route]]</code></td><td><code>/api/v1/forwards/{domain}</code></td></tr>
       <tr><td>Quick block and allow rules</td><td>Quick rules</td><td><code>[[rule]]</code></td><td><code>/api/v1/rules/{id}</code></td></tr>
-      <tr><td>Rate limit</td><td>Settings → Query handling</td><td><code>[ratelimit]</code></td><td><code>/api/v1/ratelimit/default</code></td></tr>
-      <tr><td>Kept out of the log</td><td>Settings → Query handling</td><td><code>[exclusions]</code></td><td><code>/api/v1/exclusions/default</code></td></tr>
-      <tr><td>Device names from reverse DNS</td><td>Settings → Query handling</td><td><code>[reverse_dns]</code></td><td><code>/api/v1/reverse-dns/default</code></td></tr>
-      <tr><td>Change simulation</td><td>Settings → Query handling</td><td><code>[simulate]</code></td><td><code>/api/v1/simulate-settings/default</code></td></tr>
-      <tr><td>Alerts</td><td>Alerts</td><td><code>[[alerts.destination]]</code>, <code>[[alerts.rule]]</code></td><td><code>/api/v1/alerts/destinations/{name}</code>, <code>/api/v1/alerts/rules/{name}</code></td></tr>
-      <tr><td>Staged rollouts</td><td>Settings → Cluster</td><td><code>[cluster.rollout]</code></td><td><code>/api/v1/cluster/rollout-settings/default</code></td></tr>
-      <tr><td>DNS listening interfaces (per node)</td><td>Settings → System → Network interfaces</td><td><code>[[listen]] interface</code></td><td><code>/api/v1/listen-interfaces/default</code></td></tr>
-      <tr><td>Other listener options, the API, sign-in, telemetry, cache, the node</td><td>(config file only)</td><td><code>[[listen]]</code>, <code>[api]</code>, <code>[auth]</code>, <code>[telemetry]</code>, <code>[cache]</code>, <code>[node]</code></td><td>(config file only)</td></tr>
+      <tr><td>Anomaly mutes</td><td>Anomalies → Mutes</td><td><code>[[anomaly_mute]]</code></td><td><code>/api/v1/anomaly-mutes/{name}</code></td></tr>
+      <tr><td>Query handling (rate limit, exclusions, reverse DNS, simulation, DNSSEC, special names, SLOs)</td><td>Settings → Query handling (<b>DNSSEC validation</b> is admin only)</td><td><code>[ratelimit]</code>, <code>[exclusions]</code>, <code>[reverse_dns]</code>, <code>[simulate]</code>, <code>[dnssec]</code>, <code>[special]</code>, <code>[slo]</code></td><td><code>/api/v1/ratelimit/default</code>, <code>/exclusions/default</code>, <code>/reverse-dns/default</code>, <code>/simulate-settings/default</code>, <code>/dnssec/default</code>, <code>/special/default</code>, <code>/slo-settings/default</code></td></tr>
+      <tr><td>Alerts and check interval</td><td>Alerts (<b>Destinations</b>, <b>Rules</b>, <b>Check interval</b>)</td><td><code>[[alerts.destination]]</code>, <code>[[alerts.rule]]</code>, <code>[alerts] interval_secs</code></td><td><code>/api/v1/alerts/destinations/{name}</code>, <code>/rules/{name}</code>, <code>/settings/default</code></td></tr>
+      <tr><td>Agent policy</td><td>Settings → API tokens → Agent policy (admin)</td><td><code>[agents]</code></td><td><code>/api/v1/agents-settings/default</code></td></tr>
+      <tr><td>Staged rollouts and scheduled failover drills</td><td>Settings → Cluster (admin)</td><td><code>[cluster.rollout]</code>, <code>[drill]</code></td><td><code>/api/v1/cluster/rollout-settings/default</code>, <code>/api/v1/drill-settings/default</code></td></tr>
+      <tr><td>Allowed networks, update checks, and listener probes</td><td>Settings → System (admin)</td><td><code>[access]</code>, <code>[updates]</code>, <code>[probe]</code></td><td><code>/api/v1/access/default</code>, <code>/api/v1/updates-settings/default</code>, <code>/api/v1/probe-settings/default</code></td></tr>
+      <tr><td>DNS listening interfaces and outbound proxy (per node)</td><td>Settings → System (<b>Network interfaces</b>, <b>Outbound proxy</b>, admin)</td><td><code>[[listen]] interface</code>, <code>[outbound] proxy</code></td><td><code>/api/v1/listen-interfaces/default</code>, <code>/api/v1/outbound-proxy/default</code></td></tr>
+      <tr><td>Process, host paths, and node-local settings</td><td>(config file only)</td><td><code>[[listen]]</code> (other keys), <code>[api]</code>, <code>[auth]</code>, <code>[telemetry]</code>, <code>[cache]</code>, <code>[node]</code>, <code>[[dnsmasq_leases]]</code>, plugin upstreams, host file paths (<code>zone.file</code>, <code>local.hosts_files</code>, <code>dnssec.trust_anchors_file</code>, <code>identify.signatures_file</code>)</td><td>(config file only)</td></tr>
     </tbody>
   </table></div>
   <p class="muted">Every change through the UI or API is checked first, refused if it would leave the configuration invalid, and recorded in the audit log with who made it. The full API is described at <code>/api/v1/openapi.json</code> on every node.</p>

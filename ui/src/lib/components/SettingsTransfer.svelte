@@ -13,6 +13,7 @@
   import ErrorNote from './ErrorNote.svelte';
   import HelpButton from './HelpButton.svelte';
   import KeepInGit from './KeepInGit.svelte';
+  import { gitops } from '../gitops.svelte';
   import { own, tr } from '../i18n';
   import T from '../i18n/T.svelte';
   const { t, tn } = tr('settingsTransfer');
@@ -116,7 +117,7 @@
   const summary = $derived(result?.summary ?? {});
   const toAdd = $derived(summary.add ?? 0);
   const refused = $derived(summary.refused ?? 0);
-  const canApply = $derived(result !== null && toAdd > 0 && refused === 0 && !busy);
+  const canApply = $derived(result !== null && toAdd > 0 && refused === 0 && !busy && gitops.writable);
   const entries = $derived(result?.entries ?? []);
   /** Entries per kind and outcome (maps: the words are the server's). */
   const tally = $derived.by(() => {
@@ -484,6 +485,10 @@
       </div>
     {/if}
 
+    {#if gitops.locked}
+      <!-- REQ: OPS-005 — the import writes configuration, which a Git-managed cluster takes from Git only. -->
+      <p class="notice warn small" role="note" data-testid="import-git-note">{t("This cluster's configuration comes from Git, so nothing is imported here: change the Git repository.")}</p>
+    {/if}
     <div class="row">
       <button class="primary" disabled={!canApply || confirming} onclick={ask} bind:this={applyButton} data-testid="import-apply">
         {canApply ? tn('Import {n} entry…', 'Import {n} entries…', toAdd, { n: num(toAdd) }) : t('Import…')}

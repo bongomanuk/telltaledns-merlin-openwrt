@@ -186,6 +186,63 @@
     }
     return t('Update checks and URL blocklist downloads tunnel through this proxy across the cluster, with no restart.');
   };
+  // REQ: API-002 (ADR-284) — Wave 2 cluster-shared settings editors.
+  const dnssecFields: Field[] = [
+    { key: 'mode', label: t('Mode'), type: 'select', options: ['off', 'validate', 'permissive'], initial: 'off',
+      help: t('off: pass through. validate: reject bogus signatures (SERVFAIL). permissive: validate and count without blocking.') },
+    { key: 'negative_trust_anchors', label: t('Negative trust anchors'), type: 'lines', placeholder: 'home.arpa',
+      help: t('Domains skipped by DNSSEC validation (one per line).') },
+    { key: 'aggressive_nsec', label: t('Aggressive NSEC (RFC 8198)'), type: 'bool', initial: true },
+    { key: 'prefetch', label: t('Parallel validation prefetch'), type: 'bool', initial: true, advanced: true },
+  ];
+  const specialFields: Field[] = [
+    { key: 'block_firefox_canary', label: t('Block Firefox DoH canary (use-application-dns.net)'), type: 'bool', initial: true },
+    { key: 'private_ptr_nxdomain', label: t('Answer private PTR lookups with NXDOMAIN'), type: 'bool', initial: true },
+    { key: 'localhost', label: t('Answer localhost locally'), type: 'bool', initial: true },
+    { key: 'refuse_chaos', label: t('Refuse CHAOS queries (version.bind)'), type: 'bool', initial: true },
+    { key: 'resolver_arpa', label: t('Answer resolver.arpa locally (RFC 9462)'), type: 'bool', initial: true },
+  ];
+  const sloFields: Field[] = [
+    { key: 'enabled', label: t('Track SLO error budgets'), type: 'bool', initial: true },
+    { key: 'availability_target', label: t('Availability target (%)'), type: 'number', placeholder: '99.9' },
+    { key: 'latency_target', label: t('Latency target (%)'), type: 'number', placeholder: '99' },
+    { key: 'latency_ms', label: t('Latency threshold (ms)'), type: 'number', placeholder: '250',
+      help: t('One of: 1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000.') },
+    { key: 'window_days', label: t('Budget window (days)'), type: 'number', placeholder: '30', advanced: true },
+  ];
+  const accessFields: Field[] = [
+    { key: 'allowed_networks', label: t('Allowed client networks'), type: 'lines', placeholder: '10.0.0.0/8\n192.168.0.0/16',
+      help: t('One CIDR per line. Clients outside these networks receive REFUSED. 0.0.0.0/0 or ::/0 allows every address.') },
+  ];
+  const agentsFields: Field[] = [
+    { key: 'enabled', label: t('Allow agent tokens'), type: 'bool', initial: true,
+      help: t('Kill switch: turning this off refuses every agent token immediately.') },
+    { key: 'require_approval', label: t('Require operator approval for agent plans'), type: 'bool' },
+    { key: 'rate_per_minute', label: t('Default rate limit (requests/min)'), type: 'number', placeholder: '120' },
+  ];
+  const updatesFields: Field[] = [
+    { key: 'check', label: t('Check daily for newer builds'), type: 'bool', initial: true },
+    { key: 'index_url', label: t('Custom release index URL'), type: 'text', placeholder: 'https://releases.example.org/index.json', advanced: true },
+  ];
+  const probeFields: Field[] = [
+    { key: 'enabled', label: t('Run synthetic listener probes'), type: 'bool', initial: true },
+    { key: 'interval_secs', label: t('Interval (seconds)'), type: 'number', placeholder: '30' },
+    { key: 'timeout_ms', label: t('Timeout (ms)'), type: 'number', placeholder: '2000', advanced: true },
+    { key: 'targets', label: t('Extra probe targets'), type: 'lines', placeholder: 'udp://192.168.1.53:53',
+      help: t('Optional load-balancer or VIP addresses to probe (one URL per line).') },
+    { key: 'cert_warn_days', label: t('Warn before TLS cert expiry (days)'), type: 'number', placeholder: '14' },
+  ];
+  const drillFields: Field[] = [
+    { key: 'schedule', label: t('Schedule'), type: 'select', options: ['off', 'monthly'], initial: 'off' },
+    { key: 'nodes', label: t('Nodes to drill'), type: 'lines', placeholder: 'site:homelab',
+      help: t('Sites, pod names, or node IDs (one per line).') },
+    { key: 'group', label: t('Only this group'), type: 'text', placeholder: 'default' },
+    { key: 'clients', label: t('Only these clients'), type: 'lines', advanced: true },
+    { key: 'for_secs', label: t('Duration (seconds)'), type: 'number', placeholder: '30' },
+    { key: 'hour', label: t('Local hour (0–23)'), type: 'number', placeholder: '3' },
+    { key: 'tz', label: t('Time zone (IANA)'), type: 'text', placeholder: 'UTC', advanced: true },
+    { key: 'mode', label: t('Drill mode'), type: 'select', options: ['drop', 'refused'], initial: 'drop', advanced: true },
+  ];
   const tab = $derived(activeTab(tabs));
 
   // REQ: API-003, API-006 — a button that sends a request is disabled, and says what it is doing, until the answer
@@ -282,6 +339,7 @@
   let tokenKind = $state<'user' | 'agent'>('user');
   let tokenScopes = $state<string[]>([]);
   let tokenGroup = $state('');
+  let tokenRate = $state<number | string>('');
   // REQ: API-003 — the group of an agent token is chosen from the groups of this server (the first time the kind
   // is agent); where they cannot be read it stays a text box.
   let groupNames = $state<string[] | null>(null);
@@ -338,6 +396,7 @@
     return busy.token.run(async () => {
       tokenError = null;
       try {
+        const rate = tokenRate === '' || tokenRate == null ? undefined : Number(tokenRate);
         const made = await api.createToken(
           tokenKind === 'agent'
             ? {
@@ -345,6 +404,7 @@
                 kind: 'agent',
                 scopes: tokenScopes,
                 group: tokenGroup.trim() || undefined,
+                ratePerMinute: rate !== undefined && Number.isFinite(rate) ? rate : undefined,
                 expiresInDays: tokenDays ? Number(tokenDays) : undefined,
               }
             : {
@@ -359,6 +419,7 @@
         tokenName = '';
         tokenScopes = defaultTicks(catalogue ?? []);
         tokenGroup = '';
+        tokenRate = '';
         await loadTokens();
       } catch (err) {
         tokenError = err;
@@ -835,8 +896,11 @@
               <input aria-label={t('Group')} placeholder={t('e.g. kids')} bind:value={tokenGroup} />
             {/if}
           </label>
+          <label>{t('Rate limit (requests per minute, optional):')}
+            <input type="number" min="1" step="1" placeholder="120" aria-label={t('Requests per minute')} bind:value={tokenRate} />
+          </label>
           <p class="muted small">
-            <T ctx="settings" msg={'Agents must give a reason for every change, are limited to 120 requests a minute, show as <agentname/> in the audit log, and stop at once with <agentsoff/>.'} {agentname} {agentsoff} />
+            <T ctx="settings" msg={'Agents must give a reason for every change, have a configurable rate limit (default 120 requests a minute), show as <agentname/> in the audit log, and stop at once with <agentsoff/>.'} {agentname} {agentsoff} />
           </p>
         </fieldset>
       {/if}
@@ -866,7 +930,7 @@
                     {#if tok.kind === 'agent'}
                       <span class="badge">{words.agent}</span>
                       {#if (tok.scopes ?? []).some((id) => wideScopes.has(id))}<span class="badge warn">{t('Wide effect')}</span>{/if}
-                      <div class="muted small"><span translate="no">{(tok.scopes ?? []).join(', ')}</span>{tok.group ? ` ${t('· group {group}', { group: tok.group })}` : ''}</div>
+                      <div class="muted small"><span translate="no">{(tok.scopes ?? []).join(', ')}</span>{tok.group ? ` ${t('· group {group}', { group: tok.group })}` : ''}{tok.ratePerMinute != null ? ` ${t('· {n}/min', { n: tok.ratePerMinute })}` : ''}</div>
                     {:else}
                       <span class="badge" translate="no">{tok.scope}</span>
                     {/if}
@@ -888,6 +952,9 @@
       tokenNonce={explorerTokenNonce}
       onTokenConsumed={() => (explorerToken = '')}
     />
+    <!-- REQ: AGT-009, API-002 (ADR-284) — `[agents]` policy (human admins only). -->
+    <ConfigEditor kind="agents" path="agents-settings" singleton role="admin" title={t('Agent policy')} noun={t('agent settings')} help="agent-tokens" fields={agentsFields}
+      summary={(d) => d.enabled === false ? t('disabled (kill switch)') : `${d.require_approval ? t('approval required') : t('no approval required')} · ${String(d.rate_per_minute ?? 120)}/min`} />
   {:else if tab === 'users' && can('admin')}
     <!-- REQ: API-004 (ADR-175) — where password sign-in is allowed, when `disable_local_login` limits it. -->
     {#if passwordLogin?.restricted}
@@ -1078,6 +1145,9 @@
           {t('A change to these settings reaches every node at once (it\'s never staged itself). The Cluster page shows the version baking, the guard\'s readings, and the versions you can pin back to.')}
         {/snippet}
       </ConfigEditor>
+      <!-- REQ: CLU-014, API-002 (ADR-284) — `[drill]` scheduled failover drills. -->
+      <ConfigEditor kind="drill" path="drill-settings" singleton role="admin" title={t('Scheduled failover drills')} noun={t('drill settings')} fields={drillFields}
+        summary={(d) => d.schedule === 'monthly' ? t('monthly at {hour}:00 ({secs} s)', { hour: String(d.hour ?? 3), secs: String(d.for_secs ?? 30) }) : t('off')} />
     {/if}
   {:else if tab === 'router'}
     <ErrorNote error={routerError} />
@@ -1419,6 +1489,18 @@
     <p class="muted small">
       {t('Carries update checks and URL blocklist downloads across every node in a cluster, with no restart. DNS queries and telltale self-update keep connecting directly. In config files, set [outbound] proxy = "...".')}
     </p>
+    <!-- REQ: API-002 (ADR-284) — `[access]`, `[updates]`, `[probe]` admin-only cluster-shared settings. -->
+    <ConfigEditor kind="access" path="access" singleton role="admin" title={t('Allowed networks')} noun={t('access control settings')} fields={accessFields}
+      summary={(d) => {
+        const list = Array.isArray(d.allowed_networks) ? (d.allowed_networks as string[]) : [];
+        return list.length ? tn('{n} network', '{n} networks', list.length, { n: list.length }) : t('none');
+      }} />
+    <ConfigEditor kind="updates" path="updates-settings" singleton role="admin" title={t('Update checks')} noun={t('update check settings')} help="updates" fields={updatesFields}
+      summary={(d) => d.check === false ? t('off') : d.index_url ? String(d.index_url) : t('daily')}
+      onchanged={() => api.info().then((i) => (info = i)).catch(() => {})} />
+    <ConfigEditor kind="probe" path="probe-settings" singleton role="admin" title={t('Listener probe settings')} noun={t('probe settings')} help="probes" fields={probeFields}
+      summary={(d) => d.enabled === false ? t('off') : t('every {secs} s · cert warn {days} d', { secs: String(d.interval_secs ?? 30), days: String(d.cert_warn_days ?? 14) })}
+      onchanged={() => void loadProbes()} />
     <!-- REQ: OBS-020 (ADR-107) — can clients reach each listener? -->
     <section class="card" data-testid="probes">
       <h2>{t('Listener checks')}<HelpButton id="probes" /></h2>
@@ -1571,6 +1653,13 @@
         {t('A simulation replays the query log with and without a change and shows what would have been answered differently. It never touches DNS answers and runs at background priority; at query-log privacy level 1 or above names can\'t be replayed.')}
       {/snippet}
     </ConfigEditor>
+    <!-- REQ: DNS-011, DNS-019, OBS-026, API-002 (ADR-284) — `[dnssec]`, `[special]`, `[slo]`. -->
+    <ConfigEditor kind="dnssec" path="dnssec" singleton role="admin" title={t('DNSSEC validation')} noun={t('DNSSEC settings')} fields={dnssecFields}
+      summary={(d) => (d.mode && d.mode !== 'off' ? String(d.mode) : t('off'))} />
+    <ConfigEditor kind="special" path="special" singleton title={t('Special names')} noun={t('special-name settings')} fields={specialFields}
+      summary={(d) => [d.block_firefox_canary !== false ? t('Firefox canary') : '', d.private_ptr_nxdomain !== false ? t('private PTR') : '', d.localhost !== false ? t('localhost') : '', d.refuse_chaos !== false ? t('CHAOS') : '', d.resolver_arpa !== false ? t('resolver.arpa') : ''].filter(Boolean).join(' · ') || t('all off')} />
+    <ConfigEditor kind="slo" path="slo-settings" singleton title={t('Service level objectives (SLO)')} noun={t('SLO settings')} fields={sloFields}
+      summary={(d) => d.enabled === false ? t('off') : t('{avail}% availability · {lat}% ≤ {ms} ms ({days} d)', { avail: String(d.availability_target ?? 99.9), lat: String(d.latency_target ?? 99), ms: String(d.latency_ms ?? 250), days: String(d.window_days ?? 30) })} />
   {:else if tab === 'backup' && can('admin')}
     <!-- REQ: API-007 (T6.7) — moved here from the System tab. -->
     <!-- REQ: API-014 (T47.3) — the two apart, and the export and import card below the backup. -->

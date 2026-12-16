@@ -155,7 +155,7 @@
     nodesRead = true;
     api
       .cluster()
-      .then((v) => (nodes = v.enabled ? v.nodes : []))
+      .then((v) => (nodes = v.enabled ? (v.nodes ?? []) : []))
       .catch(() => (nodes = []));
   }
   const go = () =>

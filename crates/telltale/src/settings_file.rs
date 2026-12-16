@@ -141,11 +141,27 @@ pub(crate) const fn coverage(kind: ManagedKind) -> Coverage {
         | ManagedKind::Exclusions
         | ManagedKind::Simulate
         | ManagedKind::ReverseDns
-        | ManagedKind::KubernetesMap => Coverage::Later,
+        | ManagedKind::KubernetesMap
+        | ManagedKind::Dnssec
+        | ManagedKind::Special
+        | ManagedKind::Slo
+        | ManagedKind::UpstreamCheck
+        | ManagedKind::Local
+        | ManagedKind::Identify
+        | ManagedKind::AlertsSettings
+        | ManagedKind::Zone
+        | ManagedKind::Probe
+        | ManagedKind::Drill
+        | ManagedKind::ClientsSettings
+        | ManagedKind::FilterSettings
+        | ManagedKind::KubernetesSettings => Coverage::Later,
         ManagedKind::Router
         | ManagedKind::Rollout
         | ManagedKind::ListenInterfaces
-        | ManagedKind::OutboundProxy => Coverage::Never,
+        | ManagedKind::OutboundProxy
+        | ManagedKind::Access
+        | ManagedKind::Agents
+        | ManagedKind::Updates => Coverage::Never,
     }
 }
 

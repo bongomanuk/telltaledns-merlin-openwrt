@@ -259,7 +259,7 @@ export class DashData {
       this.topClients = c.items;
       this.upstreams = u.items;
       this.groups = gs.items;
-      this.nodes = cl?.enabled ? cl.nodes : [];
+      this.nodes = cl?.enabled ? (cl.nodes ?? []) : [];
       this.error = null;
       this.loaded = true;
     } catch (e) {

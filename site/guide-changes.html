@@ -252,6 +252,8 @@ telltale ctl maintenance end --node pi</code></pre>
       <tr><td>Load an edited config file</td><td>A reload (<code>SIGHUP</code>); a restart for <code>[cache]</code>, <code>[telemetry]</code>, <code>[node]</code></td></tr>
       <tr><td>Limit the damage of a bad change in a cluster</td><td>Staged rollouts with canary nodes</td></tr>
       <tr><td>Go back after a bad change</td><td>Pin to an earlier version, fix the change, unpin</td></tr>
+      <tr><td>Prove your backup upstreams answer before an outage</td><td><b>Test failover</b> on the Upstreams page (Advanced view), or <code>telltale ctl failover-test</code></td></tr>
+      <tr><td>Prove devices switch to your second DNS server</td><td><a href="failover-drills.html">Failover drill</a> on the Cluster page</td></tr>
       <tr><td>Work on a node without alerts or traffic</td><td>Maintenance</td></tr>
       <tr><td>Let an AI agent suggest changes</td><td>Plans with <code>[agents] require_approval = true</code></td></tr>
     </tbody>

@@ -1449,6 +1449,78 @@ def selftest():
     sys.exit(0 if result.wasSuccessful() else 1)
 
 
+def enhance_doc_layout(name, page):
+    """Adds a clickable breadcrumb on guide/developer pages and a sticky 'On this page' rail on
+    pages that declare `<ul class="onpage">`, working purely with CSS and zero required JS."""
+    if name.startswith("guide-"):
+        page = page.replace(
+            '  <p class="eyebrow">Guide</p>',
+            '  <nav class="crumb" aria-label="Breadcrumb"><a href="guides.html">Guides</a> <span aria-hidden="true">/</span> <span>Guide</span></nav>',
+            1,
+        )
+    elif name.startswith("dev-"):
+        page = page.replace(
+            '  <p class="eyebrow">Developers</p>',
+            '  <nav class="crumb" aria-label="Breadcrumb"><a href="developers.html">Developers</a> <span aria-hidden="true">/</span> <span>Developer guide</span></nav>',
+            1,
+        )
+    m = re.search(r'<ul class="onpage">(.*?)</ul>', page, re.S)
+    if m and '<main id="main">\n<div class="wrap">' in page and '</div>\n</main>' in page:
+        rail = (
+            '<aside class="toc-rail" aria-label="On this page">\n'
+            '  <div class="toc-box">\n'
+            '    <p class="toc-title">On this page</p>\n'
+            '    <ul>' + m.group(1) + '</ul>\n'
+            '    <a class="toc-top" href="#main">↑ Back to top</a>\n'
+            '  </div>\n'
+            '</aside>'
+        )
+        page = page.replace(
+            '<main id="main">\n<div class="wrap">',
+            '<main id="main">\n<div class="wrap doc-layout">\n<div class="doc-body">',
+            1,
+        )
+        page = page.replace(
+            '</div>\n</main>',
+            '</div>\n' + rail + '\n</div>\n</main>',
+            1,
+        )
+    return page
+
+
+def build_search_index(out, pages):
+    """Builds a compact static search index (`assets/search-index.json`) over all site pages and
+    their anchored headings, so optional `Ctrl+K` / `/` search works without any external service."""
+    strip_tags = lambda s: re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", s))).strip()
+    entries = []
+    for name in pages:
+        raw = read(os.path.join(out, name))
+        tm = re.search(r"<title>(.*?)</title>", raw, re.S)
+        title = strip_tags(tm.group(1)) if tm else name
+        title = re.sub(r"\s*[—–-]\s*TelltaleDNS$", "", title).strip() or "TelltaleDNS"
+        dm = re.search(r'<meta name="description" content="([^"]*)"', raw)
+        desc = html.unescape(dm.group(1)).strip() if dm else ""
+        # Extract anchored section headings (`<section id="x">...<h2|h3>...</h2|h3>`, `<h2|h3 id="x">`, `<article ... id="x"><h3>`).
+        main_m = re.search(r'<main id="main">(.*?)</main>', raw, re.S)
+        body = main_m.group(1) if main_m else raw
+        seen = set()
+        heads = []
+        for pat in (
+            r'<(?:section|div|article)\b[^>]*\bid="([^"]+)"[^>]*>\s*(?:<p[^>]*>.*?</p>\s*)?<h[23][^>]*>(.*?)</h[23]>',
+            r'<h[23]\b[^>]*\bid="([^"]+)"[^>]*>(.*?)</h[23]>',
+            r'<dt\b[^>]*\bid="([^"]+)"[^>]*>(.*?)</dt>',
+        ):
+            for hid, htxt in re.findall(pat, body, re.S):
+                text = strip_tags(htxt)
+                if not text or hid in seen:
+                    continue
+                seen.add(hid)
+                heads.append([hid, text])
+        entries.append({"p": name, "t": title, "d": desc, "h": heads[:45]})
+    with open(os.path.join(out, "assets", "search-index.json"), "w", encoding="utf-8") as f:
+        json.dump(entries, f, separators=(",", ":"), ensure_ascii=False)
+
+
 def main():
     if "--selftest" in sys.argv:
         selftest()
@@ -1490,6 +1562,7 @@ def main():
             page = render_standards(page, data)
         if name == "nerds.html":
             page = render_nerds(page, arch, adrs, reqs)
+        page = enhance_doc_layout(name, page)
         # The decisions index and its part pages come from one template.
         generated = render_decisions(page, reqs) if name == "decisions.html" else {name: page}
         for gname, gpage in generated.items():
@@ -1498,6 +1571,7 @@ def main():
             with open(os.path.join(out, gname), "w", encoding="utf-8") as f:
                 f.write(gpage)
             written.append(gname)
+    build_search_index(out, PAGES)
     with open(os.path.join(out, ".nojekyll"), "w") as f:
         f.write("")
     doc_warnings = []

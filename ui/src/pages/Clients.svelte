@@ -5,8 +5,11 @@
   import { href, navigate, route } from '../lib/router.svelte';
   import { ago, num } from '../lib/format';
   import { session } from '../lib/session.svelte';
+  import { gitops, refreshGitops } from '../lib/gitops.svelte';
   import ErrorNote from '../lib/components/ErrorNote.svelte';
-  import ClientChip from '../lib/components/ClientChip.svelte';
+  import GitopsNotice from '../lib/components/GitopsNotice.svelte';
+  import KeepInGit from '../lib/components/KeepInGit.svelte';
+  import ClientChip, { DEVICE_KINDS, DEVICE_KIND_TEXT } from '../lib/components/ClientChip.svelte';
   import HelpButton from '../lib/components/HelpButton.svelte';
   import IdentityLine from '../lib/components/IdentityLine.svelte';
   import Tabs, { activeTab, type TabItem } from '../lib/components/Tabs.svelte';
@@ -21,7 +24,7 @@
   import ConfigEditor, { type Field } from '../lib/components/ConfigEditor.svelte';
   import { plainHttpPage } from '../lib/plainHttp';
   import { listsMac } from '../lib/macKeys';
-  import { own, tr } from '../lib/i18n';
+  import { own, tk, tr } from '../lib/i18n';
   import T from '../lib/i18n/T.svelte';
   const { t } = tr('clients');
 
@@ -112,7 +115,143 @@
   // REQ: OBS-025 — what each device looks like, by address.
   let identities = $state<Record<string, S['DeviceIdentity']>>({});
   let error = $state<unknown>(null);
-  const canEdit = $derived(session.user?.role === 'admin' || session.user?.role === 'operator');
+  let pageKeepInGit = $state('');
+  // REQ: OPS-005 (ADR-048) — under cluster GitOps authority, device edits in the UI are disabled.
+  const canEdit = $derived((session.user?.role === 'admin' || session.user?.role === 'operator') && gitops.writable);
+  const gitOf = (r: S['ClientChange']) => (r as S['ClientChange'] & { keepInGit?: string | null }).keepInGit ?? '';
+
+  // REQ: FLT-017 — [[kubernetes.map]] rules editor fields (reactive to loaded groups).
+  const workloadMapFields = $derived<Field[]>([
+    { key: 'group', label: t('Group'), type: 'select', options: groups.map((g) => g.name) },
+  ]);
+  // REQ: FLT-017, OBS-025, FLT-006 (ADR-284) — Wave 2 client/identification/Kubernetes settings.
+  const kubernetesSettingsFields = $derived<Field[]>([
+    { key: 'default_group', label: t('Default group for workloads'), type: 'select', options: groups.map((g) => g.name),
+      help: t('Group assigned when no label or mapping rule matches. Leave on (default) to use network group.') },
+    { key: 'namespaces', label: t('Only watch namespaces'), type: 'lines', placeholder: 'media\nhome',
+      help: t('One per line. Empty watches all namespaces.') },
+    { key: 'exclude_namespaces', label: t('Exclude namespaces'), type: 'lines', placeholder: 'kube-system' },
+    { key: 'label', label: t('Group label key'), type: 'text', placeholder: 'telltaledns.io/group', advanced: true },
+  ]);
+  const identifyFields: Field[] = [
+    { key: 'enabled', label: t('Identify device types automatically'), type: 'bool', initial: true },
+    { key: 'max_clients', label: t('Max tracked devices'), type: 'number', placeholder: '1024', advanced: true },
+  ];
+  const clientsSettingsFields: Field[] = [
+    { key: 'router_macs', label: t('Recognize devices by router MAC addresses'), type: 'bool', initial: true },
+    { key: 'dhcp_push_sources', label: t('Trusted DHCP push sources (MAC identity)'), type: 'lines', placeholder: 'router-1',
+      help: t('Names of DHCP lease push sources whose MAC addresses may identify devices (at most 8).') },
+    { key: 'mdns', label: t('Listen for mDNS (.local) names'), type: 'bool',
+      help: t('Takes effect after a restart.') },
+    { key: 'mdns_port', label: t('mDNS port'), type: 'number', placeholder: '5353', advanced: true },
+    { key: 'neighbor_table', label: t('Read host neighbor table (ARP/NDP)'), type: 'bool', initial: true, advanced: true,
+      help: t('Takes effect after a restart.') },
+    { key: 'neighbor_refresh_secs', label: t('Neighbor table refresh (seconds)'), type: 'number', placeholder: '60', advanced: true },
+    { key: 'trust_edns_mac_from', label: t('Trust EDNS MAC option from'), type: 'lines', placeholder: '192.168.1.1/32', advanced: true },
+    { key: 'trust_edns_ecs_from', label: t('Trust EDNS Client Subnet from'), type: 'lines', placeholder: '10.96.0.10/32', advanced: true },
+    { key: 'infrastructure', label: t('Infrastructure networks (for IP-masking check)'), type: 'lines', placeholder: '10.42.0.0/16', advanced: true },
+  ];
+
+  // REQ: API-010 — direct Add/Edit device drawer on Clients → Devices.
+  let editingDevice = $state<{ isNew: boolean; originalName: string } | null>(null);
+  let devName = $state('');
+  let devMatchText = $state('');
+  let devGroups = $state<string[]>([]);
+  let devKind = $state('');
+  let devBusy = $state(false);
+  let devError = $state<unknown>(null);
+  let devPreview = $state<S['ClientChange'] | null>(null);
+  let devDone = $state('');
+  let devWarnings = $state<string[]>([]);
+  let devKeepInGit = $state('');
+
+  function openDeviceEditor(c?: S['ClientInfo']) {
+    void refreshGitops();
+    devError = null;
+    devPreview = null;
+    devDone = '';
+    devWarnings = [];
+    devKeepInGit = '';
+    if (c) {
+      editingDevice = { isNew: false, originalName: c.name };
+      devName = c.name;
+      devMatchText = c.match.join('\n');
+      devGroups = [...c.groups];
+      devKind = c.kind ?? '';
+    } else {
+      editingDevice = { isNew: true, originalName: '' };
+      devName = '';
+      devMatchText = '';
+      devGroups = [];
+      devKind = '';
+    }
+  }
+  function closeDeviceEditor() {
+    editingDevice = null;
+  }
+  function toggleDevGroup(g: string) {
+    devGroups = devGroups.includes(g) ? devGroups.filter((x) => x !== g) : [...devGroups, g];
+    devPreview = null;
+  }
+  const parseMatches = (s: string) =>
+    s
+      .split('\n')
+      .map((x) => x.trim())
+      .filter(Boolean);
+  function devicePayload(): { targetName: string; body: S['ClientInput'] } | null {
+    const name = devName.trim();
+    if (!name) {
+      devError = new Error(t('Give the device a name.'));
+      return null;
+    }
+    const match = parseMatches(devMatchText);
+    if (match.length === 0) {
+      devError = new Error(t('Add at least one address, CIDR, MAC address, or client ID.'));
+      return null;
+    }
+    const targetName = editingDevice && !editingDevice.isNew ? editingDevice.originalName : name;
+    return { targetName, body: { name, match, groups: devGroups, kind: devKind || undefined } };
+  }
+  async function previewDevice() {
+    devError = null;
+    devDone = '';
+    const p = devicePayload();
+    if (!p) return;
+    devBusy = true;
+    try {
+      devPreview = await api.putClient(p.targetName, p.body, true);
+    } catch (e) {
+      devError = e;
+      devPreview = null;
+    } finally {
+      devBusy = false;
+    }
+  }
+  async function saveDevice(ev: SubmitEvent) {
+    ev.preventDefault();
+    devError = null;
+    devDone = '';
+    devWarnings = [];
+    const p = devicePayload();
+    if (!p) return;
+    devBusy = true;
+    try {
+      const r = await api.putClient(p.targetName, p.body, false);
+      devPreview = null;
+      devKeepInGit = gitOf(r);
+      devWarnings = r.warnings;
+      load();
+      if (!devKeepInGit && r.warnings.length === 0) {
+        editingDevice = null;
+      } else {
+        devDone = r.impact || t('Saved.');
+      }
+    } catch (e) {
+      devError = e;
+    } finally {
+      devBusy = false;
+    }
+  }
 
   function load() {
     Promise.all([api.clients(), api.top('clients', 100, undefined, undefined, undefined, 'rolling'), api.groups()])
@@ -134,7 +273,10 @@
     void loadWorkloads(true);
   }
 
-  $effect(load);
+  $effect(() => {
+    void refreshGitops();
+    load();
+  });
 
   // REQ: CLU-014 — which servers each device used this week (Advanced view, a cluster): a lens,
   // never a finding; the help says what it can't tell.
@@ -175,7 +317,7 @@
     notInLog: t("The query log keeps the addresses this device's queries came from, so its queries and its day can't be shown by its name yet."),
   };
   const workloadLinks = { queries: t('Queries'), day: t('Day') };
-  const rowWords = { ownGroup: t("its network's group, wherever it's seen"), forget: t('Forget'), notNamed: t('not named yet') };
+  const rowWords = { ownGroup: t("its network's group, wherever it's seen"), edit: t('Edit'), forget: t('Forget'), notNamed: t('not named yet') };
 
   // REQ: API-005 (ADR-121) — one table per tab, each with its size.
   const tabLabels = { seen: t('Last hour'), devices: t('Devices'), workloads: t('Workloads'), discovered: t('Discovered') };
@@ -226,7 +368,8 @@
 
   async function remove(name: string) {
     try {
-      await api.deleteClient(name);
+      const r = await api.deleteClient(name);
+      pageKeepInGit = gitOf(r);
       load();
     } catch (e) {
       error = e;
@@ -351,7 +494,14 @@
     </section>
   {:else if tab === 'devices'}
     <section class="card">
-      <h2>{t('Devices')}</h2>
+      <div class="card-head">
+        <h2>{t('Devices')}</h2>
+        {#if canEdit}
+          <button type="button" onclick={() => openDeviceEditor()} data-testid="add-device">{t('Add device')}</button>
+        {/if}
+      </div>
+      <GitopsNotice />
+      {#if pageKeepInGit}<KeepInGit toml={pageKeepInGit} />{/if}
       {#if configured.length === 0}
         <p class="empty">No devices yet. The router's devices appear here automatically; click Add to manage one.</p>
       {:else}
@@ -452,11 +602,34 @@
         </table>
       </div>
     </section>
+    <ConfigEditor
+      kind="kubernetes_map"
+      path="kubernetes/map"
+      title={t('Workload group rules')}
+      noun={t('rule')}
+      nameLabel={t('Workload pattern (namespace/kind/name)')}
+      namePlaceholder="media/*/*"
+      nameHelp={t('Use * for any kind or name; the namespace may be a glob (e.g. media*/*/*).')}
+      fields={workloadMapFields}
+      summary={(d) => t('→ {group}', { group: String(d.group ?? '') })}
+      onchanged={load}
+    />
+    <ConfigEditor
+      kind="kubernetes_settings"
+      path="kubernetes-settings"
+      singleton
+      role="admin"
+      title={t('Kubernetes settings')}
+      noun={t('Kubernetes settings')}
+      fields={kubernetesSettingsFields}
+      summary={(d) => d.default_group ? t('default group {group}', { group: String(d.default_group) }) : t('network/default group')}
+      onchanged={load}
+    />
   {:else}
     <section class="card" data-testid="discovered">
       <h2>{t('Discovered on your network')}</h2>
       <p class="muted small">
-        <T ctx="clients" msg={"Names your router's DHCP knows (<routerentry/>: UniFi, OPNsense, MikroTik), or that devices announced themselves over mDNS (<mdnskey/>). Unnamed devices already show these names; click an address to keep one, change it, or put the device in a group."} {routerentry} {mdnskey} />
+        <T ctx="clients" msg={"Names your router's DHCP knows (<routerentry/>: UniFi, OPNsense, MikroTik, FRITZ!Box), or that devices announced themselves over mDNS (<mdnskey/>). Unnamed devices already show these names; click an address to keep one, change it, or put the device in a group."} {routerentry} {mdnskey} />
       </p>
       {#if found.length === 0}
         <p class="empty"><T ctx="clients" msg={'Nothing discovered yet. Connect your router under <strong>Routers</strong>, below, or set <mdnson/>.'} {strong} {mdnson} /> <T ctx="clients" msg={"Or read the lease file of a dnsmasq on this host: add <leasesection/> to the node's own configuration file."} {leasesection} /></p>
@@ -491,8 +664,67 @@
       summary={(d) => `${String(d.type ?? '')} · ${String(d.url ?? '')}`}
       status={routerStatus} omit={routerFiles} notice={plainHttpNotice}
       onchanged={load} />
+    <ConfigEditor kind="identify" path="identify-settings" singleton title={t('Device identification')} noun={t('device identification settings')} fields={identifyFields}
+      summary={(d) => d.enabled === false ? t('off') : t('on · up to {n} devices', { n: String(d.max_clients ?? 1024) })}
+      onchanged={load} />
+    <ConfigEditor kind="clients_settings" path="clients-settings" singleton role="admin" title={t('Client discovery & trust')} noun={t('client identification settings')} fields={clientsSettingsFields}
+      summary={(d) => `${d.router_macs === false ? t('router MACs off') : t('router MACs on')} · ${d.mdns ? t('mDNS on') : t('mDNS off')}`}
+      onchanged={load} />
   {/if}
   </TabPanel>
+  {#if editingDevice}
+    <Drawer title={editingDevice.isNew ? t('Add device') : t('Edit {name}', { name: editingDevice.originalName })} onclose={closeDeviceEditor}>
+      <form class="dev-form" onsubmit={saveDevice} data-testid="device-editor-form">
+        <GitopsNotice mode="node" />
+        <label>
+          {t('Name')}
+          <input name="device-name" bind:value={devName} placeholder={t('Living room TV')} maxlength="64" required readonly={!editingDevice.isNew} oninput={() => (devPreview = null)} />
+        </label>
+        <label>
+          {t('Recognized by')}
+          <textarea
+            rows="4"
+            class="mono"
+            translate="no"
+            bind:value={devMatchText}
+            placeholder={'192.168.1.42\n192.168.10.0/24\naa:bb:cc:dd:ee:ff\nid:alice-laptop'}
+            required
+            oninput={() => (devPreview = null)}
+          ></textarea>
+          <span class="muted small">{t('One per line: IPv4/IPv6 address, CIDR (e.g. 192.168.10.0/24), MAC address (aa:bb:cc:dd:ee:ff), or DoT/DoH client ID (id:alice-laptop).')}</span>
+        </label>
+        <fieldset>
+          <legend>{t('Groups')}</legend>
+          {#each groups as g (g.name)}
+            <label class="check" translate="no"><input type="checkbox" checked={devGroups.includes(g.name)} onchange={() => toggleDevGroup(g.name)} /> {g.name}</label>
+          {/each}
+          <span class="muted small">{t("Leave unticked to use the device's network or default group.")}</span>
+        </fieldset>
+        <label>
+          {t('Device kind')}
+          <select bind:value={devKind} aria-label={t('Device kind')} onchange={() => (devPreview = null)}>
+            <option value="">{t('(auto)')}</option>
+            {#each DEVICE_KINDS as k (k)}<option value={k}>{k === 'unknown' ? t('unknown (stop guessing)') : tk(DEVICE_KIND_TEXT[k])}</option>{/each}
+          </select>
+        </label>
+        {#if devPreview}
+          <div class="notice small" data-testid="device-dry-run">
+            <p class="impact">{devPreview.impact}</p>
+            {#each devPreview.warnings as w, i (i)}<p class="warn">{w}</p>{/each}
+          </div>
+        {/if}
+        <ErrorNote error={devError} />
+        {#if devDone}<p class="notice ok" role="status">{devDone}</p>{/if}
+        {#each devWarnings as w, i (i)}<p class="notice warn small">{w}</p>{/each}
+        {#if devKeepInGit}<KeepInGit toml={devKeepInGit} />{/if}
+        <div class="row">
+          <button type="submit" class="primary" disabled={devBusy}>{devBusy ? t('Saving…') : t('Save')}</button>
+          <button type="button" disabled={devBusy} onclick={previewDevice}>{t('Preview')}</button>
+          <button type="button" onclick={closeDeviceEditor}>{t('Close')}</button>
+        </div>
+      </form>
+    </Drawer>
+  {/if}
   {#if rhythmFor}
     <Drawer title={workloadOf(rhythmFor)?.name ?? rhythmFor} onclose={closeDevice}>
       <div class="seg" role="group" aria-label={t('Device view')}>
@@ -528,5 +760,29 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+  }
+  .dev-form {
+    display: grid;
+    gap: 12px;
+  }
+  .dev-form label {
+    display: grid;
+    gap: 4px;
+  }
+  .dev-form fieldset {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 12px;
+    display: grid;
+    gap: 4px;
+  }
+  .dev-form .check {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    font-weight: normal;
+  }
+  .impact {
+    margin: 0;
   }
 </style>

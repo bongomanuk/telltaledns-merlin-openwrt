@@ -115,8 +115,12 @@ grafanaDashboard:
   <p>Two promises, each with an <b>error budget</b> over a window: answers that aren't SERVFAIL, and answers sent within a time limit. They work out of the box with the defaults below. Change them if your network needs different numbers.</p>
   <div class="tabs">
     <div role="tablist" aria-label="Objective settings">
+      <button role="tab" type="button">Web UI</button>
       <button role="tab" type="button">Config file</button>
       <button role="tab" type="button">Helm</button>
+    </div>
+    <div class="panel" id="slo-ui"><h3>Web UI</h3>
+      <p>Open <b>Settings → Query handling → Service level objectives (SLO)</b> (or <code>PUT /api/v1/slo-settings/default</code>) to adjust availability, latency target, latency threshold, and window days with a dry-run preview. Changes apply across the cluster without a restart.</p>
     </div>
     <div class="panel" id="slo-file"><h3>Config file</h3>
 <pre><code>[slo]
@@ -158,7 +162,7 @@ window_days = 30             # 1 to 90</code></pre>
         <li>Open <b>Alerts</b> (under System). It shows what's firing now and how the last delivery to each destination went.</li>
         <li>Add a destination. Passwords and tokens stay in files on the node; you give their paths.</li>
         <li>Press <b>Send test</b> on it. You see the result, including a wrong password or an unreachable server.</li>
-        <li>Add rules that send to it. Each change gets a dry run first; on a Git-managed cluster, the page says what to add to Git.</li>
+        <li>Add rules that send to it (all 21 alert rule kinds are available in the UI, and <b>Check interval</b> sets <code>[alerts] interval_secs</code> via <code>PUT /api/v1/alerts/settings/default</code>). Each change gets a dry run first; on a Git-managed cluster, editors are read-only and on a Git-managed standalone node the page warns and shows the TOML to keep in Git.</li>
       </ol>
     </div>
     <div class="panel" id="alerts-file"><h3>Config file</h3>
@@ -304,7 +308,7 @@ internal_names = ["lan", "home.arpa"]</code></pre>
     <li>Press <b>Acknowledge</b> on the card (or <b>Acknowledge all</b>). It stops counting as new: the sidebar badge and anomaly alerts skip it. <b>Show acknowledged</b> shows it again with who acknowledged it, when, and the note; <b>Undo acknowledge</b> takes it back.</li>
   </ol>
   <p class="muted">It needs the operator role and is recorded in the audit log. API: <code>POST /api/v1/analytics/anomalies/acknowledge</code> with the finding's <code>id</code>; MCP: <code>acknowledge_anomalies</code>. An acknowledgement on any node reaches every node within seconds.</p>
-  <p><b>A TV or NAS that looks up every address on your network?</b> That is a <b>Sweep of local addresses</b>, a kind of finding of its own. Choose <b>Mute for this device…</b> on it: its hourly sweep stops counting, and a real burst of failed lookups from the same device still does. A mute made for it before 0.9 names <b>Burst of failed lookups</b> and no longer covers it; the finding points that mute out. Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/monitoring.md#muting-a-kind-of-finding-for-a-device">Muting a kind of finding</a>.</p>
+  <p><b>A TV or NAS that looks up every address on your network?</b> That is a <b>Sweep of local addresses</b>, a kind of finding of its own. Choose <b>Mute for this device…</b> on it, or manage mutes directly on the <b>Anomalies</b> page (with multi-device, group, and custom expiry support): its hourly sweep stops counting, and a real burst of failed lookups from the same device still does. A mute made for it before 0.9 names <b>Burst of failed lookups</b> and no longer covers it; the finding points that mute out. Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/monitoring.md#muting-a-kind-of-finding-for-a-device">Muting a kind of finding</a>.</p>
   <p><b>Too noisy, or too quiet?</b> Tune detection, or ignore domains you expect:</p>
 <pre><code>[telemetry.anomaly]
 enabled = true
@@ -318,7 +322,7 @@ ignore_domains = ["apple.com"] # never reported (e.g. expected connectivity chec
   <h2>Check your listeners</h2>
   <p>A listener can be bound and still not answer: a stuck TLS stack, a firewall rule, a load balancer in front. So every node asks each of its own listeners a question over that listener's protocol, every 30 seconds, and reads each certificate's expiry.</p>
   <ul>
-    <li><b>See the results</b> in <b>Settings → System → Listener checks</b>, at <code>GET /api/v1/system/probes</code> (every node), or with the MCP tool <code>probe_status</code>.</li>
+    <li><b>See the results</b> in <b>Settings → System → Listener checks</b>, at <code>GET /api/v1/system/probes</code> (every node), or with the MCP tool <code>probe_status</code>. Admins can also edit <code>[probe]</code> settings under <b>Settings → System → Listener probe settings</b> (<code>PUT /api/v1/probe-settings/default</code>).</li>
     <li><b>Add your load balancer's address</b> (or another IP) as an extra target:</li>
   </ul>
 <pre><code>[probe]

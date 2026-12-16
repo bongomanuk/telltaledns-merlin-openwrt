@@ -70,6 +70,8 @@ async fn rollout_status(State(backend): State<Shared>, ext: axum::http::Extensio
             if let Some(p) = s.pinned.as_mut() {
                 if !admin {
                     crate::mask_router_diff(&mut p.diff);
+                    // REQ: API-002, AGT-004 (ADR-284) — nor the sections only an administrator reads.
+                    crate::mask_admin_only_diff(&mut p.diff);
                 }
                 crate::mask_outbound_diff(&mut p.diff);
                 // REQ: API-002, FLT-004 (ADR-261) — nor an upstream's or a list's credentials.
@@ -124,6 +126,8 @@ async fn run(
             // operator reads through `GET /api/v1/plans`) is masked too.
             if !admin {
                 crate::mask_router_diff(&mut r.diff);
+                // REQ: API-002, AGT-004 (ADR-284) — nor the sections only an administrator reads.
+                crate::mask_admin_only_diff(&mut r.diff);
             }
             crate::mask_outbound_diff(&mut r.diff);
             // REQ: API-002, FLT-004 (ADR-261) — nor an upstream's or a list's credentials.

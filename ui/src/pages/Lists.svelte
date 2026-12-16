@@ -11,6 +11,8 @@
   import { sortBy, toggleSort, type SortState } from '../lib/sort';
   import { currentMode } from '../lib/mode.svelte';
   import { can } from '../lib/session.svelte';
+  import { gitops, refreshGitops } from '../lib/gitops.svelte';
+  import GitopsNotice from '../lib/components/GitopsNotice.svelte';
   import ConfigEditor, { type Field, type PresetOption } from '../lib/components/ConfigEditor.svelte';
   import { tr } from '../lib/i18n';
   import T from '../lib/i18n/T.svelte';
@@ -20,6 +22,9 @@
   const listFields: Field[] = [
     { key: 'url', label: t('Download from'), type: 'text', placeholder: 'https://example.org/hosts.txt',
       help: t('Hosts files, plain domain lists, and Adblock-style lists all work. Or leave this empty and write the rules below.') },
+    // REQ: FLT-004 (ADR-180) — admin-only local file source; visible so editing can clear it when switching source.
+    { key: 'path', label: t('Local file path'), type: 'text', placeholder: '/etc/telltale/lists/custom.txt', advanced: true,
+      help: t('Admin-only: local file on the node, mutually exclusive with Download from and Rules.') },
     { key: 'rules', label: t('Rules'), type: 'lines', placeholder: t('ads.example.com, ||tracker.example^ (one per line)') },
     { key: 'kind', label: t('Kind'), type: 'select', options: ['block', 'allow'], initial: 'block' },
     { key: 'match', label: t('Plain names match'), type: 'select', options: ['subtree', 'exact'], advanced: true,
@@ -29,6 +34,28 @@
     { key: 'mode', label: t('Mode'), type: 'select', options: ['enforce', 'shadow'], initial: 'enforce',
       help: t('enforce: it blocks. shadow: it never blocks; the page shows what it would have blocked, so you can judge it first.') },
     { key: 'refresh_secs', label: t('Check for updates every (seconds)'), type: 'number', placeholder: '86400', advanced: true },
+    { key: 'max_bytes', label: t('Maximum download size'), type: 'text', placeholder: '67108864', advanced: true,
+      help: t('Byte count or size like 64MiB (between 1KiB and 1GiB). Overrides the global limit.') },
+    // REQ: OBS-023 (T12.3)
+    { key: 'stale_after_days', label: t('Flag stale after (days)'), type: 'number', placeholder: '30', advanced: true,
+      help: t('Days without changes before this list is flagged stale (0 disables). Default: 30.') },
+  ];
+  // REQ: FLT-004, API-002 (ADR-284) — `[filter]` download and safety defaults (admin-only).
+  const filterSettingsFields: Field[] = [
+    { key: 'refresh_secs', label: t('Default refresh interval (seconds)'), type: 'number', placeholder: '86400' },
+    { key: 'stale_after_days', label: t('Mark lists stale after (days)'), type: 'number', placeholder: '30',
+      help: t('0 disables stale-list checks.') },
+    { key: 'max_regexes', label: t('Max regex rules'), type: 'number', placeholder: '1000',
+      help: t('0 removes the limit. Extra regexes are skipped in list order.') },
+    { key: 'max_list_bytes', label: t('Max download size'), type: 'text', placeholder: '67108864' },
+    { key: 'max_invalid_percent', label: t('Max invalid lines (%)'), type: 'number', placeholder: '50', advanced: true },
+    { key: 'max_shrink_percent', label: t('Max shrink before holding (%)'), type: 'number', placeholder: '50', advanced: true,
+      help: t('100 disables shrink protection.') },
+    { key: 'fetch_concurrency', label: t('Parallel downloads'), type: 'number', placeholder: '4', advanced: true },
+    { key: 'fetch_timeout_secs', label: t('Download timeout (seconds)'), type: 'number', placeholder: '120', advanced: true },
+    { key: 'fetch_retries', label: t('Download retries'), type: 'number', placeholder: '3', advanced: true },
+    { key: 'allow_link_local_urls', label: t('Allow link-local list URLs'), type: 'bool', advanced: true,
+      help: t('Allow 169.254.0.0/16 and fe80::/10 list URLs. Off by default.') },
   ];
 
   let lists = $state<S['ListInfo'][]>([]);
@@ -99,7 +126,7 @@
   let authorityChecked = $state(false);
   let presetError = $state<unknown>(null);
   let presetBusy = $state(false);
-  let presetWritable = $state(false);
+  const presetWritable = $derived(writable && authorityChecked && gitops.writable);
   let editorRevision = $state(0);
   let editor = $state<ConfigEditor | null>(null);
   const configured = (p: S['ListPreset']) => lists.some(l => l.name === p.name || l.source === p.url);
@@ -117,17 +144,13 @@
   async function ensurePresets() {
     presetError = null;
     try {
-      if (!presetsLoaded) {
-        presets = await api.listPresets();
-        presetsLoaded = true;
-      }
-      if (!writable) {
-        presetWritable = false;
-        authorityChecked = false;
-      } else if (!authorityChecked) {
-        presetWritable = (await api.cluster()).authority !== 'gitops';
-        authorityChecked = true;
-      }
+      const [loadedPresets] = await Promise.all([
+        presetsLoaded ? Promise.resolve(presets) : api.listPresets(),
+        refreshGitops(),
+      ]);
+      presets = loadedPresets;
+      presetsLoaded = true;
+      authorityChecked = true;
     } catch (e) {
       presetError = e;
     }
@@ -360,6 +383,7 @@
     </section>
   {/if}
   {#snippet suggestedTab()}
+    <GitopsNotice />
     <ErrorNote error={presetError} />
     {#if presetsLoaded && presets.length === 0 && !presetError}
       <p class="empty muted">{t('No suggested lists available.')}</p>
@@ -397,9 +421,19 @@
     presets={presetOptions}
     onopen={ensurePresets}
     extraTab={{ id: 'suggested', label: t('Suggested lists'), count: presetsLoaded ? presets.length : null, onselect: ensurePresets, content: suggestedTab }}
-    summary={(d) => `${String(d.kind ?? 'block')} · ${d.url ? String(d.url) : t('{n} rules', { n: ((d.rules as string[]) ?? []).length })}${d.enabled === false ? ` · ${words.off}` : ''}`}
+    summary={(d) => `${String(d.kind ?? 'block')} · ${d.url ? String(d.url) : d.path ? String(d.path) : t('{n} rules', { n: ((d.rules as string[]) ?? []).length })}${d.enabled === false ? ` · ${words.off}` : ''}`}
     onchanged={async () => (lists = (await api.lists()).items)}
     formAction={tryList}
+  />
+  <ConfigEditor
+    kind="filter_settings"
+    path="filter-settings"
+    singleton
+    role="admin"
+    title={t('Download and limit defaults')}
+    noun={t('filter settings')}
+    fields={filterSettingsFields}
+    summary={(d) => t('refresh {secs} s · max {bytes} · {regexes} regexes', { secs: String(d.refresh_secs ?? 86400), bytes: String(d.max_list_bytes ?? '64MiB'), regexes: String(d.max_regexes ?? 1000) })}
   />
   <p class="muted small">{t('"Names used" counts the names this list puts in the active snapshot; "Unique" the ones no other list has (what removing it would lose). "Hits" counts the queries it decided since each node started, across the cluster.')}</p>
 </div>

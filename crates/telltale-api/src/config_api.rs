@@ -162,6 +162,77 @@ pub(crate) fn routes(backend: Arc<dyn Backend>, auth: Arc<Auth>) -> Router {
             "/api/v1/reverse-dns/default",
             put(put_reverse_dns).delete(delete_reverse_dns),
         )
+        // REQ: API-002 — cluster-shared operator-writable settings sections and inline zones.
+        .route(
+            "/api/v1/special/default",
+            put(put_special).delete(delete_special),
+        )
+        .route(
+            "/api/v1/slo-settings/default",
+            put(put_slo_settings).delete(delete_slo_settings),
+        )
+        .route(
+            "/api/v1/upstream-check/default",
+            put(put_upstream_check).delete(delete_upstream_check),
+        )
+        .route(
+            "/api/v1/local-settings/default",
+            put(put_local_settings).delete(delete_local_settings),
+        )
+        .route(
+            "/api/v1/identify-settings/default",
+            put(put_identify_settings).delete(delete_identify_settings),
+        )
+        .route(
+            "/api/v1/alerts/settings/default",
+            put(put_alerts_settings).delete(delete_alerts_settings),
+        )
+        .route("/api/v1/zones/{name}", put(put_zone).delete(delete_zone))
+        .with_state((backend, auth))
+}
+
+/// REQ: API-002 — cluster-shared admin-only configuration sections (merged with `require_admin`,
+/// never agent-writable).
+pub(crate) fn admin_settings_routes(backend: Arc<dyn Backend>, auth: Arc<Auth>) -> Router {
+    use axum::routing::put;
+    Router::new()
+        // REQ: API-002, DNS-011 (ADR-284) — the validation mode decides what every node answers.
+        .route(
+            "/api/v1/dnssec/default",
+            put(put_dnssec).delete(delete_dnssec),
+        )
+        .route(
+            "/api/v1/access/default",
+            put(put_access).delete(delete_access),
+        )
+        .route(
+            "/api/v1/agents-settings/default",
+            put(put_agents_settings).delete(delete_agents_settings),
+        )
+        .route(
+            "/api/v1/updates-settings/default",
+            put(put_updates_settings).delete(delete_updates_settings),
+        )
+        .route(
+            "/api/v1/probe-settings/default",
+            put(put_probe_settings).delete(delete_probe_settings),
+        )
+        .route(
+            "/api/v1/drill-settings/default",
+            put(put_drill_settings).delete(delete_drill_settings),
+        )
+        .route(
+            "/api/v1/clients-settings/default",
+            put(put_clients_settings).delete(delete_clients_settings),
+        )
+        .route(
+            "/api/v1/filter-settings/default",
+            put(put_filter_settings).delete(delete_filter_settings),
+        )
+        .route(
+            "/api/v1/kubernetes-settings/default",
+            put(put_kubernetes_settings).delete(delete_kubernetes_settings),
+        )
         .with_state((backend, auth))
 }
 
@@ -2154,6 +2225,1170 @@ pub(crate) async fn delete_reverse_dns(
     .await
 }
 
+async fn put_singleton(
+    (backend, auth): Ctx,
+    q: DryRun,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+    path: &str,
+    kind: ManagedKind,
+) -> Response {
+    let input = match body(b) {
+        Ok(i) => i,
+        Err(p) => return p.into_response(),
+    };
+    // REQ: API-002, OPS-009 (ADR-284) — the API and web listeners answer only the networks in
+    // `[access] allowed_networks`: a list that leaves the caller out is refused, a dry run too.
+    if kind == ManagedKind::Access
+        && let Err(e) = access_keeps_caller(&auth, &headers, &ext, &input)
+    {
+        return e.into_response();
+    }
+    let request = format!("PUT {path} {}", json_of(&input));
+    write(
+        backend,
+        auth,
+        headers,
+        ext,
+        dry(&q),
+        request,
+        "default".to_owned(),
+        Op::Managed(kind, Some(input)),
+    )
+    .await
+}
+
+/// REQ: API-002, OPS-009 (ADR-284) — the address a request comes from, when it is known here.
+fn caller_ip(
+    auth: &Auth,
+    headers: &HeaderMap,
+    ext: &axum::http::Extensions,
+) -> Option<std::net::IpAddr> {
+    let ip = match ext.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>() {
+        Some(c) => c.0.ip(),
+        None => remote(auth, ext, headers),
+    };
+    (!ip.is_unspecified()).then_some(ip)
+}
+
+/// REQ: API-002, OPS-009 (ADR-284) — `[access] allowed_networks` also limits who may reach the API
+/// and the web interface (by the address the connection comes from): a new list that doesn't
+/// contain the caller's own address is refused (422) with the address and what to change. A body
+/// that isn't a valid `[access]` section is left to the backend's own checks, and so is a caller
+/// whose address isn't known here.
+fn access_keeps_caller(
+    auth: &Auth,
+    headers: &HeaderMap,
+    ext: &axum::http::Extensions,
+    body: &serde_json::Value,
+) -> Result<(), Problem> {
+    let Ok(access) = serde_json::from_value::<telltale_config::AccessConfig>(body.clone()) else {
+        return Ok(());
+    };
+    // An empty list is refused by the configuration's own check, with its own message.
+    let Some(ip) = caller_ip(auth, headers, ext) else {
+        return Ok(());
+    };
+    if access.allowed_networks.is_empty() || access.allowed_networks.iter().any(|n| n.contains(ip))
+    {
+        return Ok(());
+    }
+    Err(Problem::new(
+        Code::InvalidConfig,
+        format!(
+            "`allowed_networks` doesn't include your address {ip}: the API and web interface would stop answering you"
+        ),
+    )
+    .hint(format!(
+        "Add a network that contains {ip} (for example {ip}/32) to `allowed_networks`, or leave the section as it is."
+    )))
+}
+
+/// REQ: API-002, OPS-009 (ADR-284) — a revert of `[access]` puts the configuration files' list
+/// back (`files`): one that doesn't contain the caller's own address is refused (422), as a write
+/// of such a list is. A caller whose address isn't known here, and a list that is empty, are left
+/// to the backend.
+fn access_revert_keeps_caller(
+    auth: &Auth,
+    headers: &HeaderMap,
+    ext: &axum::http::Extensions,
+    files: &telltale_config::AccessConfig,
+) -> Result<(), Problem> {
+    let Some(ip) = caller_ip(auth, headers, ext) else {
+        return Ok(());
+    };
+    if files.allowed_networks.is_empty() || files.allowed_networks.iter().any(|n| n.contains(ip)) {
+        return Ok(());
+    }
+    Err(Problem::new(
+        Code::InvalidConfig,
+        format!(
+            "the configuration file's `allowed_networks` doesn't include your address {ip}: going back to it would stop the API and web interface answering you"
+        ),
+    )
+    .hint(format!(
+        "Add a network that contains {ip} (for example {ip}/32) to `allowed_networks` in the configuration file first, or replace the stored list with one that includes it."
+    )))
+}
+
+async fn delete_singleton(
+    (backend, auth): Ctx,
+    q: DryRun,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    path: &str,
+    kind: ManagedKind,
+) -> Response {
+    // REQ: API-002, OPS-009 (ADR-284) — reverting `[access]` puts the files' list back: refused
+    // (a dry run too) when that list leaves the caller out.
+    if kind == ManagedKind::Access
+        && let Some(files) = backend.access_in_files()
+        && let Err(e) = access_revert_keeps_caller(&auth, &headers, &ext, &files)
+    {
+        return e.into_response();
+    }
+    write(
+        backend,
+        auth,
+        headers,
+        ext,
+        dry(&q),
+        format!("DELETE {path}"),
+        "default".to_owned(),
+        Op::Managed(kind, None),
+    )
+    .await
+}
+
+/// Change DNSSEC validation settings (DNS-011).
+///
+/// The body has the same fields as `[dnssec]` in `telltale.toml`: `mode`, `negative_trust_anchors`,
+/// `aggressive_nsec`, and `prefetch`. `trust_anchors_file` stays file-only and is preserved from
+/// the configuration file; trying to set or change it through the API is refused (422). Applies
+/// across the cluster until reverted. Admins only; never for agents.
+#[utoipa::path(put, path = "/api/v1/dnssec/default", tag = "config",
+    params(DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
+        (status = 403, body = Problem, description = "Needs an administrator (never agent tokens)."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "A field is invalid or tries to change `trust_anchors_file`."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn put_dnssec(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    put_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        b,
+        "/dnssec/default",
+        ManagedKind::Dnssec,
+    )
+    .await
+}
+
+/// Revert DNSSEC settings to the configuration file (DNS-011).
+///
+/// Removes the stored `[dnssec]` override so the configuration file's settings (or defaults)
+/// apply again across the cluster. Admins only; returns 404 when no override is stored.
+#[utoipa::path(delete, path = "/api/v1/dnssec/default", tag = "config",
+    params(DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "The result."),
+        (status = 403, body = Problem, description = "Needs an administrator (never agent tokens)."),
+        (status = 404, body = Problem, description = "No `[dnssec]` override is stored."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn delete_dnssec(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    delete_singleton(ctx, q, headers, ext, "/dnssec/default", ManagedKind::Dnssec).await
+}
+
+/// Change special-name handling settings (DNS-019).
+///
+/// The body has the same fields as `[special]` in `telltale.toml`: `block_firefox_canary`,
+/// `localhost`, `private_ptr_nxdomain`, `refuse_chaos`, and `resolver_arpa`. Replaces the whole
+/// section across the cluster until reverted.
+#[utoipa::path(put, path = "/api/v1/special/default", tag = "config",
+    params(DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "A field is invalid or the configuration wouldn't be valid."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn put_special(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    put_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        b,
+        "/special/default",
+        ManagedKind::Special,
+    )
+    .await
+}
+
+/// Revert special-name settings to the configuration file (DNS-019).
+///
+/// Removes the stored `[special]` override so the configuration file's settings (or defaults)
+/// apply again across the cluster. Returns 404 when no override is stored.
+#[utoipa::path(delete, path = "/api/v1/special/default", tag = "config",
+    params(DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "The result."),
+        (status = 404, body = Problem, description = "No `[special]` override is stored."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn delete_special(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    delete_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        "/special/default",
+        ManagedKind::Special,
+    )
+    .await
+}
+
+/// Change SLO settings (OBS-026).
+///
+/// The body has the same fields as `[slo]` in `telltale.toml`: `enabled`, `availability_target`,
+/// `latency_target`, `latency_ms`, and `window_days`. Replaces the whole section across the
+/// cluster until reverted.
+#[utoipa::path(put, path = "/api/v1/slo-settings/default", tag = "config",
+    params(DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "A field is out of range or invalid."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn put_slo_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    put_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        b,
+        "/slo-settings/default",
+        ManagedKind::Slo,
+    )
+    .await
+}
+
+/// Revert SLO settings to the configuration file (OBS-026).
+///
+/// Removes the stored `[slo]` override so the configuration file's settings (or defaults) apply
+/// again across the cluster. Returns 404 when no override is stored.
+#[utoipa::path(delete, path = "/api/v1/slo-settings/default", tag = "config",
+    params(DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "The result."),
+        (status = 404, body = Problem, description = "No `[slo]` override is stored."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn delete_slo_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    delete_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        "/slo-settings/default",
+        ManagedKind::Slo,
+    )
+    .await
+}
+
+/// Change upstream answer-check settings (OBS-019).
+///
+/// The body has the same fields as `[upstream_check]` in `telltale.toml`: `sample_every`,
+/// `reference`, and `keep`. Replaces the whole section across the cluster until reverted.
+#[utoipa::path(put, path = "/api/v1/upstream-check/default", tag = "config",
+    params(DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "A field is invalid or names an unknown upstream group."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn put_upstream_check(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    put_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        b,
+        "/upstream-check/default",
+        ManagedKind::UpstreamCheck,
+    )
+    .await
+}
+
+/// Revert upstream answer-check settings to the configuration file (OBS-019).
+///
+/// Removes the stored `[upstream_check]` override so the configuration file's settings (or
+/// defaults) apply again across the cluster. Returns 404 when no override is stored.
+#[utoipa::path(delete, path = "/api/v1/upstream-check/default", tag = "config",
+    params(DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "The result."),
+        (status = 404, body = Problem, description = "No `[upstream_check]` override is stored."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn delete_upstream_check(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    delete_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        "/upstream-check/default",
+        ManagedKind::UpstreamCheck,
+    )
+    .await
+}
+
+/// Change local data settings (API-002).
+///
+/// The body has the same fields as `[local]` in `telltale.toml`: `auto_ptr` and `default_ttl`.
+/// `hosts_files` stays file-only and is preserved from the configuration file; trying to set or
+/// change it through the API is refused (422). Applies across the cluster until reverted.
+#[utoipa::path(put, path = "/api/v1/local-settings/default", tag = "config",
+    params(DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "A field is invalid or tries to change `hosts_files`."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn put_local_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    put_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        b,
+        "/local-settings/default",
+        ManagedKind::Local,
+    )
+    .await
+}
+
+/// Revert local data settings to the configuration file (API-002).
+///
+/// Removes the stored `[local]` override so the configuration file's settings (or defaults) apply
+/// again across the cluster. Returns 404 when no override is stored.
+#[utoipa::path(delete, path = "/api/v1/local-settings/default", tag = "config",
+    params(DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "The result."),
+        (status = 404, body = Problem, description = "No `[local]` override is stored."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn delete_local_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    delete_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        "/local-settings/default",
+        ManagedKind::Local,
+    )
+    .await
+}
+
+/// Change device identification settings (OBS-025).
+///
+/// The body has the same fields as `[identify]` in `telltale.toml`: `enabled` and `max_clients`.
+/// `signatures_file` stays file-only and is preserved from the configuration file; trying to set
+/// or change it through the API is refused (422). Applies across the cluster until reverted.
+#[utoipa::path(put, path = "/api/v1/identify-settings/default", tag = "config",
+    params(DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "A field is invalid or tries to change `signatures_file`."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn put_identify_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    put_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        b,
+        "/identify-settings/default",
+        ManagedKind::Identify,
+    )
+    .await
+}
+
+/// Revert device identification settings to the configuration file (OBS-025).
+///
+/// Removes the stored `[identify]` override so the configuration file's settings (or defaults)
+/// apply again across the cluster. Returns 404 when no override is stored.
+#[utoipa::path(delete, path = "/api/v1/identify-settings/default", tag = "config",
+    params(DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "The result."),
+        (status = 404, body = Problem, description = "No `[identify]` override is stored."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn delete_identify_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    delete_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        "/identify-settings/default",
+        ManagedKind::Identify,
+    )
+    .await
+}
+
+/// Change the alert evaluation interval (OBS-010).
+///
+/// Sets `[alerts] interval_secs` (5 seconds to 24 hours, default 30) without modifying alert
+/// destinations or alert rules. Applies across the cluster until reverted.
+#[utoipa::path(put, path = "/api/v1/alerts/settings/default", tag = "config",
+    params(DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "`interval_secs` is out of range or unknown fields were supplied."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn put_alerts_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    put_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        b,
+        "/alerts/settings/default",
+        ManagedKind::AlertsSettings,
+    )
+    .await
+}
+
+/// Revert the alert evaluation interval to the configuration file (OBS-010).
+///
+/// Removes the stored `[alerts] interval_secs` override so the configuration file's value (or
+/// default 30 s) applies again across the cluster. Returns 404 when no override is stored.
+#[utoipa::path(delete, path = "/api/v1/alerts/settings/default", tag = "config",
+    params(DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "The result."),
+        (status = 404, body = Problem, description = "No `[alerts]` interval override is stored."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn delete_alerts_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    delete_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        "/alerts/settings/default",
+        ManagedKind::AlertsSettings,
+    )
+    .await
+}
+
+/// Add or change an authoritative inline zone (DNS-018).
+///
+/// The body has the same fields as `[[zone]]` in `telltale.toml` (`record`, `groups`,
+/// `negative_ttl`; the zone apex comes from the path). Zone `file` paths can only be set in the
+/// configuration file and are refused here (422). A zone name is matched without regard to case.
+/// Writing a zone the configuration file defines replaces the whole zone (its `file` is dropped)
+/// until that write is deleted; deleting a zone only the file defines hides it. Every record is
+/// checked as the resolver loads it before anything is stored. Applies across the cluster until
+/// removed.
+#[utoipa::path(put, path = "/api/v1/zones/{name}", tag = "config",
+    params(("name" = String, Path, description = "The zone apex, e.g. home.example.com."), DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "A field is invalid, a record wouldn't load (a value that is not of its type, a CNAME next to another record), or `file` was supplied."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn put_zone(
+    State((backend, auth)): State<Ctx>,
+    Path(name): Path<String>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    let input = match body(b) {
+        Ok(i) => i,
+        Err(p) => return p.into_response(),
+    };
+    let request = format!("PUT /zones/{name} {}", json_of(&input));
+    write(
+        backend,
+        auth,
+        headers,
+        ext,
+        dry(&q),
+        request,
+        name,
+        Op::Managed(ManagedKind::Zone, Some(input)),
+    )
+    .await
+}
+
+/// Remove, revert, or hide an authoritative zone (DNS-018).
+///
+/// An API-created zone is removed; an override of a config-file zone is reverted so the file's
+/// zone applies again; a zone defined only in the config file is hidden until removed again.
+#[utoipa::path(delete, path = "/api/v1/zones/{name}", tag = "config",
+    params(("name" = String, Path, description = "The zone apex."), DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "The result."),
+        (status = 404, body = Problem, description = "No zone by that name."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn delete_zone(
+    State((backend, auth)): State<Ctx>,
+    Path(name): Path<String>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    let request = format!("DELETE /zones/{name}");
+    write(
+        backend,
+        auth,
+        headers,
+        ext,
+        dry(&q),
+        request,
+        name,
+        Op::Managed(ManagedKind::Zone, None),
+    )
+    .await
+}
+
+/// Change resolver access control networks (API-002).
+///
+/// The body has the same fields as `[access]` in `telltale.toml`: `allowed_networks` (CIDR list).
+/// Including `0.0.0.0/0` or `::/0` produces an open-resolver warning. The list also limits who may
+/// reach the API and the web interface, so one that leaves out the address of the request itself
+/// is refused (422, a dry run too). Admins only; never for agents.
+#[utoipa::path(put, path = "/api/v1/access/default", tag = "system",
+    params(DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
+        (status = 403, body = Problem, description = "Needs an administrator (never agent tokens)."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "A CIDR is invalid, `allowed_networks` is empty, or it doesn't include the address of this request."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn put_access(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    put_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        b,
+        "/access/default",
+        ManagedKind::Access,
+    )
+    .await
+}
+
+/// Revert resolver access control to the configuration file (API-002).
+///
+/// Removes the stored `[access]` override so the configuration file's `allowed_networks` (or
+/// private-network defaults) apply again across the cluster. Admins only; returns 404 when none.
+/// Refused (422, a dry run too) when the file's list doesn't contain the caller's own address.
+#[utoipa::path(delete, path = "/api/v1/access/default", tag = "system",
+    params(DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "The result."),
+        (status = 403, body = Problem, description = "Needs an administrator (never agent tokens)."),
+        (status = 404, body = Problem, description = "No `[access]` override is stored."),
+        (status = 422, body = Problem, description = "The configuration file's `allowed_networks` doesn't include the caller's address."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn delete_access(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    delete_singleton(ctx, q, headers, ext, "/access/default", ManagedKind::Access).await
+}
+
+/// Change agent guardrail settings (AGT-009).
+///
+/// The body has the same fields as `[agents]` in `telltale.toml`: `enabled` (kill switch),
+/// `rate_per_minute`, and `require_approval`. Strictly human administrators only; never callable
+/// by an agent token.
+#[utoipa::path(put, path = "/api/v1/agents-settings/default", tag = "system",
+    params(DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
+        (status = 403, body = Problem, description = "Needs a human administrator (never agent tokens)."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "A field is invalid."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn put_agents_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    put_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        b,
+        "/agents-settings/default",
+        ManagedKind::Agents,
+    )
+    .await
+}
+
+/// Revert agent guardrail settings to the configuration file (AGT-009).
+///
+/// Removes the stored `[agents]` override so the configuration file's settings (or defaults) apply
+/// again across the cluster. Strictly human administrators only; returns 404 when none.
+#[utoipa::path(delete, path = "/api/v1/agents-settings/default", tag = "system",
+    params(DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "The result."),
+        (status = 403, body = Problem, description = "Needs a human administrator (never agent tokens)."),
+        (status = 404, body = Problem, description = "No `[agents]` override is stored."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn delete_agents_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    delete_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        "/agents-settings/default",
+        ManagedKind::Agents,
+    )
+    .await
+}
+
+/// Change update-check settings (OPS-004).
+///
+/// The body has the same fields as `[updates]` in `telltale.toml`: `check` and optional
+/// `index_url` (empty string is normalized to unset). Admins only; never for agents.
+#[utoipa::path(put, path = "/api/v1/updates-settings/default", tag = "system",
+    params(DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
+        (status = 403, body = Problem, description = "Needs an administrator (never agent tokens)."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "A field is invalid."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn put_updates_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    put_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        b,
+        "/updates-settings/default",
+        ManagedKind::Updates,
+    )
+    .await
+}
+
+/// Revert update-check settings to the configuration file (OPS-004).
+///
+/// Removes the stored `[updates]` override so the configuration file's settings (or defaults)
+/// apply again across the cluster. Admins only; returns 404 when no override is stored.
+#[utoipa::path(delete, path = "/api/v1/updates-settings/default", tag = "system",
+    params(DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "The result."),
+        (status = 403, body = Problem, description = "Needs an administrator (never agent tokens)."),
+        (status = 404, body = Problem, description = "No `[updates]` override is stored."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn delete_updates_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    delete_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        "/updates-settings/default",
+        ManagedKind::Updates,
+    )
+    .await
+}
+
+/// Change synthetic DNS probe settings (OBS-020).
+///
+/// The body has the same fields as `[probe]` in `telltale.toml`: `enabled`, `interval_secs`,
+/// `timeout_ms`, `targets`, and `cert_warn_days`. Admins only; never for agents.
+#[utoipa::path(put, path = "/api/v1/probe-settings/default", tag = "system",
+    params(DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
+        (status = 403, body = Problem, description = "Needs an administrator (never agent tokens)."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "A field or target address is invalid."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn put_probe_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    put_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        b,
+        "/probe-settings/default",
+        ManagedKind::Probe,
+    )
+    .await
+}
+
+/// Revert synthetic DNS probe settings to the configuration file (OBS-020).
+///
+/// Removes the stored `[probe]` override so the configuration file's settings (or defaults) apply
+/// again across the cluster. Admins only; returns 404 when no override is stored.
+#[utoipa::path(delete, path = "/api/v1/probe-settings/default", tag = "system",
+    params(DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "The result."),
+        (status = 403, body = Problem, description = "Needs an administrator (never agent tokens)."),
+        (status = 404, body = Problem, description = "No `[probe]` override is stored."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn delete_probe_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    delete_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        "/probe-settings/default",
+        ManagedKind::Probe,
+    )
+    .await
+}
+
+/// Change scheduled failover drill settings (CLU-014).
+///
+/// The body has the same fields as `[drill]` in `telltale.toml`: `schedule`, `nodes`, `group`,
+/// `clients`, `for_secs`, `hour`, `tz`, and `mode`. Empty `group` or `tz` is normalized to unset.
+/// Admins only; never for agents.
+#[utoipa::path(put, path = "/api/v1/drill-settings/default", tag = "system",
+    params(DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
+        (status = 403, body = Problem, description = "Needs an administrator (never agent tokens)."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "A field, schedule, group, or timezone is invalid."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn put_drill_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    put_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        b,
+        "/drill-settings/default",
+        ManagedKind::Drill,
+    )
+    .await
+}
+
+/// Revert scheduled failover drill settings to the configuration file (CLU-014).
+///
+/// Removes the stored `[drill]` override so the configuration file's settings (or defaults) apply
+/// again across the cluster. Admins only; returns 404 when no override is stored.
+#[utoipa::path(delete, path = "/api/v1/drill-settings/default", tag = "system",
+    params(DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "The result."),
+        (status = 403, body = Problem, description = "Needs an administrator (never agent tokens)."),
+        (status = 404, body = Problem, description = "No `[drill]` override is stored."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn delete_drill_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    delete_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        "/drill-settings/default",
+        ManagedKind::Drill,
+    )
+    .await
+}
+
+/// Change client identification settings (FLT-006).
+///
+/// The body has the same fields as `[clients]` in `telltale.toml`: `neighbor_table`,
+/// `neighbor_refresh_secs`, `trust_edns_mac_from`, `trust_edns_ecs_from`, `infrastructure`,
+/// `mdns`, `mdns_port`, `router_macs`, and `dhcp_push_sources`. Changes to mDNS or neighbor table
+/// settings take effect after a restart. Admins only; never for agents.
+#[utoipa::path(put, path = "/api/v1/clients-settings/default", tag = "system",
+    params(DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
+        (status = 403, body = Problem, description = "Needs an administrator (never agent tokens)."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "A CIDR, port, or source name is invalid."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn put_clients_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    put_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        b,
+        "/clients-settings/default",
+        ManagedKind::ClientsSettings,
+    )
+    .await
+}
+
+/// Revert client identification settings to the configuration file (FLT-006).
+///
+/// Removes the stored `[clients]` override so the configuration file's settings (or defaults)
+/// apply again across the cluster. Admins only; returns 404 when no override is stored.
+#[utoipa::path(delete, path = "/api/v1/clients-settings/default", tag = "system",
+    params(DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "The result."),
+        (status = 403, body = Problem, description = "Needs an administrator (never agent tokens)."),
+        (status = 404, body = Problem, description = "No `[clients]` override is stored."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn delete_clients_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    delete_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        "/clients-settings/default",
+        ManagedKind::ClientsSettings,
+    )
+    .await
+}
+
+/// Change filter list download and safety settings (FLT-004).
+///
+/// The body has the fields of `[filter]` in `telltale.toml` except the node-tuning keys
+/// `compile_threads`, `compile_memory`, and `fsync`, which stay file-only and are preserved from
+/// the configuration file (changing them through the API is refused with 422). Admins only; never
+/// for agents.
+#[utoipa::path(put, path = "/api/v1/filter-settings/default", tag = "system",
+    params(DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
+        (status = 403, body = Problem, description = "Needs an administrator (never agent tokens)."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "A field is out of range or tries to change `compile_threads`, `compile_memory`, or `fsync`."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn put_filter_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    put_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        b,
+        "/filter-settings/default",
+        ManagedKind::FilterSettings,
+    )
+    .await
+}
+
+/// Revert filter settings to the configuration file (FLT-004).
+///
+/// Removes the stored `[filter]` override so the configuration file's settings (or defaults) apply
+/// again across the cluster. Admins only; returns 404 when no override is stored.
+#[utoipa::path(delete, path = "/api/v1/filter-settings/default", tag = "system",
+    params(DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "The result."),
+        (status = 403, body = Problem, description = "Needs an administrator (never agent tokens)."),
+        (status = 404, body = Problem, description = "No `[filter]` override is stored."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn delete_filter_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    delete_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        "/filter-settings/default",
+        ManagedKind::FilterSettings,
+    )
+    .await
+}
+
+/// Change Kubernetes workload watcher settings (FLT-017).
+///
+/// Updates `namespaces`, `exclude_namespaces`, `default_group`, and `label` on `[kubernetes]`
+/// without changing `enabled` (file-only) or `[[kubernetes.map]]` rules. Admins only; never for
+/// agents.
+#[utoipa::path(put, path = "/api/v1/kubernetes-settings/default", tag = "system",
+    params(DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
+        (status = 403, body = Problem, description = "Needs an administrator (never agent tokens)."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "A field is invalid or names an unknown group."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn put_kubernetes_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    put_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        b,
+        "/kubernetes-settings/default",
+        ManagedKind::KubernetesSettings,
+    )
+    .await
+}
+
+/// Revert Kubernetes watcher settings to the configuration file (FLT-017).
+///
+/// Removes the stored `[kubernetes]` settings override so the configuration file's values (or
+/// defaults) apply again across the cluster. Admins only; returns 404 when no override is stored.
+#[utoipa::path(delete, path = "/api/v1/kubernetes-settings/default", tag = "system",
+    params(DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "The result."),
+        (status = 403, body = Problem, description = "Needs an administrator (never agent tokens)."),
+        (status = 404, body = Problem, description = "No `[kubernetes]` settings override is stored."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn delete_kubernetes_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    delete_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        "/kubernetes-settings/default",
+        ManagedKind::KubernetesSettings,
+    )
+    .await
+}
+
 /// What a write changes.
 enum Op {
     Client(Option<ClientInput>),
@@ -2184,6 +3419,22 @@ impl Op {
             Self::Managed(ManagedKind::Router, _) => "router",
             Self::Managed(ManagedKind::ListenInterfaces, _) => "listen_interfaces",
             Self::Managed(ManagedKind::OutboundProxy, _) => "outbound_proxy",
+            Self::Managed(ManagedKind::Dnssec, _) => "dnssec",
+            Self::Managed(ManagedKind::Special, _) => "special",
+            Self::Managed(ManagedKind::Slo, _) => "slo",
+            Self::Managed(ManagedKind::UpstreamCheck, _) => "upstream_check",
+            Self::Managed(ManagedKind::Local, _) => "local",
+            Self::Managed(ManagedKind::Identify, _) => "identify",
+            Self::Managed(ManagedKind::AlertsSettings, _) => "alerts_settings",
+            Self::Managed(ManagedKind::Zone, _) => "zone",
+            Self::Managed(ManagedKind::Access, _) => "access",
+            Self::Managed(ManagedKind::Agents, _) => "agents",
+            Self::Managed(ManagedKind::Updates, _) => "updates",
+            Self::Managed(ManagedKind::Probe, _) => "probe",
+            Self::Managed(ManagedKind::Drill, _) => "drill",
+            Self::Managed(ManagedKind::ClientsSettings, _) => "clients_settings",
+            Self::Managed(ManagedKind::FilterSettings, _) => "filter_settings",
+            Self::Managed(ManagedKind::KubernetesSettings, _) => "kubernetes_settings",
         }
     }
     fn deleting(&self) -> bool {
@@ -2873,6 +4124,8 @@ async fn write(
                 {
                     if !admin {
                         crate::mask_router_diff(d);
+                        // REQ: API-002, AGT-004 (ADR-284) — nor the sections only an administrator reads.
+                        crate::mask_admin_only_diff(d);
                     }
                     // REQ: OPS-004, FLT-004 (ADR-240) — proxy credentials are never shown in diffs.
                     crate::mask_outbound_diff(d);

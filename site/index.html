@@ -15,7 +15,7 @@
 
 <section class="hero">
   <div>
-    <span class="badge"><span class="dot"></span> Pre-1.0 — blocking, the web UI, and clustering all work today</span>
+    <a class="badge" href="https://github.com/paimonsoror/telltaledns/releases/tag/v0.12.0"><span class="dot"></span> v0.12.0 — blocking, the web UI, and clustering all work today</a>
     <h1>See every question.<br>Answer on your terms.</h1>
     <p class="lede">Every app, TV, and gadget on your network starts with a DNS lookup. TelltaleDNS answers them in microseconds, blocks what you don't want, and shows you exactly who asked what.</p>
     <div class="cta">
@@ -132,23 +132,40 @@
   <div class="table-wrap">
   <table class="compare focus">
     <tbody>
+      <tr class="cat"><th colspan="2" scope="colgroup">Blocking, policy &amp; safe changes</th></tr>
       <tr><th scope="row">Every CPU core answering, with no pauses</th><td class="us y">✓</td></tr>
-      <tr><th scope="row">"Why was this blocked?" down to the list and line</th><td class="us y">✓</td></tr>
+      <tr><th scope="row">"Why was this blocked?" down to the list and line: <a href="guide-blocking.html#explain">see how</a></th><td class="us y">✓</td></tr>
+      <tr><th scope="row">Per-network rules: each VLAN or device group gets its own lists, schedules, safe search, blocked services, rewrites, and upstream servers: <a href="groups.html">see how</a></th><td class="us y">✓</td></tr>
+      <tr><th scope="row">Try a change against yesterday's real traffic before you save it: what it would have blocked, allowed, or rerouted, by device: <a href="guide-changes.html#simulate">see how</a></th><td class="us y">✓</td></tr>
+      <tr><th scope="row">Try a blocklist in shadow mode before turning it on, and spot likely over-blocking from retried or unblocked names: <a href="guide-blocking.html#shadow">see how</a></th><td class="us y">✓</td></tr>
+    </tbody>
+    <tbody>
+      <tr class="cat"><th colspan="2" scope="colgroup">Encrypted DNS, routing &amp; authoritative zones</th></tr>
+      <tr><th scope="row">Encrypted DNS both ways (DoT, DoH, DoH3, DoQ), DNSCrypt &amp; Anonymized DNSCrypt, built-in recursive resolver (<code>recursive://</code>), and DNSSEC validation: <a href="guide-encrypted.html">see how</a></th><td class="us y">✓</td></tr>
+      <tr><th scope="row">Backup upstreams that stay quiet until every regular upstream is benched, plus a live failover test to prove they answer before an outage: <a href="guide-encrypted.html#choose">see how</a></th><td class="us y">✓</td></tr>
+      <tr><th scope="row">Keeps answering when upstreams fail (serve-stale), and checks upstreams against a second opinion to catch quiet filtering or rewrites: <a href="monitoring.html">see how</a></th><td class="us y">✓</td></tr>
+      <tr><th scope="row">Local records with automatic PTRs, inline or file-backed authoritative zones per group (split horizon), and static-stub zones: <a href="guide-devices.html#local">see how</a></th><td class="us y">✓</td></tr>
+    </tbody>
+    <tbody>
+      <tr class="cat"><th colspan="2" scope="colgroup">Visibility, anomalies &amp; device intelligence</th></tr>
       <tr><th scope="row">Per-question timing and percentiles, per device</th><td class="us y">✓</td></tr>
-      <tr><th scope="row">Per-network rules: each VLAN or device group gets its own lists, schedules, safe search, and upstream servers: <a href="groups.html">see how</a></th><td class="us y">✓</td></tr>
-      <tr><th scope="row">Try a change against yesterday's real traffic before you save it: what it would have blocked, allowed, or rerouted, by device</th><td class="us y">✓</td></tr>
-      <tr><th scope="row">Knows what each device is (a Roku player, a camera, a thermostat) from its maker and the names it asks for, and suggests a name and a group</th><td class="us p">◐</td></tr>
-      <tr><th scope="row">Encrypted DNS both ways (DoT / DoH), and DNSSEC validation</th><td class="us y">✓</td></tr>
-      <tr><th scope="row">Keeps answering when upstreams fail (serve-stale)</th><td class="us y">✓</td></tr>
-      <tr><th scope="row">A small footprint: about 50 MB on a Pi 4 with 2.7 million blocked names</th><td class="us y">✓</td></tr>
-      <tr><th scope="row">One cluster across a Pi and Kubernetes, managed from any node</th><td class="us y">✓</td></tr>
+      <tr><th scope="row">Devices named from UniFi, OPNsense, MikroTik, and FRITZ!Box routers, pushed DHCP leases, local <code>dnsmasq</code> lease files, mDNS, reverse DNS, and DoT/DoH client IDs: <a href="guide-devices.html#router">see how</a></th><td class="us y">✓</td></tr>
+      <tr><th scope="row">Knows what each device is (a Roku player, a camera, a thermostat) from its maker and the names it asks for, and suggests a name and a group: <a href="guide-devices.html#identify">see how</a></th><td class="us p">◐</td></tr>
+      <tr><th scope="row">Behavioral device anomalies (beaconing, DGA, NXDOMAIN storms, local sweeps) with swimlane timelines, query rhythm strips, and cluster-wide mutes: <a href="monitoring.html#timeline">see how</a></th><td class="us y">✓</td></tr>
+      <tr><th scope="row">SLO error budgets with burn-rate alerts and "Who spent it?" attribution, latency heatmaps with Prometheus exemplars, query flow, and a wall display: <a href="monitoring.html">see how</a></th><td class="us y">✓</td></tr>
+      <tr><th scope="row">Prometheus metrics, OpenTelemetry, dnstap, event sinks, and a Grafana dashboard built in: <a href="guide-monitoring.html">see how</a></th><td class="us y">✓</td></tr>
+    </tbody>
+    <tbody>
+      <tr class="cat"><th colspan="2" scope="colgroup">Operations, clustering, GitOps &amp; AI agents</th></tr>
+      <tr><th scope="row">Full web UI configuration with dry-run previews — or lock UI edits under GitOps so Git stays the source of truth: <a href="guide-settings.html">see how</a></th><td class="us y">✓</td></tr>
+      <tr><th scope="row">A small footprint: about 14 MiB idle, 60 MiB with a million blocked names and 100,000 cached answers, in an image under 16.25 MiB: <a href="performance.html">see numbers</a></th><td class="us y">✓</td></tr>
+      <tr><th scope="row">One cluster across a Pi and Kubernetes, managed from any node: <a href="guide-cluster.html">see how</a></th><td class="us y">✓</td></tr>
       <tr><th scope="row">Kubernetes pods named by the workload that runs them, one device across every rollout: <a href="kubernetes-workloads.html">see how</a></th><td class="us y">✓</td></tr>
       <tr><th scope="row">Failover drills: take a server out on purpose and see which devices really move to the other one: <a href="failover-drills.html">see how</a></th><td class="us y">✓</td></tr>
-      <tr><th scope="row">Changes reach a few canary nodes first, and the cluster goes back to the last good version by itself if they start failing</th><td class="us y">✓</td></tr>
-      <tr><th scope="row">Planned maintenance: take a node out of service for a while, with no dropped queries and no false alarms</th><td class="us y">✓</td></tr>
-      <tr><th scope="row">Prometheus metrics and a Grafana dashboard built in</th><td class="us y">✓</td></tr>
+      <tr><th scope="row">Changes reach a few canary nodes first, and the cluster goes back to the last good version by itself if they start failing: <a href="guide-changes.html#rollout">see how</a></th><td class="us y">✓</td></tr>
+      <tr><th scope="row">Planned maintenance: take a node out of service for a while, with no dropped queries and no false alarms: <a href="guide-changes.html#maintenance">see how</a></th><td class="us y">✓</td></tr>
       <tr><th scope="row">Safe AI-agent access (scoped tokens or SSO; MCP changes as plans you can approve): <a href="agents.html">see how</a></th><td class="us y">✓</td></tr>
-      <tr><th scope="row">Easy to try: imports a Pi-hole or Technitium setup</th><td class="us y">✓</td></tr>
+      <tr><th scope="row">Portable settings export/import (no secrets, with preview), checksummed node backups, and Pi-hole / Technitium importers: <a href="guide-upgrades.html#export">see how</a></th><td class="us y">✓</td></tr>
     </tbody>
   </table>
   </div>

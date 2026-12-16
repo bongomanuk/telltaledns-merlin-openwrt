@@ -25,6 +25,7 @@
     <li>Environment variables override the file: <code>TELLTALE_CACHE_MAX_TTL=3600</code> sets <code>[cache] max_ttl</code>.</li>
     <li>Changes apply on reload (<code>SIGHUP</code>) without dropping queries, except <code>[node]</code>, <code>[cache]</code>, <code>[telemetry]</code>, and <code>[filter]</code>, which need a restart.</li>
   </ul>
+  <p class="filter" hidden><label for="cfg-filter">Filter</label> <input id="cfg-filter" type="search" placeholder="e.g. dnssec, backup, ratelimit, oidc" data-filter=".reference tbody tr"></p>
   <p class="muted">Sections: <!-- @config-toc --></p>
 </section>
 

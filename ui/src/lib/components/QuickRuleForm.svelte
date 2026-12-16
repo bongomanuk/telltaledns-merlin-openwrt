@@ -1,7 +1,7 @@
 <script lang="ts">
   // REQ: FLT-005 (T6.12, ADR-067) — make a quick rule: allow or block a domain for a device,
-  // a group, or everyone, for a while or for good. Used in the query log's "Why?" drawer
-  // (prefilled from the query) and on the Quick rules page.
+  // a group, several devices/groups, or everyone, for a while or for good. Used in the query
+  // log's "Why?" drawer (prefilled from the query) and on the Quick rules page.
   // REQ: FLT-005 (T20.1, ADR-162) — with `rule`, it edits that rule in place: the form starts
   // from the rule, saves under its ID (the rule keeps who made it and when), and the end time
   // stays as it was unless a new duration is picked. Pass a snapshot, not the live row: a list
@@ -27,14 +27,20 @@
   import { untrack } from 'svelte';
   import { api, ApiError, type S } from '../api';
   import { endsAt } from '../format';
+  import { gitops, refreshGitops } from '../gitops.svelte';
   import { normMac, sameIp } from '../macKeys';
+  import { currentMode } from '../mode.svelte';
   import ClientChip from './ClientChip.svelte';
   import ErrorNote from './ErrorNote.svelte';
+  import GitopsNotice from './GitopsNotice.svelte';
   import HelpButton from './HelpButton.svelte';
+  import KeepInGit from './KeepInGit.svelte';
   import SimulationCard from './SimulationCard.svelte';
   import { tk, tr, type Msg } from '../i18n';
   import T from '../i18n/T.svelte';
   const { t, m } = tr('quickRuleForm');
+  // The words that the mute form and the quick rule form share are one message each.
+  const { t: tc } = tr('common');
 
   let {
     domain = '',
@@ -79,7 +85,7 @@
     /** The configured devices, when the page has them already (the Why? drawer): the form doesn't ask again. */
     known?: S['ClientInfo'][];
     rule?: S['RuleInfo'];
-    onsaved?: (message: string) => void;
+    onsaved?: (message: string, keepInGit?: string) => void;
     oncancel?: () => void;
   } = $props();
 
@@ -113,20 +119,34 @@
   // alone. A MAC only this server's neighbor table holds isn't one other servers, Docker or Kubernetes
   // recognize the device by, and a shared one recognizes no device.
   const macHint = $derived(!rule && !!address && !workload && !!mac && (macFrom === 'router' || macFrom === 'peer') && !macShared);
+  const advanced = $derived(currentMode() === 'advanced');
   let namer = $state<ReturnType<typeof ClientChip> | undefined>();
 
   let action = $state<'allow' | 'block'>('allow');
   let name = $state('');
-  let scope = $state<'device' | 'group' | 'everyone'>('device');
+  let scope = $state<'device' | 'group' | 'multiple' | 'everyone'>('device');
   let who = $state('');
   let whichGroup = $state('');
+  let multiDevices = $state('');
+  let multiGroups = $state<string[]>([]);
   let duration = $state('60');
+  let customExpires = $state('');
+  let customId = $state('');
   let note = $state('');
   let saving = $state(false);
   let error = $state<unknown>(null);
   let saved = $state('');
+  let keepInGit = $state<string | null>(null);
   let groups = $state<S['GroupInfo'][]>([]);
   let devices = $state<S['ClientInfo'][]>([]);
+
+  const parsedMultiDevices = $derived(
+    multiDevices
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+  const multiGroupOptions = $derived([...new Set([...groups.map((g) => g.name), ...multiGroups])]);
 
   $effect(() => {
     if (rule) {
@@ -134,18 +154,25 @@
       name = rule.domain;
       who = rule.devices[0] ?? '';
       whichGroup = rule.groups[0] ?? '';
-      scope = rule.devices.length ? 'device' : rule.groups.length ? 'group' : 'everyone';
+      multiDevices = rule.devices.join('\n');
+      multiGroups = [...rule.groups];
+      const total = rule.devices.length + rule.groups.length;
+      scope = total > 1 ? 'multiple' : rule.devices.length === 1 ? 'device' : rule.groups.length === 1 ? 'group' : 'everyone';
       note = rule.note ?? '';
       duration = rule.expires && (rule.expiresInSeconds ?? 0) > 0 ? 'keep' : 'always';
+      customExpires = '';
       return;
     }
     name = domain;
     who = device;
     whichGroup = group;
+    multiDevices = device;
+    multiGroups = group ? [group] : [];
     // A pod starts as a rule for its group only where an operator placed the workload in one.
     scope = placed ? 'group' : device ? 'device' : group ? 'group' : 'everyone';
   });
   $effect(() => {
+    void refreshGitops();
     api.groups().then((g) => (groups = g.items)).catch(() => {});
     if (!known) api.clients().then((c) => (devices = c.items)).catch(() => {});
   });
@@ -156,6 +183,7 @@
     { v: '120', l: t('2 hours') },
     { v: 'today', l: t('Until midnight') },
     { v: '1440', l: t('1 day') },
+    { v: 'custom', l: tc('Custom date & time…') },
     { v: 'always', l: t('Until I remove it') },
   ];
   /** An edit can keep the end time the rule has (a new duration counts from now). */
@@ -173,15 +201,38 @@
     return Math.max(1, Math.round((end.getTime() - now.getTime()) / 60000));
   }
 
+  function parseCustomExpires(v: string): string | undefined {
+    if (!v) return undefined;
+    const ms = Date.parse(v);
+    return Number.isNaN(ms) ? undefined : new Date(ms).toISOString();
+  }
+
+  const scopeReady = $derived(
+    scope === 'device'
+      ? who.trim() !== ''
+      : scope === 'group'
+        ? whichGroup !== ''
+        : scope === 'multiple'
+          ? parsedMultiDevices.length > 0 || multiGroups.length > 0
+          : true,
+  );
+  const durationReady = $derived(duration !== 'custom' || parseCustomExpires(customExpires) !== undefined);
+
   function ruleBody(): S['RuleInput'] {
-    const open = duration === 'always' || duration === 'keep';
+    const open = duration === 'always' || duration === 'keep' || duration === 'custom';
     const forMinutes = open ? undefined : duration === 'today' ? untilMidnight() : Number(duration);
+    const expires =
+      duration === 'keep'
+        ? (rule?.expires ?? undefined)
+        : duration === 'custom'
+          ? parseCustomExpires(customExpires)
+          : undefined;
     return {
       action,
       domain: name.trim(),
-      devices: scope === 'device' ? [who.trim()] : [],
-      groups: scope === 'group' ? [whichGroup] : [],
-      expires: duration === 'keep' ? rule?.expires : undefined,
+      devices: scope === 'device' ? [who.trim()] : scope === 'multiple' ? parsedMultiDevices : [],
+      groups: scope === 'group' ? [whichGroup] : scope === 'multiple' ? [...multiGroups] : [],
+      expires,
       forMinutes,
       note: note.trim() || undefined,
     };
@@ -190,7 +241,7 @@
   /** REQ: OBS-024 — the rule as a dry run, replayed over the query log (nothing is saved). */
   async function simulateRule(): Promise<S['Simulation'] | null | undefined> {
     // An edit is simulated under its own ID, so it replaces the rule instead of joining it.
-    const c = await api.putRule(rule?.id ?? `r-sim-${Date.now().toString(36)}`, ruleBody(), true, 'true');
+    const c = await api.putRule(rule?.id ?? (customId.trim() || `r-sim-${Date.now().toString(36)}`), ruleBody(), true, 'true');
     return c.simulation;
   }
 
@@ -205,6 +256,17 @@
   let checkSeq = 0;
   let touched = $state(false);
   const touch = () => (touched = true);
+  function onScopeChange() {
+    touch();
+    if (scope === 'multiple') {
+      if (!multiDevices.trim() && who.trim()) multiDevices = who.trim();
+      if (multiGroups.length === 0 && whichGroup) multiGroups = [whichGroup];
+    }
+  }
+  function toggleMultiGroup(g: string, on: boolean) {
+    multiGroups = on ? [...multiGroups, g] : multiGroups.filter((x) => x !== g);
+    touch();
+  }
   /** The device named from the MAC hint, if one was. */
   let namedAs = $state('');
   /** The device was named from the MAC hint: the rule is for its name now (and is checked as any change is). */
@@ -217,16 +279,24 @@
   // MAC hint, so the form still says which device the address is after naming it.
   const isDevice = $derived(!!who.trim() && ((device !== address && who.trim() === device) || (!!namedAs && who.trim() === namedAs)));
   $effect(() => {
-    const ready = touched && name.trim() !== '' && (scope === 'device' ? who.trim() !== '' : scope === 'group' ? whichGroup !== '' : true);
+    const ready = touched && name.trim() !== '' && scopeReady && durationReady;
+    void action;
+    void who;
+    void whichGroup;
+    void multiDevices;
+    void multiGroups;
+    void duration;
+    void customExpires;
+    const targetId = rule?.id ?? (customId.trim() || checkId);
     const mine = ++checkSeq;
     checkError = null;
     // A refusal at Save is about the values it was made with: a changed value clears it.
     if (touched) error = null;
     if (!ready) return;
     const body = untrack(ruleBody);
-    const t = setTimeout(() => {
+    const timer = setTimeout(() => {
       api
-        .putRule(rule?.id ?? checkId, body, true)
+        .putRule(targetId, body, true)
         .then(() => {
           if (mine === checkSeq) checkError = null;
         })
@@ -234,20 +304,23 @@
           if (mine === checkSeq && err instanceof ApiError && (err.status === 422 || err.status === 400)) checkError = err;
         });
     }, 400);
-    return () => clearTimeout(t);
+    return () => clearTimeout(timer);
   });
 
   async function save(e: SubmitEvent) {
     e.preventDefault();
+    if (gitops.locked || !gitops.known || !name.trim() || !scopeReady || !durationReady) return;
     saving = true;
     error = null;
     saved = '';
+    keepInGit = null;
     const body = ruleBody();
-    const id = rule?.id ?? `r-${Date.now().toString(36)}`;
+    const id = rule?.id ?? (customId.trim() || `r-${Date.now().toString(36)}`);
     try {
       const c = await api.putRule(id, body);
       saved = c.impact ?? t('Saved.');
-      onsaved?.(saved);
+      keepInGit = c.keepInGit ?? null;
+      onsaved?.(saved, c.keepInGit ?? undefined);
     } catch (err) {
       error = err;
     } finally {
@@ -257,6 +330,7 @@
 </script>
 
 <form class="quick" onsubmit={save} data-testid={rule ? 'quick-rule-edit-form' : 'quick-rule-form'}>
+  <GitopsNotice />
   <div class="row">
     <span class="seg" role="group" aria-label={t('Action')}>
       <button type="button" aria-pressed={action === 'allow'} onclick={() => (action = 'allow')}>{t('Allow')}</button>
@@ -266,9 +340,10 @@
   </div>
   <div class="row">
     <label class="small">{t('For')}
-      <select bind:value={scope} onchange={touch} aria-label={t('Applies to')}>
+      <select bind:value={scope} onchange={onScopeChange} aria-label={t('Applies to')}>
         <option value="device">{t('a device')}</option>
         <option value="group">{t('a group')}</option>
+        <option value="multiple">{t('several devices or groups')}</option>
         <option value="everyone">{t('everyone')}</option>
       </select>
     </label>
@@ -290,14 +365,51 @@
       </select>
     {/if}
     <label class="small">{t('for')}
-      <select aria-label={t('Duration')} bind:value={duration}>
+      <select aria-label={t('Duration')} bind:value={duration} onchange={touch}>
         {#each options as d (d.v)}<option value={d.v}>{d.l}</option>{/each}
       </select>
     </label>
+    {#if duration === 'custom'}
+      <input type="datetime-local" aria-label={tc('End date and time')} bind:value={customExpires} oninput={touch} required />
+    {/if}
   </div>
+  {#if scope === 'multiple'}
+    <div class="multi-scope" data-testid="quick-rule-multiple">
+      <label class="field small">
+        {tc('Devices (names, IPs or networks, one per line or comma-separated)')}
+        <textarea
+          rows="2"
+          aria-label={tc('Devices (names, IPs or networks, one per line or comma-separated)')}
+          placeholder={tc('e.g. kids-tablet, 192.168.1.30, 10.0.5.0/24')}
+          bind:value={multiDevices}
+          oninput={touch}
+        ></textarea>
+      </label>
+      {#if multiGroupOptions.length > 0}
+        <fieldset class="groups">
+          <legend class="small">{t('Groups')}</legend>
+          {#each multiGroupOptions as g (g)}
+            <label class="small" translate="no">
+              <input type="checkbox" checked={multiGroups.includes(g)} onchange={(e) => toggleMultiGroup(g, e.currentTarget.checked)} />
+              {g}
+            </label>
+          {/each}
+        </fieldset>
+      {/if}
+    </div>
+  {/if}
+  {#if advanced && !rule}
+    <div class="row">
+      <label class="small grow">{t('Rule ID')}
+        <input class="grow" aria-label={t('Rule ID')} placeholder={t('auto-generated')} bind:value={customId} oninput={touch} />
+      </label>
+    </div>
+  {/if}
   <div class="row">
     <input class="grow" aria-label={t('Note')} placeholder={t('Note (optional), e.g. Mom\'s game')} bind:value={note} />
-    <button class="primary" disabled={saving || !name.trim()}>{saving ? t('Saving…') : rule ? t('Save changes') : t('Save rule')}</button>
+    <button class="primary" disabled={gitops.locked || !gitops.known || saving || !name.trim() || !scopeReady || !durationReady}>
+      {saving ? t('Saving…') : rule ? t('Save changes') : t('Save rule')}
+    </button>
     {#if rule}<button type="button" class="link" onclick={oncancel}>{t('Cancel')}</button>{/if}
   </div>
   {#if !rule && address}
@@ -383,13 +495,14 @@
   <div id={checkDomId} role="status" data-testid="quick-rule-check">{#if !error}<ErrorNote error={checkError} quiet />{/if}</div>
   <ErrorNote {error} />
   {#if saved && !rule}<div class="notice ok small" data-testid="quick-rule-saved">{saved}</div>{/if}
+  {#if keepInGit && !rule}<KeepInGit toml={keepInGit} />{/if}
   {#if sharedAddress && scope === 'device' && isDevice}
     <!-- REQ: OBS-024, FLT-005 (ADR-231) — the simulation identifies each logged query by its address, so a rule for a device
          recognized by client ID would show no change under a form that does change what its next queries get: it isn't run. -->
     <p class="muted small" data-testid="quick-rule-not-simulated">
       {t("This rule isn't tried on the query log: the log's addresses don't say which queries came from this device, so the log can't show what the rule would have changed.")}
     </p>
-  {:else if name.trim() && (scope !== 'device' || who.trim())}<SimulationCard run={simulateRule} />{/if}
+  {:else if name.trim() && scopeReady && durationReady}<SimulationCard run={simulateRule} />{/if}
 </form>
 {#if macHint}
   <!-- The naming dialog the MAC hint opens: outside the rule's form, because it has a form of its own. -->
@@ -414,6 +527,26 @@
     display: inline-flex;
     gap: 6px;
     align-items: center;
+  }
+  .multi-scope {
+    display: grid;
+    gap: 8px;
+  }
+  .field {
+    display: grid;
+    gap: 4px;
+    align-items: stretch;
+  }
+  .field textarea {
+    font-family: var(--mono);
+  }
+  .groups {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 10px 8px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 16px;
   }
   /* A long name from a router or a device wraps instead of widening the drawer. */
   .seen {

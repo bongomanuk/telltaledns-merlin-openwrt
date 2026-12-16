@@ -68,7 +68,7 @@ path = "/etc/telltale/allow.txt"        # a local file, re-read on every refresh
 name = "manual"
 rules = ["||ads.example.com^", "@@||cdn.example.com^"]</code></pre>
       <ul>
-        <li>Adding, removing, or editing lists applies on reload (<code>SIGHUP</code>). <code>[filter]</code> changes need a restart.</li>
+        <li>Adding, removing, or editing lists applies on reload (<code>SIGHUP</code>). Admins can also change <code>[filter]</code> download and limit defaults (<code>refresh_secs</code>, <code>max_list_bytes</code>, <code>max_regexes</code>, and more) in the web UI under <b>Lists → Download and limit defaults</b> (<code>PUT /api/v1/filter-settings/default</code>); host resource settings (<code>compile_threads</code>, <code>compile_memory</code>, <code>fsync</code>) stay in the config file and need a restart.</li>
         <li>Lists refresh every 24 hours by default (<code>[filter] refresh_secs</code>). To refresh one list now, use <b>Refresh now</b> on the Lists page. To refresh every list now, send <code>SIGUSR1</code> (with Docker: <code>sudo kill -USR1 "$(docker inspect -f '{{with .State.Pid}}{{.}}{{end}}' telltale)"</code>), like <code>pihole -g</code> in Pi-hole.</li>
         <li><code>telltale lists fetch -c telltale.toml</code> fetches outside the server, and <code>telltale lists check -c telltale.toml</code> shows which lines were skipped and why.</li>
       </ul>
@@ -117,7 +117,7 @@ block_ips = ["192.168.1.2", "fd00::2"]   # for "custom_ip", e.g. a "blocked" pag
 block_ttl = 60              # how long clients may cache the block
 ede = "filtered"            # "blocked" (EDE 15, default) or "filtered" (EDE 17: parental controls)
 ede_text = true             # name the list in the EDE text (false hides list names)</code></pre>
-  <p><code>null_ip</code> is the default, as in Pi-hole and Technitium: apps treat it as unreachable and give up quickly, while NXDOMAIN makes some apps retry or fall back to another resolver. In the UI, the blocked-answer mode is on the group's editor in the Advanced view.</p>
+  <p><code>null_ip</code> is the default, as in Pi-hole and Technitium: apps treat it as unreachable and give up quickly, while NXDOMAIN makes some apps retry or fall back to another resolver. In the UI, <code>block_mode</code>, <code>block_ips</code> (for <code>custom_ip</code>), <code>block_ttl</code>, <code>ede</code>, and <code>ede_text</code> are all in the group's editor in the Advanced view.</p>
   <p><b>CNAMEs are checked too:</b> if an answer leads through a CNAME to a blocked name, the client gets its block answer. When rules disagree, the most important one wins:</p>
   <ol class="guide">
     <li>Important allow (<code>@@||cdn.example.com^$important</code>)</li>
@@ -140,7 +140,7 @@ ede_text = true             # name the list in the EDE text (false hides list na
     <div class="panel" id="quick-ui"><h3>Web UI</h3>
       <ul>
         <li>In the <b>query log</b>, press <b>Allow</b> on a blocked row to allow it for everyone right away (with one-click <b>Undo</b>), or press <b>Explain &amp; rule</b> on any query to see why it was decided, inspect cached or local answer records, and use <b>Make a quick rule</b>. The site is filled in, and so is who it's for: the device TelltaleDNS recognizes at the address; when it recognizes none, a device you named that the log names, but only if its own IP or network holds the address or its MAC address could be this one (where TelltaleDNS can tell, a name that only matches another device's name doesn't count); otherwise the address itself. For a Kubernetes workload the rule starts for its group, as it is now, only when an operator placed the workload in one (a pod or namespace label, or a rule); otherwise it starts from the pod's address, and <b>Add to group…</b> on the workload's name puts all its pods in a group first.</li>
-        <li>Or open the <b>Quick rules</b> page (Filtering &amp; DNS). It also lists the rules in effect with a countdown, who made each, and Edit and Remove buttons.</li>
+        <li>Or open the <b>Quick rules</b> page (Filtering &amp; DNS). It lists the rules in effect with a countdown, who made each, and Add, Edit, and Remove buttons (supporting multiple devices or groups, custom expiry, and an optional custom ID).</li>
       </ul>
     </div>
 

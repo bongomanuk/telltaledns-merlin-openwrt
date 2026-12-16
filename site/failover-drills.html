@@ -60,7 +60,7 @@
     <li class="step"><b>The drill</b>: the node tells every other node to start recording, then stops answering its targets: UDP queries get no answer, TCP and DoT connections close, each counted as <code>drilled</code>. It reports not ready, like a node in maintenance.</li>
     <li class="step"><b>The report</b>: a minute after the end (late switches count), the drilled node gathers what every node saw and works out the verdicts. It's on the Drills tab, in <code>GET /api/v1/drills/{id}</code>, as a marker on the charts, and in the metrics.</li>
   </ol>
-  <div class="callout"><p>Devices without a working second server lose DNS for the drill's length. Start with one device for 30 seconds, then a group, then everyone. The <a href="guide-cluster.html">cluster guide</a> covers giving devices two servers in the first place.</p></div>
+  <div class="callout"><p>Devices without a working second server lose DNS for the drill's length. Start with one device for 30 seconds, then a group, then everyone. Administrators can also configure scheduled drills (<code>[drill]</code>) under <b>Settings → Cluster → Scheduled failover drills</b>. The <a href="guide-cluster.html">cluster guide</a> covers giving devices two servers in the first place; to test an upstream group's <b>backup upstreams</b> instead of node failover, see <a href="guide-encrypted.html#choose">Testing the failover</a>.</p></div>
 </section>
 
 <section>

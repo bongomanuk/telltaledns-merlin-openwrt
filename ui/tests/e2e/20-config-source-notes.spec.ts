@@ -48,17 +48,37 @@ const DEFINITION: Record<string, Record<string, unknown>> = {
   exclusions: { enabled: false, names: ['ntp.org'], clients: [] },
   reverse_dns: { enabled: false },
   simulate: { enabled: false },
+  kubernetes_map: { group: 'media-apps' },
+  dnssec: { mode: 'off' },
+  special: { block_firefox_canary: true },
+  slo: { enabled: true, availability_target: 99.9, latency_target: 99, latency_ms: 250, window_days: 30 },
+  upstream_check: { sample_every: 0, keep: 100 },
+  local: { default_ttl: 300, auto_ptr: true },
+  identify: { enabled: true, max_clients: 1024 },
+  alerts_settings: { interval_secs: 30 },
+  zone: { record: [], groups: [], negative_ttl: 300 },
+  access: { allowed_networks: ['10.0.0.0/8'] },
+  agents: { enabled: true, rate_per_minute: 120, require_approval: false },
+  updates: { check: true },
+  probe: { enabled: true, interval_secs: 30, cert_warn_days: 14 },
+  drill: { schedule: 'off', nodes: [], for_secs: 30, hour: 3, mode: 'drop' },
+  clients_settings: { router_macs: true, mdns: false },
+  filter_settings: { refresh_secs: 86400, max_list_bytes: '64MiB', max_regexes: 1000 },
+  kubernetes_settings: { default_group: '', namespaces: [], exclude_namespaces: [] },
 };
 /** The page that hosts each kind (a hash address) and what shows it is ready. */
 const PAGES: Record<string, string[]> = {
-  '/upstreams': ['upstream', 'upstream_group'],
-  '/lists': ['list'],
+  '/upstreams': ['upstream', 'upstream_group', 'upstream_check'],
+  '/lists': ['list', 'filter_settings'],
   '/groups': ['group', 'schedule'],
-  '/alerts': ['alert_destination', 'alert_rule'],
-  '/clients?tab=discovered': ['router'],
-  '/settings?tab=cluster': ['rollout'],
-  '/settings?tab=system': ['listen_interfaces', 'outbound_proxy'],
-  '/settings?tab=queries': ['ratelimit', 'exclusions', 'reverse_dns', 'simulate'],
+  '/alerts': ['alert_destination', 'alert_rule', 'alerts_settings'],
+  '/local-dns': ['zone', 'local'],
+  '/clients?tab=discovered': ['router', 'identify', 'clients_settings'],
+  '/clients?tab=workloads': ['kubernetes_map', 'kubernetes_settings'],
+  '/settings?tab=tokens': ['agents'],
+  '/settings?tab=cluster': ['rollout', 'drill'],
+  '/settings?tab=system': ['listen_interfaces', 'outbound_proxy', 'access', 'updates', 'probe'],
+  '/settings?tab=queries': ['ratelimit', 'exclusions', 'reverse_dns', 'simulate', 'dnssec', 'special', 'slo'],
 };
 const KINDS = Object.values(PAGES).flat();
 const nameOf = (kind: string, source: Source) => `${kind.replace(/_/g, '-')}-${source}`;
@@ -154,7 +174,7 @@ test('ops_005 every kind of entry says, under "overrides the file" and "hidden",
       }
     }
   }
-  expect(KINDS, 'every kind the editor hosts').toHaveLength(15);
+  expect(KINDS, 'every kind the editor hosts').toHaveLength(32);
 });
 
 test('ops_005 the sentence is plain text under the badge, and says nothing about who changed the entry', async ({ page }) => {

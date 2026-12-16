@@ -2,7 +2,7 @@
   // REQ: API-005 — the embedded web UI: sign-in/setup gate, navigation, pages.
   import type { Component } from 'svelte';
   import { api, type S } from './lib/api';
-  import { session, refreshSession, signOut } from './lib/session.svelte';
+  import { session, refreshSession, signOut, can } from './lib/session.svelte';
   import { route, href } from './lib/router.svelte';
   import { poll } from './lib/poll';
   import { registerRoutes } from './lib/routes';
@@ -19,6 +19,7 @@
   import { navigate } from './lib/router.svelte';
   import { currentMode, loadMode, setMode } from './lib/mode.svelte';
   import { loadIconPrefs } from './lib/icons/prefs.svelte';
+  import { ensureGitops, syncGitopsFromInfo } from './lib/gitops.svelte';
   import Login from './pages/Login.svelte';
   import Setup from './pages/Setup.svelte';
   import Dashboard from './pages/Dashboard.svelte';
@@ -138,13 +139,18 @@
     loadIconPrefs();
   });
 
+  // REQ: OPS-005 — an operator's editors wait for the configuration source (Git or not) before they draw a write control.
+  $effect(() => {
+    if (session.user && can('operator')) void ensureGitops();
+  });
+
   $effect(() => {
     if (session.user) {
       // Refreshed every minute: the masked-client-IP banner (OPS-003) can come and go, and at
       // once when maintenance starts or ends (OPS-010). REQ: API-013 — a test language pack compares
       // the server's build with the one it was loaded on.
-      const stop = poll(() => api.info().then((i) => ((info = i), devpack.onBuild?.(i.build?.commit))), 60_000);
-      const changed = () => void api.info().then((i) => (info = i)).catch(() => {});
+      const stop = poll(() => api.info().then((i) => ((info = i), syncGitopsFromInfo(i), devpack.onBuild?.(i.build?.commit))), 60_000);
+      const changed = () => void api.info().then((i) => ((info = i), syncGitopsFromInfo(i))).catch(() => {});
       window.addEventListener('telltale:maintenance-changed', changed);
       return () => {
         stop();

@@ -344,6 +344,10 @@ pub fn required(method: &Method, path: &str) -> Need {
         if under("/api/v1/routers") {
             return Need::Forbidden;
         }
+        // REQ: API-002, OBS-010 — alert evaluation interval is an operator setting, not for agents.
+        if under("/api/v1/alerts/settings") {
+            return Need::Forbidden;
+        }
         // REQ: OBS-010 (T9.6)
         if under("/api/v1/alerts") {
             return Need::Scope("config:write:alerts");
@@ -374,6 +378,10 @@ pub fn required(method: &Method, path: &str) -> Need {
         }
         // REQ: OPS-004, FLT-004 (ADR-240) — outbound proxy carries update/list traffic and credentials: admin-only.
         if under("/api/v1/outbound-proxy") {
+            return Need::Forbidden;
+        }
+        // REQ: AGT-009, API-002 — agents must never modify agent guardrails or resolver access control.
+        if under("/api/v1/agents-settings") || under("/api/v1/access") {
             return Need::Forbidden;
         }
         // REQ: CLU-013 (T13.2) — what every node serves.
@@ -1298,6 +1306,47 @@ mod tests {
         assert_eq!(
             required(&Method::DELETE, "/api/v1/outbound-proxy/default"),
             Need::Forbidden
+        );
+    }
+
+    // REQ: AGT-009, API-002 — agents can never write any Wave 2 settings endpoint (especially
+    // `/agents-settings/default`, `/access/default`, and `/alerts/settings/default`).
+    #[test]
+    fn agt_009_wave2_settings_are_forbidden_for_agents() {
+        let paths = [
+            "/api/v1/dnssec/default",
+            "/api/v1/special/default",
+            "/api/v1/slo-settings/default",
+            "/api/v1/upstream-check/default",
+            "/api/v1/local-settings/default",
+            "/api/v1/identify-settings/default",
+            "/api/v1/alerts/settings/default",
+            "/api/v1/zones/home.example",
+            "/api/v1/access/default",
+            "/api/v1/agents-settings/default",
+            "/api/v1/updates-settings/default",
+            "/api/v1/probe-settings/default",
+            "/api/v1/drill-settings/default",
+            "/api/v1/clients-settings/default",
+            "/api/v1/filter-settings/default",
+            "/api/v1/kubernetes-settings/default",
+        ];
+        for path in paths {
+            assert_eq!(required(&Method::PUT, path), Need::Forbidden, "PUT {path}");
+            assert_eq!(
+                required(&Method::DELETE, path),
+                Need::Forbidden,
+                "DELETE {path}"
+            );
+        }
+        // Existing alert destination/rule routes remain scoped to `config:write:alerts`.
+        assert_eq!(
+            required(&Method::PUT, "/api/v1/alerts/destinations/hook"),
+            Need::Scope("config:write:alerts")
+        );
+        assert_eq!(
+            required(&Method::PUT, "/api/v1/alerts/rules/r1"),
+            Need::Scope("config:write:alerts")
         );
     }
 

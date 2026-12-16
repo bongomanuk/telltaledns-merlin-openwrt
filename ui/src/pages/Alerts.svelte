@@ -57,15 +57,23 @@
   const conditions = [
     'upstream_down', 'group_on_backup', 'upstream_group_down', 'node_down', 'sync_lag', 'list_failing', 'list_stale', 'servfail_rate', 'anomaly', 'new_device',
     'disk_full', 'plan_pending', 'update_available', 'maintenance',
+    'slo_burn', 'probe_failing', 'cert_expiring', 'rollout_failed', 'cluster_pinned', 'chatty_loop', 'drill_report',
   ];
   const ruleFields = $derived<Field[]>([
     { key: 'when', label: t('When'), type: 'select', options: conditions, initial: 'upstream_down' },
     { key: 'to', label: t('Send to'), type: 'multi', options: destinations },
     { key: 'for_secs', label: t('For at least (seconds)'), type: 'number', placeholder: '60',
       help: t('How long the condition must hold before the alert goes out, so short blips stay quiet.') },
-    { key: 'threshold', label: t('Threshold (%)'), type: 'number', placeholder: t('5 (servfail_rate) or 90 (disk_full)'), advanced: true },
+    { key: 'threshold', label: t('Threshold (%)'), type: 'number', placeholder: t('5 (servfail_rate) or 90 (disk_full)'), advanced: true,
+      labelFor: (v) => (v.when === 'cert_expiring' ? t('Days before expiry') : t('Threshold (%)')),
+      help: t('Percent for servfail_rate (default 5) and disk_full (default 90); days for cert_expiring (default 14).') },
     { key: 'enabled', label: t('On'), type: 'bool', initial: true },
   ]);
+  // REQ: OBS-010, API-002 (ADR-284) — `[alerts]` evaluation interval.
+  const alertSettingsFields: Field[] = [
+    { key: 'interval_secs', label: t('Check every (seconds)'), type: 'number', placeholder: '30',
+      help: t('How often alert rules are evaluated on the primary (or a standalone node).') },
+  ];
   const test = {
     label: t('Send test'),
     run: async (name: string) => {
@@ -129,4 +137,6 @@
     summary={(d) => `${String(d.type ?? '')}: ${d.type === 'email' ? ((d.to as string[]) ?? []).join(', ') : String((d.type === 'telegram' ? d.chat_id : d.url) ?? '')}`} />
   <ConfigEditor kind="alert_rule" path="alerts/rules" title={t('Rules')} noun={t('rule')} help="alerts" fields={ruleFields}
     summary={(d) => `${String(d.when ?? '')} → ${((d.to as string[]) ?? []).join(', ')}${d.enabled === false ? ` ${t('(off)')}` : ''}`} />
+  <ConfigEditor kind="alerts_settings" path="alerts/settings" singleton title={t('Check interval')} noun={t('alert settings')} help="alerts" fields={alertSettingsFields}
+    summary={(d) => t('every {secs} s', { secs: String(d.interval_secs ?? 30) })} />
 </div>

@@ -44,6 +44,9 @@ pub struct SystemInfo {
     pub update: UpdateStatus,
     /// REQ: OPS-010 — this node's maintenance window, while it's in maintenance.
     pub maintenance: Option<NodeMaintenance>,
+    /// REQ: OPS-005 (ADR-048, ADR-280) — how this node's own configuration is managed: `file` or `gitops`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_source: Option<String>,
 }
 
 /// The build identity (REQ: OPS-004, ADR-046): the same on every architecture of one commit.

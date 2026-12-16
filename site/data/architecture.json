@@ -10,11 +10,11 @@
   "crates": {
     "telltale-net": {
       "layer": "edge",
-      "summary": "Listeners: UDP worker threads, TCP, DNS over TLS and HTTPS, PROXY protocol v2.",
-      "detail": "One UDP socket per worker thread and listen address (SO_REUSEPORT), so cores never contend for a socket. TCP, DoT and DoH (HTTP/2) run as tokio tasks and call the same synchronous handler, so every transport behaves the same. Certificates reload without a restart; DoT SNI and the DoH path can carry a client ID. This is the only crate allowed to use unsafe (socket options and syscalls), each use with a SAFETY note.",
-      "types": ["UdpListener", "TcpServer", "DohServer", "QueryHandler", "CertStore", "ClientId"],
-      "adrs": ["ADR-015", "ADR-023", "ADR-039"],
-      "reqs": ["DNS-001", "DNS-002"],
+      "summary": "Listeners: UDP worker threads, TCP, DoT, DoH (HTTP/2 and HTTP/3), DoQ, PROXY protocol v2.",
+      "detail": "One UDP socket per worker thread and listen address (SO_REUSEPORT), so cores never contend for a socket. TCP, DoT, DoH (HTTP/2 and HTTP/3) and DoQ run as tokio tasks and call the same synchronous handler, so every transport behaves the same. Certificates reload without a restart; TLS and QUIC offer hybrid post-quantum key exchange (X25519MLKEM768) by default; DoT/DoQ SNI and the DoH path can carry a client ID; QUIC listeners cap unfinished handshakes and close idle connections. This is the only crate allowed to use unsafe (socket options and syscalls), each use with a SAFETY note.",
+      "types": ["UdpListener", "TcpServer", "DohServer", "Doh3Server", "DoqServer", "QueryHandler", "CertStore", "ClientId"],
+      "adrs": ["ADR-015", "ADR-023", "ADR-039", "ADR-247", "ADR-259"],
+      "reqs": ["DNS-001", "DNS-002", "DNS-003", "DNS-004"],
       "code": "crates/telltale-net/src"
     },
     "telltale-proto": {
@@ -58,20 +58,20 @@
     },
     "telltale-upstream": {
       "layer": "data",
-      "summary": "Upstream servers: transports, groups, strategies, hedging, breakers, DNSSEC.",
-      "detail": "Plain DNS, DoT and DoH upstreams with connection pools and bootstrap addresses; groups with failover, round-robin, weighted, fastest, or parallel strategies; routes that send a domain (optionally only for some groups) to a chosen server. A slow server is hedged after about 3x its usual time and a failing one is benched by a circuit breaker. DNSSEC validation uses hickory's validator over the same upstream groups.",
+      "summary": "Upstream servers: transports, groups, backups, strategies, hedging, breakers, DNSSEC.",
+      "detail": "Plain DNS, DoT, DoH (HTTP/2 and HTTP/3), DoQ, DNSCrypt (and Anonymized DNSCrypt via relays), built-in recursive (recursive://), and plugin upstreams with connection pools and bootstrap addresses; groups with failover, round-robin, weighted, fastest, or parallel strategies plus backup tiers (asked only while every regular member is benched); routes that send a domain (optionally only for some groups) to a chosen server. A slow server is hedged after about 3x its usual time and a failing one is benched by a circuit breaker (configurable max_backoff_secs). DNSSEC validation runs over the same upstream groups with parallel prefetch and aggressive NSEC caching.",
       "types": ["Router", "Group", "Strategy", "Breaker", "Health", "Endpoint"],
-      "adrs": ["ADR-013", "ADR-060"],
-      "reqs": ["UPS-007", "DNS-011"],
+      "adrs": ["ADR-013", "ADR-060", "ADR-264", "ADR-277", "ADR-278"],
+      "reqs": ["UPS-002", "UPS-003", "UPS-007", "UPS-012", "DNS-011"],
       "code": "crates/telltale-upstream/src"
     },
     "telltale-recursor": {
       "layer": "data",
-      "summary": "Reserved for full recursive resolution; empty today.",
-      "detail": "A placeholder for iterative resolution from the root (planned after 1.0). DNSSEC validation, which the plan once put here, lives in telltale-upstream instead (ADR-060).",
-      "types": [],
-      "adrs": ["ADR-060"],
-      "reqs": [],
+      "summary": "Iterative recursive resolver from the root servers and static-stub zones.",
+      "detail": "Resolves names directly from the root servers with root priming (RFC 8109), QNAME minimization (RFC 9156), optional 0x20 case randomization, and delegation caching, plus static-stub zones (stub_zone and stub_servers) for authoritative-only internal servers. Exposed through telltale-upstream as the recursive:// upstream scheme; DNSSEC validation runs above it in telltale-upstream (ADR-060).",
+      "types": ["Recursor", "Settings", "Caches", "Stub", "Resolved", "Outcome"],
+      "adrs": ["ADR-060", "ADR-265"],
+      "reqs": ["DNS-012", "UPS-012"],
       "code": "crates/telltale-recursor/src"
     },
     "telltale-telemetry": {
@@ -96,9 +96,9 @@
     "telltale-api": {
       "layer": "control",
       "summary": "The REST API, sign-in, OpenAPI, live tail, MCP, and the embedded UI.",
-      "detail": "axum on its own listener (8053 by default). Browser sessions with CSRF tokens, scoped API and agent tokens, opt-in HTTP Basic for scrapers, and OIDC; three roles. The OpenAPI document is generated from the code (utoipa). Server-Sent Events stream the live tail, and POST /mcp serves read-only MCP tools that call the same routes with the caller's rights. The Svelte UI is built into the binary.",
+      "detail": "axum on its own listener (8053 by default). Browser sessions with CSRF tokens, role-based and chosen-permission API/agent tokens (with a server-served scope catalog and per-token rate limits), opt-in HTTP Basic for scrapers, and OIDC (with opt-in auto_start); three roles. The OpenAPI document is generated from the code (utoipa). Server-Sent Events stream the live tail, and POST /mcp serves MCP tools (read-only queries, dry-run change plans with optional human approval, and audited operational actions) calling the same routes with the caller's rights. The Svelte UI is built into the binary with full cluster-shared configuration editing and GitOps guardrails.",
       "types": ["Auth", "AgentGrant", "Backend", "ApiDoc", "Mcp"],
-      "adrs": ["ADR-028", "ADR-029", "ADR-030", "ADR-032", "ADR-034", "ADR-064", "ADR-065"],
+      "adrs": ["ADR-028", "ADR-029", "ADR-030", "ADR-032", "ADR-034", "ADR-064", "ADR-065", "ADR-279", "ADR-284"],
       "reqs": ["API-003", "API-005", "AGT-001", "AGT-006"],
       "code": "crates/telltale-api/src"
     },
@@ -149,15 +149,15 @@
     }
   },
   "pipeline": [
-    { "id": "listen", "title": "Receive", "crate": "telltale-net", "summary": "A worker thread reads a batch of UDP packets from its own socket, or a TCP/DoT/DoH task reads one request.", "reqs": ["DNS-001"], "adrs": ["ADR-023"] },
+    { "id": "listen", "title": "Receive", "crate": "telltale-net", "summary": "A worker thread reads a batch of UDP packets from its own socket, or a TCP/DoT/DoH/DoH3/DoQ task reads one request.", "reqs": ["DNS-001", "DNS-002", "DNS-003", "DNS-004"], "adrs": ["ADR-023", "ADR-259"] },
     { "id": "parse", "title": "Parse", "crate": "telltale-proto", "summary": "Header, question and EDNS read in place. Malformed input becomes FORMERR or a drop.", "reqs": ["DNS-019"], "adrs": ["ADR-002"] },
     { "id": "checks", "title": "Early checks", "crate": "telltale-policy", "summary": "Allowed networks (never an open resolver), the per-client rate limit, our own loop tag, ANY (a tiny RFC 8482 answer), zone transfers (refused), and special-use names like localhost.", "reqs": ["DNS-014", "DNS-019"], "adrs": ["ADR-014"] },
     { "id": "local", "title": "Your names", "crate": "telltale-policy", "summary": "Names on your network are answered right here, before the cache or any upstream.", "reqs": ["DNS-010"], "adrs": ["ADR-041", "ADR-042"] },
-    { "id": "identify", "title": "Who's asking", "crate": "telltale-policy", "summary": "The client by address, MAC, or client ID, and its groups.", "reqs": ["FLT-005", "FLT-006"], "adrs": ["ADR-021", "ADR-050"] },
+    { "id": "identify", "title": "Who's asking", "crate": "telltale-policy", "summary": "The client by client ID, MAC (EDNS, neighbor table, router, or trusted DHCP leases), address, or network, and its groups.", "reqs": ["FLT-005", "FLT-006"], "adrs": ["ADR-021", "ADR-050"] },
     { "id": "filter", "title": "Block or allow", "crate": "telltale-filter", "summary": "The groups' lists decide; a block is answered immediately and records the list and line.", "reqs": ["FLT-003", "FLT-013"], "adrs": ["ADR-020", "ADR-022"] },
     { "id": "route", "title": "Route", "crate": "telltale-upstream", "summary": "Which upstream group: a route for this domain (optionally only for some groups), else the default. Private reverse lookups stay local.", "reqs": ["UPS-007"], "adrs": [] },
     { "id": "cache", "title": "Cache", "crate": "telltale-cache", "summary": "A hit is copied and patched, CNAME targets are checked against the lists, and popular names are prefetched. A miss or an expired entry goes on.", "reqs": ["DNS-006"], "adrs": [] },
-    { "id": "upstream", "title": "Ask upstream", "crate": "telltale-upstream", "summary": "Async: the group's strategy picks a server, a slow one is hedged, a failing one is benched. If every server fails, a stale answer is better than none.", "reqs": [], "adrs": ["ADR-013"] },
+    { "id": "upstream", "title": "Ask upstream", "crate": "telltale-upstream", "summary": "Async: the group's strategy picks a server, a slow one is hedged, a failing one is benched; backups take over only while every regular member is benched. If every server fails, a stale answer is better than none.", "reqs": [], "adrs": ["ADR-013", "ADR-264"] },
     { "id": "dnssec", "title": "Validate", "crate": "telltale-upstream", "summary": "Optional DNSSEC validation; a bogus answer becomes SERVFAIL with an extended error, never a stale answer.", "reqs": ["DNS-011"], "adrs": ["ADR-060"] },
     { "id": "answer", "title": "Answer and record", "crate": "telltale-telemetry", "summary": "The reply is cached and sent, and a QueryEvent with per-stage timings goes into the worker's ring for the aggregator.", "reqs": ["OBS-001", "OBS-002"], "adrs": ["ADR-026"] }
   ],
@@ -180,6 +180,7 @@
       { "name": "socket2", "crate": "socket2", "why": "SO_REUSEPORT and other socket options for one socket per worker." },
       { "name": "rustls", "crate": "rustls", "why": "TLS for DoT, DoH, upstreams and the cluster channel, without OpenSSL; its aws-lc-rs provider adds the hybrid post-quantum key exchange (X25519MLKEM768)." },
       { "name": "hyper / h2", "crate": "hyper", "why": "HTTP/2 for DoH and the cluster channel." },
+      { "name": "quinn", "crate": "quinn", "why": "QUIC transport for DNS over QUIC (DoQ) and HTTP/3 (DoH3) listeners and upstreams." },
       { "name": "mimalloc", "crate": "mimalloc", "why": "A fast allocator for the control plane; the hot path barely allocates." },
       { "name": "arc-swap", "crate": "arc-swap", "why": "Readers of the snapshot and policy tables never lock; a swap is one pointer store." }
     ]},
@@ -209,7 +210,7 @@
       { "name": "clap", "crate": "clap", "why": "The command line." }
     ]},
     { "group": "Web UI", "items": [
-      { "name": "Svelte 5 + Vite", "why": "A small, compiled UI; the bundle budget is 400 KiB gzipped." },
+      { "name": "Svelte 5 + Vite", "why": "A small, compiled UI; the core bundle budget is 425 KiB gzipped (ADR-283), plus optional language packs." },
       { "name": "uPlot", "why": "Fast canvas charts with a table view for each." },
       { "name": "openapi-typescript", "why": "TypeScript types generated from the API's OpenAPI document." },
       { "name": "Playwright", "why": "End-to-end tests against a real server, and the screenshots on this site." }
@@ -218,7 +219,7 @@
       { "name": "GitHub Actions", "why": "Clippy, tests, fuzzing, kind clusters, a Pi-hole and Technitium import, OIDC against Keycloak and Authentik, upgrade tests." },
       { "name": "cargo-deny", "why": "License and advisory checks on every dependency (no copyleft code)." },
       { "name": "cargo-fuzz", "why": "Fuzzes the query and response parsers, list parsing, and query-log segments." },
-      { "name": "musl + FROM scratch", "why": "A static binary in an image of about 9 MiB for amd64, arm64 and armv7." },
+      { "name": "musl + FROM scratch", "why": "A static binary in a compressed image under 16.25 MiB per architecture for amd64, arm64 and armv7 (ADR-285)." },
       { "name": "Helm (OCI)", "why": "The chart, published to ghcr.io on every build." },
       { "name": "minisign", "why": "Signed release binaries and a signed release index." }
     ]}

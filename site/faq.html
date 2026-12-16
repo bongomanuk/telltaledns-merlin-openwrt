@@ -54,7 +54,7 @@
 
     <dt id="q-dhcp">Does it include a DHCP server?</dt>
     <dd>
-      <p>No, on purpose. DHCP stays on your router or another server. TelltaleDNS reads device names from your router's client list (UniFi, OPNsense, MikroTik or FRITZ!Box) and from mDNS, so devices still show up by name. See <a href="#q-naming">how devices get their names</a>.</p>
+      <p>No, on purpose. DHCP stays on your router or another server. TelltaleDNS reads device names from your router's client list (UniFi, OPNsense, MikroTik or FRITZ!Box), from pushed DHCP leases (<code>POST /api/v1/dhcp/leases</code>), from a local <code>dnsmasq</code> lease file (<code>[[dnsmasq_leases]]</code>), from mDNS, and optionally from reverse DNS (<code>[reverse_dns]</code>), so devices still show up by name. See <a href="#q-naming">how devices get their names</a>.</p>
     </dd>
 
     <dt id="q-router-support">Does it work with my router?</dt>
@@ -122,7 +122,7 @@ url = "recursive://"
 name = "default"
 members = ["recursive"]</code></pre>
       <p>No public resolver then sees your lookups. Each server is asked only as much of the name as it needs (so the root servers see <code>com</code>, not the whole name), answers can be checked with DNSSEC, and delegations are remembered, so only the first lookup in a new zone takes a few round trips.</p>
-      <p>The trade-off: the authoritative servers see your address, and your ISP still sees the traffic. You can mix it with a forwarder as a fallback in a failover group. The forwarder is also asked about a name when the recursive member is slower than about three times its usual response time plus 10 ms (never under 20 ms) or returns an error or any answer other than NOERROR or NXDOMAIN, so a public forwarder sees those names. Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#recursive-resolution-no-forwarder">recursive resolution</a>.</p>
+      <p>The trade-off: the authoritative servers see your address, and your ISP still sees the traffic. You can mix it with a forwarder as a fallback in a failover group (note that hedging and error retries still send slow or failed names to another regular member), or list a forwarder under <code>backup = [...]</code> on the upstream group so no hedge, retry, or second opinion reaches it while the recursive member's circuit breaker is closed. Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#recursive-resolution-no-forwarder">recursive resolution</a> and <a href="guide-encrypted.html#choose">backup upstreams</a>.</p>
     </dd>
 
     <dt id="q-stub">My domain's servers are authoritative-only (BIND with recursion off, NSD, Knot). How do I send the domain to them?</dt>
@@ -132,7 +132,7 @@ members = ["recursive"]</code></pre>
 
     <dt id="q-zones">Can it serve my own names and zones?</dt>
     <dd>
-      <p>Yes, at two levels. <b>Local records</b> answer single names (A, AAAA, CNAME, PTR, TXT, MX, SRV, with wildcards), and PTR records for your A and AAAA records are made for you. <b>Local zones</b> make TelltaleDNS the authority for a whole domain, from an RFC 1035 zone file or written inline, and a zone can be limited to some groups for split-horizon DNS. Manage local records in the web UI or the API, or import a zone export with <code>telltale import zone</code>; zones are set in the configuration file, and the web UI lists them.</p>
+      <p>Yes, at two levels. <b>Local records</b> answer single names (A, AAAA, CNAME, PTR, TXT, MX, SRV, with wildcards), and PTR records for your A and AAAA records are made for you. <b>Local zones</b> make TelltaleDNS the authority for a whole domain, from an RFC 1035 zone file or written inline, and a zone can be limited to some groups for split-horizon DNS. Manage local records and inline zones in the web UI (<b>Names on my network</b>) or the API, or import a zone export with <code>telltale import zone</code>; zone files (<code>zone.file</code>) are set in the configuration file.</p>
       <p>It is built for home and office zones, not as a public authoritative server: there are no zone transfers or secondary zones. Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#local-records">local records and zones</a>, and <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#different-answers-per-network-split-horizon">different answers per network</a>.</p>
     </dd>
 
@@ -191,15 +191,15 @@ upstream_group = "lan"</code></pre>
   <dl class="faq">
     <dt id="q-perdevice">Can each device use DoH or DoT with its own identity?</dt>
     <dd>
-      <p>Yes. Every encrypted listener (DoT, DoH, DoH over HTTP/3, and DoQ) takes a client ID: use <code>https://dns.example.com/dns-query/kids-tablet</code>, or the name <code>kids-tablet.dns.example.com</code> with a wildcard certificate. Match it in the configuration with <code>[[client]] match = ["id:kids-tablet"]</code>, and the device lands in a group with its own lists, schedule, safe search, and upstream. The ID follows the device, even on mobile data.</p>
+      <p>Yes. Every encrypted listener (DoT, DoH, DoH over HTTP/3, and DoQ) takes a client ID: use <code>https://dns.example.com/dns-query/kids-tablet</code>, or the name <code>kids-tablet.dns.example.com</code> with a wildcard certificate. Match it in the web UI (<b>Clients → Add</b>) or in the configuration with <code>[[client]] match = ["id:kids-tablet"]</code>, and the device lands in a group with its own lists, schedule, safe search, and upstream. The ID follows the device, even on mobile data.</p>
       <p>The ID names a device; it is not a password. Who may ask at all is decided by the sender's address (<code>[access] allowed_networks</code>). If you host it on the internet for phones, put it behind a VPN such as WireGuard or Tailscale (Tailscale's range is allowed by default) or open that setting deliberately. Details: <a href="guide-encrypted.html">Encrypted DNS and upstreams</a>.</p>
       <p>This is one of the newer areas, so reports from real setups are especially welcome.</p>
     </dd>
 
     <dt id="q-naming">How does it name my devices?</dt>
     <dd>
-      <p>In order: names you give them, then your router's client list (UniFi, OPNsense, MikroTik or FRITZ!Box, read every few minutes), then the names devices announce over mDNS. <b>Clients → Discovered</b> lists everything found. See <a href="guide-devices.html">Groups, devices, and VLANs</a>.</p>
-      <p>Two things it doesn't do yet: look up a device's reverse (PTR) record to name it, and accept dynamic DNS updates (RFC 2136) from a DHCP server. Lease and mDNS names label devices in the interface and the query log; they are not served as DNS answers. If you need either, an issue describing your setup helps.</p>
+      <p>In order: names you give them, then your router's client list (UniFi, OPNsense, MikroTik or FRITZ!Box, read every few minutes), pushed DHCP leases (<code>POST /api/v1/dhcp/leases</code>) or a local <code>dnsmasq</code> lease file (<code>[[dnsmasq_leases]]</code>), then the names devices announce over mDNS, and last, if enabled, background reverse-DNS (PTR) lookups (<code>[reverse_dns]</code>, under <b>Settings → Query handling</b>). <b>Clients → Discovered</b> lists everything found. See <a href="guide-devices.html">Groups, devices, and VLANs</a>.</p>
+      <p>One thing it doesn't do yet: accept dynamic DNS updates (RFC 2136) from a DHCP server. Lease, mDNS, and reverse-DNS names label devices in the interface and the query log; they are not served as DNS answers. If you need RFC 2136, an issue describing your setup helps.</p>
     </dd>
 
     <dt id="q-masked">Every query shows the same client address. What's wrong?</dt>

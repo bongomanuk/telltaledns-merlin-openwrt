@@ -30,7 +30,13 @@ use crate::problem::Problem;
 pub const HIDDEN: &str = url_secrets::HIDDEN;
 
 /// The definitions whose credentials are not shown back, as [`hide_credentials`] names them.
-pub const CREDENTIAL_KINDS: [&str; 4] = ["upstream", "list", "forward", "alert_destination"];
+pub const CREDENTIAL_KINDS: [&str; 5] = [
+    "upstream",
+    "list",
+    "forward",
+    "alert_destination",
+    "updates",
+];
 
 /// The fields of an upstream that tune it and change nothing about where a stored header, argument
 /// or token is sent or what the server is trusted with: its name; the weight, timeout, pool size and
@@ -208,6 +214,17 @@ pub fn hide_credentials(kind: &str, def: &mut Value) {
             }
         }
         "list" => hide_url_field(o, kind, "url"),
+        // REQ: OPS-004, API-002 (ADR-284) — the release index mirror's address: the password of a
+        // user part (one a configuration file holds; a write refuses it) reads `(hidden)`.
+        "updates" => {
+            if let Some(Value::String(s)) = o.get_mut("index_url")
+                && let Some(p) = url_secrets::split(s, Shape::Web)
+                && let Some(user) = p.userinfo
+            {
+                let shown = p.render(Some(&url_secrets::hide_userinfo(user)), p.query);
+                *s = shown;
+            }
+        }
         "alert_destination" => {
             for f in ALERT_DESTINATION_CARRIERS {
                 hide_url_field(o, kind, f);

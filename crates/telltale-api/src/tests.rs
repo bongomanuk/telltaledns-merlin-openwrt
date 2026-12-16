@@ -34,6 +34,9 @@ struct Fake {
     >,
     /// REQ: API-016 — the read of the lists fails (the handler panics, the route answers an error).
     lists_down: std::sync::atomic::AtomicBool,
+    /// REQ: OPS-005 (ADR-284) — what `system_info` says of where the configuration comes from:
+    /// `(false, _)` is the default (`file`); `(true, x)` says `x` (`None`: nothing).
+    config_source: Mutex<(bool, Option<String>)>,
 }
 
 /// The one finding the fake reports.
@@ -201,6 +204,10 @@ impl Backend for Fake {
                 how: "Run: sudo telltale self-update --channel edge --restart.".into(),
             },
             maintenance: None,
+            config_source: {
+                let (set, said) = self.config_source.lock().unwrap().clone();
+                if set { said } else { Some("file".into()) }
+            },
         }
     }
     fn timeseries(&self, step: Step, from_s: u64, to_s: u64) -> Vec<TimeBucket> {
@@ -2299,8 +2306,11 @@ async fn api_001_openapi_is_served_and_documents_every_route() {
     // 124 with API-002's /presets/lists; 125 with OPS-004 (ADR-240)'s /outbound-proxy/default;
     // 126 with API-014 (ADR-268)'s /settings/export; 127 with its /settings/import; 128 with
     // API-015's /reverse-dns/default; 129 with UPS-014's /nodes/{id}/failover-test; 130 with
-    // AGT-004's /tokens/scopes (ADR-279); 131 with UPS-004's /presets/upstreams (ADR-281).
-    assert_eq!(paths.len(), 131);
+    // AGT-004's /tokens/scopes (ADR-279); 131 with UPS-004's /presets/upstreams (ADR-281);
+    // 147 with API-002's 16 cluster-shared configuration endpoints (dnssec, special, slo,
+    // upstream_check, local, identify, alerts_settings, zones, access, agents, updates, probe,
+    // drill, clients_settings, filter_settings, kubernetes_settings).
+    assert_eq!(paths.len(), 147);
     for (path, ops) in paths {
         for (method, op) in ops.as_object().unwrap() {
             // AGT-001: every operation has a summary and a description for agents.
@@ -5140,6 +5150,17 @@ fn pin_ops() -> Vec<serde_json::Value> {
              "username": "reader-two", "password_file": "/data/secrets/router-ctl.password.0"}]}),
         serde_json::json!({"op": "replace", "path": "/router/2/username", "value": "reader-three"}),
         serde_json::json!({"op": "replace", "path": "/upstream/0/url", "value": "tls://9.9.9.9"}),
+        // The sections only an administrator reads (ADR-284).
+        serde_json::json!({"op": "replace", "path": "/access/allowed_networks",
+            "value": ["198.51.100.0/24"]}),
+        serde_json::json!({"op": "replace", "path": "/updates/index_url",
+            "value": "https://mirror.example/index.json"}),
+        serde_json::json!({"op": "add", "path": "/probe", "value": {"targets": ["10.9.8.7:853"]}}),
+        serde_json::json!({"op": "replace", "path": "/clients/infrastructure",
+            "value": ["10.20.0.0/16"]}),
+        serde_json::json!({"op": "replace", "path": "/drill/schedule", "value": "monthly"}),
+        serde_json::json!({"op": "replace", "path": "/agents/rate_per_minute", "value": 17}),
+        serde_json::json!({"op": "remove", "path": "/probe/enabled"}),
     ]
 }
 
@@ -5276,8 +5297,10 @@ fn bearer_for(app: &TestApp, name: &str, role: auth::Role, scope: &str) -> Strin
 
 /// REQ: API-002, T8.2 (ADR-181) — security F3: the diff a pin holds back names no router key
 /// file or username to a caller below admin (the rollout status, which viewers read, and the
-/// `409 cluster_pinned` an operator's write gets); the rest of the diff is as it was, and an
-/// administrator sees all of it.
+/// `409 cluster_pinned` an operator's write gets); the operations on the sections only an
+/// administrator reads (`access`, `agents`, `updates`, `probe`, `drill`, `clients`) keep their
+/// paths and read "(hidden)" (ADR-284); the rest of the diff is as it was, and an administrator sees
+/// all of it.
 #[tokio::test]
 async fn api_002_a_pin_diff_names_no_router_key_file() {
     let app = app_over(Arc::new(PinnedBackend {
@@ -5293,6 +5316,14 @@ async fn api_002_a_pin_diff_names_no_router_key_file() {
         "reader-one",
         "reader-two",
         "reader-three",
+    ];
+    // The sections only an administrator reads (ADR-284): the paths stay, the values do not.
+    let admin_only = [
+        "198.51.100.0/24",
+        "mirror.example",
+        "10.9.8.7:853",
+        "10.20.0.0/16",
+        "monthly",
     ];
     let call = |bearer: &str, method: &str, uri: &str| {
         let mut r = Request::builder()
@@ -5319,6 +5350,16 @@ async fn api_002_a_pin_diff_names_no_router_key_file() {
             "{who}: the rest stays: {text}"
         );
         assert!(text.contains("https://fw.example.test"), "{who}: {text}");
+        for h in admin_only {
+            assert!(!text.contains(h), "{who} sees {h}: {text}");
+        }
+        for path in [
+            "/access/allowed_networks",
+            "/updates/index_url",
+            "/probe/enabled",
+        ] {
+            assert!(text.contains(path), "{who}: the path {path} stays: {text}");
+        }
     }
     let (s, _, v) = send(&app, call(&operator, "PUT", "/api/v1/upstreams/up")).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
@@ -5326,12 +5367,15 @@ async fn api_002_a_pin_diff_names_no_router_key_file() {
     for h in hidden {
         assert!(!text.contains(h), "the operator's 409 shows {h}: {text}");
     }
+    for h in admin_only {
+        assert!(!text.contains(h), "the operator's 409 shows {h}: {text}");
+    }
     assert!(text.contains("tls://9.9.9.9"), "{text}");
     // An administrator sees the whole diff.
     let (s, _, v) = send(&app, call(&app.bearer, "GET", "/api/v1/cluster/rollout")).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let text = v.to_string();
-    for h in hidden {
+    for h in hidden.iter().chain(admin_only.iter()) {
         assert!(text.contains(h), "the admin sees {h}: {text}");
     }
 }
@@ -7609,6 +7653,10 @@ struct RemoveBackend {
     asked: Mutex<Vec<Option<String>>>,
     /// The `simulate` options of each managed write, in order.
     simulated: Mutex<Vec<Option<crate::SimulateOpts>>>,
+    /// The zones `GET /api/v1/zones` lists.
+    zones: Mutex<Vec<crate::model::ZoneInfo>>,
+    /// `[access]` as the configuration files make it (what a revert goes back to), when known.
+    file_access: Mutex<Option<telltale_config::AccessConfig>>,
 }
 
 impl RemoveBackend {
@@ -7622,6 +7670,8 @@ impl RemoveBackend {
             entries_fail: std::sync::atomic::AtomicBool::new(false),
             asked: Mutex::new(Vec::new()),
             simulated: Mutex::new(Vec::new()),
+            zones: Mutex::new(Vec::new()),
+            file_access: Mutex::new(None),
         }
     }
 
@@ -7652,6 +7702,12 @@ impl Backend for RemoveBackend {
     }
     fn config_version(&self) -> u64 {
         5
+    }
+    fn zones(&self) -> Vec<crate::model::ZoneInfo> {
+        self.zones.lock().unwrap().clone()
+    }
+    fn access_in_files(&self) -> Option<telltale_config::AccessConfig> {
+        self.file_access.lock().unwrap().clone()
     }
     fn write_managed(
         &self,
@@ -8567,4 +8623,619 @@ async fn clu_014_a_failover_drill_plan_is_made_and_keeps_the_config_version() {
         assert_eq!(s, status, "{query}: {v}");
         assert_eq!(v["configVersion"], 9, "{query}: {v}");
     }
+}
+
+// ---- API-002, OPS-005, AGT-009 (ADR-284): the cluster-shared configuration endpoints.
+
+/// The settings only an administrator writes.
+const ADMIN_SETTINGS_PATHS: [&str; 9] = [
+    "/api/v1/dnssec/default",
+    "/api/v1/access/default",
+    "/api/v1/agents-settings/default",
+    "/api/v1/updates-settings/default",
+    "/api/v1/probe-settings/default",
+    "/api/v1/drill-settings/default",
+    "/api/v1/clients-settings/default",
+    "/api/v1/filter-settings/default",
+    "/api/v1/kubernetes-settings/default",
+];
+
+/// The settings and zones an operator writes.
+const OPERATOR_SETTINGS_PATHS: [&str; 7] = [
+    "/api/v1/special/default",
+    "/api/v1/slo-settings/default",
+    "/api/v1/upstream-check/default",
+    "/api/v1/local-settings/default",
+    "/api/v1/identify-settings/default",
+    "/api/v1/alerts/settings/default",
+    "/api/v1/zones/home.example.com",
+];
+
+/// A write request as `bearer`.
+fn write_as(bearer: &str, method: &str, uri: &str) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {bearer}"))
+        .header("content-type", "application/json")
+        .body(Body::from(if method == "PUT" { "{}" } else { "" }))
+        .unwrap()
+}
+
+/// `req` as if it came over a connection from `ip`.
+fn from_peer(mut req: Request<Body>, ip: [u8; 4]) -> Request<Body> {
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            ip, 40000,
+        ))));
+    req
+}
+
+/// REQ: API-002, AGT-009 (ADR-284) — the nine settings an administrator alone writes (`[dnssec]`,
+/// `[access]`, `[agents]`, `[updates]`, `[probe]`, `[drill]`, `[clients]`, `[filter]`,
+/// `[kubernetes]`) are refused to a viewer, an operator and an agent token (PUT and DELETE, 403, and
+/// the backend is never asked); an administrator's write reaches the backend. The settings an
+/// operator writes are refused to a viewer and an agent token, and reach the backend from an
+/// operator.
+#[tokio::test]
+async fn api_002_the_admin_only_settings_are_refused_below_admin() {
+    let backend = Arc::new(RemoveBackend::new());
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let viewer = bearer_for(&app, "vic", auth::Role::Viewer, "read");
+    let operator = bearer_for(&app, "olga", auth::Role::Operator, "write");
+    let agent = agent_token(&app, "bot", &["config:read", "config:write:upstreams"]).await;
+    for path in ADMIN_SETTINGS_PATHS {
+        for method in ["PUT", "DELETE"] {
+            for (who, bearer) in [
+                ("viewer", &viewer),
+                ("operator", &operator),
+                ("agent", &agent),
+            ] {
+                let (s, _, v) = send(&app, write_as(bearer, method, path)).await;
+                assert_eq!(s, StatusCode::FORBIDDEN, "{who} {method} {path}: {v}");
+            }
+        }
+    }
+    for path in OPERATOR_SETTINGS_PATHS {
+        for method in ["PUT", "DELETE"] {
+            for (who, bearer) in [("viewer", &viewer), ("agent", &agent)] {
+                let (s, _, v) = send(&app, write_as(bearer, method, path)).await;
+                assert_eq!(s, StatusCode::FORBIDDEN, "{who} {method} {path}: {v}");
+            }
+        }
+    }
+    assert!(backend.writes().is_empty(), "{:?}", backend.writes());
+    // The administrator reaches the backend on every route.
+    for path in ADMIN_SETTINGS_PATHS {
+        for method in ["PUT", "DELETE"] {
+            let (s, _, v) = send(&app, write_as(&app.bearer, method, path)).await;
+            assert_eq!(s, StatusCode::OK, "admin {method} {path}: {v}");
+        }
+    }
+    assert_eq!(backend.writes().len(), 2 * ADMIN_SETTINGS_PATHS.len());
+    // An operator reaches the backend on its own.
+    for path in OPERATOR_SETTINGS_PATHS {
+        for method in ["PUT", "DELETE"] {
+            let (s, _, v) = send(&app, write_as(&operator, method, path)).await;
+            assert_eq!(s, StatusCode::OK, "operator {method} {path}: {v}");
+        }
+    }
+    assert_eq!(
+        backend.writes().len(),
+        2 * (ADMIN_SETTINGS_PATHS.len() + OPERATOR_SETTINGS_PATHS.len())
+    );
+}
+
+/// A backend that answers every managed write the way a cluster whose configuration comes from Git
+/// does.
+struct GitopsBackend {
+    inner: Fake,
+}
+
+impl Backend for GitopsBackend {
+    fake_reads!();
+    fn write_managed(
+        &self,
+        w: ManagedWrite,
+    ) -> BoxFuture<Result<crate::model::ConfigChange, Problem>> {
+        let _ = w;
+        Box::pin(async {
+            Err(Problem::new(
+                crate::problem::Code::GitopsManaged,
+                "this cluster's configuration comes from Git",
+            )
+            .hint("change it in the Git repository"))
+        })
+    }
+}
+
+/// REQ: API-002, OPS-005 (ADR-048, ADR-284) — a write to one of the new settings answers 409
+/// `gitops_managed` when the cluster's configuration comes from Git, for an operator's kind and an
+/// administrator's, a PUT, a DELETE, and a dry run.
+#[tokio::test]
+async fn ops_005_the_new_settings_answer_409_gitops_managed_under_git() {
+    let app = app_over(Arc::new(GitopsBackend {
+        inner: Fake::default(),
+    }));
+    let operator = bearer_for(&app, "olga", auth::Role::Operator, "write");
+    let cases = [
+        ("operator", &operator, "PUT", "/api/v1/special/default"),
+        (
+            "operator",
+            &operator,
+            "DELETE",
+            "/api/v1/zones/home.example.com",
+        ),
+        (
+            "operator",
+            &operator,
+            "PUT",
+            "/api/v1/slo-settings/default?dryRun=true",
+        ),
+        ("admin", &app.bearer, "PUT", "/api/v1/access/default"),
+        ("admin", &app.bearer, "DELETE", "/api/v1/dnssec/default"),
+        (
+            "admin",
+            &app.bearer,
+            "PUT",
+            "/api/v1/updates-settings/default?dryRun=true",
+        ),
+    ];
+    for (who, bearer, method, uri) in cases {
+        let (s, _, v) = send(&app, write_as(bearer, method, uri)).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{who} {method} {uri}: {v}");
+        assert!(
+            v.to_string().contains("gitops_managed"),
+            "{who} {method} {uri}: {v}"
+        );
+    }
+}
+
+/// REQ: API-002 (ADR-284) — `GET /api/v1/system/info` says where the configuration comes from:
+/// `file`, `gitops`, or nothing (an older node).
+#[tokio::test]
+async fn api_002_system_info_says_where_the_configuration_comes_from() {
+    let (app, fake) = app();
+    let (s, _, v) = get(&app, "/api/v1/system/info").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["configSource"], "file", "{v}");
+    *fake.config_source.lock().unwrap() = (true, Some("gitops".into()));
+    let (_, _, v) = get(&app, "/api/v1/system/info").await;
+    assert_eq!(v["configSource"], "gitops", "{v}");
+    *fake.config_source.lock().unwrap() = (true, None);
+    let (_, _, v) = get(&app, "/api/v1/system/info").await;
+    assert!(v.get("configSource").is_none(), "{v}");
+}
+
+/// The entries `config/entries` returns in the tests of the tiers.
+fn tiered_entries() -> Vec<ConfigEntry> {
+    let entry = |kind: &str, name: &str, definition: serde_json::Value| ConfigEntry {
+        kind: kind.into(),
+        name: name.into(),
+        source: "override".into(),
+        definition: Some(definition),
+        credentials: None,
+    };
+    vec![
+        entry(
+            "access",
+            "default",
+            serde_json::json!({ "allowed_networks": ["10.0.0.0/8"] }),
+        ),
+        entry(
+            "agents",
+            "default",
+            serde_json::json!({ "enabled": true, "rate_per_minute": 30 }),
+        ),
+        entry(
+            "updates",
+            "default",
+            serde_json::json!({ "check": true, "index_url": "https://mirror.example/index.json" }),
+        ),
+        entry(
+            "probe",
+            "default",
+            serde_json::json!({ "enabled": true, "targets": ["10.9.8.7:853"] }),
+        ),
+        entry(
+            "drill",
+            "default",
+            serde_json::json!({ "schedule": "monthly", "nodes": ["site:lab"] }),
+        ),
+        entry(
+            "clients_settings",
+            "default",
+            serde_json::json!({ "infrastructure": ["10.20.0.0/16"] }),
+        ),
+        entry(
+            "dnssec",
+            "default",
+            serde_json::json!({ "mode": "validate" }),
+        ),
+        entry(
+            "special",
+            "default",
+            serde_json::json!({ "block_firefox_canary": true }),
+        ),
+        entry(
+            "zone",
+            "lab.example.com",
+            serde_json::json!({ "name": "lab.example.com", "file": "/data/example.zone",
+                "record": [] }),
+        ),
+        entry(
+            "kubernetes_map",
+            "media/deploy/jellyfin",
+            serde_json::json!({ "namespace": "media", "group": "kids" }),
+        ),
+    ]
+}
+
+/// The kinds of the entries of an answer.
+fn kinds_of(v: &serde_json::Value) -> Vec<String> {
+    v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// REQ: API-002, AGT-004 (ADR-284) — `GET /api/v1/config/entries` leaves out the sections an
+/// administrator alone changes (`access`, `agents`, `updates`, `probe`, `drill`,
+/// `clients_settings`) for a viewer, an operator and an agent token, and a zone's `file` path too;
+/// the MCP resource `telltale://config` reads through the same route; an administrator sees it all;
+/// the other kinds, `kind=kubernetes_map` among them, are as before.
+#[tokio::test]
+async fn api_002_config_entries_show_the_admin_only_sections_to_admins_only() {
+    let backend = Arc::new(RemoveBackend::new());
+    *backend.entries.lock().unwrap() = tiered_entries();
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let viewer = bearer_for(&app, "vic", auth::Role::Viewer, "read");
+    let operator = bearer_for(&app, "olga", auth::Role::Operator, "write");
+    let agent = agent_token(&app, "reader", &["config:read"]).await;
+    let get_as = |bearer: &str, uri: &str| {
+        Request::get(uri)
+            .header("authorization", format!("Bearer {bearer}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let admin_only = [
+        "access",
+        "agents",
+        "updates",
+        "probe",
+        "drill",
+        "clients_settings",
+    ];
+    for (who, bearer) in [
+        ("viewer", &viewer),
+        ("operator", &operator),
+        ("agent", &agent),
+    ] {
+        let (s, _, v) = send(&app, get_as(bearer, "/api/v1/config/entries")).await;
+        assert_eq!(s, StatusCode::OK, "{who}: {v}");
+        let kinds = kinds_of(&v);
+        for k in admin_only {
+            assert!(!kinds.iter().any(|x| x == k), "{who} sees {k}: {v}");
+        }
+        for k in ["dnssec", "special", "zone", "kubernetes_map"] {
+            assert!(kinds.iter().any(|x| x == k), "{who} misses {k}: {v}");
+        }
+        let text = v.to_string();
+        for secret in [
+            "mirror.example",
+            "10.9.8.7",
+            "10.20.0.0",
+            "/data/example.zone",
+        ] {
+            assert!(!text.contains(secret), "{who} sees {secret}: {v}");
+        }
+        let zone = v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "zone")
+            .unwrap();
+        assert_eq!(zone["definition"]["name"], "lab.example.com", "{who}: {v}");
+        assert!(zone["definition"].get("file").is_none(), "{who}: {v}");
+        // A kind asked for by name.
+        let (_, _, v) = send(&app, get_as(bearer, "/api/v1/config/entries?kind=access")).await;
+        assert!(kinds_of(&v).is_empty(), "{who}: {v}");
+        let (s, _, v) = send(
+            &app,
+            get_as(bearer, "/api/v1/config/entries?kind=kubernetes_map"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{who}: {v}");
+        assert_eq!(kinds_of(&v), ["kubernetes_map"], "{who}: {v}");
+    }
+    // The administrator sees everything, a zone's file included.
+    let (_, _, v) = get(&app, "/api/v1/config/entries").await;
+    let kinds = kinds_of(&v);
+    for k in admin_only {
+        assert!(kinds.iter().any(|x| x == k), "admin misses {k}: {v}");
+    }
+    let text = v.to_string();
+    assert!(
+        text.contains("/data/example.zone") && text.contains("mirror.example"),
+        "{v}"
+    );
+    // The MCP resource reads the same route: an agent token gets none of it.
+    let read_resource = |bearer: &str| {
+        Request::post("/mcp")
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(Body::from(
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "resources/read",
+                    "params": {"uri": "telltale://config"}})
+                .to_string(),
+            ))
+            .unwrap()
+    };
+    let (s, _, v) = send(&app, read_resource(&agent)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let text = v.to_string();
+    assert!(
+        text.contains("jellyfin"),
+        "the resource has the other entries: {v}"
+    );
+    for secret in [
+        "mirror.example",
+        "10.9.8.7",
+        "10.20.0.0",
+        "/data/example.zone",
+    ] {
+        assert!(!text.contains(secret), "the resource shows {secret}: {v}");
+    }
+}
+
+/// A backend whose settings writes answer with a mirror address that carries a login, as a
+/// configuration file's section can.
+struct MirrorBackend {
+    inner: Fake,
+}
+
+impl Backend for MirrorBackend {
+    fake_reads!();
+    fn write_managed(
+        &self,
+        w: ManagedWrite,
+    ) -> BoxFuture<Result<crate::model::ConfigChange, Problem>> {
+        let applied = !w.dry_run;
+        Box::pin(async move {
+            Ok(serde_json::from_value(serde_json::json!({
+                "applied": applied, "configVersion": 3,
+                "before": { "check": true, "index_url": "https://user:pw-9999@mirror.example/index.json" },
+                "after": { "check": false, "index_url": "https://user:pw-9999@mirror.example/index.json" },
+                "warnings": []
+            }))
+            .unwrap())
+        })
+    }
+}
+
+/// REQ: API-002, OPS-004 (ADR-284) — a login in the update mirror's address (one a configuration
+/// file holds) is not echoed: not in the answer to a write, a dry run, the replay of its
+/// Idempotency-Key, or the audit entry; the host stays.
+#[tokio::test]
+async fn api_002_the_update_mirror_login_is_not_echoed() {
+    let app = app_over(Arc::new(MirrorBackend {
+        inner: Fake::default(),
+    }));
+    let put = |dry: &str| {
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/api/v1/updates-settings/default{dry}"))
+            .header("authorization", format!("Bearer {}", app.bearer))
+            .header("content-type", "application/json")
+            .header("idempotency-key", "mirror-key-1")
+            .body(Body::from(r#"{"check": false}"#))
+            .unwrap()
+    };
+    let (s, _, v) = send(&app, put("?dryRun=true")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(!v.to_string().contains("pw-9999"), "{v}");
+    let (s, _, first) = send(&app, put("")).await;
+    assert_eq!(s, StatusCode::OK, "{first}");
+    let (s, h, replay) = send(&app, put("")).await;
+    assert_eq!(s, StatusCode::OK, "{replay}");
+    assert_eq!(h["idempotency-replayed"], "true");
+    for (what, v) in [("write", &first), ("replay", &replay)] {
+        let text = v.to_string();
+        assert!(!text.contains("pw-9999"), "{what}: {v}");
+        assert!(
+            text.contains("mirror.example"),
+            "{what}: the host stays: {v}"
+        );
+    }
+    let (s, _, audit) = get(&app, "/api/v1/audit").await;
+    assert_eq!(s, StatusCode::OK, "{audit}");
+    let text = audit.to_string();
+    assert!(text.contains("updates.put"), "{audit}");
+    assert!(!text.contains("pw-9999"), "{audit}");
+}
+
+/// REQ: API-002, OPS-004 (ADR-284) — the password of a mirror address's user part reads `(hidden)`,
+/// its host, path and query stay; an address without a login is as it was.
+#[test]
+fn api_002_the_update_mirror_address_hides_a_login() {
+    let hide = |url: &str| {
+        let mut v = serde_json::json!({ "check": true, "index_url": url });
+        crate::secret_fields::hide_credentials("updates", &mut v);
+        v["index_url"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(
+        hide("https://user:pw-9999@mirror.example/i.json?c=stable"),
+        "https://user:(hidden)@mirror.example/i.json?c=stable"
+    );
+    assert_eq!(
+        hide("https://key-1234@mirror.example/i.json"),
+        "https://(hidden)@mirror.example/i.json"
+    );
+    for plain in [
+        "https://mirror.example/i.json?c=stable",
+        "mirror.example/i.json",
+    ] {
+        assert_eq!(hide(plain), plain);
+    }
+}
+
+/// REQ: API-002, OPS-009 (ADR-284) — `[access] allowed_networks` also limits who reaches the API
+/// and the web interface, so a list that leaves out the address of the request itself is refused
+/// (422, naming the address; a dry run too) and nothing reaches the backend; a list that holds the
+/// caller's address, `0.0.0.0/0` (which only warns), an empty list (the configuration's own check
+/// refuses it), and a caller whose address isn't known are left to the backend.
+#[tokio::test]
+async fn api_002_an_access_list_that_leaves_the_caller_out_is_refused() {
+    let backend = Arc::new(RemoveBackend::new());
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let put = |ip: Option<[u8; 4]>, networks: &str, dry: &str| {
+        let req = Request::builder()
+            .method("PUT")
+            .uri(format!("/api/v1/access/default{dry}"))
+            .header("authorization", format!("Bearer {}", app.bearer))
+            .header("content-type", "application/json")
+            .body(Body::from(format!(r#"{{"allowed_networks": {networks}}}"#)))
+            .unwrap();
+        match ip {
+            Some(ip) => from_peer(req, ip),
+            None => req,
+        }
+    };
+    let caller = Some([192, 168, 1, 5]);
+    for dry in ["", "?dryRun=true"] {
+        let (s, _, v) = send(&app, put(caller, r#"["10.0.0.0/8"]"#, dry)).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{dry}: {v}");
+        assert!(
+            v["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("192.168.1.5")),
+            "{dry}: names the address: {v}"
+        );
+        assert!(
+            v["hint"]
+                .as_str()
+                .is_some_and(|d| d.contains("192.168.1.5/32")),
+            "{dry}: says what to change: {v}"
+        );
+    }
+    assert!(backend.writes().is_empty(), "{:?}", backend.writes());
+    // What reaches the backend.
+    for (ip, networks) in [
+        (caller, r#"["192.168.1.0/24"]"#),
+        (caller, r#"["10.0.0.0/8", "192.168.1.5/32"]"#),
+        (Some([10, 1, 2, 3]), r#"["10.0.0.0/8"]"#),
+        (caller, r#"["0.0.0.0/0"]"#),
+        (caller, "[]"),
+        (None, r#"["10.0.0.0/8"]"#),
+    ] {
+        let (s, _, v) = send(&app, put(ip, networks, "")).await;
+        assert_eq!(s, StatusCode::OK, "{ip:?} {networks}: {v}");
+    }
+    assert_eq!(backend.writes().len(), 6);
+}
+
+/// REQ: API-002, OPS-009 (ADR-284) — a DELETE of the stored `[access]` puts the configuration
+/// file's list back, so it is refused (422, naming the address; a dry run too) when that list
+/// leaves out the address of the request itself, and nothing reaches the backend; a file list that
+/// holds the caller, an empty one, a caller whose address isn't known, and a backend that doesn't
+/// say what the files hold are left to the backend.
+#[tokio::test]
+async fn api_002_reverting_the_access_list_to_one_that_leaves_the_caller_out_is_refused() {
+    let backend = Arc::new(RemoveBackend::new());
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let files = |networks: &[&str]| {
+        Some(telltale_config::AccessConfig {
+            allowed_networks: networks
+                .iter()
+                .map(|n| telltale_config::Cidr::parse(n).unwrap())
+                .collect(),
+        })
+    };
+    let delete = |ip: Option<[u8; 4]>, dry: &str| {
+        let req = Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/v1/access/default{dry}"))
+            .header("authorization", format!("Bearer {}", app.bearer))
+            .body(Body::empty())
+            .unwrap();
+        match ip {
+            Some(ip) => from_peer(req, ip),
+            None => req,
+        }
+    };
+    let caller = Some([192, 168, 1, 5]);
+    // The file's list is 10.0.0.0/8: a caller at 192.168.1.5 would be locked out.
+    *backend.file_access.lock().unwrap() = files(&["10.0.0.0/8"]);
+    for dry in ["", "?dryRun=true"] {
+        let (s, _, v) = send(&app, delete(caller, dry)).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{dry}: {v}");
+        assert!(
+            v["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("192.168.1.5")),
+            "{dry}: names the address: {v}"
+        );
+        assert!(
+            v["hint"]
+                .as_str()
+                .is_some_and(|d| d.contains("192.168.1.5/32")),
+            "{dry}: says what to change: {v}"
+        );
+    }
+    assert!(backend.writes().is_empty(), "{:?}", backend.writes());
+    // What reaches the backend.
+    let cases: [(Option<[u8; 4]>, Option<telltale_config::AccessConfig>); 5] = [
+        (caller, files(&["10.0.0.0/8", "192.168.1.0/24"])),
+        (Some([10, 1, 2, 3]), files(&["10.0.0.0/8"])),
+        (caller, files(&[])),
+        (None, files(&["10.0.0.0/8"])),
+        (caller, None),
+    ];
+    for (ip, list) in &cases {
+        *backend.file_access.lock().unwrap() = list.clone();
+        let (s, _, v) = send(&app, delete(*ip, "")).await;
+        assert_eq!(s, StatusCode::OK, "{ip:?} {list:?}: {v}");
+    }
+    assert_eq!(backend.writes().len(), cases.len());
+}
+
+/// REQ: API-002, AGT-004 (ADR-284) — `GET /api/v1/zones` shows the path of a zone's `file` to an
+/// administrator only (as `GET /api/v1/config/entries` does); a viewer, an operator and an agent
+/// token get the zone without it, and the rest of the zone as it was.
+#[tokio::test]
+async fn api_002_the_zone_list_shows_a_files_path_to_admins_only() {
+    let backend = Arc::new(RemoveBackend::new());
+    *backend.zones.lock().unwrap() = vec![crate::model::ZoneInfo {
+        name: "lab.example.com".into(),
+        groups: Vec::new(),
+        records: 12,
+        file: Some("/data/example.zone".into()),
+        negative_ttl_seconds: 300,
+    }];
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let viewer = bearer_for(&app, "vic", auth::Role::Viewer, "read");
+    let operator = bearer_for(&app, "olga", auth::Role::Operator, "write");
+    let agent = agent_token(&app, "reader", &["config:read"]).await;
+    for (who, bearer) in [
+        ("viewer", &viewer),
+        ("operator", &operator),
+        ("agent", &agent),
+    ] {
+        let req = Request::get("/api/v1/zones")
+            .header("authorization", format!("Bearer {bearer}"))
+            .body(Body::empty())
+            .unwrap();
+        let (s, _, v) = send(&app, req).await;
+        assert_eq!(s, StatusCode::OK, "{who}: {v}");
+        assert_eq!(v["items"][0]["name"], "lab.example.com", "{who}: {v}");
+        assert_eq!(v["items"][0]["records"], 12, "{who}: {v}");
+        assert!(v["items"][0].get("file").is_none(), "{who}: {v}");
+        assert!(!v.to_string().contains("/data/example.zone"), "{who}: {v}");
+    }
+    let (s, _, v) = get(&app, "/api/v1/zones").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["items"][0]["file"], "/data/example.zone", "admin: {v}");
 }

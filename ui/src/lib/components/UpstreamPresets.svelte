@@ -7,9 +7,11 @@
   import { num } from '../format';
   import { currentMode } from '../mode.svelte';
   import { can } from '../session.svelte';
+  import { gitops, syncGitopsFromCluster } from '../gitops.svelte';
   import { GROUP, groupOf, groupPlan, rowsFor, upstreamBody, type GroupMode } from '../upstreamPresets';
   import Drawer from './Drawer.svelte';
   import ErrorNote from './ErrorNote.svelte';
+  import GitopsNotice from './GitopsNotice.svelte';
   import HelpButton from './HelpButton.svelte';
   import KeepInGit from './KeepInGit.svelte';
   import { tr } from '../i18n';
@@ -56,7 +58,9 @@
       const [c] = await Promise.all([api.upstreamPresets(), loadStored()]);
       catalog = c;
       if (can('operator')) {
-        const git = (await api.cluster()).authority === 'gitops';
+        const c = await api.cluster();
+        syncGitopsFromCluster(c);
+        const git = c.authority === 'gitops';
         canAdd = !git;
         fromGit = git;
       }
@@ -222,6 +226,8 @@
 {#if catalog}
   {#if fromGit}
     <p class="notice warn small git-note" role="note" data-testid="suggested-git-note">{t("This cluster's configuration comes from Git, so nothing is added from this tab. To use one of these, add it to the configuration in your Git repository.")}</p>
+  {:else if gitops.nodeManaged}
+    <GitopsNotice mode="node" />
   {/if}
   <div class="sec-head">
     <h3>{t('Ready-made setups')}<HelpButton id="suggested-upstreams" /></h3>

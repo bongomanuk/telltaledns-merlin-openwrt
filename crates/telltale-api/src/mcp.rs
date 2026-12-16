@@ -2267,7 +2267,7 @@ pub fn resources() -> Vec<Resource> {
             uri: "telltale://config",
             name: "config",
             title: "Configuration (redacted)",
-            description: "The running configuration as the API shows it, without secrets (a header's value, a plugin's argument, and the password and query values in an address read `(hidden)`): upstreams, upstream groups, lists, and groups (with where each comes from), devices, local names, forwarded domains, and quick rules.",
+            description: "The running configuration as the API shows it, without secrets (a header's value, a plugin's argument, and the password and query values in an address read `(hidden)`): upstreams, upstream groups, lists, and groups (with where each comes from), devices, local names, forwarded domains, and quick rules. The sections only an administrator changes (access, agent settings, updates, probe, drill, client identification) are not part of it.",
             reads: &[
                 ("entries", "/api/v1/config/entries"),
                 ("devices", "/api/v1/clients"),

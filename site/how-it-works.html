@@ -48,7 +48,7 @@
         <rect x="684" y="40" width="160" height="100" rx="14" class="svg-box"/>
         <text x="764" y="78" text-anchor="middle" class="svg-text">⑤ Upstream</text>
         <text x="764" y="100" text-anchor="middle" class="svg-sub">hedged, deduplicated</text>
-        <text x="764" y="118" text-anchor="middle" class="svg-sub">UDP · TCP · DoT · DoH</text>
+        <text x="764" y="118" text-anchor="middle" class="svg-sub">DoT · DoH · DoQ · recursive</text>
 
         <rect x="900" y="40" width="150" height="100" rx="14" class="svg-box"/>
         <text x="975" y="78" text-anchor="middle" class="svg-text">⑥ Respond</text>
@@ -72,7 +72,7 @@
     <div>
       <p class="eyebrow">Threads</p>
       <h2>Every core on its own</h2>
-      <p class="muted">Each worker thread owns a <code>SO_REUSEPORT</code> socket, so the kernel spreads clients across cores with no shared queue. Workers meet only at the cache, which is split into 64+ independently locked shards. Cache misses, TCP, DoT, and DoH run on a small async runtime.</p>
+      <p class="muted">Each worker thread owns a <code>SO_REUSEPORT</code> socket, so the kernel spreads clients across cores with no shared queue. Workers meet only at the cache, which is split into 64+ independently locked shards. Cache misses, TCP, DoT, DoH (HTTP/2 and HTTP/3), and DoQ run on a small async runtime.</p>
       <p class="muted">Measured: <b>3.58×</b> throughput going from 1 to 4 workers.</p>
     </div>
     <figure class="figure">
@@ -149,7 +149,7 @@
     <div>
       <p class="eyebrow">Upstreams</p>
       <h2>Hedged, not hopeful</h2>
-      <p class="muted">If an upstream hasn't answered within about 3× its usual time, the next one is asked <i>in parallel</i>. The first good answer wins. A server that fails three times in a row is benched, then probed again later, and probes never make a client wait.</p>
+      <p class="muted">If an upstream hasn't answered within about 3× its usual time, the next one is asked <i>in parallel</i>. The first good answer wins. A server that fails three times in a row is benched (up to <code>max_backoff_secs</code>, 10 to 300 s), then probed again later, and probes never make a client wait. Backup upstreams (<code>backup = [...]</code>) stay quiet until every regular member is benched, and an administrator can run a live failover test to verify they answer.</p>
       <p class="muted">With one of two upstreams completely dead: <b>0 failed queries</b>, and p99 within 1.04–1.15× of normal.</p>
     </div>
     <figure class="figure">
@@ -263,8 +263,8 @@
       <p class="eyebrow">Sign-in</p>
       <h2>Locked until you set it up</h2>
       <p class="muted">There is no default password. On first start TelltaleDNS creates a one-time setup token, readable only by its own user, and whoever has it creates the first admin. Kubernetes and Ansible installs can create that admin from a secret instead.</p>
-      <p class="muted">The web UI is part of the binary, about 90 KiB compressed: a dashboard, a searchable query log with a "Why?" button on every row and a live view that streams queries as they happen, and pages for lists, devices and groups, upstreams, names on your network, the cluster, users, and API tokens. It follows your light or dark theme and works on a phone. Charts reach back 400 days from a small on-disk history, and a ready-made Grafana dashboard covers the Prometheus metrics.</p>
-      <p class="muted">People sign in with a password and, if they like, an authenticator app, or with the identity provider they already use (Keycloak, Authentik, any OpenID Connect provider), which also decides their role. Scripts, dashboards, and AI agents get their own tokens, limited to reading if that is all they need. Prometheus and home dashboards can use HTTP Basic, but only for accounts where an admin turned it on. Each user is a viewer, an operator, or an admin, and every change they make lands in a tamper-evident audit log.</p>
+      <p class="muted">The web UI is part of the binary (within a 425 KiB gzipped budget for the core bundle, plus optional language packs for French, Russian, and Simplified Chinese): a dashboard, a searchable query log with a "Why?" button on every row and a live view that streams queries as they happen, and pages for lists, devices and groups, upstreams, names on your network and inline zones, the cluster, alerts, users, API tokens, and settings. It follows your light or dark theme and works on a phone. Charts reach back 400 days from a small on-disk history, and a ready-made Grafana dashboard covers the Prometheus metrics.</p>
+      <p class="muted">People sign in with a password and, if they like, an authenticator app, or with the identity provider they already use (Keycloak, Authentik, any OpenID Connect provider, with opt-in automatic sign-in start when there is one provider), which also decides their role. Scripts, dashboards, and AI agents get their own tokens—either role-based or with chosen permissions and per-token rate limits. Prometheus and home dashboards can use HTTP Basic, but only for accounts where an admin turned it on. Each user is a viewer, an operator, or an admin, and every change they make lands in a tamper-evident audit log.</p>
     </div>
   </div>
 </section>
@@ -300,9 +300,9 @@
   <div class="grid">
     <div class="card"><h3>DNSSEC</h3><p>Validates signatures itself, with negative trust anchors for broken domains, and says why a lookup failed (extended DNS errors).</p></div>
     <div class="card"><h3>Serve-stale and prefetch</h3><p>Popular names are refreshed before they expire, expired answers keep flowing while upstreams are down, and the cache survives a restart.</p></div>
-    <div class="card"><h3>Encrypted DNS for devices</h3><p>DNS over TLS and HTTPS listeners with certificates reloaded on the fly, and PROXY protocol v2 so a load balancer doesn't hide clients.</p></div>
+    <div class="card"><h3>Encrypted DNS for devices</h3><p>DNS over TLS, HTTPS (HTTP/2 and HTTP/3), and QUIC listeners with hybrid post-quantum key exchange, certificates reloaded on the fly, client IDs, and PROXY protocol v2 so a load balancer doesn't hide clients.</p></div>
     <div class="card"><h3>Moving in</h3><p><code>telltale import pihole</code> reads a Teleporter export; <code>telltale import technitium</code> reads a live server. Both write a config file with notes on what didn't carry over.</p></div>
-    <div class="card"><h3>Backups</h3><p>One <code>.ttbk</code> archive with your configuration, users, devices, audit log, and statistics history (the query log optional), checksummed so a restore verifies every file before it writes any.</p></div>
+    <div class="card"><h3>Backups and settings export</h3><p>One <code>.ttbk</code> archive with your configuration, users, devices, audit log, and statistics history (the query log optional), checksummed so a restore verifies every file before it writes any — plus portable TOML export and previewed import of hand-made settings (no secrets) for cloning setups across installs.</p></div>
     <div class="card"><h3>AI agents</h3><p>Agent tokens with narrow scopes, a reason on every change, rate limits, and a kill switch. An MCP server (<code>/mcp</code>) gives assistants tools to look around and to plan changes, which take effect only when applied, and only after you approve them if you want that.</p></div>
     <div class="card"><h3>Versions and updates</h3><p>Every build knows its version and commit, checks a signed release index daily (optional), and tells you how to update for the way you installed it.</p></div>
     <div class="card"><h3>Anomalies</h3><p>Learns each device's normal pattern and points out query spikes, bursts of new domains, and regular phone-home beacons, with the evidence. Findings never block anything on their own.</p></div>

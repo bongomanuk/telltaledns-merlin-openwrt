@@ -69,15 +69,85 @@
       .join(' · ');
 
   // REQ: API-002 (T7.5) — add and change upstreams and upstream groups here.
+  const headersText = (v: unknown) =>
+    v && typeof v === 'object' && !Array.isArray(v)
+      ? Object.entries(v as Record<string, unknown>)
+          .map(([k, val]) => `${k}: ${String(val ?? '')}`)
+          .join('\n')
+      : '';
+  function headersFrom(s: string): Record<string, string> | undefined {
+    const out: Record<string, string> = {};
+    let count = 0;
+    for (const raw of s.split('\n')) {
+      const line = raw.trim();
+      if (!line) continue;
+      const i = line.indexOf(':');
+      const name = i > 0 ? line.slice(0, i).trim() : '';
+      if (!name) throw new Error(t('"{line}": write one header per line as "Name: value".', { line }));
+      out[name] = line.slice(i + 1).trim();
+      count++;
+    }
+    return count ? out : undefined;
+  }
   const upstreamFields: Field[] = [
     { key: 'url', label: t('Address'), type: 'text', placeholder: t('tls://9.9.9.9 or https://dns.quad9.net/dns-query'),
       // REQ: UPS-011 (ADR-180) — plugin upstreams are the config file's.
-      help: t('udp://, tcp://, tls:// (DNS over TLS), https:// (DNS over HTTPS), or quic://. Plugin upstreams (exec://, unix://) are defined in the config file.') },
+      help: t('udp://, tcp://, tls:// (DNS over TLS), https:// (DNS over HTTPS), h3://, quic://, sdns:// (DNSCrypt), or recursive://. Plugin upstreams (exec://, unix://) are defined in the config file.') },
     { key: 'tls_server_name', label: t('TLS server name'), type: 'text', placeholder: 'dns.quad9.net', advanced: true,
       help: t('The name on the server certificate, for tls:// and quic:// addresses given by IP.') },
-    { key: 'timeout_ms', label: t('Timeout (ms)'), type: 'number', placeholder: '2000', advanced: true },
+    { key: 'timeout_ms', label: t('Timeout (ms)'), type: 'number', placeholder: '400', advanced: true },
+    { key: 'bootstrap', label: t('Bootstrap DNS servers'), type: 'lines', placeholder: '9.9.9.9\n1.1.1.1', advanced: true,
+      help: t('One IP address per line, used to resolve a hostname in the upstream address.') },
+    { key: 'weight', label: t('Weight'), type: 'number', placeholder: '1', advanced: true,
+      help: t('Relative weight for the weighted group strategy (at least 1).') },
+    { key: 'max_backoff_secs', label: t('Max backoff (seconds)'), type: 'number', placeholder: '300', advanced: true,
+      help: t('Longest wait before re-checking a benched upstream (10 to 300 seconds).') },
+    { key: 'http_version', label: t('HTTP version'), type: 'select', options: ['auto', '2', '3'], optionLabels: { auto: 'auto', '2': 'HTTP/2', '3': 'HTTP/3' }, advanced: true,
+      help: t('For https:// upstreams only. auto tries HTTP/3 via Alt-Svc and falls back to HTTP/2.') },
+    { key: 'doh_method', label: t('DoH HTTP method'), type: 'select', options: ['post', 'get'], advanced: true,
+      help: t('For DoH upstreams: post (default) or get (?dns= query parameter).') },
+    { key: 'headers', label: t('Extra HTTP headers'), type: 'lines', placeholder: t('Authorization: Bearer token'), advanced: true,
+      help: t('For DoH upstreams only: one "Name: value" per line.'), toText: headersText, fromText: headersFrom },
+    { key: 'pool_size', label: t('Connection pool size'), type: 'number', placeholder: '4', advanced: true },
+    { key: 'idle_timeout_ms', label: t('Idle timeout (ms)'), type: 'number', placeholder: '30000', advanced: true },
+    { key: 'spki_pins', label: t('SPKI pins'), type: 'lines', placeholder: '47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=', advanced: true,
+      help: t('Base64 SHA-256 public-key pins (44 characters ending in =), one per line.') },
+    { key: 'tls_insecure_skip_verify', label: t('Skip TLS certificate verification'), type: 'bool', advanced: true,
+      help: t('Turns off certificate checks for this server.') },
+    { key: 'ecs', label: t('EDNS Client Subnet (ECS)'), type: 'text', placeholder: '203.0.113.0/24', advanced: true,
+      help: t('strip (default), client (each public client’s /24 or /56), or a fixed subnet like 203.0.113.0/24.') },
+    { key: 'proxy', label: t('Proxy'), type: 'text', placeholder: 'socks5://127.0.0.1:9050', advanced: true,
+      help: t('socks5://host:port or http://host:port proxy for tcp://, tls://, https:// (or udp:// via socks5://).') },
+    { key: 'relay', label: t('DNSCrypt relay'), type: 'text', placeholder: '203.0.113.7:443', advanced: true,
+      help: t('For sdns:// upstreams only: a relay stamp (sdns://…) or ip:port.') },
+    { key: 'loop_tag', label: t('Loop-detection tag'), type: 'bool', initial: true, defaultTrue: true, advanced: true,
+      help: t('Send EDNS option 65429 to catch forwarding loops (on by default; turn off only for a resolver that drops unknown EDNS options).') },
+    { key: 'labels', label: t('Labels'), type: 'lines', placeholder: t('primary\neu-west'), advanced: true,
+      help: t('Free-form labels, one per line.') },
+    { key: 'node_only', label: t('This node only'), type: 'bool', advanced: true,
+      help: t('Keep this upstream on this node instead of sharing it with the cluster.') },
+    { key: 'recursive.ipv6', label: t('Recursive: query over IPv6'), type: 'bool', advanced: true,
+      help: t('For recursive:// upstreams: also ask authoritative servers over IPv6.') },
+    { key: 'recursive.qname_minimization', label: t('Recursive: QNAME minimization'), type: 'bool', initial: true, defaultTrue: true, advanced: true,
+      help: t('For recursive:// upstreams: send only the minimum labels each authoritative server needs (RFC 9156).') },
+    { key: 'recursive.case_randomization', label: t('Recursive: 0x20 case randomization'), type: 'bool', advanced: true,
+      help: t('For recursive:// upstreams: send query names in random letter case and check that the answer repeats it.') },
+    { key: 'recursive.stub_zone', label: t('Recursive: stub zone'), type: 'text', placeholder: t('corp.example'), advanced: true,
+      help: t('For recursive:// upstreams: domain answered iteratively from the stub servers below instead of the root.') },
+    { key: 'recursive.stub_servers', label: t('Recursive: stub servers'), type: 'lines', placeholder: '10.0.0.53', advanced: true,
+      help: t('For recursive:// stub zones: authoritative server IP addresses, one per line.') },
   ];
   const names = $derived(upstreams.map((u) => u.name).filter((n) => !n.startsWith('forward:')));
+  const upstreamGroupNames = $derived([...new Set(upstreams.flatMap((u) => u.groups))].filter((g) => !g.startsWith('forward:')).sort());
+  // REQ: OBS-019, API-002 (ADR-284) — `[upstream_check]` second-opinion sampling.
+  const upstreamCheckFields = $derived<Field[]>([
+    { key: 'sample_every', label: t('Sample 1 in N queries'), type: 'number', placeholder: '0',
+      help: t('0 disables second opinions. For example, 1000 checks 1 in 1,000 forwarded queries against another upstream.') },
+    { key: 'reference', label: t('Reference upstream group'), type: 'select', options: upstreamGroupNames,
+      help: t('Leave on (default) to ask another upstream in the same group.') },
+    { key: 'keep', label: t('Disagreements kept'), type: 'number', placeholder: '100', advanced: true,
+      help: t('Recent disagreements kept for the table above (1 to 1000).') },
+  ]);
   const groupFields = $derived<Field[]>([
     { key: 'members', label: t('Upstreams'), type: 'multi', options: names },
     // REQ: UPS-013 (ADR-264, T44.2) — upstreams asked only while every regular member is benched, in the order they are ticked. The
@@ -87,6 +157,10 @@
       help: t('Backups are asked only while every regular member is benched, in the order they were chosen.') },
     { key: 'strategy', label: t('Strategy'), type: 'select', options: ['failover', 'round_robin', 'weighted', 'fastest', 'parallel'],
       help: t('failover: in order, the next on failure. fastest: the quickest lately. parallel: ask several, take the first answer.') },
+    { key: 'parallel_fanout', label: t('Parallel fanout'), type: 'number', placeholder: '2', advanced: true,
+      help: t('For strategy parallel: how many members to race at once (from 2 up to the number of members).') },
+    { key: 'node_only', label: t('This node only'), type: 'bool', advanced: true,
+      help: t('Keep this group on this node (required when any member or backup is node-only).') },
   ]);
   // The words of the rows are read once, here: language is fixed for the life of the page.
   const otherAddresses = t('other addresses');
@@ -292,6 +366,9 @@
       {t('Backups are asked only while every regular member is benched, in the order they were chosen.')}
     {/snippet}
   </ConfigEditor>
+  <ConfigEditor kind="upstream_check" path="upstream-check" singleton title={t('Second opinions')} noun={t('upstream check settings')} help="upstream-checks" fields={upstreamCheckFields}
+    summary={(d) => Number(d.sample_every ?? 0) > 0 ? t('1 in {n} queries{ref}', { n: String(d.sample_every), ref: d.reference ? ` · ${String(d.reference)}` : '' }) : t('off')}
+    onchanged={reload} />
   <p class="muted small">
     <T ctx="upstreams" msg={'To send one domain to a different server (a work network, your router), add a forwarded domain on the <link>Names on my network</link> page.'} {link} /><HelpButton id="routes" />
   </p>

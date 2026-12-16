@@ -97,7 +97,12 @@ function newKey(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export type EntryPath = 'upstreams' | 'upstream-groups' | 'lists' | 'groups' | 'alerts/destinations' | 'alerts/rules' | 'schedules' | 'anomaly-mutes' | 'ratelimit' | 'exclusions' | 'simulate-settings' | 'reverse-dns' | 'cluster/rollout-settings' | 'routers' | 'listen-interfaces' | 'outbound-proxy';
+export type EntryPath = 'upstreams' | 'upstream-groups' | 'lists' | 'groups' | 'alerts/destinations' | 'alerts/rules' | 'alerts/settings' | 'schedules' | 'anomaly-mutes' | 'ratelimit' | 'exclusions' | 'simulate-settings' | 'reverse-dns' | 'cluster/rollout-settings' | 'routers' | 'listen-interfaces' | 'outbound-proxy' | 'kubernetes/map' | 'dnssec' | 'special' | 'slo-settings' | 'upstream-check' | 'local-settings' | 'identify-settings' | 'zones' | 'access' | 'agents-settings' | 'updates-settings' | 'probe-settings' | 'drill-settings' | 'clients-settings' | 'filter-settings' | 'kubernetes-settings';
+
+function encodeEntryName(path: EntryPath, name: string): string {
+  // REQ: FLT-017 — kubernetes/map keys keep their slashes (`namespace/kind/name`).
+  return path === 'kubernetes/map' ? name.split('/').map(encodeURIComponent).join('/') : encodeURIComponent(name);
+}
 
 const get = <T>(path: string, query?: Query) => call<T>('GET', path, { query });
 const post = <T>(path: string, body?: unknown) => call<T>('POST', path, { body: body ?? {} });
@@ -482,7 +487,7 @@ export const api = {
   configEntries: (kind?: string) => get<S['Items_ConfigEntry']>('/config/entries', { kind }),
   // `ifMatch` (REQ: UPS-004): the configuration version the change is made on; the server refuses it if the configuration moved since.
   putEntry: (path: EntryPath, name: string, body: Record<string, unknown>, dryRun = false, simulate?: string, ifMatch?: number) =>
-    call<S['ConfigChange']>('PUT', `/${path}/${encodeURIComponent(name)}`, {
+    call<S['ConfigChange']>('PUT', `/${path}/${encodeEntryName(path, name)}`, {
       body,
       query: { dryRun: dryRun || undefined, simulate: dryRun ? simulate : undefined },
       headers: dryRun ? {} : { 'idempotency-key': newKey(), ...(ifMatch === undefined ? {} : { 'if-match': `"${ifMatch}"` }) },
@@ -499,7 +504,7 @@ export const api = {
     return Number(version);
   },
   deleteEntry: (path: EntryPath, name: string) =>
-    call<S['ConfigChange']>('DELETE', `/${path}/${encodeURIComponent(name)}`, { headers: { 'idempotency-key': newKey() } }),
+    call<S['ConfigChange']>('DELETE', `/${path}/${encodeEntryName(path, name)}`, { headers: { 'idempotency-key': newKey() } }),
   deleteRule: (id: string) =>
     call<S['ConfigChange']>('DELETE', `/rules/${encodeURIComponent(id)}`, { headers: { 'idempotency-key': newKey() } }),
   deleteClient: (name: string) =>

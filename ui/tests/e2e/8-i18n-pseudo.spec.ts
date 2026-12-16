@@ -1701,7 +1701,7 @@ test('api_012 pseudo locale leaves no literal text: names on my network, its zon
   await expect(page.locator('.drawer input[name="name"]')).toHaveAttribute('readonly', '');
   expect(await leftovers(page), 'a name edited (the name is read only)').toEqual([]);
   await page.keyboard.press('Escape');
-  await page.locator('.actions button').last().click();
+  await page.locator('.row.actions button').last().click();
   await page.locator('input[name="domain"]').fill('corp.example');
   await page.locator('input[name="servers"]').fill('10.0.0.53');
   await page.locator('input[name="stub"]').check();

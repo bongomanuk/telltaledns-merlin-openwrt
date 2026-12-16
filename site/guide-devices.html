@@ -38,7 +38,7 @@
   <p>Each query's device is recognized first, then given its groups. The first match wins:</p>
   <ol class="steps">
     <li class="step"><b>Client ID</b> (<code>id:…</code>), from the DoH URL path <code>/dns-query/&lt;id&gt;</code> or the DoT/DoH server name <code>&lt;id&gt;.dns.example.com</code>.</li>
-    <li class="step"><b>MAC address</b>, from a trusted router's EDNS option, or from the MAC table: the kernel's neighbor table (ARP and IPv6 NDP, read every 60 s), then the MAC addresses your routers report (<a href="#supported-routers">UniFi, OPNsense, FRITZ!Box</a>), this node's and those of the full cluster members it hears (a resolver pod hears only the primary).</li>
+    <li class="step"><b>MAC address</b>, from a trusted router's EDNS option, or from the MAC table: the kernel's neighbor table (ARP and IPv6 NDP, read every 60 s), then the MAC addresses your routers report (<a href="#supported-routers">UniFi, OPNsense, MikroTik, FRITZ!Box</a>), pushed DHCP leases from sources in <code>[clients] dhcp_push_sources</code>, and local <code>dnsmasq</code> lease files with <code>identify = true</code>, on this node and the full cluster members it hears (a resolver pod hears only the primary).</li>
     <li class="step"><b>Exact IP address.</b></li>
     <li class="step"><b>The most specific CIDR.</b></li>
     <li class="step"><b><code>default</code></b>, for every device that matched nothing.</li>
@@ -125,7 +125,7 @@ block_mode = "nxdomain"</code></pre>
     </div>
     <div class="panel" id="name-ui"><h3>Web UI</h3>
       <ol class="guide">
-        <li>Click a device's address anywhere: the dashboard's top clients, the query log, the live view, or <b>Clients</b>.</li>
+        <li>Click a device's address anywhere: the dashboard's top clients, the query log, the live view, or <b>Clients</b> — or open <b>Clients</b> and use <b>Add</b> / <b>Edit</b> to create or update a device directly with any combination of IP/CIDR, MAC, and <code>id:</code> client IDs.</li>
         <li>Choose <b>Name this device…</b>, or <b>Add to group…</b> to put it in a group.</li>
         <li>When TelltaleDNS knows the device's MAC address (from your router, or its own neighbor table), pick <b>Recognize it by</b>: <b>its MAC address</b>, which follows the device when its address changes for as long as your router (or this server's neighbor table) keeps reporting that MAC at one address, or <b>this address</b>, which stops matching if the device gets another one. For a new device a MAC address from your router is what the dialog starts with, unless it is reported at more than one address; for a device that exists, its address is, and the MAC is offered. When your router lists the address but its MAC isn't offered, the dialog says why: the router's list is more than 15 minutes old, isn't sure which device is at the address, has no MAC address there that can recognize a device, another server's list isn't sure of it or the servers' lists disagree, or recognition by the routers' MAC addresses is off.</li>
         <li>From a quick rule: when the form in the query log's <b>Why?</b> holds an address whose MAC address your router reports, it suggests naming the device by its MAC so that rules follow it. Its <b>Name this device…</b> opens this dialog, and the rule is then for the name.</li>
@@ -294,7 +294,7 @@ name = "iot"
 device_classes = ["camera", "doorbell", "plug", "bulb", "hub", "thermostat", "vacuum"]</code></pre>
   <ul>
     <li><b>Wrong guess?</b> Name the device and set <b>What it is</b> (<code>[[client]] kind = "camera"</code>, or <code>"unknown"</code> to stop guessing).</li>
-    <li>It never changes how a query is answered. It's off at query-log privacy level 1 and above, and with <code>[identify] enabled = false</code>. <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#what-is-this-device">How it works</a>.</li>
+    <li>It never changes how a query is answered. It's off at query-log privacy level 1 and above, and with <code>[identify] enabled = false</code> (editable under <b>Clients → Discovered → Device identification</b> or <code>PUT /api/v1/identify-settings/default</code>; <code>signatures_file</code> is config-file-only; <code>device_classes</code> is in each group's editor). <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#what-is-this-device">How it works</a>.</li>
   </ul>
 </section>
 
@@ -310,10 +310,11 @@ device_classes = ["camera", "doorbell", "plug", "bulb", "hub", "thermostat", "va
     <div class="panel" id="local-ui"><h3>Web UI</h3>
       <ol class="guide">
         <li>Open <b>Names on my network</b>. It lists every local name, grouped by domain.</li>
-        <li>For a first device, run <b>Set up my home domain</b> (home.arpa by default). Add, edit, or remove names: A, AAAA, and CNAME in Simple, every type in Advanced.</li>
+        <li>For a first device, run <b>Set up my home domain</b> (home.arpa by default). Add, edit, or remove names: A, AAAA, and CNAME in Simple, every type with per-record TTL and multi-record editing in Advanced.</li>
+        <li>Manage inline authoritative zones under <b>Manage zones</b> (with optional per-group split horizon), and set <code>default_ttl</code> and <code>auto_ptr</code> under <b>Local DNS defaults</b>.</li>
         <li>To send a domain to your router or another server, use <b>Send a domain to another server</b>.</li>
       </ol>
-      <p>Each change is previewed in a sentence and a diagram before it's saved, and every name has a <b>Test</b> link to Explain. Names from the config files are read-only.</p>
+      <p>Each change is previewed in a sentence and a diagram before it's saved, and every name has a <b>Test</b> link to Explain. Entries from config files can be overridden or hidden except file-backed paths (<code>zone.file</code> and <code>[local] hosts_files</code> stay in the config file).</p>
     </div>
     <div class="panel" id="local-file"><h3>Config file</h3>
 <pre><code>[[record]]
@@ -336,6 +337,7 @@ value = "10.10.0.5"</code></pre>
     <div class="panel" id="local-api"><h3>API</h3>
       <ul>
         <li><code>GET /api/v1/records</code>, and <code>PUT</code>/<code>DELETE /api/v1/records/{name}</code> with <code>{"records": [{"type": "A", "value": "192.168.1.10"}]}</code>.</li>
+        <li><code>GET /api/v1/zones</code>, <code>PUT</code>/<code>DELETE /api/v1/zones/{name}</code> for inline zones, and <code>PUT /api/v1/local-settings/default</code> for <code>[local]</code> defaults.</li>
         <li><code>GET /api/v1/forwards</code>, and <code>PUT</code>/<code>DELETE /api/v1/forwards/{domain}</code> with <code>{"servers": ["10.0.0.53"]}</code>.</li>
         <li>All take <code>?dryRun=true</code>, <code>If-Match</code>, and <code>Idempotency-Key</code>, like devices.</li>
       </ul>
@@ -346,7 +348,7 @@ value = "10.10.0.5"</code></pre>
 
 <section id="answers">
   <h2>Per-group answers</h2>
-  <p class="muted">These are set on a group. In the UI, the last three are in the group's editor, in the Advanced view.</p>
+  <p class="muted">These are set on a group. In the UI, all four (including <code>rebinding_allow</code> and rewrites) are in the group's editor, in the Advanced view.</p>
   <div class="table-wrap"><table class="std wrap">
     <thead><tr><th>Setting</th><th>What it does</th></tr></thead>
     <tbody>
@@ -390,7 +392,7 @@ action = "refused"      # or "drop"
 exempt = ["127.0.0.0/8", "::1/128"]</code></pre>
   <ul>
     <li>A router or proxy that forwards for a whole network looks like one address and is refused above about 17 queries a second: add it to <code>exempt</code>, or raise <code>queries</code>.</li>
-    <li>Change the rate limit in <b>Settings → Query handling → Rate limit</b>, or with <code>PUT /api/v1/ratelimit/default</code>. A change replaces the whole section, so keep <code>127.0.0.0/8</code> and <code>::1/128</code> in the exempt list. <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#who-can-query-and-how-often">Details</a>.</li>
+    <li>Change client discovery and trust settings (<code>[clients]</code>) as an admin under <b>Clients → Discovered → Client discovery &amp; trust</b> (<code>PUT /api/v1/clients-settings/default</code>), allowed networks (<code>[access]</code>) under <b>Settings → System → Allowed networks</b> (<code>PUT /api/v1/access/default</code>; any change that would leave out your own address is refused with 422), and the rate limit under <b>Settings → Query handling → Rate limit</b> (<code>PUT /api/v1/ratelimit/default</code>). A rate-limit change replaces the whole section, so keep <code>127.0.0.0/8</code> and <code>::1/128</code> in the exempt list. <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#who-can-query-and-how-often">Details</a>.</li>
   </ul>
 </section>
 

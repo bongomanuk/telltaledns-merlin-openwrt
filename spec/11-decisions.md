@@ -6299,14 +6299,12 @@ REQ: UPS-004, API-002, AGT-001, AGT-004, DOC-006.
 
 REQ: UPS-004, OPS-004.
 
-## ADR-283 — Core web UI bundle budget raised to 425 KiB gzipped; two-tier Suggested upstreams layout (Proposed)
-
-*The number ADR-283 is provisional: it may change when the work is merged with other batches.*
+## ADR-283 — Core web UI bundle budget raised to 425 KiB gzipped; two-tier Suggested upstreams layout (Accepted)
 
 **Context:** API-005, UPS-004, API-011, API-012, ADR-036, ADR-189, ADR-274, ADR-281. After ADR-274 removed the previous dashboard (dropping the core UI bundle from 396.6 to 388.0 KiB), subsequent features (`FailoverTest`, `UpstreamPresets`, dynamic token permissions, i18n) brought the core UI bundle on `main` to **399.7 KiB** of the 400.0 KiB gzipped limit (308 bytes remaining). Meanwhile, the **Suggested upstreams** tab (`UpstreamPresets.svelte`) stacked the 7 installer bundles and 21 individual providers in identical flat rows with no top heading, no provider attribute badges, no configured-state indicators, and an always-"Add" drawer CTA, making it hard to tell the two sections apart.
 
 **Decision:**
-- **Raise the core UI bundle budget from 400 KiB to 425 KiB gzipped** (`ui/scripts/postbuild.mjs`, `spec/07-api-and-ui.md`, `ui/README.md`, `ui/DESIGN-HANDOFF.md`). The other three budgets stay unchanged: each language ≤ 80 KiB, all languages together ≤ 400 KiB, and the translator template ≤ 64 KiB. Container image size remains within the 16 MiB gate (`NFR-001`).
+- **Raise the core UI bundle budget from 400 KiB to 425 KiB gzipped** (`ui/scripts/postbuild.mjs`, `spec/07-api-and-ui.md`, `ui/README.md`, `ui/DESIGN-HANDOFF.md`). The other three budgets stay unchanged: each language ≤ 80 KiB, all languages together ≤ 400 KiB, and the translator template ≤ 64 KiB. The container image gate is 16.25 MiB (ADR-285; `NFR-001`).
 - **Two-tier Suggested upstreams UX (`docs/design/suggested-upstreams-ux.md`):**
   - **Ready-made setups** (top, 2-column card grid): explicitly framed as the installer's complete combinations, with a `Recommended` badge on choice 1, transport/server summaries (raw `strategy: names` in Advanced mode only), and live `In default` / `Added` badges read from stored entries.
   - **Individual providers** (bottom, collapsible disclosure): closed by default in Simple mode and open in Advanced mode (`ADR-036`), with category filter pills (`All`, `Unfiltered`, `Malware`, `Ads`, `Family`), an `Encrypted only` toggle, and protocol/filtering/`Plain DNS only` badges (plus `DNSSEC`/`ECS` in Advanced mode) rendered from the fields `GET /api/v1/presets/upstreams` already returns.
@@ -6323,3 +6321,65 @@ REQ: UPS-004, OPS-004.
 - E2E tests in `ui/tests/e2e/upstream-presets.spec.ts` and `ui/tests/e2e/8-i18n-pseudo.spec.ts` cover the disclosure, status badges, provider filters, removal preview, and truthful CTA labels.
 
 REQ: API-005, UPS-004, API-011, API-012.
+
+## ADR-284 — Web UI parity for cluster-shared configuration and proactive GitOps UI guardrails (Accepted)
+
+**Context:** API-002, API-005, OPS-005, ADR-048, ADR-069, ADR-180, ADR-280. Non-GitOps users running TelltaleDNS reported that many configuration options documented in `telltale.toml` could not be viewed or edited from the web UI, forcing them back to editing files even for hot-reloadable policy settings. At the same time, GitOps users (Argo CD / Flux) needed strong UI guardrails so that adding more configuration editors never allows the UI and Git repository to silently drift or contend with each other.
+
+**Decision:**
+- **Proactive GitOps guardrails across every UI editor (`OPS-005`):**
+  - `GET /api/v1/system/info` adds an optional additive field `configSource` (`"file"` or `"gitops"`), allowing standalone (non-clustered) Helm/Argo CD installs with `[cluster] config_source = "gitops"` to be detected by the UI without a cluster.
+  - A shared reactive GitOps store (`ui/src/lib/gitops.svelte.ts`) and notice component (`ui/src/lib/components/GitopsNotice.svelte`) are integrated into `ConfigEditor` and every custom configuration editor (`LocalDns`, `Rules`/`QuickRuleForm`, `Anomalies`/`MuteForm`, `Clients`/`ClientChip`, `Lists` suggested tab, `UpstreamPresets`):
+    - Under **cluster GitOps authority** (`authority === "gitops"`), all UI config write controls (Add, Edit, Remove, Revert) are disabled/hidden and a warning banner directs operators to edit their Git repository; operational controls (Send test, Check/Refresh list now, Acknowledge anomaly) remain enabled per ADR-048. Every new backend endpoint also enforces `409 gitops_managed` via `replica_read_only()`.
+    - Under **node-level GitOps** (`config_source = "gitops"` without cluster `gitops` authority), a warning banner notifies operators before editing that local overrides in `state.db` can drift until copied into Git, and every custom editor renders `<KeepInGit>` TOML when returned (matching ADR-069 / ADR-280).
+- **Wave 1 (UI parity for already API-writable sections & bug fixes):**
+  - Fix `group.block_ips` missing when `block_mode = "custom_ip"` (422 bug) and `record.ttl` silently stripped when editing local DNS records (plus multi-record editing).
+  - Expose remaining API-writable fields on `[[group]]` (`rebinding_allow`, `rewrite`, `block_ttl`, `ede`, `ede_text`, `device_classes`, explicit `lists` `null` vs `[]`), `[[upstream]]`/`[[upstream_group]]` (`bootstrap`, `weight`, `max_backoff_secs`, `http_version`, `doh_method`, `headers`, `pool_size`, `idle_timeout_ms`, `spki_pins`, `tls_insecure_skip_verify`, `ecs`, `proxy`, `relay`, `loop_tag`, `labels`, `node_only`, `recursive.*`, `parallel_fanout`), `[[list]]` (`path`, `max_bytes`, `stale_after_days`), `[[alerts.rule]]` (all 21 `AlertWhen` variants + threshold unit clarity), `[[anomaly_mute]]` (standalone add/edit/override, `groups`, multi-`devices`, custom `expires`/`name`), `[[rule]]` (multi-`devices`, multi-`groups`, custom `expires`, optional custom `id`), `[[client]]` (direct Add/Edit drawer supporting CIDR/MAC/`id:`, multi-key `match`), `[[kubernetes.map]]` (`GET /api/v1/config/entries?kind=kubernetes_map` + `ConfigEditor`), and agent token `ratePerMinute`.
+- **Wave 2 (16 cluster-shared `ManagedKind` sections via `state.db` overrides):**
+  - Who may write and read each section (agents never write any of them: the agent rules answer `Need::Forbidden`, the deny-by-default fall-through, for each path; `/alerts/settings`, `/agents-settings` and `/access` also have explicit lines):
+
+    | Section | Write | Read in `GET /api/v1/config/entries` and `telltale://config` | Why |
+    |---|---|---|---|
+    | `[special]`, `[slo]`, `[upstream_check]`, `[local]`, `[identify]`, `[alerts] interval_secs` | operator | everyone with read access | Tuning values that hold no address, secret or path. |
+    | inline `[[zone]]` | operator | everyone; a zone's `file` path is shown to administrators only | Names and records are the same data `/api/v1/zones` and the DNS answers show; `/api/v1/zones` shows a zone's `file` path to administrators only as well. |
+    | `[dnssec]` | administrator | everyone | It changes what every node answers (the validation mode), so it is written like `[updates]` and `[probe]`. |
+    | `[filter]`, `[kubernetes]` | administrator | everyone | Limits and namespace names; nothing in them is an address or a secret. |
+    | `[access]`, `[agents]`, `[updates]`, `[probe]`, `[drill]`, `[clients]` | administrator | administrators only | They name who may use the resolver and the API, the agent guardrails, a mirror address, probe targets, drill nodes, and trusted forwarders and infrastructure networks. |
+
+  - A write under a Git configuration authority answers `409 gitops_managed` for every section above, as for the earlier kinds.
+  - Inline `[[zone]]` writes: a zone's records are read as the reload reads them (`server::load_zones`) before anything is stored, so a value that is not of its type or a CNAME next to another record at the same name is refused (422). `zone.file` is set in the configuration file only. A zone name is matched without regard to case. A `PUT` on a zone the configuration file defines replaces the whole zone (its `file` is dropped; the file's zone applies again when that write is deleted), and a `DELETE` of a zone only the file defines hides it.
+  - `[access]`: `allowed_networks` also limits who reaches the API and the web interface. A write whose list does not contain the address the request comes from is refused (422, a dry run too), naming the address; a list of `0.0.0.0/0` or `::/0` is accepted with a warning; an empty list is refused by the configuration check. Any address the new list allows can send `DELETE /api/v1/access/default` (or a wider list) to go back to the configuration file's list. There is no offline command that clears a stored override: it is a row of kind `access` in `state.db`, and editing `[access]` in the configuration file does not replace it while it is stored.
+  - `[updates] index_url` is an `http://` or `https://` address without a user name or password (422 otherwise); an address with a login, as a configuration file can hold one, reads `(hidden)` in answers, the audit entry, the `keepInGit` text and an `Idempotency-Key` replay. `[alerts] interval_secs` is 5 seconds to 24 hours.
+  - Host file-path and resource-tuning fields (`dnssec.trust_anchors_file`, `local.hosts_files`, `identify.signatures_file`, `filter.compile_threads`/`compile_memory`/`fsync`, `kubernetes.enabled`, `kubernetes.map`, `zone.file`) are always preserved from the config files and rejected if supplied via the API, each with the message "can only be set in the configuration file".
+  - General `[[route]]` editing (beyond plain domain forwards in `/api/v1/forwards/{domain}`) is deferred because `Route` has no stable identifier and shares `cfg.route` with managed forwards.
+
+**Alternatives considered:**
+- *Refusing writes with 409 whenever `config_source = "gitops"` even without cluster `authority = "gitops"`:* rejected because it would break ADR-069, ADR-280, and existing tests verifying `keepInGit` overrides on standalone `config_source = "gitops"` nodes; proactive warning banners before editing plus `<KeepInGit>` after saving preserve backwards compatibility while preventing silent drift.
+- *Exposing process-bootstrap/node-local sections (`[api]`, `[storage]`, `[cache]`, `[telemetry]`, `[cluster]` join/listen, `[dnstap]`):* deferred to keep Wave 2 strictly scoped to cluster-shared operational/policy settings without restart-required footguns.
+
+**Consequences:**
+- All 16 new managed kinds share the existing dry-run, `If-Match`, `Idempotency-Key`, validation, replication, replica-forwarding, audit, `409 gitops_managed`, and `keepInGit` infrastructure.
+- Core UI bundle remains within the 425 KiB gzipped cap (ADR-283).
+
+REQ: API-002, API-005, OPS-005.
+
+
+## ADR-285 — The compressed image gate is raised from 16 MiB to 16.25 MiB per architecture (Accepted)
+
+**Context:** NFR-001, OPS-001, ADR-247, ADR-269, ADR-283, ADR-284. The build of `3da3fb4c` measured 15.94 / 15.16 / 15.39 MiB per architecture (amd64 / arm64 / armv7) with the `image` workflow's size gate. The configuration parity change (ADR-284: sixteen cluster-shared settings with their API operations, the editors for them in the web UI, and the texts in every language) measured, with the full gate's size proxy (the stripped release binary, gzip -9), 16,369,903 B against 16,230,445 B for `3da3fb4c`: 139,458 B (0.13 MiB) more. The proxy followed the `image` run closely (+20.5 KB in the proxy was +0.02 MiB in the image), and the `image` run of `main` at `b800e16` measured 16.07 / 15.29 / 15.52 MiB: over a 16 MiB gate on amd64, under 16.25 on all three. A red size gate stops the `image` job's edge push, the chart and any release.
+
+**Decision:**
+1. **The gate is 16.25 MiB per architecture.** `LIMIT` in `deploy/image/size.py` (which the `image` workflow's gate step and `make image-all` run), the name of that step, the rule in `AGENTS.md` and `CONTRIBUTING.md`, `spec/00`, the v1 gate table and the site pages carry the number. The owner chose to raise the limit slightly, on 2026-12-15, in place of a smaller change set.
+2. **The 0.12.0 notes carry the numbers the `image` run measured** (16.07 / 15.29 / 15.52 MiB).
+
+**Alternatives:**
+- **Trim about 100 KB from the change** (the code of sixteen settings kinds, the embedded API description and the UI assets): not taken; it could not be promised without cutting behaviour the editors offer.
+- **Land the UI field parity and the Git guardrails now, and the sixteen settings kinds in a later release:** not taken.
+- **E of ADR-269, the cold modules of the `telltale` binary crate (`ctl`, `api_backend`, `federated`, `http`, `replication`, `drill`, `kubernetes`, `routers`, the two importers) in a size-optimized crate of their own:** estimated at -0.5 to -1.0 MiB there; still open, and the lasting way to win room back.
+- **A limit of 17 MiB:** not taken; the owner asked for a slight rise.
+
+**Consequences:**
+- About 0.18 MiB (16.25 less 16.07) is left on amd64, the tightest architecture: less than one feature.
+- The next change of that size needs E first, or another decision.
+
+REQ: NFR-001, OPS-001.
