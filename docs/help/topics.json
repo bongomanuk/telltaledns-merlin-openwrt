@@ -340,7 +340,7 @@
       "summary": "Entries made here are stored on the server and shared with the cluster; the config files are never rewritten, so a file's entry can be overridden, hidden, or brought back.",
       "when": "You want to add a list or switch an upstream without editing files or redeploying.",
       "example": "Edit the file's upstream 'quad9' to use DNS over TLS: the row shows 'overrides the file' until you revert it. Under that badge the row says: \"The config file's entry is not used while this is set here; a change to it in the file has no effect until it is reverted to the file.\" Under 'hidden' it says: \"The config file's entry is not used while it is hidden.\"",
-      "caution": "On a node configured from Git, also add the change to Git (the UI shows what to add), or a rebuild won't have it. In a cluster whose configuration comes from Git, these editors are read-only: change the Git repository. While Health lists that the settings saved from the web UI or API are not applied, the node runs the file's entries, and the badges still show what is saved.",
+      "caution": "On a node configured from Git, also add the change to Git (the UI shows what to add), or a rebuild won't have it. In a cluster whose configuration comes from Git, these editors are read-only: change the Git repository. While Health lists that the settings saved from the web UI or API are not applied, the node runs the file's entries, and the badges still show what is saved. To see every saved row against the files at once, run 'telltale ctl config-diff'.",
       "docs": "web-ui-api-and-agents#changing-the-configuration-in-the-ui"
     },
     {
@@ -614,7 +614,7 @@
       "summary": "The exact build (version, commit, channel), and whether a newer one exists on your channel, checked once a day against a signed release list.",
       "when": "Before reporting a problem, or to know when to update.",
       "example": "0.1.0-edge.60 · commit abc1234 · edge: Update available 0.1.0-edge.64.",
-      "caution": "TelltaleDNS never updates itself from the UI: follow the step shown for your install (self-update, a new image, or a chart upgrade), replicas first in a cluster. Behind an egress proxy, [outbound] proxy (HTTP CONNECT or SOCKS5) carries the check and URL blocklist downloads. Turn the check off with [updates] check = false.",
+      "caution": "The node never replaces its own binary. Follow the step shown for your install (self-update, a new image, or a chart upgrade), replicas first in a cluster; on a standalone native node whose update service is on (install.sh --cluster-updates, run as root), an administrator can also press Update to, which restarts the node and interrupts DNS on it for a moment. Behind an egress proxy, [outbound] proxy (HTTP CONNECT or SOCKS5) carries the check and URL blocklist downloads. Turn the check off with [updates] check = false.",
       "docs": "versions-and-updates"
     },
     {
@@ -715,7 +715,7 @@
       "summary": "A device without another name is named by the PTR record of its address, asked like any other question.",
       "when": "Your network already has PTR records for its devices.",
       "example": "10.20.0.0/16 with a stub zone for 20.10.in-addr.arpa: 10.20.4.12 shows as pc12.corp.example.",
-      "caution": "Only listed networks are looked up (0.0.0.0/0 and ::/0: all). An address outside your own reverse zones goes to the upstreams.",
+      "caution": "Only listed networks are looked up (0.0.0.0/0 and ::/0: all). An address outside your own reverse zones goes to the upstreams. A name with characters other than letters, digits, dot, underscore and hyphen (a non-ASCII name; its xn-- form is fine) is not used: the device keeps its address, and the lookup counts as unnamed.",
       "docs": "names-from-reverse-dns"
     },
     {

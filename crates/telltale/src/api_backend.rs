@@ -1037,6 +1037,103 @@ fn qlog_filter(q: &QueryParams, from_us: u64, to_us: u64) -> Result<qlog::Filter
 }
 
 impl ApiBackend {
+    /// REQ: API-005, CLU-002 — the group rows. The numbers of a group `over` names are its;
+    /// those of any other group (all of them, without `over`) are this node's own. Called once
+    /// per read: `GET /api/v1/groups` hands in the counts it already holds, so this node's are
+    /// not counted a second time.
+    fn group_rows(
+        &self,
+        over: Option<&std::collections::BTreeMap<String, telltale_api::model::GroupCount>>,
+    ) -> Vec<GroupInfo> {
+        let cfg = self.src.config.load();
+        let now_s = i64::try_from(crate::pipeline::unix_now()).unwrap_or(i64::MAX);
+        let now = crate::pipeline::unix_now();
+        let pauses = self.src.pipeline.pause.active(now);
+        let global = pauses.iter().find(|(g, _)| g.is_none()).map(|(_, u)| *u);
+        let policy = &self.src.pipeline.current().policy;
+        let groups = policy.clients.groups();
+        let need_local = over.is_none_or(|o| groups.iter().any(|g| !o.contains_key(&*g.name)));
+        // Before the lock below: it takes the same one.
+        let local = need_local.then(|| self.group_counts());
+        let agg = need_local.then(|| self.src.pipeline.telemetry.aggregates());
+        groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| {
+                let (queries_24h, blocked_24h, devices_this_hour) =
+                    if let Some(c) = over.and_then(|o| o.get(&*g.name)) {
+                        (
+                            c.queries_24h,
+                            c.blocked_24h,
+                            u64::try_from(c.devices_this_hour.len()).unwrap_or(u64::MAX),
+                        )
+                    } else {
+                        let c = local.as_ref().and_then(|l| l.get(&*g.name));
+                        (
+                            c.map_or(0, |c| c.queries_24h),
+                            c.map_or(0, |c| c.blocked_24h),
+                            agg.as_ref().map_or(0, |a| {
+                                u64::try_from(a.group_devices(
+                                    telltale_telemetry::agg::HourSel::Current,
+                                    u16::try_from(i).unwrap_or(u16::MAX),
+                                ))
+                                .unwrap_or(0)
+                            }),
+                        )
+                    };
+                GroupInfo {
+                    networks: g.networks.iter().map(ToString::to_string).collect(),
+                    nodes: Vec::new(),
+                    color: g
+                        .color
+                        .as_deref()
+                        .map_or_else(|| palette(i, &g.name), str::to_owned),
+                    queries_24h,
+                    blocked_24h,
+                    devices_this_hour,
+                    name: g.name.to_string(),
+                    blocked_services: g.services.iter().map(ToString::to_string).collect(),
+                    schedules: cfg
+                        .group
+                        .iter()
+                        .find(|x| x.name.as_str() == &*g.name)
+                        .map(|x| x.schedules.iter().map(ToString::to_string).collect())
+                        .unwrap_or_default(),
+                    schedules_on: schedules_on(&cfg, &g.name, now_s),
+                    safe_search: g.safe_search.is_some(),
+                    youtube_restrict: g.safe_search.map(|y| {
+                        match y {
+                            telltale_config::YoutubeRestrict::Strict => "strict",
+                            telltale_config::YoutubeRestrict::Moderate => "moderate",
+                            telltale_config::YoutubeRestrict::Off => "off",
+                        }
+                        .to_owned()
+                    }),
+                    priority: g.priority,
+                    lists: g
+                        .lists
+                        .as_ref()
+                        .map(|l| l.iter().map(ToString::to_string).collect()),
+                    block_mode: label(&g.block.mode),
+                    block_ttl_seconds: g.block.ttl,
+                    paused_until_unix_seconds: pauses
+                        .iter()
+                        .find(|(n, _)| n.as_deref() == Some(&*g.name))
+                        .map(|(_, u)| *u)
+                        .max(global),
+                    rebinding_protection: false,
+                    block_answer_ips: Vec::new(),
+                    rewrites: Vec::new(),
+                    dns64: false,
+                    dns64_prefix: None,
+                    filter_aaaa: false,
+                    upstreams: None,
+                }
+            })
+            .map(|info| with_group_config(info, &cfg))
+            .collect()
+    }
+
     /// REQ: API-010, OBS-001 (ADR-218) — the devices recognized by client ID in the device list in
     /// force (what the aggregator keys by).
     pub(crate) fn id_names(&self) -> crate::client_ids::Names {
@@ -2027,6 +2124,37 @@ impl Backend for ApiBackend {
         })
     }
 
+    // REQ: OPS-005, API-014 (ADR-287; GitHub issue #201, slice B) — what the settings stored on this
+    // node change relative to the config files, as names of fields. Read-only: it reads the stored
+    // rows and the files, takes no configuration lock and starts no reload. The files are read when
+    // asked (the node's copy is the files as last loaded), and the stored version is read before and
+    // after: a change in between makes it read once more. A second change during that reading can
+    // still give a mixed answer; the answer carries the version read at its end.
+    fn settings_diff(
+        &self,
+        kinds: &[String],
+        admin: bool,
+    ) -> Result<telltale_api::model::SettingsDiff, Problem> {
+        let kinds = crate::settings_diff::select(kinds).map_err(Problem::invalid)?;
+        if let Some(refusal) = self.replica_refusal(|at| {
+            format!(
+                "compare the settings on the primary ({at}): what a replica shows is the primary's, and it does not apply settings stored here"
+            )
+        }) {
+            return Err(refusal);
+        }
+        let Some(auth) = self.src.auth.get() else {
+            return Err(Problem::unavailable(
+                "this node has no settings database to compare",
+            ));
+        };
+        let out = self.diff_once(auth.state(), &kinds, admin);
+        if auth.state().config_version().ok() == Some(out.config_version) {
+            return Ok(out);
+        }
+        Ok(self.diff_once(auth.state(), &kinds, admin))
+    }
+
     // REQ: API-014, CLU-003 (ADR-268; GitHub issue #196) — reading a settings file back: a preview, or
     // one change of every new entry. A replica (and a cluster whose configuration comes from Git)
     // refuses as a configuration change does, in both modes; a pinned cluster refuses an apply
@@ -2942,13 +3070,11 @@ impl Backend for ApiBackend {
         self.src.shadow.decided()
     }
 
-    fn groups(&self) -> Vec<GroupInfo> {
-        let cfg = self.src.config.load();
-        let now_s = i64::try_from(crate::pipeline::unix_now()).unwrap_or(i64::MAX);
+    // REQ: API-005, CLU-002 — this node's counts per group, by name.
+    fn group_counts(&self) -> std::collections::BTreeMap<String, telltale_api::model::GroupCount> {
         let now = crate::pipeline::unix_now();
-        let pauses = self.src.pipeline.pause.active(now);
-        let global = pauses.iter().find(|(g, _)| g.is_none()).map(|(_, u)| *u);
         let policy = &self.src.pipeline.current().policy;
+        let groups = policy.clients.groups();
         // Last 24 hours from the minute series, per group: (queries, blocked).
         let agg = self.src.pipeline.telemetry.aggregates();
         let mut day = (Vec::<u64>::new(), Vec::<u64>::new());
@@ -2970,65 +3096,48 @@ impl Backend for ApiBackend {
                 day.1[i] += u64::from(*n);
             }
         }
-        policy
-            .clients
-            .groups()
-            .iter()
-            .enumerate()
-            .map(|(i, g)| GroupInfo {
-                networks: g.networks.iter().map(ToString::to_string).collect(),
-                nodes: Vec::new(),
-                color: g
-                    .color
-                    .as_deref()
-                    .map_or_else(|| palette(i, &g.name), str::to_owned),
-                queries_24h: day.0.get(i).copied().unwrap_or(0),
-                blocked_24h: day.1.get(i).copied().unwrap_or(0),
-                devices_this_hour: u64::try_from(agg.group_devices(
+        // Under the lock: only the ranking of each group's devices (the aggregator's own call);
+        // the names and the sets are built after it is released.
+        let seen: Vec<_> = (0..groups.len())
+            .map(|i| {
+                agg.top_names_in_group(
+                    telltale_telemetry::agg::TopKind::Clients,
                     telltale_telemetry::agg::HourSel::Current,
                     u16::try_from(i).unwrap_or(u16::MAX),
-                ))
-                .unwrap_or(0),
-                name: g.name.to_string(),
-                blocked_services: g.services.iter().map(ToString::to_string).collect(),
-                schedules: cfg
-                    .group
-                    .iter()
-                    .find(|x| x.name.as_str() == &*g.name)
-                    .map(|x| x.schedules.iter().map(ToString::to_string).collect())
-                    .unwrap_or_default(),
-                schedules_on: schedules_on(&cfg, &g.name, now_s),
-                safe_search: g.safe_search.is_some(),
-                youtube_restrict: g.safe_search.map(|y| {
-                    match y {
-                        telltale_config::YoutubeRestrict::Strict => "strict",
-                        telltale_config::YoutubeRestrict::Moderate => "moderate",
-                        telltale_config::YoutubeRestrict::Off => "off",
-                    }
-                    .to_owned()
-                }),
-                priority: g.priority,
-                lists: g
-                    .lists
-                    .as_ref()
-                    .map(|l| l.iter().map(ToString::to_string).collect()),
-                block_mode: label(&g.block.mode),
-                block_ttl_seconds: g.block.ttl,
-                paused_until_unix_seconds: pauses
-                    .iter()
-                    .find(|(n, _)| n.as_deref() == Some(&*g.name))
-                    .map(|(_, u)| *u)
-                    .max(global),
-                rebinding_protection: false,
-                block_answer_ips: Vec::new(),
-                rewrites: Vec::new(),
-                dns64: false,
-                dns64_prefix: None,
-                filter_aaaa: false,
-                upstreams: None,
+                    usize::MAX,
+                )
             })
-            .map(|info| with_group_config(info, &cfg))
+            .collect();
+        drop(agg);
+        groups
+            .iter()
+            .zip(seen)
+            .enumerate()
+            .map(|(i, (g, devices))| {
+                (
+                    g.name.to_string(),
+                    telltale_api::model::GroupCount {
+                        queries_24h: day.0.get(i).copied().unwrap_or(0),
+                        blocked_24h: day.1.get(i).copied().unwrap_or(0),
+                        devices_this_hour: devices.into_iter().map(|d| d.key).collect(),
+                    },
+                )
+            })
             .collect()
+    }
+
+    fn groups(&self) -> Vec<GroupInfo> {
+        self.group_rows(None)
+    }
+
+    // REQ: API-005, CLU-002 — the same rows, with the numbers of the groups `counts` names taken
+    // from it: the caller already holds them (a cluster's, merged), so this node's own are not
+    // counted again.
+    fn groups_with_counts(
+        &self,
+        counts: &std::collections::BTreeMap<String, telltale_api::model::GroupCount>,
+    ) -> Vec<GroupInfo> {
+        self.group_rows(Some(counts))
     }
 
     fn clients(&self) -> Vec<ClientInfo> {
@@ -5643,7 +5752,12 @@ struct WriteBase {
 /// start-up (ADR-179), the running configuration stands in for them and nothing is inherited, as at
 /// start-up.
 fn write_base(src: &Sources) -> WriteBase {
-    let own = src.file_config.load_full();
+    write_base_of(src, src.file_config.load_full())
+}
+
+/// REQ: OPS-005, API-014 (ADR-287) — [`write_base`] for config files read just now (`own`): the
+/// settings comparison reads them fresh, as the next reload would, and builds the base from those.
+fn write_base_of(src: &Sources, own: Arc<telltale_config::Config>) -> WriteBase {
     let inherited = if src.files_unread.load(std::sync::atomic::Ordering::Acquire) {
         None
     } else {
@@ -7283,7 +7397,10 @@ fn redacted_outbound_json(o: &telltale_config::OutboundConfig) -> serde_json::Va
 }
 
 /// The section a one-of kind replaces, as JSON.
-fn singleton_section(kind: ManagedKind, cfg: &telltale_config::Config) -> serde_json::Value {
+pub(crate) fn singleton_section(
+    kind: ManagedKind,
+    cfg: &telltale_config::Config,
+) -> serde_json::Value {
     let mut val = match kind {
         ManagedKind::Exclusions => serde_json::to_value(&cfg.exclusions),
         ManagedKind::Simulate => serde_json::to_value(&cfg.simulate),
@@ -9151,6 +9268,146 @@ impl ApiBackend {
             return crate::rollout::surface::pinned_problem(&self.src);
         }
         None
+    }
+
+    /// REQ: OPS-005, API-014 (ADR-287) — one reading of the comparison ([`Backend::settings_diff`]).
+    #[allow(clippy::too_many_lines)] // the files, the role, the reasons, the comparison, the answer
+    fn diff_once(
+        &self,
+        state: &telltale_store::state::State,
+        kinds: &[&'static str],
+        admin: bool,
+    ) -> telltale_api::model::SettingsDiff {
+        use std::sync::atomic::Ordering;
+        use telltale_api::model::{
+            SettingsDiff, SettingsDiffEntry, SettingsDiffLeftOut, SettingsDiffNotCompared,
+        };
+        let src = &self.src;
+        // The rows are read with a failing read counted (the merge's own read skips what it cannot
+        // read with a log line): a database that cannot be read must not read as "no difference".
+        let mut unreadable = false;
+        let mut raw: Vec<(&'static str, Vec<String>)> = Vec::new();
+        for kind in kinds {
+            match state.managed(kind) {
+                Ok(rows) => raw.push((kind, rows.into_iter().map(|m| m.name).collect())),
+                Err(e) => {
+                    unreadable = true;
+                    tracing::warn!(
+                        kind,
+                        "the settings comparison could not read the stored rows: {e}"
+                    );
+                }
+            }
+        }
+        let version = state.config_version().unwrap_or_else(|e| {
+            unreadable = true;
+            tracing::warn!("the settings comparison could not read the stored version: {e}");
+            0
+        });
+        let stored = crate::managed::entries(state);
+        // The files as they are now: the node keeps the ones it last loaded, and a change on disk
+        // takes a reload (or a restart) to be in effect.
+        let held = src.file_config.load_full();
+        let (own, files_error, reload_pending) = if src.config_files.is_empty() {
+            (held, None, false)
+        } else {
+            match crate::server::load_files_quiet(&src.config_files) {
+                Some(fresh) => {
+                    let pending = fresh != *held;
+                    (Arc::new(fresh), None, pending)
+                }
+                None => (
+                    held,
+                    Some(
+                        "the config files could not be read now; the comparison is with the ones the node last read"
+                            .to_owned(),
+                    ),
+                    false,
+                ),
+            }
+        };
+        let base = write_base_of(src, Arc::clone(&own));
+        // Why the stored settings are not in effect on this node, if they are not: the comparison
+        // then says nothing about what runs, and says so.
+        let reason: Option<&'static str> = if unreadable {
+            Some("store_unreadable")
+        } else if src.files_unread.load(Ordering::Acquire) {
+            Some("files_unread")
+        } else if let Some(r) = crate::replication::stored_not_applied(&own) {
+            Some(r)
+        } else {
+            src.stored_refused().map(|_| "stored_refused")
+        };
+        // Rows are compared where the settings are merged at all (a refused merge still has rows
+        // worth reading: they are why the node runs without them).
+        let compared = matches!(reason, None | Some("stored_refused"));
+        let diff = if compared {
+            crate::settings_diff::build(&crate::settings_diff::Input {
+                entries: &stored,
+                own: &own,
+                base: &base.base,
+                inherited: base.inherited,
+                admin,
+                kinds,
+                now: i64::try_from(self.now_unix_seconds()).unwrap_or(i64::MAX),
+                raw: &raw,
+            })
+        } else {
+            crate::settings_diff::Diff::default()
+        };
+        let as_of = src.files_as_of.load(Ordering::Acquire);
+        SettingsDiff {
+            node: src.config.load().node.name.to_string(),
+            against: if base.inherited {
+                "file_and_inherited"
+            } else {
+                "file"
+            }
+            .to_owned(),
+            applied: reason.is_none(),
+            reason: reason.map(str::to_owned),
+            inherited: base.inherited,
+            files_as_of: (as_of != 0).then(|| {
+                let full = telltale_api::time::format_us(as_of.saturating_mul(1_000_000));
+                format!("{}Z", full.get(..19).unwrap_or(&full))
+            }),
+            reload_pending,
+            files_error,
+            config_version: version,
+            counts: diff.counts,
+            entries: diff
+                .rows
+                .into_iter()
+                .map(|r| SettingsDiffEntry {
+                    kind: r.kind.to_owned(),
+                    name: r.name,
+                    state: r.state.name().to_owned(),
+                    against: r.against.map(str::to_owned),
+                    fields: r.fields,
+                    expired: r.expired,
+                    case_only: r.case_only,
+                })
+                .collect(),
+            file_only: diff.file_only,
+            not_compared: diff
+                .not_compared
+                .into_iter()
+                .map(|n| SettingsDiffNotCompared {
+                    kind: n.kind.to_owned(),
+                    reason: n.reason.to_owned(),
+                })
+                .collect(),
+            left_out: diff
+                .left_out
+                .into_iter()
+                .map(|l| SettingsDiffLeftOut {
+                    kind: l.kind.to_owned(),
+                    name: l.name,
+                    reason: l.reason.to_owned(),
+                })
+                .collect(),
+            truncated: diff.truncated,
+        }
     }
 
     /// REQ: CLU-003, API-014 — the refusal of a replica that follows the primary (`None` on any
@@ -11264,6 +11521,12 @@ mod device_queries_tests;
 #[cfg(test)]
 #[path = "api_backend_managed_base_tests.rs"]
 mod managed_base_tests;
+
+// REQ: OPS-005, API-014, CLU-003 (ADR-287; GitHub issue #201) — the settings comparison reads the rows
+// stored on this node and its config files, on a primary and never on a replica.
+#[cfg(test)]
+#[path = "api_backend_settings_diff_tests.rs"]
+mod settings_diff_tests;
 
 // REQ: API-014, CLU-003 (ADR-268; GitHub issue #196) — the settings export reads the entries
 // stored on this node, with what the files define set aside, on a primary and never on a replica.

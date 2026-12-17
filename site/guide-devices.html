@@ -275,9 +275,9 @@ networks = ["10.20.0.0/16"]   # empty: none</code></pre>
   </div>
   <ul>
     <li><b>Asked like any other question:</b> names on your network first, then <a href="guide-encrypted.html#routes">domains sent to other servers</a> and <a href="guide-encrypted.html#stub">stub zones</a>, then the upstreams. A private address goes only to your own names or routes, never to the upstreams; list your own networks, and no other device's address leaves either.</li>
-    <li><b>In the background:</b> an address is looked up when something shows it (the query log, the live view, top lists), so its name appears a moment later. Names are kept for an hour to a day.</li>
+    <li><b>In the background:</b> an address is looked up when something shows it (the query log, the live view, top lists), so its name appears a moment later. Names are kept for an hour to a day, and <code>telltale_reverse_dns_lookups_total</code> counts the lookups.</li>
     <li><b>Which addresses:</b> only those in the listed networks, and none while the query log's privacy level hides clients.</li>
-    <li><b>Only a name:</b> it never puts a device in a group or applies its rules, since whoever controls the PTR record chooses it. A name you give a device, or one from DHCP or mDNS, wins.</li>
+    <li><b>Only a name:</b> it never puts a device in a group or applies its rules, since whoever controls the PTR record chooses it. A name with characters other than letters, digits, dots, hyphens and underscores isn't shown. A name you give a device, or one from DHCP or mDNS, wins.</li>
   </ul>
   <p class="muted">Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#names-from-reverse-dns">Names from reverse DNS</a>.</p>
 </section>

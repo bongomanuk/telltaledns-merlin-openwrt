@@ -46,7 +46,7 @@ pub const SCOPES: &[(&str, &str, ScopeGroup)] = &[
     ),
     (
         "config:read",
-        "lists, groups, devices and how they are recognized (addresses, MACs, client IDs), upstreams, local names and zones, forwarded domains, quick rules, alerts and their destinations, the services catalogue, and the settings export (which also needs the operator role and no group restriction)",
+        "lists, groups, devices and how they are recognized (addresses, MACs, client IDs), upstreams, local names and zones, forwarded domains, quick rules, alerts and their destinations, the services catalogue, and the settings export and comparison with the config files (which also need the operator role and no group restriction)",
         G::Read,
     ),
     (
@@ -303,7 +303,10 @@ pub fn required(method: &Method, path: &str) -> Need {
             // REQ: API-014 (ADR-268) — the settings made by hand, as a file: the same reading as
             // the entries above, but the route itself needs the operator role (and no group
             // restriction: `group_aware` doesn't list it).
-            | "/api/v1/settings/export" => {
+            | "/api/v1/settings/export"
+            // REQ: OPS-005, API-014 (ADR-287) — what the stored settings change relative to the
+            // config files: the same reading and the same operator-role route, field names only.
+            | "/api/v1/settings/diff" => {
                 return Need::Scope("config:read");
             }
             // REQ: OBS-034 — a device's names bin by bin reads like its query log.
@@ -842,6 +845,28 @@ mod tests {
         assert!(
             !group_aware(&Method::GET, "/api/v1/settings/export"),
             "a token restricted to a group can't export every device"
+        );
+    }
+
+    /// REQ: OPS-005, API-014, AGT-004 (ADR-287) — the settings comparison is read with `config:read`
+    /// by GET only, nothing else on the path is mapped, and an API token restricted to a group is refused.
+    #[test]
+    fn ops_005_the_settings_diff_needs_config_read_and_a_get() {
+        use Need::{Forbidden, Scope};
+        assert_eq!(
+            required(&Method::GET, "/api/v1/settings/diff"),
+            Scope("config:read")
+        );
+        for m in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
+            assert_eq!(required(&m, "/api/v1/settings/diff"), Forbidden, "{m}");
+        }
+        assert_eq!(
+            required(&Method::GET, "/api/v1/settings/diff/all"),
+            Forbidden
+        );
+        assert!(
+            !group_aware(&Method::GET, "/api/v1/settings/diff"),
+            "an API token restricted to a group can't compare every device"
         );
     }
 

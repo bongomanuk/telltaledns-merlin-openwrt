@@ -97,8 +97,8 @@ enum Line {
 
 /// REQ: FLT-006 (ADR-267) — a host name as `dnsmasq` writes one: 1 to 253 of letters, digits, `.`,
 /// `_` and `-`. Anything else (markup, quotes, bidi marks, control characters, spaces) is not
-/// shown: the row stays, without a name.
-fn plain_name(s: &str) -> bool {
+/// shown: the row stays, without a name. A reverse-DNS name is kept by the same rule (ADR-275).
+pub(crate) fn plain_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 253
         && s.bytes()

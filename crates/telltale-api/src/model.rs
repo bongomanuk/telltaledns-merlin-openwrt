@@ -1109,6 +1109,16 @@ pub struct GroupInfo {
     pub upstreams: Option<String>,
 }
 
+/// REQ: API-005, CLU-002 — what one node counted for one group (what a cluster adds up).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupCount {
+    pub queries_24h: u64,
+    pub blocked_24h: u64,
+    /// The devices seen this hour, not their number: one device can ask several nodes.
+    pub devices_this_hour: std::collections::BTreeSet<String>,
+}
+
 /// A group's rewrite: `domain` (or `*.domain`) answered with `answer`.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -4579,6 +4589,104 @@ pub struct SettingsExport {
     /// Entries left out, per reason (`file`, `path`, `expired`, `node_only`, `plugin`, `hidden`,
     /// `invalid`).
     pub left_out: BTreeMap<String, u32>,
+}
+
+/// REQ: OPS-005, API-014 (ADR-287) — one stored setting compared with the config files, by kind and
+/// name. Names of fields, never values.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsDiffEntry {
+    /// The kind: `client`, `record`, `forward`, `rule`, `upstream`, `upstream_group`, `list`,
+    /// `group`, `schedule`, `anomaly_mute`, `alert_destination`, `alert_rule`, `router`, `zone`,
+    /// `kubernetes_map`, or a one-section kind such as `ratelimit` or `dnssec` (named `default`).
+    pub kind: String,
+    pub name: String,
+    /// `added` (the files have no entry of that name), `override` (the files have one and the stored
+    /// one differs, and is in effect), `same` (equal: listed, not a difference), `hidden` (a marker
+    /// that leaves a file entry out), `stale_hidden` (a marker with no file entry to leave out),
+    /// `shadowed` (the files win over this row: it is stored and not in effect).
+    pub state: String,
+    /// With an inherited cluster version (a promoted primary): `file` (the node's own config files
+    /// hold the entry) or `inherited` (the cluster version does). Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub against: Option<String>,
+    /// For `override`: the top-level fields that differ (names only, never values). Credentials and
+    /// host paths are not compared.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
+    /// A rule or mute whose end has passed (or can't be read): it is stored, and no longer acts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expired: bool,
+    /// A name that differs from a file entry's only by letter case (the merge treats them as two
+    /// entries and the validation of the result may refuse them).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub case_only: bool,
+}
+
+/// REQ: OPS-005, API-014 (ADR-287) — what the comparison could not compare, and why.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsDiffNotCompared {
+    pub kind: String,
+    pub reason: String,
+}
+
+/// REQ: OPS-005, API-014 (ADR-287) — a stored entry the merge leaves out or changes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsDiffLeftOut {
+    pub kind: String,
+    pub name: String,
+    /// `plugin` (it names a program or a local socket; plugin entries are defined in the config
+    /// file), `plugin_servers` (some of its servers do), `router_key` (a key file outside the node's
+    /// secrets folder that the files' router does not name) or `changed` (the merge adjusts it).
+    pub reason: String,
+}
+
+/// REQ: OPS-005, API-014 (ADR-287) — what `GET /api/v1/settings/diff` answers with.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+#[allow(clippy::struct_excessive_bools)] // the answer's own flags, each a field of the API
+pub struct SettingsDiff {
+    /// The node that answered.
+    pub node: String,
+    /// `file` (the node's config files) or `file_and_inherited` (a promoted primary: the files plus
+    /// the cluster version it builds on).
+    pub against: String,
+    /// `false`: the node does not apply the stored settings (`reason` says why), so the comparison
+    /// says nothing about what is in effect.
+    pub applied: bool,
+    /// For `applied: false`: `files_unread` (the config files could not be read at start-up),
+    /// `git_source` (a primary whose configuration comes from Git), `pinned` (a primary serving a
+    /// pinned cluster version) or `stored_refused` (the merge of the stored settings with the files
+    /// was refused: the node runs without them; see the health reason `stored_settings_not_applied`)
+    /// or `store_unreadable` (the settings database could not be read just now).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// A promoted primary building on an inherited cluster version.
+    pub inherited: bool,
+    /// When the node last read the config files (RFC 3339), if it knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_as_of: Option<String>,
+    /// The files on disk now differ from the ones the node last read: a reload (SIGHUP) or a
+    /// restart changes what is in effect.
+    pub reload_pending: bool,
+    /// The files could not be read now: the comparison is against the ones the node last read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_error: Option<String>,
+    /// The configuration version of the stored settings the answer was made at.
+    pub config_version: u64,
+    /// Rows by kind and state.
+    pub counts: BTreeMap<String, BTreeMap<String, u32>>,
+    /// The rows, by kind (in the order the kinds are listed in) and by name; at most 500, and when
+    /// there are more, the differences are kept first (`truncated` is then true).
+    pub entries: Vec<SettingsDiffEntry>,
+    /// Entries only a file defines, by kind: not a difference.
+    pub file_only: BTreeMap<String, u32>,
+    pub not_compared: Vec<SettingsDiffNotCompared>,
+    pub left_out: Vec<SettingsDiffLeftOut>,
+    /// `entries` was cut at 500 (`counts` is complete).
+    pub truncated: bool,
 }
 
 /// REQ: API-014 (ADR-268) — what `POST /api/v1/settings/import` asks the backend for. Not part of

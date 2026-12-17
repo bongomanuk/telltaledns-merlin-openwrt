@@ -59,6 +59,12 @@
   ];
 
   let lists = $state<S['ListInfo'][]>([]);
+  // REQ: OBS-009, CLU-002 — the nodes whose hits are not in the table's figures.
+  let missing = $state<string[]>([]);
+  function applyLists(l: S['Items_ListInfo']) {
+    lists = l.items;
+    missing = l.missingNodes ?? [];
+  }
   // REQ: API-005 (ADR-246, GitHub issue #152) — sortable table columns.
   type ListCol = 'name' | 'kind' | 'state' | 'entries' | 'unique' | 'hits' | 'lines' | 'bytes' | 'checked' | 'changed';
   let listSort = $state<SortState<ListCol>>(null);
@@ -95,7 +101,7 @@
           api.shadowLists().catch(() => ({ items: [] as S['ShadowListStats'][] })),
           api.overblocking(20).catch(() => ({ items: [] as S['OverblockSuspect'][] })),
         ]);
-        lists = l.items;
+        applyLists(l);
         info = i;
         shadow = sh.items;
         suspects = ob.items;
@@ -170,11 +176,11 @@
     presetBusy = true;
     presetError = null;
     try {
-      lists = (await api.lists()).items;
+      applyLists(await api.lists());
       if (configured(p)) return;
       await api.putEntry('lists', p.name, { url: p.url, mode });
       editorRevision++;
-      lists = (await api.lists()).items;
+      applyLists(await api.lists());
     } catch (e) {
       presetError = e;
     } finally {
@@ -199,7 +205,7 @@
     // (every 15 s) bring them; the answer above stays as it is.
     if (op === 'refresh' && nowResult[name]) {
       try {
-        lists = (await api.lists()).items;
+        applyLists(await api.lists());
       } catch {
         // see above
       }
@@ -247,6 +253,7 @@
     {/if}
   </div>
   <ErrorNote {error} />
+  {#if missing.length}<p class="small muted" data-testid="lists-missing">{t("Without {nodes}: they didn't answer.", { nodes: missing.join(', ') })}</p>{/if}
   <section class="card">
     {#if !loaded}
       <p class="empty muted">{t('Loading…')}</p>
@@ -302,7 +309,7 @@
                     <div class="small warn-text">{t('{pct}% also in {list}', { pct: Math.round((l.overlap[0].names / l.entries) * 100), list: l.overlap[0].list })}</div>
                   {/if}
                 </td>
-                <td class="num">{num(l.hits)}{#if l.state === 'ok' && l.entries > 0 && l.hits === 0}<div class="small muted">{words.noneYet}</div>{/if}</td>
+                <td class="num">{num(l.hits)}{#if l.state === 'ok' && l.entries > 0 && l.hits === 0 && !missing.length}<div class="small muted">{words.noneYet}</div>{/if}</td>
                 {#if advanced}
                   <td class="num">{num(l.lines)}</td>
                   <td class="num">{bytes(l.bytes)}</td>
@@ -422,7 +429,7 @@
     onopen={ensurePresets}
     extraTab={{ id: 'suggested', label: t('Suggested lists'), count: presetsLoaded ? presets.length : null, onselect: ensurePresets, content: suggestedTab }}
     summary={(d) => `${String(d.kind ?? 'block')} · ${d.url ? String(d.url) : d.path ? String(d.path) : t('{n} rules', { n: ((d.rules as string[]) ?? []).length })}${d.enabled === false ? ` · ${words.off}` : ''}`}
-    onchanged={async () => (lists = (await api.lists()).items)}
+    onchanged={async () => applyLists(await api.lists())}
     formAction={tryList}
   />
   <ConfigEditor

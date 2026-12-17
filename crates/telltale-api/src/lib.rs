@@ -128,6 +128,18 @@ pub trait Backend: Send + Sync + 'static {
             "exporting settings isn't available on this node",
         ))
     }
+    /// REQ: OPS-005, API-014 (ADR-287) — the settings stored on this node compared with the config
+    /// files, for the kinds named (`kinds` empty: every kind); `admin` says whether the caller may
+    /// see the sections only an administrator reads. Reads the stored rows and the files, changes
+    /// nothing and takes no configuration lock; a replica refuses (`Conflict`, naming the primary)
+    /// and an unknown kind is `InvalidParameter`. Reads the config files, so it is called on a
+    /// blocking thread.
+    fn settings_diff(&self, kinds: &[String], admin: bool) -> Result<model::SettingsDiff, Problem> {
+        let _ = (kinds, admin);
+        Err(Problem::unavailable(
+            "comparing settings with the config files isn't available on this node",
+        ))
+    }
     /// REQ: API-014 (ADR-268) — reads a settings file back: with `req.apply` false, the preview
     /// (nothing is stored); with it true, ONE change of every entry that is new, or none (an entry
     /// that cannot be imported stops it), then one reload. Only a primary or a standalone node (a
@@ -367,7 +379,34 @@ pub trait Backend: Send + Sync + 'static {
     fn list_hits(&self) -> std::collections::BTreeMap<String, u64> {
         self.lists().into_iter().map(|l| (l.name, l.hits)).collect()
     }
+    /// Client groups; `GET /api/v1/groups` fills each one's counts from
+    /// [`Backend::group_counts`].
     fn groups(&self) -> Vec<GroupInfo>;
+    /// REQ: API-005, CLU-002 — queries, blocks and devices per group, by group name: this
+    /// node's, and in a cluster every node's merged (the nodes serving DNS needn't be the one
+    /// serving the API).
+    fn group_counts(&self) -> std::collections::BTreeMap<String, model::GroupCount> {
+        std::collections::BTreeMap::new()
+    }
+    /// REQ: API-005, CLU-002 — [`Backend::groups`] with the numbers of every group `counts`
+    /// names (by group name) taken from `counts`, the caller's own [`Backend::group_counts`]:
+    /// the counts are made once per request, not again for the rows. A group `counts` does not
+    /// name keeps the numbers `groups` gives it. A backend that counts its groups' numbers
+    /// itself should override this to skip that work.
+    fn groups_with_counts(
+        &self,
+        counts: &std::collections::BTreeMap<String, model::GroupCount>,
+    ) -> Vec<GroupInfo> {
+        let mut items = self.groups();
+        for g in &mut items {
+            if let Some(c) = counts.get(&g.name) {
+                g.queries_24h = c.queries_24h;
+                g.blocked_24h = c.blocked_24h;
+                g.devices_this_hour = u64::try_from(c.devices_this_hour.len()).unwrap_or(u64::MAX);
+            }
+        }
+        items
+    }
     fn clients(&self) -> Vec<ClientInfo>;
     /// REQ: OBS-025, FLT-006, CLU-002 (ADR-211, ADR-229) — [`Backend::clients`] with, for each device
     /// named only by its MAC that has no identity at the addresses this node looks it up at by name,
@@ -1740,7 +1779,7 @@ async fn fallback(
         auth::routes::user_tokens, auth::routes::revoke_user_token,
         auth::routes::audit_log, auth::routes::audit_verify, auth::routes::oidc_start,
         auth::routes::oidc_callback, config_api::put_client, config_api::delete_client,
-        local_names, zones, alerts_status, config_api::put_alert_destination, config_api::delete_alert_destination, config_api::put_alert_rule, config_api::delete_alert_rule, config_api::test_alert_destination, config_api::check_upstream, config_api::check_list, lists_api::check_now, lists_api::refresh_now, settings_api::settings_export, settings_api::settings_import, config_api::put_schedule, config_api::delete_schedule, config_api::put_router, config_api::delete_router, config_api::put_anomaly_mute, config_api::delete_anomaly_mute, config_api::put_ratelimit, config_api::delete_ratelimit, config_api::put_exclusions, config_api::delete_exclusions, config_api::put_simulate_settings, config_api::delete_simulate_settings, config_api::put_reverse_dns, config_api::delete_reverse_dns, config_api::put_rollout_settings, config_api::delete_rollout_settings, config_api::put_listen_interfaces, config_api::delete_listen_interfaces, config_api::put_outbound_proxy, config_api::delete_outbound_proxy, rollout_api::rollout_status, rollout_api::cluster_versions, rollout_api::rollout_promote, rollout_api::rollout_abort, rollout_api::pin_version, rollout_api::unpin_cluster, cluster_nodes_api::remove_node, simulate_api::simulate, identify_api::identities, identify_api::identity, kubernetes_api::workloads, kubernetes_api::status, config_api::put_kubernetes_map, config_api::delete_kubernetes_map, forwards, rules, anomalies, annotations_api::list_annotations, annotations_api::add_note, anomaly_api::acknowledge, anomaly_api::unacknowledge, new_domains, vqlog_query, dhcp_leases, dhcp_api::push, cache_api::stats, cache_api::lookup, cache_api::entries, cache_api::flush, blocking_api::state, blocking_api::pause, blocking_api::resume, config_entries, config_api::put_upstream, config_api::delete_upstream, config_api::put_upstream_group, config_api::delete_upstream_group, config_api::put_list, config_api::delete_list, config_api::put_group, config_api::delete_group, config_api::put_records, config_api::delete_records, config_api::put_rule, config_api::delete_rule,
+        local_names, zones, alerts_status, config_api::put_alert_destination, config_api::delete_alert_destination, config_api::put_alert_rule, config_api::delete_alert_rule, config_api::test_alert_destination, config_api::check_upstream, config_api::check_list, lists_api::check_now, lists_api::refresh_now, settings_api::settings_export, settings_api::settings_diff, settings_api::settings_import, config_api::put_schedule, config_api::delete_schedule, config_api::put_router, config_api::delete_router, config_api::put_anomaly_mute, config_api::delete_anomaly_mute, config_api::put_ratelimit, config_api::delete_ratelimit, config_api::put_exclusions, config_api::delete_exclusions, config_api::put_simulate_settings, config_api::delete_simulate_settings, config_api::put_reverse_dns, config_api::delete_reverse_dns, config_api::put_rollout_settings, config_api::delete_rollout_settings, config_api::put_listen_interfaces, config_api::delete_listen_interfaces, config_api::put_outbound_proxy, config_api::delete_outbound_proxy, rollout_api::rollout_status, rollout_api::cluster_versions, rollout_api::rollout_promote, rollout_api::rollout_abort, rollout_api::pin_version, rollout_api::unpin_cluster, cluster_nodes_api::remove_node, simulate_api::simulate, identify_api::identities, identify_api::identity, kubernetes_api::workloads, kubernetes_api::status, config_api::put_kubernetes_map, config_api::delete_kubernetes_map, forwards, rules, anomalies, annotations_api::list_annotations, annotations_api::add_note, anomaly_api::acknowledge, anomaly_api::unacknowledge, new_domains, vqlog_query, dhcp_leases, dhcp_api::push, cache_api::stats, cache_api::lookup, cache_api::entries, cache_api::flush, blocking_api::state, blocking_api::pause, blocking_api::resume, config_entries, config_api::put_upstream, config_api::delete_upstream, config_api::put_upstream_group, config_api::delete_upstream_group, config_api::put_list, config_api::delete_list, config_api::put_group, config_api::delete_group, config_api::put_records, config_api::delete_records, config_api::put_rule, config_api::delete_rule,
         config_api::put_forward, config_api::delete_forward,
         config_api::put_dnssec, config_api::delete_dnssec,
         config_api::put_special, config_api::delete_special,
@@ -1763,7 +1802,7 @@ async fn fallback(
         Problem, problem::Code, model::NodeUpdate, model::NodeUpdateRequest, model::NodeUpdatePending, model::NodeUpdateRun, model::NodeUpdateHeld, SystemInfo, MaskedClients, ClusterInfo, ClusterPeer, ClusterView, ClusterNode, ClusterEvent, ClusterCheck, ClusterConflict, ClusterFailover, ClusterSource, HostReport, HostInfo, HostPoint, model::RuleInput, model::RuleInfo, model::CacheNodeStats, model::AnswerRecord, model::CacheEntry, model::CacheLookup, model::CacheFlushRequest, model::CacheFlushNode, model::CacheFlushResult, model::CacheSettings, model::CacheWarmStart, model::CachePoint, model::CacheSizing, model::CacheSizingStep, model::CacheMakeup, model::CacheTopEntry, model::CacheNodeEntries, model::BlockingRequest, model::BlockingNode, model::PauseInfo, model::ConfigEntry, plans::Plan, model::ServiceInfo, model::UpstreamPresets, model::UpstreamPresetSet, model::UpstreamPresetProvider, model::UpstreamPresetProtocol, model::UpstreamPresetEntry, PromoteRequest, model::PromotePlan, Summary, TimeBucket, TopItem, model::ClientStatusCounts, LatencyRow, QueryPage, QueryRow,
         TailDropped,
         ScanStats, Explanation, ExplainClient, ExplainBlock, ExplainFilter, ExplainRule,
-        ExplainLine, ExplainRoute, ListPreset, ListInfo, GroupInfo, ClientInfo, ClientInput, ClientChange, LocalName, RecordInput, RecordsInput, ForwardInfo, ForwardInput, ConfigChange, model::SettingsImport, model::SettingsImportEntry, AnomalyFinding, model::AnomalyAckInfo, model::AnomalyAckRequest, model::AnomalyAckResult, model::Annotation, model::AnnotationPage, model::NoteRequest, model::Health, model::HealthReason, health_overview::OverviewAnswer, health_overview::HealthOverview, health_overview::HealthSummary, health_overview::SummaryEvent, health_overview::SummaryText, health_overview::Coded, health_overview::CodedParam, health_overview::OverviewStatus, health_overview::OverviewIncident, health_overview::OverviewSignals, health_overview::ResolutionSignal, health_overview::LatencySignal, health_overview::NodesSignal, health_overview::UpstreamsSignal, health_overview::ClientsSignal, health_overview::OverviewSeries, health_overview::CauseSeries, health_overview::NodeRow, health_overview::NodeRun, health_overview::UpstreamRow, health_overview::OverviewEvent, health_overview::OverviewCheck, health_overview::MissingNode, model::NodeMaintenance, model::MaintenanceRequest, model::MaintenanceResult, model::DrillAll, model::DrillTargets, model::DrillRequest, model::DrillMode, model::DrillCheck, model::DrillTargetDevice, model::DrillStart, model::ActiveDrill, model::DrillDevice, model::DrillNodeCount, model::DrillSummary, model::DrillReport, model::DrillPage, model::AffinityNode, model::AffinityRow, model::AffinityPage, model::FailoverTestRequest, model::FailoverTestCheck, model::FailoverTestStart, model::FailoverTestProbe, model::ActiveFailoverTest, model::FailoverTestUpstream, model::FailoverTestResult, model::FailoverTestState, model::GuardReadings, model::ClusterPin, model::ClusterRollout, model::RolloutFailure, model::RolloutNode, model::RolloutStatus, model::ClusterVersion, model::ClusterVersions, model::PinRequest, model::RolloutAction, model::NodeRemoval, model::SupportPackageRequest, model::DeviceIdentity, model::IdentityEvidence, model::WorkloadEvidence, model::ExplainWorkload, model::WorkloadInfo, model::WorkloadPod, model::WorkloadPage, model::KubernetesStatus, model::MatchedDomain, model::IdentityRunnerUp, model::Simulation, model::SimulatedClass, model::SimulatedName, model::SimulatedDevice, model::SimulatedGroup, model::SimulateRequest, model::SloStatus, attribution::SloAttribution, attribution::AttributionBudget, attribution::AttributionPoint, attribution::AttributionRow, attribution::AttributionCoverage, heatmap::Heatmap, flow::QueryFlow, flow::FlowNode, flow::FlowLink, compare::NodeCompare, compare::NodeNumbers, compare::NodeSeries, compare::NodeFinding, rhythm_api::ClientRhythm, rhythm_api::RhythmDomain, timeline::DeviceTimeline, timeline::TimelineLane, timeline::TimelineEvent, latency_heatmap::LatencyHeatmap, latency_heatmap::LatencyExemplar, latency_heatmap::LatencyExemplars, model::SloObjective, model::SloBurn, model::ProbeResult, model::NetworkInterface, model::UpstreamChecks, model::UpstreamQuality, model::EdeCount, model::UpstreamDisagreement, model::ShadowListStats, model::NameCount, model::OverblockSuspect, NewDomain, VqlogResult, VqlogCost, ZoneInfo, model::RewriteInfo, model::AlertsStatus, model::FiringAlert, model::AlertDelivery, model::AlertTest, model::CheckResult, model::ListNowResult, ListShare, DhcpLease, model::DhcpLeasePush, model::DhcpLeaseIn, model::DhcpLeasePushed, UpstreamInfo, Step, TopKind,
+        ExplainLine, ExplainRoute, ListPreset, ListInfo, GroupInfo, ClientInfo, ClientInput, ClientChange, LocalName, RecordInput, RecordsInput, ForwardInfo, ForwardInput, ConfigChange, model::SettingsImport, model::SettingsImportEntry, model::SettingsDiff, model::SettingsDiffEntry, model::SettingsDiffNotCompared, model::SettingsDiffLeftOut, AnomalyFinding, model::AnomalyAckInfo, model::AnomalyAckRequest, model::AnomalyAckResult, model::Annotation, model::AnnotationPage, model::NoteRequest, model::Health, model::HealthReason, health_overview::OverviewAnswer, health_overview::HealthOverview, health_overview::HealthSummary, health_overview::SummaryEvent, health_overview::SummaryText, health_overview::Coded, health_overview::CodedParam, health_overview::OverviewStatus, health_overview::OverviewIncident, health_overview::OverviewSignals, health_overview::ResolutionSignal, health_overview::LatencySignal, health_overview::NodesSignal, health_overview::UpstreamsSignal, health_overview::ClientsSignal, health_overview::OverviewSeries, health_overview::CauseSeries, health_overview::NodeRow, health_overview::NodeRun, health_overview::UpstreamRow, health_overview::OverviewEvent, health_overview::OverviewCheck, health_overview::MissingNode, model::NodeMaintenance, model::MaintenanceRequest, model::MaintenanceResult, model::DrillAll, model::DrillTargets, model::DrillRequest, model::DrillMode, model::DrillCheck, model::DrillTargetDevice, model::DrillStart, model::ActiveDrill, model::DrillDevice, model::DrillNodeCount, model::DrillSummary, model::DrillReport, model::DrillPage, model::AffinityNode, model::AffinityRow, model::AffinityPage, model::FailoverTestRequest, model::FailoverTestCheck, model::FailoverTestStart, model::FailoverTestProbe, model::ActiveFailoverTest, model::FailoverTestUpstream, model::FailoverTestResult, model::FailoverTestState, model::GuardReadings, model::ClusterPin, model::ClusterRollout, model::RolloutFailure, model::RolloutNode, model::RolloutStatus, model::ClusterVersion, model::ClusterVersions, model::PinRequest, model::RolloutAction, model::NodeRemoval, model::SupportPackageRequest, model::DeviceIdentity, model::IdentityEvidence, model::WorkloadEvidence, model::ExplainWorkload, model::WorkloadInfo, model::WorkloadPod, model::WorkloadPage, model::KubernetesStatus, model::MatchedDomain, model::IdentityRunnerUp, model::Simulation, model::SimulatedClass, model::SimulatedName, model::SimulatedDevice, model::SimulatedGroup, model::SimulateRequest, model::SloStatus, attribution::SloAttribution, attribution::AttributionBudget, attribution::AttributionPoint, attribution::AttributionRow, attribution::AttributionCoverage, heatmap::Heatmap, flow::QueryFlow, flow::FlowNode, flow::FlowLink, compare::NodeCompare, compare::NodeNumbers, compare::NodeSeries, compare::NodeFinding, rhythm_api::ClientRhythm, rhythm_api::RhythmDomain, timeline::DeviceTimeline, timeline::TimelineLane, timeline::TimelineEvent, latency_heatmap::LatencyHeatmap, latency_heatmap::LatencyExemplar, latency_heatmap::LatencyExemplars, model::SloObjective, model::SloBurn, model::ProbeResult, model::NetworkInterface, model::UpstreamChecks, model::UpstreamQuality, model::EdeCount, model::UpstreamDisagreement, model::ShadowListStats, model::NameCount, model::OverblockSuspect, NewDomain, VqlogResult, VqlogCost, ZoneInfo, model::RewriteInfo, model::AlertsStatus, model::FiringAlert, model::AlertDelivery, model::AlertTest, model::CheckResult, model::ListNowResult, ListShare, DhcpLease, model::DhcpLeasePush, model::DhcpLeaseIn, model::DhcpLeasePushed, UpstreamInfo, Step, TopKind,
         Hour, model::TopHour, LatencyBy, NameMatch, auth::Role, auth::Scope, auth::routes::Me,
         auth::routes::AuthStatus, auth::routes::SetupRequest, auth::routes::LoginRequest,
         auth::routes::LoginResponse, auth::routes::PasswordChange, auth::routes::TotpSetup,
@@ -2782,11 +2821,20 @@ async fn services(State(b): State<Shared>) -> Json<Items<model::ServiceInfo>> {
 /// null means every enabled list; `pausedUntilUnixSeconds` is set while blocking is paused.
 #[utoipa::path(get, path = "/api/v1/groups", tag = "config",
     responses((status = 200, body = Items<GroupInfo>, description = "The result.")))]
-async fn groups(State(b): State<Shared>) -> Json<Items<GroupInfo>> {
-    Json(Items {
-        missing_nodes: Vec::new(),
-        items: b.groups(),
+async fn groups(State(b): State<Shared>) -> Result<Json<Items<GroupInfo>>, Problem> {
+    let bk = Arc::clone(&b);
+    // REQ: API-005, CLU-002 — counts from every node: in a cluster the API's node may answer
+    // few or no queries itself.
+    let items = blocking(move || {
+        // Counted once: the rows take the numbers from `counts`, they don't count them again.
+        let counts = bk.group_counts();
+        Ok(bk.groups_with_counts(&counts))
     })
+    .await?;
+    Ok(Json(Items {
+        missing_nodes: b.missing_nodes(),
+        items,
+    }))
 }
 
 /// REQ: AGT-004 — the group a group-restricted agent is limited to (`None`: no such limit).
@@ -3113,17 +3161,12 @@ async fn config_entries(
         // to administrators alone (not to a viewer, an operator, an agent token, or the MCP
         // `telltale://config` resource, which reads through here); a zone's `file` path too.
         items.retain(|e| !ADMIN_ONLY_ENTRY_KINDS.contains(&e.kind.as_str()));
-        items.iter_mut().for_each(redact_router);
-        items.iter_mut().for_each(redact_zone_file);
     }
-    // REQ: OPS-004, FLT-004 (ADR-240) — proxy credentials are never shown back through the API or UI.
-    items.iter_mut().for_each(redact_outbound_entry);
-    // REQ: API-002, FLT-004 (ADR-261) — nor those of an upstream's, a list's or a forwarded
-    // domain's definition, whoever reads (applied here, where the answer leaves the node, so a
-    // replica's copy of the primary's entries is hidden too).
+    // REQ: API-002, OPS-005 (ADR-287) — the one function that hides what a reader is not shown, here
+    // and in the settings comparison (see `redact_definition`).
     for e in &mut items {
         if let Some(def) = e.definition.as_mut() {
-            secret_fields::hide_credentials(&e.kind, def);
+            redact_definition(&e.kind, def, admin);
         }
     }
     Ok(Json(Items {
@@ -3136,7 +3179,7 @@ async fn config_entries(
 /// administrator reads: who may use the resolver and the API (`access`, `clients_settings`), the
 /// agent guardrails (`agents`), the update mirror (`updates`), the probe targets (`probe`), and the
 /// failover drill (`drill`). Each is also written by an administrator alone.
-pub(crate) const ADMIN_ONLY_ENTRY_KINDS: [&str; 6] = [
+pub const ADMIN_ONLY_ENTRY_KINDS: [&str; 6] = [
     "access",
     "agents",
     "updates",
@@ -3145,19 +3188,35 @@ pub(crate) const ADMIN_ONLY_ENTRY_KINDS: [&str; 6] = [
     "clients_settings",
 ];
 
-/// REQ: API-002, AGT-004 (ADR-284) — a zone as a caller below admin sees it: without the path of
-/// its `file` on the host (its source still reads `file`).
-fn redact_zone_file(e: &mut ConfigEntry) {
-    if e.kind != "zone" {
-        return;
+/// REQ: API-002, OPS-005, AGT-004 (ADR-261, ADR-284, ADR-287) — the definition of one entry as
+/// `GET /api/v1/config/entries` shows it to a reader, the one function both that route and the
+/// settings comparison (`GET /api/v1/settings/diff`) hide values with: a caller below `admin` sees
+/// no zone `file` path, no router `username` and no router key-file path; nobody sees a proxy
+/// credential, an upstream's or a list's or an alert destination's or a forwarded domain's
+/// credential (applied where the answer leaves the node, so a replica's copy of the primary's
+/// entries is hidden too).
+pub fn redact_definition(kind: &str, def: &mut serde_json::Value, admin: bool) {
+    if !admin && let Some(o) = def.as_object_mut() {
+        match kind {
+            "zone" => {
+                o.remove("file");
+            }
+            "router" => {
+                for (_, file_field) in ROUTER_CREDENTIALS {
+                    o.remove(file_field);
+                }
+                o.remove("username");
+            }
+            _ => {}
+        }
     }
-    if let Some(o) = e
-        .definition
-        .as_mut()
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        o.remove("file");
+    // REQ: OPS-004, FLT-004 (ADR-240) — proxy credentials are never shown back through the API or UI.
+    if kind == "outbound_proxy" {
+        redact_outbound_value(def);
     }
+    // REQ: API-002, FLT-004 (ADR-261) — nor those of an upstream's, a list's or a forwarded
+    // domain's definition, whoever reads.
+    secret_fields::hide_credentials(kind, def);
 }
 
 /// The router fields a caller below admin isn't shown: where its keys are, who it signs in as.
@@ -3254,14 +3313,6 @@ pub fn redact_outbound_value(v: &mut serde_json::Value) {
     }
 }
 
-fn redact_outbound_entry(e: &mut ConfigEntry) {
-    if e.kind == "outbound_proxy"
-        && let Some(def) = e.definition.as_mut()
-    {
-        redact_outbound_value(def);
-    }
-}
-
 /// REQ: OPS-004, FLT-004 (ADR-240) — masks proxy credentials in JSON Patch diffs (rollouts, pins,
 /// `409 cluster_pinned`) regardless of caller role.
 pub(crate) fn mask_outbound_diff(ops: &mut [serde_json::Value]) {
@@ -3287,22 +3338,6 @@ pub(crate) fn mask_outbound_diff(ops: &mut [serde_json::Value]) {
             }
             Some(_) => {}
         }
-    }
-}
-
-fn redact_router(e: &mut ConfigEntry) {
-    if e.kind != "router" {
-        return;
-    }
-    if let Some(o) = e
-        .definition
-        .as_mut()
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        for (_, file_field) in ROUTER_CREDENTIALS {
-            o.remove(file_field);
-        }
-        o.remove("username");
     }
 }
 

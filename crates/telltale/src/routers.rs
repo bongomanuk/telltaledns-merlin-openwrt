@@ -23,6 +23,8 @@ mod fritzbox;
 mod lease_file;
 mod lease_reader;
 
+pub(crate) use lease_file::plain_name;
+
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;

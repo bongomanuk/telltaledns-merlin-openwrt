@@ -267,6 +267,9 @@ done
 both=$(get '/api/v1/stats/summary' | field 'd["queries"]')
 own=$(get '/api/v1/stats/summary?scope=node:local' | field 'd["queries"]')
 [ "$both" -gt "$own" ] || fail "cluster totals ($both) don't exceed this node's ($own)"
+# REQ: API-005 — the Groups page counts them too.
+grouped=$(get '/api/v1/groups' | field 'sum(g["queries24h"] for g in d["items"])')
+[ "$grouped" -ge "$both" ] || fail "the groups' queries ($grouped) don't include the replica's (cluster $both, primary alone $own)"
 echo "ok (cluster $both queries, primary alone $own)"
 
 # REQ: CLU-004, CLU-002 (ADR-174, final review F1) — a range of time over the window cap (256

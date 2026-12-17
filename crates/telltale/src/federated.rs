@@ -213,6 +213,8 @@ enum Read {
     WorkloadCounts,
     /// REQ: OBS-009 — the peer's own hits per list (older peers don't know it).
     ListHits,
+    /// REQ: API-005, CLU-002 — the peer's own counts per group (older peers don't know it).
+    GroupCounts,
     /// REQ: OPS-011 (ADR-172) — this node's part of a cluster support package, made and redacted
     /// here under the key the asking node made for it. The answer is gzip-compressed JSON, not a
     /// plain JSON value. Older peers don't know the read and are listed as missing.
@@ -405,6 +407,7 @@ fn answer(b: &dyn Backend, r: Read) -> Result<Vec<u8>, String> {
         Read::Overblocking { limit } => serde_json::to_vec(&b.overblocking(limit)),
         Read::WorkloadCounts => serde_json::to_vec(&b.workload_counts()),
         Read::ListHits => serde_json::to_vec(&b.list_hits()),
+        Read::GroupCounts => serde_json::to_vec(&b.group_counts()),
         // REQ: OPS-011 (ADR-172) — already compressed bytes, not a JSON value.
         Read::SupportCollect { req } => return b.support_part(&req).map_err(text),
         Read::MonitoringParts { q } => {
@@ -1610,6 +1613,17 @@ impl Backend for Federated {
     fn backup(&self) -> Result<(String, Vec<u8>), Problem> {
         self.local.backup()
     }
+    // REQ: OPS-005, API-014, CLU-003 (ADR-287) — the settings comparison is of the rows this node
+    // stored and its own config files: a standalone node or a primary answers, a replica refuses and
+    // names the primary (it is not forwarded: what a replica shows is the primary's).
+    fn settings_diff(
+        &self,
+        kinds: &[String],
+        admin: bool,
+    ) -> Result<telltale_api::model::SettingsDiff, Problem> {
+        self.local.settings_diff(kinds, admin)
+    }
+
     // REQ: API-014, CLU-003 (ADR-268) — the settings export is of the entries this node stored: a
     // standalone node or a primary exports them, a replica refuses and names the primary (it is
     // not forwarded: what a replica shows is the primary's).
@@ -2152,6 +2166,24 @@ impl Backend for Federated {
     }
     fn groups(&self) -> Vec<GroupInfo> {
         self.local.groups()
+    }
+    // REQ: API-005, CLU-002 — the rows with the cluster's counts the caller already merged: this
+    // node's own backend lays them over its rows (it asks no peer).
+    fn groups_with_counts(
+        &self,
+        counts: &std::collections::BTreeMap<String, telltale_api::model::GroupCount>,
+    ) -> Vec<GroupInfo> {
+        self.local.groups_with_counts(counts)
+    }
+    // REQ: API-005, CLU-002 — every node's counts, merged by group name: the node serving the
+    // API may answer few or no queries itself (the controller of a scaled Kubernetes install).
+    fn group_counts(&self) -> std::collections::BTreeMap<String, telltale_api::model::GroupCount> {
+        let mut parts = Vec::new();
+        if self.with_me() {
+            parts.push(self.local.group_counts());
+        }
+        parts.extend(self.everyone(|| Read::GroupCounts));
+        telltale_api::federation::merge_group_counts(parts)
     }
     // REQ: OBS-025, CLU-002, CLU-004 (ADR-229) — the cluster's devices say no more than `clients`
     // does: this node's own backend gives the lookups, and `clients` takes them. Implemented here
@@ -5071,6 +5103,20 @@ mod bridge_tests {
         fn config_version(&self) -> u64 {
             7
         }
+        // REQ: API-005, CLU-002 — what this node counted itself: the group `kids`, which no
+        // peer of these tests knows.
+        fn group_counts(
+            &self,
+        ) -> std::collections::BTreeMap<String, telltale_api::model::GroupCount> {
+            std::collections::BTreeMap::from([(
+                "kids".to_owned(),
+                telltale_api::model::GroupCount {
+                    queries_24h: 4,
+                    blocked_24h: 1,
+                    devices_this_hour: ["192.168.2.2".to_owned()].into(),
+                },
+            )])
+        }
     }
 
     /// A replica's federated backend, and the primary it asks (which answers one read: its
@@ -5169,6 +5215,76 @@ mod bridge_tests {
             _stop: stop_tx,
             _dirs: (a, b),
         }
+    }
+
+    /// REQ: API-005, CLU-002 — a group's counts are this node's and each peer's, merged by group
+    /// name: a group only the peer has (`home`, which this node, answering no DNS for it, doesn't
+    /// count) comes from the peer over the cluster channel, and one only this node has (`kids`)
+    /// stays its own.
+    #[test]
+    fn clu_002_group_counts_come_from_the_peers() {
+        let handler: RpcHandler = Arc::new(|_peer, _kind, body| {
+            Box::pin(async move {
+                match serde_json::from_slice::<Read>(&body) {
+                    Ok(Read::GroupCounts) => {
+                        serde_json::to_vec(&std::collections::BTreeMap::from([(
+                            "home",
+                            telltale_api::model::GroupCount {
+                                queries_24h: 12,
+                                blocked_24h: 3,
+                                devices_this_hour: ["192.168.1.2".to_owned()].into(),
+                            },
+                        )]))
+                        .map_err(|e| e.to_string())
+                    }
+                    _ => Err("a read this test doesn't ask".to_owned()),
+                }
+            })
+        });
+        let nodes = two_nodes_answering(handler);
+        let _in = nodes.rt.enter();
+        let counts = nodes.fed.group_counts();
+        assert_eq!(counts.len(), 2);
+        assert_eq!(
+            (counts["home"].queries_24h, counts["home"].blocked_24h),
+            (12, 3)
+        );
+        assert_eq!(counts["home"].devices_this_hour.len(), 1);
+        assert_eq!(
+            (counts["kids"].queries_24h, counts["kids"].blocked_24h),
+            (4, 1)
+        );
+        assert_eq!(nodes.fed.missing_nodes(), Vec::<String>::new());
+    }
+
+    /// REQ: API-005, CLU-002 — a peer that doesn't answer the read (an older one replies
+    /// `bad read`: it doesn't know `GroupCounts`) is named in `missing_nodes`, and the counts are
+    /// those of the nodes that did answer: here this node's own, not an error.
+    #[test]
+    fn clu_002_group_counts_name_a_peer_that_does_not_answer() {
+        let handler: RpcHandler = Arc::new(|_peer, _kind, body| {
+            Box::pin(async move {
+                match serde_json::from_slice::<Read>(&body) {
+                    Ok(Read::GroupCounts) => {
+                        Err("bad read: unknown variant `GroupCounts`".to_owned())
+                    }
+                    _ => Err("a read this test doesn't ask".to_owned()),
+                }
+            })
+        });
+        let nodes = two_nodes_answering(handler);
+        let _in = nodes.rt.enter();
+        let counts = nodes.fed.group_counts();
+        assert_eq!(counts.keys().collect::<Vec<_>>(), ["kids"]);
+        assert_eq!(
+            (counts["kids"].queries_24h, counts["kids"].blocked_24h),
+            (4, 1)
+        );
+        assert_eq!(counts["kids"].devices_this_hour.len(), 1);
+        assert_eq!(
+            nodes.fed.missing_nodes(),
+            [nodes.fed.label_of(&nodes.primary)]
+        );
     }
 
     /// REQ: FLT-004, CLU-002 (ADR-206) — a replica sends Check now and Refresh now to the primary,

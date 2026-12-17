@@ -98,6 +98,7 @@ A custom, append-only columnar segment format optimized for "filter by time, cli
 | `telltale_upstream_group_backup_answers_total` (UPS-013, ADR-264) | counter | `group` (only groups that have backups; queries whose winning answer came from a backup) |
 | `telltale_upstream_group_failover_test_seconds` (UPS-014, ADR-277) | gauge | `group` (only groups that have backups; seconds left of a failover test of the group, rounded up, 0 while none runs) |
 | `telltale_failover_tests_total` (UPS-014, ADR-277) | counter | `result` (`started`, `completed`, `ended_early`, `interrupted`; tests this node ran since it started) |
+| `telltale_reverse_dns_lookups_total` (API-015, ADR-275) | counter | `result` (`named`: a name was kept; `unnamed`: no PTR record, or a name that is not kept; `failed`: no usable answer; each node counts its own lookups since it started; the three series are always present) |
 | `telltale_cache_entries`, `telltale_cache_bytes`, `telltale_cache_hits_total`, `telltale_cache_misses_total`, `telltale_cache_stale_served_total`, `telltale_cache_prefetch_total`, `telltale_cache_evictions_total` | | `node` |
 | `telltale_filter_rules`, `telltale_filter_snapshot_version`, `telltale_filter_compile_seconds`, `telltale_list_entries{list}` | | |
 | `telltale_blocked_total` | counter | `node, group, list` (cardinality bounded by #lists) |

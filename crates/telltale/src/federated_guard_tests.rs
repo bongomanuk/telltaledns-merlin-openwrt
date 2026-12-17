@@ -92,6 +92,7 @@ const FEDERATED_OWN_PARTS: &[(&str, &str, usize)] = &[
     ("config_entries", "config_entries", 3),
     ("config_version", "config_version", 1),
     ("exemplars", "exemplars", 1),
+    ("group_counts", "group_counts", 1),
     ("health", "cluster", 1),
     ("health", "health", 1),
     ("heatmap_key", "heatmap_key", 1),
@@ -186,7 +187,7 @@ const ALLOWED: &[Allowed] = &[
         file: "telltale/src/api_backend.rs",
         in_fn: "*",
         method: "*",
-        count: 13,
+        count: 16,
         why: "this is the node's own backend: its methods read this node's data and each other, \
               and never ask a peer. The federating backend is `federated.rs`. Any new call in the \
               file changes the count, and has to be looked at",
@@ -203,7 +204,7 @@ const ALLOWED: &[Allowed] = &[
         file: "telltale/src/federated.rs",
         in_fn: "answer",
         method: "*",
-        count: 32,
+        count: 33,
         why: "`answer` runs a peer's read on this node's own backend (`b` is the local \
               `ApiBackend`): one call for each kind of read. A new kind of read adds a call, and \
               has to be looked at. (`Read::Identity` calls `identity_for_peer`, which asks the \

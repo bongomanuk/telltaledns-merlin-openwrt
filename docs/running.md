@@ -264,12 +264,12 @@ The same build identity, and how the node was installed (`native`, `container`, 
 - **What's inside:** each binary carries its dependency list (`cargo audit bin telltale` reads it), and every release has a CycloneDX SBOM per binary (`telltale-<arch>-linux.cdx.json`, listed in the signed `SHA256SUMS`).
 - **Rebuilding:** a release builds the same bytes from the same commit. The build date in `--version` is the commit's time. To compare, build the Dockerfile's `bin` stage with the build arguments `--version` shows (`TELLTALE_BUILD_VERSION`, `TELLTALE_BUILD_COMMIT`, `TELLTALE_BUILD_DATE`, `TELLTALE_BUILD_CHANNEL`) and `SOURCE_DATE_EPOCH` set to the commit's Unix time, then compare checksums. A nightly job builds every commit twice from scratch and fails if the two differ.
 
-The UI never replaces a node's binary itself. The panel shows the step for your install:
-- **Native:** `sudo telltale self-update --restart` (`--channel edge` for edge).
+The node never replaces its own binary: a root update service does it on request. The panel shows the step for your install:
+- **Native:** `sudo telltale self-update --restart` (`--channel edge` for edge). On a standalone node whose update service is on (`sudo sh install.sh --cluster-updates`, with `--edge` on an edge node), an administrator also sees **Update to {version}** there: a dry run, a confirmation, the request, and up to 16 minutes of following it. The node restarts, which interrupts DNS on this node for a moment; a build that does not come up healthy is rolled back and held for 24 hours.
 - **Container:** `docker compose pull && docker compose up -d`.
 - **Helm:** `helm upgrade`, or bump the chart version in your GitOps values.
 
-In a cluster, upgrade replicas first. A cluster can do this for its native nodes: see [Upgrading from the cluster](#upgrading-from-the-cluster).
+In a cluster, upgrade replicas first; the panel shows no button there, and `telltale ctl upgrade` does it for the native nodes: see [Upgrading from the cluster](#upgrading-from-the-cluster).
 
 ## Backups and moving to a new machine
 ```sh
@@ -336,6 +336,17 @@ It runs against a running node like the other `telltale ctl` commands (`TELLTALE
 - `invalid`: the entry holds a value the file cannot carry: a control character in a local name's or a forwarded domain's text, an address in which the credentials cannot be told from the rest (see above; this includes an address whose host is empty or ends in a colon that is not part of an IPv6 address, and a program, socket or recursive-resolver address (`exec://`, `unix://`, `recursive://`) that has an `@` in it), or a rule's or mute's end time that is not a time.
 
 **Where it runs.** On a standalone node or on the primary of a cluster, from the entries stored there. A replica refuses and says which node to ask: what a replica shows is the primary's, and it cannot tell which entries were made by hand. An agent token can read it only with `config:read` plus any other scope that gives the operator role (a `config:write:*` scope, an `ops:*` scope or `dhcp:push`; the cluster administration scopes give the administrator role), and with no group restriction: a token that has only `config:read` is refused, and so is a viewer's.
+
+### Comparing the saved settings with the config files
+Settings saved from the web UI, the API or an agent tool live in the node's database, next to the config files. To see how each saved row stands against the files (on a promoted primary, the files and the cluster version it builds on), without changing anything:
+
+```sh
+telltale ctl config-diff                      # a short table of the rows that differ
+telltale ctl config-diff --kind client --kind record
+telltale ctl config-diff --json               # the whole answer
+telltale ctl config-diff --exit-zero          # for a script that only wants the text
+```
+Each row is `added` (no entry of that name in the files), `override` (it replaces the file's entry and differs from it; the names of the fields that differ are shown, never a value), `same` (it equals the file's entry, so it can be removed), `hidden` (it removes a file's entry), `stale_hidden` (it hides a name the files no longer have) or `shadowed` (the merge ignores it because the file's entry wins). Credentials are not compared and never shown, and neither are a zone's file or a router's sign-in name and key files; the answer says so. A stored row the node cannot read is listed as `undecodable`. The files are read when you ask: it says when they differ from the ones the node last read (a reload is pending) or could not be read. The command ends with 0 when nothing differs, 3 when something does, and 1 when it could not compare (an error, a replica, a settings database that cannot be read, or a node that does not apply its saved settings now: the answer then says `applied: false` and why). It needs an operator's or an administrator's API token. The REST route and its fields are in [the API chapter](running/web-ui-api-and-agents.md#api).
 
 ### Importing settings
 The file `export-settings` wrote can be read back on another install (or on the same one after a clean start). An import is **a preview first, then one change**, and it **cannot be undone**: take a backup first (`telltale backup create`).
@@ -1030,7 +1041,7 @@ telltale lists compile -c telltale.toml     # compile now and show per-list numb
 ```
 `unique` counts the names no other list has. A list with few unique names adds little beyond your other lists.
 
-The **Lists** page and `GET /api/v1/lists` show the same per list: `unique`, `hits` (queries it decided since each node started; in a cluster, every node's added up), and `overlap` (the lists it shares names with, and how many). A list that's 95% or more inside another is marked, and one with no hits is marked "none yet".
+The **Lists** page and `GET /api/v1/lists` show the same per list: `unique`, `hits` (queries it decided since each node started; in a cluster, every node's added up), and `overlap` (the lists it shares names with, and how many). A list that's 95% or more inside another is marked, and one with no hits is marked "none yet". When a node of the cluster did not answer, the page names it above the table and the hits leave its figures out; no list is marked "none yet" while a node is missing.
 
 ### Blocking
 A query is checked against the filter after local records and before the cache, so a blocked name never reaches an upstream:
@@ -1143,6 +1154,7 @@ name = "Office"
 match = ["10.0.5.0/24"]                  # no groups: its network's group, else "default"
 ```
 - A device in several groups gets every list of all of them. Other settings, such as block mode, come from its highest-priority group.
+- The **Groups** page and `GET /api/v1/groups` add a group's queries, blocked counts and devices up over every node of the cluster; a device seen by several nodes counts once. Nodes that did not answer are named on the page, and their numbers are left out.
 - **How a query's device is recognized,** first match wins: client ID (`id:…`, from the DoH URL path `/dns-query/<id>` or the DoT/DoH server name `<id>.dns.example.com`) → MAC address, from a trusted router's EDNS option or from the MAC table (the kernel's neighbor table, then the MAC addresses your routers report: see below) → exact IP → the most specific CIDR → `default`.
 - **MAC addresses** survive DHCP changes and IPv6 privacy addresses, which makes them the most dependable key for a home network. Where a query's MAC address comes from, in this order (the first that has one for the address wins):
   1. **The kernel's neighbor table** (ARP and IPv6 NDP), read every 60 s (`[clients] neighbor_refresh_secs`) while `[clients] neighbor_table` is on (the default). It only holds devices on the node's own subnets, and only with host networking (as on a Pi): in a container's bridge network or a Kubernetes pod, every query appears to come from the gateway.
@@ -1504,7 +1516,7 @@ value = "0 5 631 printer.lab.example.org"
 - **What answers first,** for one question: [local records](#local-records) (`[[record]]`, and names added in **Names on my network**), for every device; then the zones the device's groups see; then quick rules and blocking; then the rewrites of the device's highest-priority group. So don't also give a per-network name a local record, which every network would get, and remember that a blocked name isn't rewritten while a name in a zone is answered before blocking. A device in several groups sees the zones of all of them.
 - **Devices must reach TelltaleDNS with their own addresses** for their network to count: a VPN that is routed, not hidden behind one address, and no forwarder that rewrites the sender (see [Seeing real client IPs](#seeing-real-client-ips)).
 - **Check it** with `telltale explain nas.internal.example.org --client 10.10.0.5 -c telltale.toml`, or **Explain** in the UI, from an address on each network.
-- **Where they are set:** zones in the configuration file (or Git); rewrites there too, or through `PUT /api/v1/groups/{name}` (its body is the whole group, with the same fields as `[[group]]`, `networks` and `rewrite` included, and it replaces a file's group of that name). The UI doesn't edit either yet: the Groups page shows each group's rewrites, and **Names on my network** lists the zones and the groups that see them. File changes apply on reload (`SIGHUP`).
+- **Where they are set:** zones in the configuration file (or Git); rewrites there too, or through `PUT /api/v1/groups/{name}` (its body is the whole group, with the same fields as `[[group]]`, `networks` and `rewrite` included, and it replaces a file's group of that name). In the web UI, **Names on my network** lists the zones and the groups that see them, and **Manage zones** edits them (the **Seen only by groups** field); on the Groups page a group's **Rewrites** field edits its rewrites. File changes apply on reload (`SIGHUP`).
 
 ### DNS64
 For IPv6-only devices behind a NAT64 gateway: names without an IPv6 address get one made from their IPv4 address (RFC 6147), so the gateway can reach them.
@@ -1770,11 +1782,12 @@ Where your network already keeps reverse DNS for its devices (an Active Director
 enabled = true
 networks = ["10.20.0.0/16"]   # only these addresses are looked up; empty: none
 ```
-- It fills in only devices with no other name: a name you give a device wins, then the routers' DHCP names, then mDNS, then the names the other nodes know, then reverse DNS. The name is shown as the PTR record has it, without the final dot (`pc12.corp.example`); a name longer than 253 characters isn't used.
+- It fills in only devices with no other name: a name you give a device wins, then the routers' DHCP names, then mDNS, then the names the other nodes know, then reverse DNS. The name is shown as the PTR record has it, without the final dot (`pc12.corp.example`); a name longer than 253 characters, or with any character other than letters, digits, `.`, `_` and `-` (the rule for a dnsmasq lease file's names), isn't used: the device keeps showing its address. A raw name with non-ASCII characters is not used, while the same name in its `xn--` (punycode) form is. A name that isn't used is counted as `unnamed`, like an address with no PTR record, so the counter can't tell the two apart.
 - Only addresses in `networks` are looked up (at most 1,000 entries; IPv6 too). An empty list looks up none; `0.0.0.0/0` and `::/0` write out every address, a device's public IPv6 address included, which then goes to the upstreams. `::`, `0.0.0.0` and multicast addresses are never looked up, and nothing is while `[telemetry.qlog] privacy_level` hides clients (2 or higher).
 - Each name is asked like any other question, as the node itself (the `default` group): local names and zones first, then the routes (forwarded domains and [stub zones](#stub-zones-the-zones-own-servers)), then the upstreams. With `[special] private_ptr_nxdomain` on (the default), a private address (RFC 6303) goes only to a local name or a route, never to the upstreams. List in `networks` the networks your own reverse zones cover, and no other device's address leaves your network either.
 - In the background, never on the DNS path: an address without a name is looked up when something shows it (the query log, the live view, top lists, a device's page), at most 20 a second, so its name appears a moment later. A name is kept for its TTL, at least an hour and at most a day; an address with no PTR record is asked again after an hour, and one whose lookup failed after five minutes. Up to 10,000 addresses are remembered (until a restart).
 - The lookups aren't in the query log, but one sent to an upstream counts in that upstream's statistics (and `[upstream_check]` may sample it). Their answers are cached like any other.
+- **Metrics:** `telltale_reverse_dns_lookups_total{result}` counts each node's lookups: `named` (a name was kept), `unnamed` (no PTR record, or a name that isn't used), `failed` (no usable answer; the address is asked again after five minutes).
 - A name from reverse DNS only names a device: it never puts it in a group or applies a device's rules, since whoever controls the PTR record chooses it.
 - Each node looks up the addresses it shows. The setting is shared, so every node names a device the same way.
 - From the UI: **Settings → Query handling → Device names from reverse DNS**. Through the API: `PUT /api/v1/reverse-dns/default` with `{"enabled": true, "networks": ["10.20.0.0/16"]}`, and `DELETE` to go back to the config file's (agents: `plan_set_reverse_dns`, with the `config:write:reverse_dns` scope). No restart is needed.

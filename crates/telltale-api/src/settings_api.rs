@@ -1,3 +1,10 @@
+//! REQ: OPS-005, API-014, AGT-004 (ADR-287; GitHub issue #201) — `GET /api/v1/settings/diff`: what
+//! the settings stored on this node (made in the web UI or through the API) change relative to the
+//! config files, by kind and name, as names of fields (never values). Read-only: it takes no
+//! configuration lock and starts no reload. Operator role like the export; an agent token needs
+//! `config:read` and no group restriction. One comparison at a time (`503` with `Retry-After`),
+//! audited as `settings.diff` with counts only.
+//!
 //! REQ: API-014, AGT-004 (ADR-268; GitHub issue #196) — `GET /api/v1/settings/export`: the settings a
 //! person made by hand, as one TOML file. It reads the entries stored on this node and changes
 //! nothing (it takes no configuration lock and starts no reload), needs the operator role, and is
@@ -42,6 +49,7 @@ pub const MAX_IMPORT_BODY: usize = 2 << 20;
 pub(crate) fn routes(backend: Shared, auth: Arc<Auth>) -> Router {
     Router::new()
         .route("/api/v1/settings/export", get(settings_export))
+        .route("/api/v1/settings/diff", get(settings_diff))
         .route(
             "/api/v1/settings/import",
             post(settings_import).layer(DefaultBodyLimit::max(MAX_IMPORT_BODY)),
@@ -158,6 +166,134 @@ pub(crate) async fn settings_export(
         h.insert(header::CONTENT_DISPOSITION, v);
     }
     Ok(resp)
+}
+
+/// `GET /api/v1/settings/diff` parameters.
+#[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct DiffQuery {
+    /// The kinds to compare, comma separated (`client`, `record`, `forward`, `rule`, `upstream`,
+    /// `upstream_group`, `list`, `group`, `schedule`, `anomaly_mute`, `alert_destination`,
+    /// `alert_rule`, `router`, `zone`, `kubernetes_map`, and the one-section kinds such as
+    /// `ratelimit`, `dnssec` or `filter_settings`). Default: all of them.
+    pub kinds: Option<String>,
+}
+
+/// Compare the settings stored on this node with the config files.
+///
+/// Read-only. For every setting made in the web UI or through the API and stored on this node, says
+/// how it relates to the config files (or, on a primary promoted from a replica, the files plus the
+/// cluster version it builds on): `added` (the files have no entry of that name), `override` (the
+/// files have one and the stored one differs and is in effect: `fields` names the top-level fields
+/// that differ, never their values), `same` (equal; listed, not a difference), `hidden` (a marker
+/// that leaves a file entry out), `stale_hidden` (a marker with no file entry left to hide) and
+/// `shadowed` (the files win over this row, so it is stored and not in effect). Entries only a file
+/// defines are counted (`fileOnly`), not listed. The files are read when you ask (`reloadPending`
+/// says the node has not read the latest yet; `filesAsOf` when it last did). Credentials and host
+/// paths are not compared (they are masked as the entries list masks them), a one-section kind
+/// cannot tell the files' defaults from no section, and `[[route]]` has no name to compare by:
+/// `notCompared` says so. `applied: false` (with a `reason`) means the node does not apply stored
+/// settings now, so nothing here says what is in effect. It runs on a standalone node or a cluster's
+/// primary (a replica answers `409` and names the primary). Needs the operator role (an agent token
+/// needs `config:read` plus another permission that gives the operator role, and no restriction to a
+/// group); the sections only an administrator reads are left out for anyone else. One comparison at
+/// a time on a node (`503` with `Retry-After`). Audited as `settings.diff` (counts only). Changes
+/// nothing.
+#[utoipa::path(get, path = "/api/v1/settings/diff", tag = "config",
+    params(DiffQuery),
+    responses(
+        (status = 200, body = crate::model::SettingsDiff, description = "The comparison, by kind and name."),
+        (status = 400, body = Problem, description = "A kind that can't be compared (`invalid_parameter`; the answer names the kinds there are)."),
+        (status = 403, body = Problem, description = "Not an operator, or an agent token that lacks `config:read` or is restricted to a group."),
+        (status = 409, body = Problem, description = "This node is a cluster replica: compare on the primary, which the answer names (`conflict`)."),
+        (status = 503, body = Problem, description = "Another comparison is running on this node (`unavailable`, with `Retry-After`), or this node has no settings database."),
+    ))]
+pub(crate) async fn settings_diff(
+    State((backend, auth)): State<Ctx>,
+    Query(q): Query<DiffQuery>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Result<axum::Json<crate::model::SettingsDiff>, Problem> {
+    let p = principal(&ext)?;
+    // REQ: AGT-004 — the answer names every device, so an API token restricted to one group is refused.
+    if p.agent.as_ref().is_some_and(|a| a.group.is_some()) {
+        return Err(Problem::new(
+            Code::Forbidden,
+            "an API token restricted to a group can't compare the settings",
+        )
+        .hint(
+            "The answer names every device. Use an API token that isn't restricted to a group.",
+        ));
+    }
+    let kinds: Vec<String> = q
+        .kinds
+        .as_deref()
+        .map(|k| {
+            k.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if kinds.len() > MAX_KINDS {
+        return Err(Problem::invalid("`kinds` names too many kinds"));
+    }
+    // REQ: OPS-005, NFR-005 (ADR-287) — one comparison at a time on this node: it reads the files and
+    // every stored row. The place is given back when the work has ended, not when the client stops
+    // waiting for it.
+    let Some(slot) = auth.write_gate().try_diff_slot() else {
+        return Err(Problem::new(
+            Code::Unavailable,
+            "another settings comparison is running on this node",
+        )
+        .hint("Retry in a few seconds.")
+        .retry_after(2));
+    };
+    let admin = crate::config_api::by_admin(&p);
+    let actor = auth.actor(&p, remote(&auth, &ext, &headers), reason(&headers));
+    let b = Arc::clone(&backend);
+    let work = tokio::spawn(async move {
+        let _kept = slot;
+        blocking(move || b.settings_diff(&kinds, admin)).await
+    });
+    let out = work.await.unwrap_or_else(|e| {
+        tracing::error!(error = %e, "a settings comparison's task failed");
+        Err(Problem::internal(
+            "the comparison didn't finish; the server log says why",
+        ))
+    })?;
+    // REQ: API-006 — counts only: never a name's value.
+    let mut differences: u32 = 0;
+    let mut rows: u32 = 0;
+    for states in out.counts.values() {
+        for (state, n) in states {
+            rows = rows.saturating_add(*n);
+            if state != "same" {
+                differences = differences.saturating_add(*n);
+            }
+        }
+    }
+    auth.record(
+        &actor,
+        "settings.diff",
+        &kinds_target(&out),
+        &serde_json::json!({
+            "applied": out.applied,
+            "rows": rows,
+            "differences": differences,
+            "fileOnly": out.file_only.values().sum::<u32>(),
+            "truncated": out.truncated,
+            "configVersion": out.config_version,
+        }),
+    );
+    Ok(axum::Json(out))
+}
+
+/// The audit target of a comparison: the kinds it covered, as the answer's counts name them.
+fn kinds_target(out: &crate::model::SettingsDiff) -> String {
+    let t = out.counts.keys().cloned().collect::<Vec<_>>().join(",");
+    if t.is_empty() { "all".to_owned() } else { t }
 }
 
 /// `POST /api/v1/settings/import` parameters.

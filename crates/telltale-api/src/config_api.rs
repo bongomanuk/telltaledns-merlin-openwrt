@@ -3839,6 +3839,9 @@ pub(crate) struct WriteGate {
     /// run, which `places` does not count, and each plans up to 500 entries (up to 20 seconds of
     /// work); a second one is told to retry.
     import: Arc<tokio::sync::Semaphore>,
+    /// REQ: OPS-005, API-014 (ADR-287) — one settings comparison at a time on this node: it reads
+    /// the config files and every stored row on a blocking thread; a second one is told to retry.
+    diff: Arc<tokio::sync::Semaphore>,
 }
 
 impl WriteGate {
@@ -3847,6 +3850,7 @@ impl WriteGate {
             running: std::sync::Mutex::new(std::collections::HashSet::new()),
             places: Arc::new(tokio::sync::Semaphore::new(CHANGES_AT_ONCE)),
             import: Arc::new(tokio::sync::Semaphore::new(1)),
+            diff: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
@@ -3858,6 +3862,17 @@ impl WriteGate {
     /// REQ: API-014 (ADR-268) — the one place for a settings import to plan in, if it is free.
     pub(crate) fn try_import_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         Arc::clone(&self.import).try_acquire_owned().ok()
+    }
+
+    /// REQ: OPS-005, API-014 (ADR-287) — the one place for a settings comparison, if it is free.
+    pub(crate) fn try_diff_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.diff).try_acquire_owned().ok()
+    }
+
+    /// Tests: the comparison place, until the permit is dropped.
+    #[cfg(test)]
+    pub(crate) fn take_diff_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.try_diff_slot()
     }
 
     /// Tests: the import place, until the permit is dropped.

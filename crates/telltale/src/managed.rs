@@ -955,7 +955,7 @@ pub(crate) fn apply_local_only(base: &Config) -> Config {
 }
 
 /// The one-of sections the API or UI set, each replacing the files' section as a whole.
-fn apply_one_of(cfg: &mut Config, e: &Entries) {
+pub(crate) fn apply_one_of(cfg: &mut Config, e: &Entries) {
     if let Some(r) = &e.ratelimit {
         cfg.ratelimit = r.clone();
     }
@@ -1112,16 +1112,79 @@ pub(crate) fn merge(file: &Config, e: &Entries) -> Result<Config, Vec<String>> {
     merge_with(file, e, false)
 }
 
+/// REQ: OPS-005, API-014 (ADR-287) — whether the config files (`file`) define a rule with this ID,
+/// by the key [`merge_with`] decides by: exact, or without regard to ASCII case when `override_base`
+/// lets a stored rule replace one. The settings comparison reads the same keys, so what it calls
+/// shadowed is what the merge skips.
+pub(crate) fn rule_in(file: &Config, id: &str, override_base: bool) -> bool {
+    file.rule.iter().any(|f| {
+        if override_base {
+            f.id.eq_ignore_ascii_case(id)
+        } else {
+            f.id.as_str() == id
+        }
+    })
+}
+
+/// REQ: OPS-005, API-014 (ADR-287) — whether `file` holds a local record of this owner name (the
+/// merge compares names without regard to ASCII case).
+pub(crate) fn record_in(file: &Config, name: &str) -> bool {
+    file.record
+        .iter()
+        .any(|r| r.name.eq_ignore_ascii_case(name))
+}
+
+/// REQ: OPS-005, API-014 (ADR-287) — whether any `[[route]]` of `file` (plain or not) names `domain`
+/// as a suffix: what makes the files' route win over a stored forwarded domain.
+pub(crate) fn route_takes(file: &Config, domain: &str) -> bool {
+    file.route.iter().any(|r| {
+        r.match_suffix
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(domain))
+    })
+}
+
+/// REQ: OPS-005, API-014 (ADR-287) — what [`merge_unvalidated`] made, before the validation.
+#[derive(Debug)]
+pub(crate) struct Merged {
+    /// The files' configuration with the stored entries merged in. Not validated.
+    pub(crate) config: Config,
+    /// The reasons the merge itself found (a value with a control character, a server that is not
+    /// an address): the validation's own are added by [`merge_with`].
+    pub(crate) errs: Vec<String>,
+    /// The entries the merge worked from when it left some out or changed them (plugin entries, a
+    /// router key the files don't vouch for); `None`: the entries it was given.
+    pub(crate) used: Option<Entries>,
+}
+
 /// REQ: API-002, API-010, CLU-003 (ADR-040, ADR-051, ADR-243) — [`merge`], with `override_base`
 /// allowing `state.db` `Ovr::Set`/`Ovr::Hidden` entries to replace or hide `client`, `record`,
 /// `forward`, and `rule` entries of `file`. Set to `true` ONLY when `file` is an inherited cluster
 /// version carried on by a promoted primary (never for a node's own config files).
-#[allow(clippy::too_many_lines)] // one sequential merge across every config section
 pub(crate) fn merge_with(
     file: &Config,
     e: &Entries,
     override_base: bool,
 ) -> Result<Config, Vec<String>> {
+    let Merged {
+        config: cfg,
+        mut errs,
+        ..
+    } = merge_unvalidated(file, e, override_base);
+    if let Err(v) = telltale_config::validate_config(&cfg) {
+        errs.extend(v.iter().map(ToString::to_string));
+    }
+    let (_, report) = telltale_policy::LocalData::from_config(&cfg);
+    errs.extend(report.errors);
+    if errs.is_empty() { Ok(cfg) } else { Err(errs) }
+}
+
+/// REQ: OPS-005, API-014 (ADR-287) — the part of [`merge_with`] before the validation: pure, and
+/// cheap next to `validate_config` and the local-data build that follow, which can also fail for
+/// reasons that have nothing to do with a stored entry. The settings comparison reads this one, so
+/// it never pays for them.
+#[allow(clippy::too_many_lines)] // one sequential merge across every config section
+pub(crate) fn merge_unvalidated(file: &Config, e: &Entries, override_base: bool) -> Merged {
     let kept = without_plugins(file, e);
     let e = kept.as_ref().map_or(e, |k| &k.entries);
     // REQ: API-002, T8.2 (ADR-181) — and the routers whose mounted key the files don't vouch for.
@@ -1167,7 +1230,7 @@ pub(crate) fn merge_with(
     } else {
         for (_, o) in &e.rules {
             let Ovr::Set(r) = o else { continue };
-            if !cfg.rule.iter().any(|f| f.id == r.id) {
+            if !rule_in(&cfg, r.id.as_str(), false) {
                 cfg.rule.push(r.clone());
             }
         }
@@ -1176,11 +1239,7 @@ pub(crate) fn merge_with(
     for (name, o) in &e.records {
         if override_base {
             cfg.record.retain(|r| !r.name.eq_ignore_ascii_case(name));
-        } else if file
-            .record
-            .iter()
-            .any(|r| r.name.eq_ignore_ascii_case(name))
-        {
+        } else if record_in(file, name) {
             continue;
         }
         let Ovr::Set(recs) = o else { continue };
@@ -1203,15 +1262,8 @@ pub(crate) fn merge_with(
                 continue;
             }
             remove_plain_forward(&mut cfg, domain);
-        } else {
-            let taken = file.route.iter().any(|r| {
-                r.match_suffix
-                    .iter()
-                    .any(|s| s.eq_ignore_ascii_case(domain))
-            });
-            if taken {
-                continue;
-            }
+        } else if route_takes(file, domain) {
+            continue;
         }
         let Ovr::Set(f) = o else { continue };
         let group = forward_group(domain);
@@ -1238,12 +1290,12 @@ pub(crate) fn merge_with(
             _ => errs.push(format!("forward `{domain}`: invalid name")),
         }
     }
-    if let Err(v) = telltale_config::validate_config(&cfg) {
-        errs.extend(v.iter().map(ToString::to_string));
+    let used = routers.map(|(r, _)| r).or_else(|| kept.map(|k| k.entries));
+    Merged {
+        config: cfg,
+        errs,
+        used,
     }
-    let (_, report) = telltale_policy::LocalData::from_config(&cfg);
-    errs.extend(report.errors);
-    if errs.is_empty() { Ok(cfg) } else { Err(errs) }
 }
 
 /// The devices made through the API that [`merge`] adds after `file`'s own, in the store's order:

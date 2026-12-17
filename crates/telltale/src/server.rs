@@ -1949,6 +1949,15 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
         file_config: ArcSwap::from_pointee(own_files),
         managed_base: ArcSwapOption::new(managed_base),
         files_unread: std::sync::atomic::AtomicBool::new(files_unread),
+        // When the files were read: not known when they could not be (the running configuration
+        // stands in for them then).
+        files_as_of: std::sync::atomic::AtomicU64::new(if files_unread {
+            0
+        } else {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        }),
         stored_refused: ArcSwapOption::empty(),
         config_files: files.clone(),
         update: Arc::new(std::sync::Mutex::new(crate::updates::initial(

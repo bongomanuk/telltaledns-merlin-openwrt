@@ -3023,6 +3023,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/diff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Compare the settings stored on this node with the config files.
+         * @description Read-only. For every setting made in the web UI or through the API and stored on this node, says
+         *     how it relates to the config files (or, on a primary promoted from a replica, the files plus the
+         *     cluster version it builds on): `added` (the files have no entry of that name), `override` (the
+         *     files have one and the stored one differs and is in effect: `fields` names the top-level fields
+         *     that differ, never their values), `same` (equal; listed, not a difference), `hidden` (a marker
+         *     that leaves a file entry out), `stale_hidden` (a marker with no file entry left to hide) and
+         *     `shadowed` (the files win over this row, so it is stored and not in effect). Entries only a file
+         *     defines are counted (`fileOnly`), not listed. The files are read when you ask (`reloadPending`
+         *     says the node has not read the latest yet; `filesAsOf` when it last did). Credentials and host
+         *     paths are not compared (they are masked as the entries list masks them), a one-section kind
+         *     cannot tell the files' defaults from no section, and `[[route]]` has no name to compare by:
+         *     `notCompared` says so. `applied: false` (with a `reason`) means the node does not apply stored
+         *     settings now, so nothing here says what is in effect. It runs on a standalone node or a cluster's
+         *     primary (a replica answers `409` and names the primary). Needs the operator role (an agent token
+         *     needs `config:read` plus another permission that gives the operator role, and no restriction to a
+         *     group); the sections only an administrator reads are left out for anyone else. One comparison at
+         *     a time on a node (`503` with `Retry-After`). Audited as `settings.diff` (counts only). Changes
+         *     nothing.
+         */
+        get: operations["settings_diff"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/export": {
         parameters: {
             query?: never;
@@ -9696,6 +9733,117 @@ export interface components {
             id: string;
             /** @example TikTok */
             name: string;
+        };
+        /** @description REQ: OPS-005, API-014 (ADR-287) — what `GET /api/v1/settings/diff` answers with. */
+        SettingsDiff: {
+            /**
+             * @description `file` (the node's config files) or `file_and_inherited` (a promoted primary: the files plus
+             *     the cluster version it builds on).
+             */
+            against: string;
+            /**
+             * @description `false`: the node does not apply the stored settings (`reason` says why), so the comparison
+             *     says nothing about what is in effect.
+             */
+            applied: boolean;
+            /**
+             * Format: int64
+             * @description The configuration version of the stored settings the answer was made at.
+             */
+            configVersion: number;
+            /** @description Rows by kind and state. */
+            counts: {
+                [key: string]: {
+                    [key: string]: number;
+                };
+            };
+            /**
+             * @description The rows, by kind (in the order the kinds are listed in) and by name; at most 500, and when
+             *     there are more, the differences are kept first (`truncated` is then true).
+             */
+            entries: components["schemas"]["SettingsDiffEntry"][];
+            /** @description Entries only a file defines, by kind: not a difference. */
+            fileOnly: {
+                [key: string]: number;
+            };
+            /** @description When the node last read the config files (RFC 3339), if it knows. */
+            filesAsOf?: string | null;
+            /** @description The files could not be read now: the comparison is against the ones the node last read. */
+            filesError?: string | null;
+            /** @description A promoted primary building on an inherited cluster version. */
+            inherited: boolean;
+            leftOut: components["schemas"]["SettingsDiffLeftOut"][];
+            /** @description The node that answered. */
+            node: string;
+            notCompared: components["schemas"]["SettingsDiffNotCompared"][];
+            /**
+             * @description For `applied: false`: `files_unread` (the config files could not be read at start-up),
+             *     `git_source` (a primary whose configuration comes from Git), `pinned` (a primary serving a
+             *     pinned cluster version) or `stored_refused` (the merge of the stored settings with the files
+             *     was refused: the node runs without them; see the health reason `stored_settings_not_applied`)
+             *     or `store_unreadable` (the settings database could not be read just now).
+             */
+            reason?: string | null;
+            /**
+             * @description The files on disk now differ from the ones the node last read: a reload (SIGHUP) or a
+             *     restart changes what is in effect.
+             */
+            reloadPending: boolean;
+            /** @description `entries` was cut at 500 (`counts` is complete). */
+            truncated: boolean;
+        };
+        /**
+         * @description REQ: OPS-005, API-014 (ADR-287) — one stored setting compared with the config files, by kind and
+         *     name. Names of fields, never values.
+         */
+        SettingsDiffEntry: {
+            /**
+             * @description With an inherited cluster version (a promoted primary): `file` (the node's own config files
+             *     hold the entry) or `inherited` (the cluster version does). Absent otherwise.
+             */
+            against?: string | null;
+            /**
+             * @description A name that differs from a file entry's only by letter case (the merge treats them as two
+             *     entries and the validation of the result may refuse them).
+             */
+            caseOnly?: boolean;
+            /** @description A rule or mute whose end has passed (or can't be read): it is stored, and no longer acts. */
+            expired?: boolean;
+            /**
+             * @description For `override`: the top-level fields that differ (names only, never values). Credentials and
+             *     host paths are not compared.
+             */
+            fields?: string[];
+            /**
+             * @description The kind: `client`, `record`, `forward`, `rule`, `upstream`, `upstream_group`, `list`,
+             *     `group`, `schedule`, `anomaly_mute`, `alert_destination`, `alert_rule`, `router`, `zone`,
+             *     `kubernetes_map`, or a one-section kind such as `ratelimit` or `dnssec` (named `default`).
+             */
+            kind: string;
+            name: string;
+            /**
+             * @description `added` (the files have no entry of that name), `override` (the files have one and the stored
+             *     one differs, and is in effect), `same` (equal: listed, not a difference), `hidden` (a marker
+             *     that leaves a file entry out), `stale_hidden` (a marker with no file entry to leave out),
+             *     `shadowed` (the files win over this row: it is stored and not in effect).
+             */
+            state: string;
+        };
+        /** @description REQ: OPS-005, API-014 (ADR-287) — a stored entry the merge leaves out or changes. */
+        SettingsDiffLeftOut: {
+            kind: string;
+            name: string;
+            /**
+             * @description `plugin` (it names a program or a local socket; plugin entries are defined in the config
+             *     file), `plugin_servers` (some of its servers do), `router_key` (a key file outside the node's
+             *     secrets folder that the files' router does not name) or `changed` (the merge adjusts it).
+             */
+            reason: string;
+        };
+        /** @description REQ: OPS-005, API-014 (ADR-287) — what the comparison could not compare, and why. */
+        SettingsDiffNotCompared: {
+            kind: string;
+            reason: string;
         };
         /** @description REQ: API-014 (ADR-268) — what an import of a settings file would do (`dryRun: true`), or did. */
         SettingsImport: {
@@ -18804,6 +18952,70 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Items_ServiceInfo"];
+                };
+            };
+        };
+    };
+    settings_diff: {
+        parameters: {
+            query?: {
+                /**
+                 * @description The kinds to compare, comma separated (`client`, `record`, `forward`, `rule`, `upstream`,
+                 *     `upstream_group`, `list`, `group`, `schedule`, `anomaly_mute`, `alert_destination`,
+                 *     `alert_rule`, `router`, `zone`, `kubernetes_map`, and the one-section kinds such as
+                 *     `ratelimit`, `dnssec` or `filter_settings`). Default: all of them.
+                 */
+                kinds?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The comparison, by kind and name. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SettingsDiff"];
+                };
+            };
+            /** @description A kind that can't be compared (`invalid_parameter`; the answer names the kinds there are). */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not an operator, or an agent token that lacks `config:read` or is restricted to a group. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description This node is a cluster replica: compare on the primary, which the answer names (`conflict`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Another comparison is running on this node (`unavailable`, with `Retry-After`), or this node has no settings database. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };

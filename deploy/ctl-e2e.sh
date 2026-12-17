@@ -67,8 +67,16 @@ for _ in $(seq 20); do [[ $(dig +time=1 -p 25991 @127.0.0.1 safe.ctl.test) == *"
 [[ $(dig +time=1 -p 25991 @127.0.0.1 safe.ctl.test) == *"EDE: 15"* ]] || fail "the blocked name still resolves"
 ctl rules | grep -q "block-safe-ctl-test" || fail "rules"
 ctl rules --json | python3 -c 'import sys, json; assert json.load(sys.stdin)["items"][0]["domain"] == "safe.ctl.test"' || fail "rules --json"
+# REQ: OPS-005 — the rule made through the API is a stored setting the files lack: `config-diff`
+# ends with 3 and lists it as added; once it is removed nothing differs and it ends with 0.
+rc=0
+ctl config-diff --kind rule > "$E/diff.txt" || rc=$?
+[ "$rc" = 3 ] || fail "config-diff with a stored rule ended with $rc: $(cat "$E/diff.txt")"
+grep -q "block-safe-ctl-test" "$E/diff.txt" && grep -q "added" "$E/diff.txt" || fail "config-diff table: $(cat "$E/diff.txt")"
+ctl config-diff --kind rule --exit-zero >/dev/null || fail "config-diff --exit-zero"
 ctl unrule block-safe-ctl-test | grep -q removed || fail "unrule"
-echo "block/rules/unrule: ok"
+ctl config-diff --kind rule | grep -q "No difference" || fail "config-diff after the rule was removed"
+echo "block/rules/unrule/config-diff: ok"
 
 ctl pause --minutes 5 | grep -q "paused" || fail "pause"
 ctl get blocking | python3 -c 'import sys, json; d = json.load(sys.stdin); assert d["items"][0]["pauses"], d' || fail "paused state"

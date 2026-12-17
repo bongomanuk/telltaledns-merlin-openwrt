@@ -37,6 +37,8 @@ struct Fake {
     /// REQ: OPS-005 (ADR-284) — what `system_info` says of where the configuration comes from:
     /// `(false, _)` is the default (`file`); `(true, x)` says `x` (`None`: nothing).
     config_source: Mutex<(bool, Option<String>)>,
+    /// REQ: API-005, CLU-002 — the cluster nodes the fake says it couldn't read (`missingNodes`).
+    missing: Mutex<Vec<String>>,
 }
 
 /// The one finding the fake reports.
@@ -437,7 +439,50 @@ impl Backend for Fake {
         BTreeMap::from([("ads".to_owned(), 42)])
     }
     fn groups(&self) -> Vec<GroupInfo> {
-        Vec::new()
+        let group = |name: &str| GroupInfo {
+            name: name.into(),
+            priority: 0,
+            lists: None,
+            block_mode: "null_ip".into(),
+            block_ttl_seconds: 60,
+            paused_until_unix_seconds: None,
+            networks: Vec::new(),
+            nodes: Vec::new(),
+            color: "#4c9ffe".into(),
+            // This node's own counts (the cluster's, from `group_counts`, are what the API shows).
+            queries_24h: 1,
+            blocked_24h: 1,
+            devices_this_hour: 1,
+            blocked_services: Vec::new(),
+            schedules: Vec::new(),
+            schedules_on: Vec::new(),
+            safe_search: false,
+            youtube_restrict: None,
+            rebinding_protection: false,
+            block_answer_ips: Vec::new(),
+            rewrites: Vec::new(),
+            dns64: false,
+            dns64_prefix: None,
+            filter_aaaa: false,
+            upstreams: None,
+        };
+        vec![group("home"), group("default")]
+    }
+    fn missing_nodes(&self) -> Vec<String> {
+        self.missing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+    fn group_counts(&self) -> BTreeMap<String, crate::model::GroupCount> {
+        BTreeMap::from([(
+            "home".to_owned(),
+            crate::model::GroupCount {
+                queries_24h: 900,
+                blocked_24h: 90,
+                devices_this_hour: ["192.168.1.2", "192.168.1.3"].map(str::to_owned).into(),
+            },
+        )])
     }
     fn clients(&self) -> Vec<ClientInfo> {
         self.client_reads
@@ -497,6 +542,50 @@ format = 1
             kinds,
             exported: BTreeMap::from([("client".to_owned(), 2), ("record".to_owned(), 1)]),
             left_out: BTreeMap::from([("file".to_owned(), 1)]),
+        })
+    }
+    /// REQ: OPS-005, API-014 — what the comparison route passes on (the kinds and whether the caller
+    /// is an administrator), as one line the tests read back, and a canned answer: the kind `bad` is
+    /// refused as an unknown kind, `replica` as a replica refuses.
+    fn settings_diff(
+        &self,
+        kinds: &[String],
+        admin: bool,
+    ) -> Result<crate::model::SettingsDiff, Problem> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(format!("settings_diff {} admin={admin}", kinds.join("|")));
+        if kinds.iter().any(|k| k == "bad") {
+            return Err(Problem::invalid("`bad` isn't a kind of setting"));
+        }
+        if kinds.iter().any(|k| k == "replica") {
+            return Err(Problem::new(
+                crate::problem::Code::Conflict,
+                "this node is a cluster replica",
+            )
+            .hint("compare the settings on the primary (node n1)"));
+        }
+        Ok(crate::model::SettingsDiff {
+            node: "n1".into(),
+            against: "file".into(),
+            applied: true,
+            config_version: 7,
+            counts: BTreeMap::from([(
+                "client".to_owned(),
+                BTreeMap::from([("added".to_owned(), 1), ("same".to_owned(), 2)]),
+            )]),
+            entries: vec![crate::model::SettingsDiffEntry {
+                kind: "client".into(),
+                name: "tv".into(),
+                state: "added".into(),
+                against: None,
+                fields: Vec::new(),
+                expired: false,
+                case_only: false,
+            }],
+            file_only: BTreeMap::from([("client".to_owned(), 3)]),
+            ..crate::model::SettingsDiff::default()
         })
     }
     /// REQ: API-014 — what the import route passes on, as one line the tests read back, and a canned
@@ -1192,6 +1281,45 @@ async fn obs_009_list_hits_are_the_clusters() {
     assert_eq!(v["items"][0]["hits"], 42);
     assert_eq!(v["items"][1]["name"], "quiet");
     assert_eq!(v["items"][1]["hits"], 0, "no node used it");
+}
+
+// REQ: API-005, CLU-002 — a group's counts are the cluster's (the backend's `group_counts`), not
+// the API node's own: with the resolvers answering every query, the controller serving the UI
+// showed 0 for every group.
+#[tokio::test]
+async fn api_005_group_counts_are_the_clusters() {
+    let (app, _) = app();
+    let (s, _, v) = get(&app, "/api/v1/groups").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["items"][0]["name"], "home");
+    assert_eq!(v["items"][0]["queries24h"], 900);
+    assert_eq!(v["items"][0]["blocked24h"], 90);
+    assert_eq!(v["items"][0]["devicesThisHour"], 2);
+    assert_eq!(v["items"][1]["queries24h"], 1, "no node sent counts for it");
+    // Nobody is missing: the field is left out.
+    assert!(v.get("missingNodes").is_none(), "{v}");
+}
+
+// REQ: API-005, CLU-002 — a node that didn't answer is named in `missingNodes`, and the numbers
+// are still those of the nodes that did (the backend's `group_counts`), not an error.
+#[tokio::test]
+async fn api_005_group_counts_name_the_node_that_did_not_answer() {
+    let (app, fake) = app();
+    fake.missing
+        .lock()
+        .unwrap()
+        .extend(["replica-2".to_owned(), "pi".to_owned()]);
+    let (s, _, v) = get(&app, "/api/v1/groups").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["missingNodes"],
+        serde_json::json!(["replica-2", "pi"]),
+        "{v}"
+    );
+    assert_eq!(v["items"][0]["name"], "home");
+    assert_eq!(v["items"][0]["queries24h"], 900);
+    assert_eq!(v["items"][0]["blocked24h"], 90);
+    assert_eq!(v["items"][0]["devicesThisHour"], 2);
 }
 
 // REQ: OBS-016 — the objectives over HTTP: worked out from the last 6 hours' minutes and the
@@ -2309,8 +2437,9 @@ async fn api_001_openapi_is_served_and_documents_every_route() {
     // AGT-004's /tokens/scopes (ADR-279); 131 with UPS-004's /presets/upstreams (ADR-281);
     // 147 with API-002's 16 cluster-shared configuration endpoints (dnssec, special, slo,
     // upstream_check, local, identify, alerts_settings, zones, access, agents, updates, probe,
-    // drill, clients_settings, filter_settings, kubernetes_settings).
-    assert_eq!(paths.len(), 147);
+    // drill, clients_settings, filter_settings, kubernetes_settings); 148 with OPS-005's
+    // /settings/diff (ADR-287).
+    assert_eq!(paths.len(), 148);
     for (path, ops) in paths {
         for (method, op) in ops.as_object().unwrap() {
             // AGT-001: every operation has a summary and a description for agents.
@@ -7294,6 +7423,185 @@ async fn api_014_agents_never_import() {
         !text.contains("settings_import") && !text.contains("settings/export"),
         "{text}"
     );
+}
+
+/// The comparison's lines the fake backend saw.
+fn diff_calls(fake: &Fake) -> Vec<String> {
+    fake.seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.starts_with("settings_diff"))
+        .cloned()
+        .collect()
+}
+
+/// REQ: OPS-005, API-014 (ADR-287) — the comparison names every device and local name, so it needs
+/// the operator role like the export: a viewer is refused before the backend is asked, an operator and
+/// an administrator get JSON in camelCase (and the backend is told whether the caller is an
+/// administrator, which decides the sections it may name).
+#[tokio::test]
+async fn ops_005_the_diff_needs_the_operator_role() {
+    let (app, fake) = app();
+    let url = "/api/v1/settings/diff";
+    let viewer = user_bearer(&app, "vic", auth::Role::Viewer, "read");
+    let (s, _, body) = text_get(&app, url, &viewer).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("operator"), "{body}");
+    let req = Request::get(url).body(Body::empty()).unwrap();
+    assert_eq!(send(&app, req).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        diff_calls(&fake),
+        Vec::<String>::new(),
+        "a refused request never reaches the backend"
+    );
+    let operator = user_bearer(&app, "olga", auth::Role::Operator, "write");
+    let (s, h, body) = text_get(&app, url, &operator).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(
+        h.get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["configVersion"], 7);
+    assert_eq!(v["applied"], true);
+    assert_eq!(v["reloadPending"], false);
+    assert_eq!(v["entries"][0]["state"], "added");
+    assert_eq!(v["fileOnly"]["client"], 3);
+    assert_eq!(v["counts"]["client"]["same"], 2);
+    let (s, _, _) = text_get(&app, url, &app.bearer).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        diff_calls(&fake),
+        ["settings_diff  admin=false", "settings_diff  admin=true"],
+        "an operator is not an administrator, an administrator is"
+    );
+}
+
+/// REQ: OPS-005, API-014, AGT-004 (ADR-287) — an agent token reaches the comparison with
+/// `config:read` plus a permission that gives the operator role, never alone, never restricted to a group,
+/// and never as an administrator (it is told so).
+#[tokio::test]
+async fn ops_005_agents_need_config_read_an_operator_role_and_no_group_restriction() {
+    let (app, fake) = app();
+    let url = "/api/v1/settings/diff";
+    let analytics = agent_token(&app, "a-analytics", &["analytics:read"]).await;
+    let reader = agent_token(&app, "a-reader", &["config:read"]).await;
+    let writer_only = agent_token(&app, "a-writer", &["config:write:rules"]).await;
+    let both = agent_token(&app, "a-both", &["config:read", "config:write:rules"]).await;
+    for (name, t) in [
+        ("analytics", &analytics),
+        ("writer", &writer_only),
+        ("reader", &reader),
+    ] {
+        let (s, _, v) = text_get(&app, url, t).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{name}: {v}");
+    }
+    assert_eq!(
+        diff_calls(&fake),
+        Vec::<String>::new(),
+        "none of those reached the backend"
+    );
+    let (s, _, v) = text_get(&app, url, &both).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(diff_calls(&fake), ["settings_diff  admin=false"]);
+    let body = serde_json::json!({"name": "kids-helper", "kind": "agent", "group": "kids",
+        "scopes": ["config:read", "config:write:clients"]});
+    let (s, _, v) = send(&app, app.signed_in("POST", "/api/v1/tokens", body)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let restricted = v["token"].as_str().unwrap().to_owned();
+    let (s, _, v) = text_get(&app, url, &restricted).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(
+        diff_calls(&fake).len(),
+        1,
+        "a group-restricted token never reaches the backend"
+    );
+    // Switched off with the agents.
+    app.auth.agents().set(false, 120);
+    let (s, _, v) = text_get(&app, url, &both).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    app.auth.agents().set(true, 120);
+}
+
+/// REQ: OPS-005, API-014, API-006 (ADR-287) — the kinds reach the backend as a list, what it refuses
+/// (a kind that cannot be compared, a replica) is the answer, and each comparison is audited as
+/// `settings.diff` with counts only: no name, no field.
+#[tokio::test]
+async fn ops_005_the_diff_passes_kinds_and_refusals_through_and_is_audited_with_counts() {
+    let (app, fake) = app();
+    let url = "/api/v1/settings/diff";
+    let (s, _, body) = text_get(
+        &app,
+        &format!("{url}?kinds=client,%20record,,rule"),
+        &app.bearer,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(
+        diff_calls(&fake).last().map(String::as_str),
+        Some("settings_diff client|record|rule admin=true")
+    );
+    let (s, _, body) = text_get(&app, &format!("{url}?kinds=bad"), &app.bearer).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    let (s, _, body) = text_get(&app, &format!("{url}?kinds=replica"), &app.bearer).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("primary"), "{body}");
+    let many = vec!["client"; 40].join(",");
+    let (s, _, _) = text_get(&app, &format!("{url}?kinds={many}"), &app.bearer).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let rows = app
+        .auth
+        .state()
+        .audit_page(None, 10, Some("settings.diff"), None)
+        .unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "only the answered request is audited: {rows:?}"
+    );
+    let row = &rows[0];
+    assert_eq!(row.target, "client");
+    for needle in [
+        "\"rows\":3",
+        "\"differences\":1",
+        "\"fileOnly\":3",
+        "\"applied\":true",
+    ] {
+        assert!(row.detail.contains(needle), "{needle} in {}", row.detail);
+    }
+    assert!(
+        !row.detail.contains("tv"),
+        "no name in the audit entry: {}",
+        row.detail
+    );
+}
+
+/// REQ: OPS-005, NFR-005 (ADR-287) — one comparison at a time on a node: while one holds the place a
+/// second gets `503` with `Retry-After` and is not passed on; the place is given back afterwards.
+#[tokio::test]
+async fn ops_005_the_diff_runs_one_at_a_time() {
+    let (app, fake) = app();
+    let url = "/api/v1/settings/diff";
+    let held = app
+        .auth
+        .write_gate()
+        .take_diff_slot()
+        .expect("the place is free");
+    let (s, headers, body) = text_get(&app, url, &app.bearer).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(headers.contains_key("retry-after"), "{headers:?}");
+    assert_eq!(diff_calls(&fake), Vec::<String>::new());
+    drop(held);
+    let (s, _, body) = text_get(&app, url, &app.bearer).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while app.auth.write_gate().take_diff_slot().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the place is given back");
 }
 
 /// REQ: API-014 (ADR-268, review condition 6) — one import is checked at a time on a node: a second

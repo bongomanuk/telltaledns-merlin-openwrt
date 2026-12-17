@@ -69,7 +69,8 @@ pub(crate) fn compare(current: &str, latest: &str) -> &'static str {
     }
 }
 
-/// How to update this kind of install (ADR-046): the UI never updates a node itself.
+/// How to update this kind of install (ADR-046): the step to run by hand. The node never replaces its own binary; on a standalone native
+/// node whose root update service is on, the Settings page can also ask that service to install the newer build (ADR-288).
 pub(crate) fn how(install: &str, channel: &str) -> String {
     let edge = channel == "edge";
     match install {

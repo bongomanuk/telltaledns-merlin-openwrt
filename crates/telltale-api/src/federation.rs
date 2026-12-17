@@ -153,6 +153,21 @@ pub fn merge_list_hits(parts: Vec<BTreeMap<String, u64>>) -> BTreeMap<String, u6
     by
 }
 
+/// REQ: API-005, CLU-002 — every node's counts per group, by group name: queries add up, and a
+/// device that asked several nodes counts once.
+pub fn merge_group_counts(
+    parts: Vec<BTreeMap<String, crate::model::GroupCount>>,
+) -> BTreeMap<String, crate::model::GroupCount> {
+    let mut by: BTreeMap<String, crate::model::GroupCount> = BTreeMap::new();
+    for (group, c) in parts.into_iter().flatten() {
+        let t = by.entry(group).or_default();
+        t.queries_24h += c.queries_24h;
+        t.blocked_24h += c.blocked_24h;
+        t.devices_this_hour.extend(c.devices_this_hour);
+    }
+    by
+}
+
 /// REQ: OBS-018 (ADR-109) — every node's over-blocking suspects, merged by name and ranked:
 /// a normal answer soon after a block weighs ten retry bursts; at most `limit`.
 pub fn merge_overblocking(
@@ -421,6 +436,32 @@ mod tests {
             ]
         );
         assert!(merge_list_hits(Vec::new()).is_empty());
+    }
+
+    // REQ: API-005, CLU-002 — a group's counts add up by name over nodes (queries, blocks), and a
+    // device that asked two nodes is one device (the devices are a set, not a number).
+    #[test]
+    fn api_005_group_counts_add_up_and_a_device_counts_once() {
+        let part = |group: &str, queries, blocked, devices: &[&str]| {
+            BTreeMap::from([(
+                group.to_owned(),
+                crate::model::GroupCount {
+                    queries_24h: queries,
+                    blocked_24h: blocked,
+                    devices_this_hour: devices.iter().map(|d| (*d).to_owned()).collect(),
+                },
+            )])
+        };
+        let m = merge_group_counts(vec![
+            part("home", 10, 2, &["192.168.1.2", "192.168.1.3"]),
+            part("home", 5, 1, &["192.168.1.3"]),
+            part("kids", 7, 7, &["192.168.2.2"]),
+        ]);
+        assert_eq!(m.len(), 2);
+        assert_eq!((m["home"].queries_24h, m["home"].blocked_24h), (15, 3));
+        assert_eq!(m["home"].devices_this_hour.len(), 2);
+        assert_eq!((m["kids"].queries_24h, m["kids"].blocked_24h), (7, 7));
+        assert!(merge_group_counts(Vec::new()).is_empty());
     }
 
     // REQ: CLU-002 (regression 2026-11-16) — 48 hours of minutes go to a peer as 12 windows of

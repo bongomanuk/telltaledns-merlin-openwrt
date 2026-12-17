@@ -501,9 +501,9 @@ Things to know:
 
 ## Updating
 
-The web UI never updates the binary itself ([Versions and updates](running.md#versions-and-updates)). It checks the signed `releases.json` for your channel once a day and shows an update badge when a newer build exists (turn this off with `[updates] check = false`; through an egress proxy, set `[outbound] proxy`).
+The web UI does not replace the binary itself: it can only ask a root update service to ([Versions and updates](running.md#versions-and-updates)), and that service is a systemd unit that OpenWrt does not have. It checks the signed `releases.json` for your channel once a day and shows an update badge when a newer build exists (turn this off with `[updates] check = false`; through an egress proxy, set `[outbound] proxy`).
 
-Because OpenWrt runs the static binary directly, TelltaleDNS detects the install type as `native`, so **Settings → System → Version and updates** displays `sudo telltale self-update --restart`. **Do not use `telltale self-update` on OpenWrt:**
+Because OpenWrt runs the static binary directly, TelltaleDNS detects the install type as `native`, so **Settings → System → Version and updates** displays `sudo telltale self-update --restart` (and may add a line about the update service and an `install.sh` command, for nodes installed with it: ignore that line here). **Do not use `telltale self-update` on OpenWrt:**
 
 - `telltale self-update --restart` calls `/usr/bin/systemctl` (or `/bin/systemctl`) to restart `telltale`, which does not exist on OpenWrt (`procd` uses `/etc/init.d/telltale`).
 - `self-update` stages `.telltale.new` in the binary's directory and keeps the previous binary alongside it as `telltale.old`, doubling flash usage for the 29 to 35 MB binary.

@@ -24,6 +24,8 @@
   });
 
   let groups = $state<S['GroupInfo'][]>([]);
+  // REQ: CLU-002 — the nodes whose counts are not in the cards' figures.
+  let missing = $state<string[]>([]);
   let tops = $state<Record<string, { domains: S['TopItem'][]; blocked: S['TopItem'][] }>>({});
   let error = $state<unknown>(null);
   let listNames = $state<string[]>([]);
@@ -178,6 +180,7 @@
       .groups()
       .then(async (g) => {
         groups = g.items;
+        missing = g.missingNodes ?? [];
         const entries = await Promise.all(
           g.items
             .filter((x) => x.queries24h > 0)
@@ -204,6 +207,7 @@
     {t('A group is a kind of device: every device on a group\'s networks belongs to it (a named device can also be put in a group of its own). Groups decide which lists apply and show what each kind of device does.')}
   </p>
 
+  {#if missing.length}<p class="small muted" data-testid="groups-missing">{t("Without {nodes}: they didn't answer.", { nodes: missing.join(', ') })}</p>{/if}
   <div class="group-grid">
     {#each groups as g (g.name)}
       <section class="card group" data-testid="group-card" style:--gc={g.color}>

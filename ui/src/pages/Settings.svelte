@@ -19,6 +19,7 @@
   import LanguageSetting from '../lib/components/LanguageSetting.svelte';
   import ApiExplorerStub from '../lib/components/ApiExplorerStub.svelte';
   import SettingsTransferStub from '../lib/components/SettingsTransferStub.svelte';
+  import UpdateNowStub from '../lib/components/UpdateNowStub.svelte';
   import { tr } from '../lib/i18n';
   import T from '../lib/i18n/T.svelte';
   import { useArmed, useBusy, useCopied } from '../lib/ui-helpers.svelte';
@@ -710,6 +711,8 @@
 {#snippet app(x: string)}<a href={totp?.otpauthUrl}>{x}</a>{/snippet}
 {#snippet guide(x: string)}<a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/users-and-sign-in.md#users-and-sign-in" target="_blank" rel="noreferrer">{x}</a>{/snippet}
 {#snippet cachepage(x: string)}<a href="#/cache">{x}</a>{/snippet}
+{#snippet upgradeguide(x: string)}<a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#upgrading-from-the-cluster" target="_blank" rel="noreferrer">{x}</a>{/snippet}
+{#snippet ctlupgrade(x: string)}<code translate="no">{x}</code>{/snippet}
 {#snippet authheader()}<code translate="no">Authorization: Bearer &lt;token&gt;</code>{/snippet}
 {#snippet agentname()}<code translate="no">agent:&lt;name&gt;</code>{/snippet}
 {#snippet agentsoff()}<code translate="no">[agents] enabled = false</code>{/snippet}
@@ -1447,6 +1450,17 @@
             </dd>
           </dl>
           <p class="small card-foot" translate="no">{info.update.how}</p>
+          <!-- REQ: OPS-014 (ADR-288) — "Update now" for an administrator of a standalone native node, for the newest build on its channel;
+               in a cluster the order (replicas first, the primary last) is `telltale ctl upgrade`'s, so the page only says so. -->
+          {#if can('admin') && info.update.state === 'available' && info.update.latest && info.build.install === 'native'}
+            {#if info.cluster == null}
+              <UpdateNowStub latest={info.update.latest} />
+            {:else}
+              <p class="small" data-testid="update-cluster-note">
+                <T ctx="settings" msg={'In a cluster, update the nodes with <ctlupgrade>telltale ctl upgrade</ctlupgrade>: replicas first, the primary last. See <upgradeguide>Upgrading from the cluster</upgradeguide>.'} {ctlupgrade} {upgradeguide} />
+              </p>
+            {/if}
+          {/if}
         {:else}
           <p class="empty">{t('Loading…')}</p>
         {/if}

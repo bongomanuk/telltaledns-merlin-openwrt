@@ -2416,6 +2416,148 @@ test('api_012 pseudo locale leaves no literal text: settings, the system tab wit
   await clean(page, sent);
 });
 
+// REQ: OPS-014 (ADR-288, T55.1) — the update button of a standalone native node and its dialog, in every state the page draws: the service off,
+// a held version, a cluster's line, the dry run (answered, refused, already there), the confirmation, a request that waits, a run under way, a node
+// that restarts, and each end of a run.
+test('api_012 pseudo locale leaves no literal text: settings, the update button and its dialog, every state of a run', async ({ page }) => {
+  test.setTimeout(120_000);
+  const sent = await watch(page);
+  const LATEST = '0.13.0';
+  const RUNNING = '0.12.0';
+  const iso = (agoSecs: number) => new Date(Date.now() - agoSecs * 1000).toISOString();
+  const run = (state: string, o: Record<string, unknown> = {}) => ({ id: 'req-8', to: LATEST, from: RUNNING, state, by: 'admin', at: iso(30), ...o });
+  const base = { node: 'lab', version: RUNNING, install: 'native', channel: 'stable', enabled: true };
+  let n: Record<string, unknown> = { ...base };
+  let cluster: Record<string, unknown> | null = null;
+  let failReads = 0;
+  let dry: Answer | null = null;
+  await page.route('**/api/v1/system/info', async (r) => {
+    const res = await r.fetch();
+    const j = await res.json();
+    return r.fulfill({
+      response: res,
+      json: {
+        ...j,
+        version: RUNNING,
+        cluster,
+        build: { ...j.build, install: 'native', channel: 'stable', version: RUNNING },
+        update: { checkedUnixSeconds: NOW - 600, error: null, how: 'Run: sudo telltale self-update --restart.', latest: LATEST, latestCommit: 'def5678', latestDate: '2026-12-15', notesUrl: null, state: 'available' },
+      },
+    });
+  });
+  await page.route('**/api/v1/nodes/local/update**', async (r) => {
+    const req = r.request();
+    if (req.method() === 'GET') {
+      if (failReads > 0) {
+        failReads--;
+        return r.abort('failed');
+      }
+      return r.fulfill({ json: n });
+    }
+    if (new URL(req.url()).searchParams.get('dryRun') === 'true') return r.fulfill(dry ?? { json: { ...n, state: 'would_request' } });
+    n = { ...n, pending: { id: 'req-8', to: LATEST, by: 'admin', requestedAt: iso(1) } };
+    return r.fulfill({ json: { ...n, state: 'requested' } });
+  });
+  await signIn(page);
+  await open(page, '/settings?tab=system', '[data-testid="updates"]');
+  await expect(page.getByTestId('update-now')).toBeVisible();
+
+  // The service off, a held version, and a cluster's line: no button.
+  n = { ...base, enabled: false };
+  await reopen(page, '[data-testid="update-service-off"]');
+  expect(await leftovers(page), 'the update service is off').toEqual([]);
+  n = { ...base, held: { to: LATEST, until: '2026-12-17T10:00:00Z', why: 'run req-9 installed it and it did not come up' } };
+  await reopen(page, '[data-testid="update-held"]');
+  expect(await leftovers(page), 'a version the node holds back').toEqual([]);
+  cluster = { certExpiresAt: '2027-01-01T00:00:00Z', clusterId: 'c-home', configSeq: 42, lastSyncFetched: 0, lastSyncMs: 0, name: 'home', nodeId: 'n-aaaa1111', peers: [], primary: true, site: 'homelab' };
+  await reopen(page, '[data-testid="update-cluster-note"]');
+  expect(await leftovers(page), 'a cluster: one line, no button').toEqual([]);
+  cluster = null;
+
+  // The dry run: answered, refused, and already there.
+  n = { ...base };
+  await reopen(page, '[data-testid="update-now-btn"]');
+  expect(await leftovers(page), 'the button').toEqual([]);
+  dry = { status: 409, contentType: 'application/problem+json', json: { type: 'about:blank', title: 'Conflict', status: 409, code: 'update_channel', detail: 'lab follows the stable channel', hint: 'A stable node takes only releases.' } };
+  await page.getByTestId('update-now-btn').click();
+  await expect(page.getByTestId('update-dialog').getByRole('alert')).toBeVisible();
+  expect(await leftovers(page), 'the dry run is refused').toEqual([]);
+  await page.getByTestId('update-close').click();
+  dry = { json: { ...base, state: 'up_to_date' } };
+  await page.getByTestId('update-now-btn').click();
+  await expect(page.getByTestId('update-status')).not.toBeEmpty();
+  expect(await leftovers(page), 'the node already runs it').toEqual([]);
+  await page.getByTestId('update-close').click();
+  dry = null;
+  await page.getByTestId('update-now-btn').click();
+  await expect(page.getByTestId('update-confirm')).toBeEnabled();
+  expect(await leftovers(page), 'the confirmation').toEqual([]);
+
+  // A request that waits, a run under way, a node that restarts.
+  // A page opened while a request or a run is under way says so on the card; the dialog is the person's to open.
+  const reopenRun = async () => {
+    await reopen(page, '[data-testid="update-show"]');
+    await page.getByTestId('update-show').click();
+    await expect(page.getByTestId('update-dialog')).toBeVisible();
+  };
+  const said = () => page.getByTestId('update-status').innerText();
+  const changed = async (was: string) => {
+    await expect.poll(said, { timeout: 15_000 }).not.toBe(was);
+    return said();
+  };
+  await page.getByTestId('update-confirm').click();
+  await expect(page.getByTestId('update-confirm')).toBeDisabled();
+  expect(await leftovers(page), 'the request waits for the update service').toEqual([]);
+  let was = await said();
+  n = { ...base, last: run('installing') };
+  was = await changed(was);
+  expect(await leftovers(page), 'the update service installs').toEqual([]);
+  failReads = 2;
+  was = await changed(was);
+  expect(await leftovers(page), 'the node restarts').toEqual([]);
+  await page.getByTestId('update-close').click();
+  await expect(page.getByTestId('update-card-status')).toBeVisible();
+  expect(await leftovers(page), 'the dialog is shut: the card says how it goes').toEqual([]);
+
+  // Each end of a run, found by a page opened while it was under way.
+  for (const [name, end, version] of [
+    ['rolled back', run('rolled_back', { error: 'the new build did not answer ready' }), RUNNING],
+    ['failed', run('failed', { error: 'could not fetch the release index' }), RUNNING],
+    ['refused', run('refused', { error: 'the request is older than the node' }), RUNNING],
+    ['unavailable', run('unavailable', { error: 'the edge channel now serves 0.13.1-edge.7' }), RUNNING],
+    ['updated, still the old version', run('updated', { health: 'checked at http://127.0.0.1:8053/readyz' }), RUNNING],
+  ] as [string, Record<string, unknown>, string][]) {
+    failReads = 0;
+    n = { ...base, last: run('installing') };
+    await reopenRun();
+    await expect(page.getByTestId('update-status')).not.toBeEmpty();
+    was = await said();
+    n = { ...base, version, last: end };
+    await changed(was);
+    expect(await leftovers(page), name).toEqual([]);
+  }
+  // A request that nobody took: the run's own 16 minutes end a few seconds after the page opens, and the dialog loses its disabled "Updating…".
+  n = { ...base, pending: { id: 'req-9', to: LATEST, by: 'admin', requestedAt: iso(16 * 60 - 10) } };
+  await reopenRun();
+  await expect.poll(() => page.getByTestId('update-confirm').count(), { timeout: 20_000 }).toBe(0);
+  expect(await leftovers(page), 'a request that the update service never took').toEqual([]);
+  await page.getByTestId('update-close').click();
+  await expect(page.getByTestId('update-dialog')).toHaveCount(0);
+  // A request the node still lists after those 16 minutes is not followed: the button is there, and the dry run says why it cannot go.
+  n = { ...base, pending: { id: 'req-9', to: LATEST, by: 'admin', requestedAt: iso(20 * 60) } };
+  await reopen(page, '[data-testid="update-now-btn"]');
+  expect(await leftovers(page), 'a request older than the run\'s limit: the button').toEqual([]);
+  // Updated, and the node reports the new version: the page says it reloads (last: it reloads).
+  n = { ...base, last: run('installing') };
+  await reopenRun();
+  await expect(page.getByTestId('update-status')).not.toBeEmpty();
+  was = await said();
+  n = { ...base, version: LATEST, last: run('updated', { health: 'checked at http://127.0.0.1:8053/readyz' }) };
+  await changed(was);
+  expect(await leftovers(page), 'updated: the page reloads').toEqual([]);
+  await clean(page, sent);
+});
+
 test('api_012 pseudo locale leaves no literal text: settings, query handling with its three editors', async ({ page }) => {
   const sent = await watch(page);
   declare('24h');

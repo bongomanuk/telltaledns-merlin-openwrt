@@ -2,7 +2,8 @@
 // on each list's row, the answer under the row (what it means, the server's own error, the time and the node that ran it),
 // a busy state while it runs, an API error through the page's error note, nothing for a viewer, and no sideways scroll at
 // 360 px. The real server's lists are inline rules (no internet): their answers are the server's own; a failed download
-// and a slow one are mocked. Expects the state 1-ui.spec.ts leaves (the admin), as 5-each-keys.spec.ts does.
+// and a slow one are mocked. It also covers the Lists page's notice of the cluster nodes that did not answer (OBS-009).
+// Expects the state 1-ui.spec.ts leaves (the admin), as 5-each-keys.spec.ts does.
 import { expect, test, type Browser, type Page } from '@playwright/test';
 import { failOnPageErrors, listen } from './page-errors';
 
@@ -54,6 +55,29 @@ test('flt_004 an operator checks a list now: the answer under its row, from the 
   await row.getByTestId('list-check-now').click();
   await expect(answerOf(page, 'e2e-block')).toContainText('one check of a list every 10 s');
   await expect(answerOf(page, 'e2e-block').getByTestId('list-now-notice')).toHaveCount(0);
+});
+
+// REQ: OBS-009, CLU-002 — hits are the cluster's: the page names the nodes they leave out, and doesn't say "none yet" of a
+// list one of those nodes may have used.
+test('obs_009 the Lists page names the nodes that did not answer', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  let missingNodes: string[] = ['home1', 'home2'];
+  await page.route('**/api/v1/lists', async (r) => {
+    const body = await (await r.fetch()).json();
+    const items = body.items.map((l: { name: string }) => (l.name === 'e2e-block' ? { ...l, state: 'ok', entries: 1, hits: 0 } : l));
+    await r.fulfill({ json: { items, missingNodes } });
+  });
+  await signIn(page);
+  await page.goto('/#/lists');
+  const row = rowOf(page, 'e2e-block');
+  await expect(page.getByTestId('lists-missing')).toHaveText("Without home1, home2: they didn't answer.");
+  await expect(row).toBeVisible();
+  await expect(row).not.toContainText('none yet');
+  // Every node answered: no notice, and the list is said to have no hits.
+  missingNodes = [];
+  await page.reload();
+  await expect(row).toContainText('none yet');
+  await expect(page.getByTestId('lists-missing')).toHaveCount(0);
 });
 
 test('flt_004 a failed check shows the error as the server gave it, and the buttons wait while it runs', async ({ page }) => {

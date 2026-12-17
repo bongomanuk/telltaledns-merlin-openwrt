@@ -312,6 +312,27 @@ pub(crate) fn managed_base(file: &Config) -> Option<Config> {
     merged(file, &last_applied(file)?).ok()
 }
 
+/// REQ: OPS-005, API-014 (ADR-280, ADR-287) — why this node applies none of the settings stored
+/// from the web UI or the API, when it is a primary that doesn't (`None`: it merges them, or it is
+/// not a primary: a replica is refused by the callers before this is asked). `pinned`: the cluster
+/// is pinned to a version that merges, which a primary serves in place of its own; `git_source`: the
+/// primary's configuration comes from Git. The order is the one [`received`] reads them in.
+pub(crate) fn stored_not_applied(file: &Config) -> Option<&'static str> {
+    let id = identity(file)?;
+    if !matches!(id.meta.role, Some(node::Role::Primary)) {
+        return None;
+    }
+    if let Some(pm) = rollout::pinned_manifest(&node::dir_of(data_dir(file)))
+        && merged(file, &pm).is_ok()
+    {
+        return Some("pinned");
+    }
+    if file.cluster.git.is_some() {
+        return Some("git_source");
+    }
+    None
+}
+
 /// What a node last said about the shared sections of its own configuration file (CLU-006).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Said {

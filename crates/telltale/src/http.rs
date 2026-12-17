@@ -77,6 +77,9 @@ pub(crate) struct Sources {
     /// the running configuration instead, until a reload reads them: nothing in it counts as this
     /// node's own when alert destinations' credential files are checked.
     pub(crate) files_unread: std::sync::atomic::AtomicBool,
+    /// REQ: OPS-005 (ADR-287) — when the config files were last read into `file_config` (seconds
+    /// since the epoch; 0: not known), for the settings comparison's `filesAsOf`.
+    pub(crate) files_as_of: std::sync::atomic::AtomicU64,
     /// REQ: OBS-015 (ADR-280) — `Some` while the node runs without the settings saved from the web
     /// UI or API because the merge of the files with them was refused (the health reason
     /// `stored_settings_not_applied`). Set and cleared by the load and the reload of the running node
@@ -191,6 +194,12 @@ impl Sources {
     /// keeps the config files a reload read, and what it merged the API's entries onto with them
     /// ([`crate::replication::managed_base`]).
     pub(crate) fn store_files(&self, file: telltale_config::Config) {
+        self.files_as_of.store(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+            std::sync::atomic::Ordering::Release,
+        );
         self.managed_base
             .store(crate::replication::managed_base(&file).map(Arc::new));
         self.file_config.store(Arc::new(file));
@@ -968,6 +977,8 @@ pub(crate) fn render(src: &Sources) -> String {
     crate::failover_test::render(src, &mut w);
     // REQ: OBS-005 (ADR-267) — the lease files of `[[dnsmasq_leases]]`: up, leases held, age.
     src.pipeline.lease_files.render(&mut w, Instant::now());
+    // REQ: API-015 (ADR-275) — the reverse-DNS lookups of devices' addresses, by result.
+    src.pipeline.reverse_names.render(&mut w);
     render_slo(&mut w, &src.config.load().slo);
     render_probes(&mut w, &src.probes);
     crate::watchdog::render(&mut w);

@@ -64,6 +64,7 @@ mod routers;
 mod secret_path;
 mod selfupdate;
 mod server;
+mod settings_diff;
 mod settings_file;
 mod shadow;
 mod ship;
@@ -1045,12 +1046,18 @@ fn run_ctl(
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?
-            .block_on(ctl::run(&url, ca.as_deref(), t.trim(), command, json))
+            .block_on(ctl::run_outcome(
+                &url,
+                ca.as_deref(),
+                t.trim(),
+                command,
+                json,
+            ))
     });
     match result {
-        Ok(text) => {
-            let _ = io::Write::write_all(&mut io::stdout().lock(), text.as_bytes());
-            ExitCode::SUCCESS
+        Ok(out) => {
+            let _ = io::Write::write_all(&mut io::stdout().lock(), out.text.as_bytes());
+            ExitCode::from(out.code)
         }
         Err(e) => {
             eprintln!("error: {e}");

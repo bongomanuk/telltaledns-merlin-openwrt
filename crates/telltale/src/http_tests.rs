@@ -82,6 +82,7 @@ pub(crate) fn sources_in(dir: &std::path::Path) -> Sources {
         file_config: ArcSwap::from_pointee(telltale_config::Config::default()),
         managed_base: ArcSwapOption::empty(),
         files_unread: std::sync::atomic::AtomicBool::new(false),
+        files_as_of: std::sync::atomic::AtomicU64::new(0),
         stored_refused: ArcSwapOption::empty(),
         config_files: Vec::new(),
         update: Arc::new(std::sync::Mutex::new(crate::updates::initial(false))),

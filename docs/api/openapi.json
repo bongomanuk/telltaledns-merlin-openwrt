@@ -10522,6 +10522,79 @@
         }
       }
     },
+    "/api/v1/settings/diff": {
+      "get": {
+        "tags": [
+          "config"
+        ],
+        "summary": "Compare the settings stored on this node with the config files.",
+        "description": "Read-only. For every setting made in the web UI or through the API and stored on this node, says\nhow it relates to the config files (or, on a primary promoted from a replica, the files plus the\ncluster version it builds on): `added` (the files have no entry of that name), `override` (the\nfiles have one and the stored one differs and is in effect: `fields` names the top-level fields\nthat differ, never their values), `same` (equal; listed, not a difference), `hidden` (a marker\nthat leaves a file entry out), `stale_hidden` (a marker with no file entry left to hide) and\n`shadowed` (the files win over this row, so it is stored and not in effect). Entries only a file\ndefines are counted (`fileOnly`), not listed. The files are read when you ask (`reloadPending`\nsays the node has not read the latest yet; `filesAsOf` when it last did). Credentials and host\npaths are not compared (they are masked as the entries list masks them), a one-section kind\ncannot tell the files' defaults from no section, and `[[route]]` has no name to compare by:\n`notCompared` says so. `applied: false` (with a `reason`) means the node does not apply stored\nsettings now, so nothing here says what is in effect. It runs on a standalone node or a cluster's\nprimary (a replica answers `409` and names the primary). Needs the operator role (an agent token\nneeds `config:read` plus another permission that gives the operator role, and no restriction to a\ngroup); the sections only an administrator reads are left out for anyone else. One comparison at\na time on a node (`503` with `Retry-After`). Audited as `settings.diff` (counts only). Changes\nnothing.",
+        "operationId": "settings_diff",
+        "parameters": [
+          {
+            "name": "kinds",
+            "in": "query",
+            "description": "The kinds to compare, comma separated (`client`, `record`, `forward`, `rule`, `upstream`,\n`upstream_group`, `list`, `group`, `schedule`, `anomaly_mute`, `alert_destination`,\n`alert_rule`, `router`, `zone`, `kubernetes_map`, and the one-section kinds such as\n`ratelimit`, `dnssec` or `filter_settings`). Default: all of them.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The comparison, by kind and name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsDiff"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A kind that can't be compared (`invalid_parameter`; the answer names the kinds there are).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an operator, or an agent token that lacks `config:read` or is restricted to a group.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "This node is a cluster replica: compare on the primary, which the answer names (`conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Another comparison is running on this node (`unavailable`, with `Retry-After`), or this node has no settings database.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/settings/export": {
       "get": {
         "tags": [
@@ -26636,6 +26709,207 @@
           "name": {
             "type": "string",
             "example": "TikTok"
+          }
+        }
+      },
+      "SettingsDiff": {
+        "type": "object",
+        "description": "REQ: OPS-005, API-014 (ADR-287) — what `GET /api/v1/settings/diff` answers with.",
+        "required": [
+          "node",
+          "against",
+          "applied",
+          "inherited",
+          "reloadPending",
+          "configVersion",
+          "counts",
+          "entries",
+          "fileOnly",
+          "notCompared",
+          "leftOut",
+          "truncated"
+        ],
+        "properties": {
+          "against": {
+            "type": "string",
+            "description": "`file` (the node's config files) or `file_and_inherited` (a promoted primary: the files plus\nthe cluster version it builds on)."
+          },
+          "applied": {
+            "type": "boolean",
+            "description": "`false`: the node does not apply the stored settings (`reason` says why), so the comparison\nsays nothing about what is in effect."
+          },
+          "configVersion": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The configuration version of the stored settings the answer was made at.",
+            "minimum": 0
+          },
+          "counts": {
+            "type": "object",
+            "description": "Rows by kind and state.",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "propertyNames": {
+                "type": "string"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SettingsDiffEntry"
+            },
+            "description": "The rows, by kind (in the order the kinds are listed in) and by name; at most 500, and when\nthere are more, the differences are kept first (`truncated` is then true)."
+          },
+          "fileOnly": {
+            "type": "object",
+            "description": "Entries only a file defines, by kind: not a difference.",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "filesAsOf": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the node last read the config files (RFC 3339), if it knows."
+          },
+          "filesError": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The files could not be read now: the comparison is against the ones the node last read."
+          },
+          "inherited": {
+            "type": "boolean",
+            "description": "A promoted primary building on an inherited cluster version."
+          },
+          "leftOut": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SettingsDiffLeftOut"
+            }
+          },
+          "node": {
+            "type": "string",
+            "description": "The node that answered."
+          },
+          "notCompared": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SettingsDiffNotCompared"
+            }
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `applied: false`: `files_unread` (the config files could not be read at start-up),\n`git_source` (a primary whose configuration comes from Git), `pinned` (a primary serving a\npinned cluster version) or `stored_refused` (the merge of the stored settings with the files\nwas refused: the node runs without them; see the health reason `stored_settings_not_applied`)\nor `store_unreadable` (the settings database could not be read just now)."
+          },
+          "reloadPending": {
+            "type": "boolean",
+            "description": "The files on disk now differ from the ones the node last read: a reload (SIGHUP) or a\nrestart changes what is in effect."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "`entries` was cut at 500 (`counts` is complete)."
+          }
+        }
+      },
+      "SettingsDiffEntry": {
+        "type": "object",
+        "description": "REQ: OPS-005, API-014 (ADR-287) — one stored setting compared with the config files, by kind and\nname. Names of fields, never values.",
+        "required": [
+          "kind",
+          "name",
+          "state"
+        ],
+        "properties": {
+          "against": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "With an inherited cluster version (a promoted primary): `file` (the node's own config files\nhold the entry) or `inherited` (the cluster version does). Absent otherwise."
+          },
+          "caseOnly": {
+            "type": "boolean",
+            "description": "A name that differs from a file entry's only by letter case (the merge treats them as two\nentries and the validation of the result may refuse them)."
+          },
+          "expired": {
+            "type": "boolean",
+            "description": "A rule or mute whose end has passed (or can't be read): it is stored, and no longer acts."
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "For `override`: the top-level fields that differ (names only, never values). Credentials and\nhost paths are not compared."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The kind: `client`, `record`, `forward`, `rule`, `upstream`, `upstream_group`, `list`,\n`group`, `schedule`, `anomaly_mute`, `alert_destination`, `alert_rule`, `router`, `zone`,\n`kubernetes_map`, or a one-section kind such as `ratelimit` or `dnssec` (named `default`)."
+          },
+          "name": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "description": "`added` (the files have no entry of that name), `override` (the files have one and the stored\none differs, and is in effect), `same` (equal: listed, not a difference), `hidden` (a marker\nthat leaves a file entry out), `stale_hidden` (a marker with no file entry to leave out),\n`shadowed` (the files win over this row: it is stored and not in effect)."
+          }
+        }
+      },
+      "SettingsDiffLeftOut": {
+        "type": "object",
+        "description": "REQ: OPS-005, API-014 (ADR-287) — a stored entry the merge leaves out or changes.",
+        "required": [
+          "kind",
+          "name",
+          "reason"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string",
+            "description": "`plugin` (it names a program or a local socket; plugin entries are defined in the config\nfile), `plugin_servers` (some of its servers do), `router_key` (a key file outside the node's\nsecrets folder that the files' router does not name) or `changed` (the merge adjusts it)."
+          }
+        }
+      },
+      "SettingsDiffNotCompared": {
+        "type": "object",
+        "description": "REQ: OPS-005, API-014 (ADR-287) — what the comparison could not compare, and why.",
+        "required": [
+          "kind",
+          "reason"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
           }
         }
       },

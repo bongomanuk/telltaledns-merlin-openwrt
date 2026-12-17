@@ -297,6 +297,14 @@ export const api = {
     }),
   // REQ: OPS-004 — "Check now" (admin).
   checkUpdates: () => post<S['UpdateStatus']>('/system/update-check'),
+  // REQ: OPS-014 (ADR-182, ADR-288) — a node's update state (viewer), the dry run of a request (admin: every check, nothing
+  // written), and the request itself (admin). No password: the update service installs only a signed build newer than the node's
+  // own, on its own channel; the request is audited as `node.update.request`.
+  nodeUpdate: (id = 'local') => get<S['NodeUpdate']>(`/nodes/${encodeURIComponent(id)}/update`),
+  nodeUpdateDryRun: (to: string, id = 'local') =>
+    call<S['NodeUpdate']>('POST', `/nodes/${encodeURIComponent(id)}/update`, { body: { to }, query: { dryRun: true } }),
+  requestNodeUpdate: (to: string, id = 'local') =>
+    call<S['NodeUpdate']>('POST', `/nodes/${encodeURIComponent(id)}/update`, { body: { to } }),
   // `scope`: `cluster` (default, every node), `node:<id>`, or `site:<name>` (CLU-002).
   summary: (from = '-24h', to?: string, scope?: string) =>
     get<S['Summary']>('/stats/summary', { from, to, scope }),

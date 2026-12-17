@@ -156,6 +156,13 @@ pub(crate) enum CtlCommand {
     /// never replaces an entry, never reads a path, and cannot be undone: run `telltale backup create`
     /// first. Needs an operator's or an administrator's token (an agent's is refused).
     ImportSettings(settings::ImportSettingsArgs),
+    /// REQ: OPS-005, API-014 (ADR-287) — what the settings made in the web UI or through the API
+    /// (stored on the node) change relative to the config files: per entry, `added`, `override`
+    /// (with the names of the fields that differ, never values), `hidden`, `stale_hidden`,
+    /// `shadowed` or `same`. Read-only. Exit status 0: no difference; 3: there is a difference
+    /// (`--exit-zero` makes it 0); 1: it could not be compared (an error, a replica, or a node that
+    /// does not apply stored settings now). Needs an operator's or an administrator's API token.
+    ConfigDiff(settings::ConfigDiffArgs),
     /// Why a name is or isn't blocked for a device.
     Explain {
         name: String,
@@ -649,8 +656,16 @@ pub(crate) fn client(ca: Option<&Path>) -> Result<telltale_filter::fetch::Client
     }
 }
 
+/// What a command prints and the exit status it ends with (`0` for every command but those that
+/// say more: `config-diff` ends with 3 when it found a difference).
+#[derive(Debug)]
+pub(crate) struct Outcome {
+    pub(crate) text: String,
+    pub(crate) code: u8,
+}
+
 /// Runs `cmd` against `base` with `token`; returns the text to print. `ca`: see [`client`].
-#[allow(clippy::too_many_lines)] // one arm per command
+#[cfg(test)]
 pub(crate) async fn run(
     base: &str,
     ca: Option<&Path>,
@@ -658,6 +673,20 @@ pub(crate) async fn run(
     cmd: CtlCommand,
     json_out: bool,
 ) -> Result<String, String> {
+    run_outcome(base, ca, token, cmd, json_out)
+        .await
+        .map(|o| o.text)
+}
+
+/// [`run`], and the exit status the command ends with.
+#[allow(clippy::too_many_lines)] // one arm per command
+pub(crate) async fn run_outcome(
+    base: &str,
+    ca: Option<&Path>,
+    token: &str,
+    cmd: CtlCommand,
+    json_out: bool,
+) -> Result<Outcome, String> {
     let api = Api {
         client: client(ca)?,
         base: base.to_owned(),
@@ -805,6 +834,8 @@ pub(crate) async fn run(
         ),
         CtlCommand::ExportSettings(a) => settings::export_settings(&api, &a).await?,
         CtlCommand::ImportSettings(a) => settings::import_settings(&api, &a).await?,
+        // REQ: OPS-005, API-014 (ADR-287) — the one command that ends with a status of its own.
+        CtlCommand::ConfigDiff(a) => return settings::config_diff(&api, &a, json_out).await,
         CtlCommand::Rules => (
             api.get("rules").await?,
             Some(Box::new(|v: &Value| {
@@ -976,7 +1007,8 @@ pub(crate) async fn run(
                 let _ = out.write_all(text.as_bytes());
                 let _ = out.flush();
             })
-            .await;
+            .await
+            .map(|text| Outcome { text, code: 0 });
         }
         // REQ: CLU-014
         CtlCommand::Drill(DrillCmd::Start {
@@ -1261,9 +1293,12 @@ pub(crate) async fn run(
             Some(Box::new(|_: &Value| "rejected\n".to_owned())),
         ),
     };
-    Ok(match render {
-        Some(r) if !json_out => r(&v),
-        _ => format!("{}\n", pretty(&v)),
+    Ok(Outcome {
+        text: match render {
+            Some(r) if !json_out => r(&v),
+            _ => format!("{}\n", pretty(&v)),
+        },
+        code: 0,
     })
 }
 

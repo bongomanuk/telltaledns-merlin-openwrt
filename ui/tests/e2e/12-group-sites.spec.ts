@@ -44,6 +44,20 @@ test('flt_005 a group card says which sites the group applies at', async ({ page
   await expect(cards.filter({ hasText: 'kids' }).getByTestId('group-sites')).toHaveCount(0);
 });
 
+// REQ: CLU-002, API-005 — the cards' figures are the cluster's: the page names the nodes they leave out.
+test('clu_002 the Groups page names the nodes that did not answer', async ({ page }) => {
+  let missingNodes: string[] | undefined = ['home1', 'home2'];
+  await page.route('**/api/v1/groups', (r) => r.fulfill({ json: { items: [group('default', [])], ...(missingNodes ? { missingNodes } : {}) } }));
+  await signIn(page);
+  await page.goto('/#/groups');
+  await expect(page.getByTestId('groups-missing')).toHaveText("Without home1, home2: they didn't answer.");
+  // Every node answered: the page says nothing.
+  missingNodes = undefined;
+  await page.reload();
+  await expect(page.getByTestId('group-card')).toHaveCount(1);
+  await expect(page.getByTestId('groups-missing')).toHaveCount(0);
+});
+
 test('flt_005 the Clients page lists each site’s group for an address that depends on the site', async ({ page }) => {
   await page.route('**/api/v1/clients', (r) =>
     r.fulfill({

@@ -1822,3 +1822,143 @@ fn api_014_ctl_import_settings_says_it_cannot_be_undone_before_it_applies() {
     let applied = src.find("api.import_call(&apply_query").expect("applied");
     assert!(said < applied, "the warning comes first");
 }
+
+fn diff_args(extra: &[&str]) -> settings::ConfigDiffArgs {
+    use clap::Parser as _;
+    #[derive(clap::Parser, Debug)]
+    struct Cli {
+        #[command(subcommand)]
+        cmd: CtlCommand,
+    }
+    let mut argv = vec!["ctl", "config-diff"];
+    argv.extend_from_slice(extra);
+    match Cli::try_parse_from(argv).unwrap().cmd {
+        CtlCommand::ConfigDiff(a) => a,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// REQ: OPS-005, API-014 (ADR-287) — the command's arguments: kinds repeat, `--exit-zero` is a flag,
+/// and an unknown option is a usage error (exit status 2 from the parser).
+#[test]
+fn api_014_ctl_config_diff_arguments() {
+    use clap::Parser as _;
+    #[derive(clap::Parser, Debug)]
+    struct Cli {
+        #[command(subcommand)]
+        cmd: CtlCommand,
+    }
+    let a = diff_args(&[]);
+    assert!(a.kinds.is_empty() && !a.exit_zero);
+    let a = diff_args(&["--kind", "client", "--kind", "record", "--exit-zero"]);
+    assert_eq!(a.kinds, ["client", "record"]);
+    assert!(a.exit_zero);
+    assert!(Cli::try_parse_from(["ctl", "config-diff", "--nope"]).is_err());
+}
+
+/// REQ: OPS-005, API-014 (ADR-287) — the exit status: 0 when nothing differs (`same` is not a
+/// difference), 3 for any other state, `--exit-zero` turns that 3 into 0, and an answer that is not a
+/// comparison of what is in effect (`applied` not true, or missing) is 1 whatever the counts say.
+#[test]
+fn api_014_ctl_config_diff_exit_codes() {
+    let clean = json!({"applied": true, "counts": {"client": {"same": 4}}});
+    assert_eq!(settings::diff_code(&clean, false), 0);
+    for state in ["added", "override", "hidden", "stale_hidden", "shadowed"] {
+        let v = json!({"applied": true, "counts": {"client": {"same": 4, state: 1}}});
+        assert_eq!(settings::diff_code(&v, false), 3, "{state}");
+        assert_eq!(settings::diff_code(&v, true), 0, "{state} with --exit-zero");
+    }
+    let refused = json!({"applied": false, "reason": "stored_refused",
+        "counts": {"client": {"added": 1}}});
+    assert_eq!(settings::diff_code(&refused, false), 1);
+    assert_eq!(
+        settings::diff_code(&refused, true),
+        1,
+        "--exit-zero does not hide it"
+    );
+    assert_eq!(settings::diff_code(&json!({"counts": {}}), false), 1);
+    // A database that cannot be read is not "no difference": status 1, and the text says why.
+    let unreadable = json!({"applied": false, "reason": "store_unreadable", "counts": {}});
+    assert_eq!(settings::diff_code(&unreadable, true), 1);
+    let said = settings::diff_text(&unreadable);
+    assert!(
+        said.contains("could not be read") && !said.contains("No difference"),
+        "{said}"
+    );
+    // The text of a refused comparison says so and does not claim "no difference".
+    let said = settings::diff_text(&refused);
+    assert!(
+        said.contains("Not compared") && !said.contains("No difference"),
+        "{said}"
+    );
+}
+
+/// REQ: OPS-005, API-014 (ADR-287) — the whole path against a real node: no difference ends 0 and
+/// says so; a stored device the files lack ends 3 and is in the table (`--exit-zero` ends 0, `--json`
+/// prints the answer); a node's refusal (a kind that cannot be compared) is an error, which the
+/// program ends with 1; a name with a control character reaches the terminal without it.
+#[tokio::test]
+async fn api_014_ctl_config_diff_against_a_node() {
+    let (base, token, _auth, _dir) = settings_node(&[], "admin").await;
+    let out = run_outcome(
+        &base,
+        None,
+        &token,
+        CtlCommand::ConfigDiff(diff_args(&[])),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.code, 0, "{}", out.text);
+    assert!(out.text.contains("No difference"), "{}", out.text);
+    let stored = [(
+        "client",
+        "tablet",
+        json!({"name": "tablet", "match": ["id:tablet"]}),
+    )];
+    let (base, token, _auth, _dir) = settings_node(&stored, "admin").await;
+    let out = run_outcome(
+        &base,
+        None,
+        &token,
+        CtlCommand::ConfigDiff(diff_args(&[])),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.code, 3, "{}", out.text);
+    assert!(
+        out.text.contains("added") && out.text.contains("KIND"),
+        "{}",
+        out.text
+    );
+    // A name with a control character reaches the terminal without it.
+    let odd = json!({"node": "n\u{1b}[31m1", "applied": true, "inherited": false,
+        "counts": {"client": {"added": 1}}, "fileOnly": {},
+        "entries": [{"kind": "client", "name": "tab\u{1b}[2Jlet", "state": "added"}]});
+    let said = settings::diff_text(&odd);
+    assert!(said.contains("tab") && !said.contains('\u{1b}'), "{said:?}");
+    let out = run_outcome(
+        &base,
+        None,
+        &token,
+        CtlCommand::ConfigDiff(diff_args(&["--exit-zero", "--kind", "client"])),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.code, 0);
+    let v: Value = serde_json::from_str(&out.text).unwrap();
+    assert_eq!(v["applied"], true, "{v}");
+    assert_eq!(v["counts"]["client"]["added"], 1, "{v}");
+    let e = run_outcome(
+        &base,
+        None,
+        &token,
+        CtlCommand::ConfigDiff(diff_args(&["--kind", "telemetry"])),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(e.contains("HTTP 400"), "{e}");
+}

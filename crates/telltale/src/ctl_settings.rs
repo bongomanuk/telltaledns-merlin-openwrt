@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::{Api, Rendered, printable, printable_lines, query, s};
+use super::{Api, Rendered, printable, printable_lines, query, s, table};
 use crate::settings_file::{self, Kind};
 
 /// REQ: API-014 (ADR-268; review of T47.2, finding 2) — a reading error as it may be printed: the
@@ -595,6 +595,191 @@ pub(crate) fn applied_text(v: &Value) -> String {
                 "This node's configuration comes from Git: add this to keep the entries there:\n{}\n",
                 printable(git)
             ),
+        );
+    }
+    out
+}
+
+/// REQ: OPS-005, API-014 (ADR-287; GitHub issue #201) — `telltale ctl config-diff`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct ConfigDiffArgs {
+    /// A kind to compare; repeat for several (`client`, `record`, `forward`, `rule`, `upstream`,
+    /// `upstream_group`, `list`, `group`, `schedule`, `anomaly_mute`, `alert_destination`,
+    /// `alert_rule`, `router`, `zone`, `kubernetes_map`, and one-section kinds such as `ratelimit`).
+    /// Default: every kind.
+    #[arg(long = "kind")]
+    pub(crate) kinds: Vec<String>,
+    /// End with status 0 when there are differences (a comparison that could not be made still ends
+    /// with 1).
+    #[arg(long)]
+    pub(crate) exit_zero: bool,
+}
+
+/// The exit status of an answer of `GET /api/v1/settings/diff`: 0 for no difference, 3 for a
+/// difference (every state but `same`; `exit_zero` makes it 0), 1 for an answer that is not a
+/// comparison of what is in effect (the node does not apply stored settings now, or the answer is
+/// not what was asked for): unknown is not clean.
+pub(crate) fn diff_code(v: &Value, exit_zero: bool) -> u8 {
+    if v.get("applied").and_then(Value::as_bool) != Some(true) {
+        return 1;
+    }
+    let differences: u64 = v["counts"]
+        .as_object()
+        .map(|kinds| {
+            kinds
+                .values()
+                .filter_map(Value::as_object)
+                .flat_map(|states| states.iter())
+                .filter(|(state, _)| state.as_str() != "same")
+                .filter_map(|(_, n)| n.as_u64())
+                .sum()
+        })
+        .unwrap_or_default();
+    if differences > 0 && !exit_zero { 3 } else { 0 }
+}
+
+/// Asks the node for the comparison and says what it found.
+pub(crate) async fn config_diff(
+    api: &Api,
+    a: &ConfigDiffArgs,
+    json_out: bool,
+) -> Result<super::Outcome, String> {
+    let kinds = (!a.kinds.is_empty()).then(|| a.kinds.join(","));
+    let v = api
+        .get(&format!("settings/diff{}", query(&[("kinds", kinds)])))
+        .await?;
+    let code = diff_code(&v, a.exit_zero);
+    let text = if json_out {
+        format!("{}\n", serde_json::to_string_pretty(&v).unwrap_or_default())
+    } else {
+        diff_text(&v)
+    };
+    Ok(super::Outcome { text, code })
+}
+
+/// A short table of the rows that differ, and what else the answer says. Every name the node sent
+/// reaches the terminal without its control characters.
+#[allow(clippy::too_many_lines)] // one pass over the answer, in the order it is read
+pub(crate) fn diff_text(v: &Value) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let node = printable(&s(v, "node"));
+    let _ = writeln!(
+        out,
+        "Settings stored on {node}, compared with {}{}.",
+        if v["inherited"].as_bool().unwrap_or(false) {
+            "the config files and the cluster version it builds on"
+        } else {
+            "the config files"
+        },
+        if s(v, "filesAsOf").is_empty() {
+            String::new()
+        } else {
+            format!(" (read {})", printable(&s(v, "filesAsOf")))
+        },
+    );
+    if v["applied"].as_bool() != Some(true) {
+        if s(v, "reason") == "store_unreadable" {
+            out.push_str("Not compared: the node's settings database could not be read just now, so nothing here says what is stored.\n");
+            return out;
+        }
+        let _ = writeln!(
+            out,
+            "Not compared: this node does not apply stored settings now ({}), so nothing here says what is in effect.",
+            printable(&s(v, "reason"))
+        );
+        return out;
+    }
+    if v["reloadPending"].as_bool().unwrap_or(false) {
+        out.push_str("The config files on disk differ from the ones the node last read: a reload (SIGHUP) or a restart changes what is in effect.\n");
+    }
+    if !s(v, "filesError").is_empty() {
+        let _ = writeln!(out, "{}.", printable(&s(v, "filesError")));
+    }
+    let rows: Vec<Vec<String>> = v["entries"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r["state"].as_str() != Some("same"))
+        .map(|r| {
+            let mut notes = Vec::new();
+            if r["expired"].as_bool().unwrap_or(false) {
+                notes.push("expired".to_owned());
+            }
+            if r["caseOnly"].as_bool().unwrap_or(false) {
+                notes.push("differs from a file entry only by case".to_owned());
+            }
+            if !s(r, "against").is_empty() {
+                notes.push(format!("against {}", s(r, "against")));
+            }
+            let fields = s(r, "fields");
+            vec![
+                printable(&s(r, "kind")),
+                printable(&s(r, "name")),
+                printable(&s(r, "state")),
+                printable(&fields),
+                printable(&notes.join("; ")),
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        out.push_str("No difference: every stored setting equals the config files' entry.\n");
+    } else {
+        out.push_str(&table(&["KIND", "NAME", "STATE", "FIELDS", "NOTE"], &rows));
+    }
+    let count = |state: &str| -> u64 {
+        v["counts"]
+            .as_object()
+            .map(|k| k.values().filter_map(|states| states[state].as_u64()).sum())
+            .unwrap_or_default()
+    };
+    let _ = writeln!(
+        out,
+        "{} stored: {} same. Entries only a file defines: {}.",
+        v["counts"]
+            .as_object()
+            .map(|k| k
+                .values()
+                .filter_map(Value::as_object)
+                .flat_map(|st| st.values())
+                .filter_map(Value::as_u64)
+                .sum::<u64>())
+            .unwrap_or_default(),
+        count("same"),
+        v["fileOnly"]
+            .as_object()
+            .map(|o| o.values().filter_map(Value::as_u64).sum::<u64>())
+            .unwrap_or_default(),
+    );
+    if v["truncated"].as_bool().unwrap_or(false) {
+        out.push_str(
+            "The list is cut at 500 rows (the counts are complete); use --kind to narrow it.\n",
+        );
+    }
+    for l in v["leftOut"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        let _ = writeln!(
+            out,
+            "The merge leaves out or changes {} {} ({}).",
+            printable(&s(l, "kind")),
+            printable(&s(l, "name")),
+            printable(&s(l, "reason"))
+        );
+    }
+    for n in v["notCompared"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        let _ = writeln!(
+            out,
+            "Not compared ({}): {}",
+            printable(&s(n, "kind")),
+            printable(&s(n, "reason"))
         );
     }
     out
