@@ -32,6 +32,7 @@ pub(crate) const LIST: &str = "list";
 pub(crate) const GROUP: &str = "group";
 /// REQ: OBS-010 (T9.6) — alert destinations and rules (they override the files' too).
 pub(crate) const ALERT_DESTINATION: &str = "alert_destination";
+pub(crate) const TELEMETRY_SINK: &str = "telemetry_sink";
 pub(crate) const ALERT_RULE: &str = "alert_rule";
 /// REQ: FLT-010 (T9.7) — schedules.
 pub(crate) const SCHEDULE: &str = "schedule";
@@ -154,6 +155,11 @@ impl Named for telltale_config::AlertRule {
     }
 }
 impl Named for telltale_config::ZoneConfig {
+    fn name(&self) -> &str {
+        self.name.as_str()
+    }
+}
+impl Named for telltale_config::SinkConfig {
     fn name(&self) -> &str {
         self.name.as_str()
     }
@@ -304,6 +310,7 @@ pub(crate) struct Entries {
     pub(crate) lists: Vec<(String, Ovr<FilterList>)>,
     pub(crate) groups: Vec<(String, Ovr<GroupConfig>)>,
     pub(crate) alert_destinations: Vec<(String, Ovr<telltale_config::AlertDestination>)>,
+    pub(crate) telemetry_sinks: Vec<(String, Ovr<telltale_config::SinkConfig>)>,
     pub(crate) alert_rules: Vec<(String, Ovr<telltale_config::AlertRule>)>,
     pub(crate) schedules: Vec<(String, Ovr<telltale_config::ScheduleConfig>)>,
     /// REQ: OBS-038 — anomaly mutes.
@@ -427,6 +434,7 @@ pub(crate) fn entries(state: &State) -> Entries {
         lists: decode_ovr(state, LIST),
         groups: decode_ovr(state, GROUP),
         alert_destinations: decode_ovr(state, ALERT_DESTINATION),
+        telemetry_sinks: decode_ovr(state, TELEMETRY_SINK),
         alert_rules: decode_ovr(state, ALERT_RULE),
         schedules: decode_ovr(state, SCHEDULE),
         anomaly_mutes: decode_ovr(state, ANOMALY_MUTE),
@@ -1198,6 +1206,7 @@ pub(crate) fn merge_unvalidated(file: &Config, e: &Entries, override_base: bool)
     apply_ovr(&mut cfg.list, &e.lists);
     apply_ovr(&mut cfg.group, &e.groups);
     apply_ovr(&mut cfg.alerts.destination, &e.alert_destinations);
+    apply_ovr(&mut cfg.telemetry.sink, &e.telemetry_sinks);
     apply_ovr(&mut cfg.alerts.rule, &e.alert_rules);
     apply_ovr(&mut cfg.schedule, &e.schedules);
     apply_ovr(&mut cfg.anomaly_mute, &e.anomaly_mutes);

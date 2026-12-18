@@ -233,29 +233,35 @@ bot_token_file = "/run/secrets/telegram-bot-token"</code></pre>
 
 <section id="export">
   <h2>Send events and traces elsewhere</h2>
-  <p class="muted">All of these are config-file settings, read at startup: restart after changing them. Event sinks and traces follow the query log's privacy level (names hashed at 1 and above, no client addresses at 2 and above).</p>
+  <p class="muted"><code>[[telemetry.sink]]</code> network and <code>stdout</code> sinks reload live with no restart (configure them in <b>Settings → System → External log shipping &amp; SIEM</b>, via the API, or in config files); OTLP metrics/traces and dnstap are read at startup. Event sinks and traces follow the query log's privacy level (names hashed at 1, no client addresses at 2, query sink events suppressed at 3).</p>
   <div class="table-wrap"><table class="std wrap">
     <thead><tr><th>You want</th><th>Use</th><th>Goes to</th></tr></thead>
     <tbody>
       <tr><td>Metrics pushed instead of (or as well as) scraped</td><td><code>[telemetry.otlp] endpoint</code></td><td>An OTLP/HTTP collector, at <code>&lt;endpoint&gt;/v1/metrics</code></td></tr>
       <tr><td>Sampled and slow queries as traces</td><td><code>traces_sample_every</code>, <code>traces_slow_ms</code> under <code>[telemetry.otlp]</code></td><td>Tempo, Jaeger, and the like, at <code>&lt;endpoint&gt;/v1/traces</code></td></tr>
-      <tr><td>Every query in your log pipeline</td><td><code>[[telemetry.sink]]</code>, <code>type</code> = <code>file</code>, <code>syslog</code>, or <code>webhook</code></td><td>Loki, Elastic, Splunk, Graylog, a SIEM</td></tr>
-      <tr><td>Query events as OpenTelemetry logs</td><td>A webhook sink with <code>format = "otlp_logs"</code></td><td><code>&lt;collector&gt;/v1/logs</code></td></tr>
+      <tr><td>Queries, audit, anomalies, or annotations in a SIEM</td><td><code>[[telemetry.sink]]</code> (UI presets in <b>Settings → System</b>, or TOML)</td><td>Splunk HEC, Grafana Loki, Elasticsearch / OpenSearch, OTLP/HTTP logs, Syslog (RFC 5424 JSON or CEF over TLS/TCP/UDP), webhooks, container <code>stdout</code>, or rotated files</td></tr>
       <tr><td>The DNS messages themselves</td><td><code>[telemetry.dnstap]</code></td><td>A dnstap reader on a Unix socket or TCP</td></tr>
     </tbody>
   </table></div>
-<pre><code>[telemetry.otlp]
-endpoint = "http://otel-collector:4318"   # OTLP/HTTP
-interval_secs = 60
-traces_sample_every = 1000                # 1 query in 1,000 (0: none, the default)
-traces_slow_ms = 250                      # and every query that took at least 250 ms (0: none)
+<pre><code>[[telemetry.sink]]
+name = "splunk"
+type = "webhook"
+url = "https://splunk.local:8088/services/collector/event"
+format = "splunk_hec"                     # splunk_hec, loki, elastic_bulk, otlp_logs, json_lines, json_array
+streams = ["queries", "audit", "anomalies"]
+token_file = "/run/secrets/splunk-hec"
+token_scheme = "Splunk"
+compression = "gzip"                      # none, gzip, or zstd
 
 [[telemetry.sink]]
 name = "siem"
-type = "syslog"                           # RFC 5424
-address = "udp://192.168.1.20:514"        # or tcp://, or tls://host:6514
-statuses = ["blocked"]                    # only blocks; empty means every event</code></pre>
-  <p class="muted">A destination that's slow or down drops events and counts them (<code>telltale_sink_dropped_total</code>, <code>telltale_dnstap_dropped_total</code>, <code>telltale_traces_total{result="dropped"}</code>). Webhook sinks can keep refused batches on disk with <code>spill_max_bytes</code>. Every option: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/monitoring.md#opentelemetry-otlp">OpenTelemetry</a>, <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/monitoring.md#event-sinks">Event sinks</a>, <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/monitoring.md#dnstap">dnstap</a>.</p>
+type = "syslog"                           # RFC 5424 JSON or CEF
+address = "tls://192.168.1.20:6514"       # udp://, tcp://, or tls://host:6514
+format = "cef"
+# tls_cert_file = "/run/secrets/siem.crt" # optional mTLS (or inline tls_cert_pem / tls_key_pem)
+# tls_key_file = "/run/secrets/siem.key"  # auto-reloads on rotation; optional tls_server_name for SNI
+statuses = ["blocked"]                    # query pre-filters: statuses, rcodes, groups, min_latency_ms, sample_every</code></pre>
+  <p class="muted">A destination that's slow or down never slows DNS: events drop on its own bounded queue (<code>telltale_sink_dropped_total</code>, <code>telltale_sink_sent_total</code>, <code>telltale_sink_errors_total</code>, <code>telltale_sink_spill_bytes</code>, <code>telltale_dnstap_dropped_total</code>, <code>telltale_traces_total{result="dropped"}</code>). Webhook sinks can keep refused batches on disk with <code>spill_max_bytes</code>. Every option: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/monitoring.md#opentelemetry-otlp">OpenTelemetry</a>, <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/monitoring.md#event-sinks">Event sinks</a>, <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/monitoring.md#dnstap">dnstap</a>.</p>
 </section>
 
 <section id="exclusions">

@@ -64,6 +64,18 @@ struct State {
     breakers: HashMap<String, (&'static str, u64)>,
 }
 
+type AnnotationHook = Arc<dyn Fn(&Annotation) + Send + Sync>;
+
+struct AnnotationHookSlot(OnceLock<AnnotationHook>);
+
+impl std::fmt::Debug for AnnotationHookSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("AnnotationHookSlot")
+            .field(&self.0.get().is_some())
+            .finish()
+    }
+}
+
 /// One node's change markers.
 #[derive(Debug)]
 pub(crate) struct Annotations {
@@ -78,6 +90,8 @@ pub(crate) struct Annotations {
     failures: AtomicU64,
     /// Failed writes that were logged.
     warnings: AtomicU64,
+    /// REQ: OBS-010 (T59.2, ADR-292) — non-blocking event sink fan-out hook.
+    hook: AnnotationHookSlot,
 }
 
 static GLOBAL: OnceLock<Arc<Annotations>> = OnceLock::new();
@@ -118,6 +132,7 @@ impl Annotations {
             counts: KINDS.iter().map(|_| AtomicU64::new(0)).collect(),
             failures: AtomicU64::new(0),
             warnings: AtomicU64::new(0),
+            hook: AnnotationHookSlot(OnceLock::new()),
         };
         match a.compact(now_ms) {
             Ok(0) => {}
@@ -176,7 +191,16 @@ impl Annotations {
         if full && let Err(e) = self.compact(a.t_unix_ms.max(now_ms())) {
             self.warn(&format!("can't compact {}: {e}", self.path.display()));
         }
+        if let Some(h) = self.hook.0.get() {
+            h(&a);
+        }
         Ok(a)
+    }
+
+    /// REQ: OBS-010 (T59.2, ADR-292) — installs a non-blocking observer notified when a change
+    /// marker is recorded (external SIEM sinks).
+    pub(crate) fn set_hook(&self, hook: AnnotationHook) {
+        let _ = self.hook.0.set(hook);
     }
 
     /// Appends one line, best effort.

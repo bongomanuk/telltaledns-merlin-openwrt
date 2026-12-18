@@ -43,6 +43,9 @@
   const allowText = t('Allow');
   const allowingText = t('Allowing…');
   const allowedText = t('Allowed');
+  // REQ: FLT-007 (ADR-291, GitHub issue #230) — a cname row was blocked for a name its answer points to, not for its own.
+  const cnameTip = t('a name this one points to is blocked; open Explain & rule to see which');
+  const cnameText = t('Which name?');
   const localTz = browserTz();
   const tzZones = ianaTimeZones();
   const PAGE = 100;
@@ -642,7 +645,7 @@
                   <!-- REQ: OBS-001, OBS-003 (ADR-244) — the winning upstream whose answer was used. -->
                   {#if r.upstream}<div class="muted small" data-testid="row-upstream" title={upstreamTip}>{r.upstream}</div>{/if}
                 </td>
-                <td class="small" translate="no">{#if r.list}{r.list}<div class="muted">{r.rule}</div>{:else}<span class="muted">–</span>{/if}</td>
+                <td class="small" translate="no" title={r.rule === 'cname' ? cnameTip : undefined}>{#if r.list}{r.list}<div class="muted">{r.rule}</div>{:else}<span class="muted">–</span>{/if}</td>
                 <td class="num">
                   {ms(r.totalMs)}
                   <div class="timing" title={t('upstream {upstream} of {total}', { upstream: ms(r.upstreamMs), total: ms(r.totalMs) })}>
@@ -654,7 +657,10 @@
                   <span class="row-actions">
                     <button class="link" onclick={() => explain(r)}>{whyText}</button>
                     {#if canAllow && r.status === 'blocked'}
-                      {#if allowedIds[r.name]}
+                      {#if r.rule === 'cname'}
+                        <!-- REQ: FLT-007 (ADR-291) — allowing this row's own name would not help: the Why? drawer names the blocked name and offers its Allow. -->
+                        <button type="button" class="small" data-testid="quick-allow-cname" title={cnameTip} onclick={() => explain(r)}>{cnameText}</button>
+                      {:else if allowedIds[r.name]}
                         <span class="badge ok" data-testid="quick-allowed">{allowedText}</span>
                       {:else}
                         <button
@@ -726,7 +732,9 @@
           <T ctx="queries" msg={'Explains how this query would be handled now; lists or settings may have changed since {time}. Logged as <strong>{status}</strong>.'} params={{ time: logDateTimeTz(why.time, displayTz.value), status: why.status }} {strong} />
         {/if}
       </p>
-      <ExplainView x={explained} />
+      <!-- The drawer covers the page, so a failed Allow or Undo is shown here too. -->
+      <ErrorNote error={allowError} />
+      <ExplainView x={explained} allow={canAllow ? { busy: allowBusy, done: allowedIds, run: quickAllow, undo: undoQuickAllow } : undefined} />
       {#if can('operator')}
         <!-- REQ: FLT-005 (T6.12) — act on it: a quick rule for this device or its group. -->
         <section class="card quick-card">

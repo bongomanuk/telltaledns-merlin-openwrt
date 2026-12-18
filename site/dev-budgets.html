@@ -56,7 +56,7 @@
   <div class="table-wrap"><table class="std wrap">
     <thead><tr><th>Cut</th><th>Saved</th><th>How, and the catch</th></tr></thead>
     <tbody>
-      <tr><td>The OpenAPI document compiled in</td><td>0.60 MiB</td><td>Served from the committed <code>docs/api/openapi.json</code> instead of being built from the annotations on every request. A test keeps the file equal to the code. (ADR-168)</td></tr>
+      <tr><td>The OpenAPI document compiled in</td><td>0.60 MiB</td><td>Served from the committed <code>docs/api/openapi.json</code> (stored zstd-compressed in the binary and decoded when asked for, ADR-290) instead of being built from the annotations on every request. A test keeps the file equal to the code. (ADR-168)</td></tr>
       <tr><td>The web UI stored gzip-only</td><td>0.29 MiB</td><td>The embedded UI used to carry each file raw and as <code>.gz</code>; the layer's compression can only shrink the raw one, so every asset cost twice its gzip size. Clients without gzip get an inflated copy. (ADR-168)</td></tr>
       <tr><td>No CA bundle in the image</td><td>0.12 MiB</td><td>Nothing reads the system trust store: every TLS client uses the Mozilla roots compiled in. A private CA is set with <code>tls_ca</code>. (ADR-168)</td></tr>
       <tr><td>A compact zoneinfo</td><td>about 0.2 MiB</td><td>Built once with <code>zic -b fat</code> instead of copying Debian's three copies. The build fails if a zone name goes missing, and a test checks every file against the host's. (ADR-169)</td></tr>

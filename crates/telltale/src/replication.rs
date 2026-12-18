@@ -184,21 +184,43 @@ fn received(file: &Config) -> (Config, bool, Option<crate::managed::Refused>) {
 /// reload merged them on the version as received. The rest of the configuration applies, and the
 /// node says once per version which upstreams and route suffixes it left out.
 fn withhold(file: &Config, received: Config, foreign: bool) -> (Config, Option<serde_json::Value>) {
-    if file.cluster.accept_shared_plugins || !foreign {
+    if !foreign {
         return (received, None);
     }
-    match telltale_config::shared::withhold_plugins(&received, file) {
-        Ok((_, out)) if out.is_empty() => (received, None),
-        Ok((run, out)) => {
-            warn_plugins_once(data_dir(file), version_in_use(file), &out);
-            (run, Some(shared_part(&received)))
+    let mut withheld_any = false;
+    let mut run = if file.cluster.accept_shared_plugins {
+        received.clone()
+    } else {
+        match telltale_config::shared::withhold_plugins(&received, file) {
+            Ok((_, out)) if out.is_empty() => received.clone(),
+            Ok((r, out)) => {
+                warn_plugins_once(data_dir(file), version_in_use(file), &out);
+                withheld_any = true;
+                r
+            }
+            Err(e) => {
+                error!(
+                    "the plugin upstreams this node doesn't run can't be left out of its configuration ({e:?}); using this node's own configuration"
+                );
+                return (file.clone(), Some(shared_part(&received)));
+            }
         }
-        Err(e) => {
-            error!(
-                "the plugin upstreams this node doesn't run can't be left out of its configuration ({e:?}); using this node's own configuration"
-            );
-            (file.clone(), Some(shared_part(&received)))
-        }
+    };
+    // REQ: OBS-010, CLU-003 (T59.3, ADR-251, ADR-292) — withhold shared host-path / credential-file
+    // telemetry sinks unless this node's own config file defines the identical sink.
+    let (r, withheld_sinks) = telltale_config::shared::withhold_host_path_sinks(&run, file);
+    if !withheld_sinks.is_empty() {
+        warn!(
+            sinks = ?withheld_sinks,
+            "withheld shared telemetry sinks referencing host filesystem paths not defined in this node's own config"
+        );
+        withheld_any = true;
+        run = r;
+    }
+    if withheld_any {
+        (run, Some(shared_part(&received)))
+    } else {
+        (received, None)
     }
 }
 
@@ -463,6 +485,7 @@ pub(crate) fn candidate_for_node(
         return Ok((received.clone(), received));
     }
     let (run, _) = telltale_config::shared::withhold_plugins(&received, file)?;
+    let (run, _) = telltale_config::shared::withhold_host_path_sinks(&run, file);
     Ok((received, run))
 }
 

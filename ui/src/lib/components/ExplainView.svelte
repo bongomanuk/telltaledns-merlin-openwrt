@@ -9,7 +9,16 @@
   import T from '../i18n/T.svelte';
   const { t } = tr('explainView');
 
-  let { x }: { x: S['Explanation'] } = $props();
+  // REQ: FLT-005, FLT-007 (ADR-245, ADR-291) — `allow` is given where the caller may make rules (the query log's
+  // drawer): a blocked name the answer points to gets "Allow {name} for everyone", a global quick allow of that name,
+  // with its state and Undo kept by the page, keyed by the name.
+  let {
+    x,
+    allow,
+  }: {
+    x: S['Explanation'];
+    allow?: { busy: Record<string, boolean>; done: Record<string, string>; run: (domain: string) => void; undo: (domain: string, id: string) => void };
+  } = $props();
 
   const tierLabel: Record<string, string> = {
     important_allow: t('allow (important)'),
@@ -37,6 +46,23 @@
     const from = x.client.macFrom ? (own(macFromLabel, x.client.macFrom) ?? x.client.macFrom) : b === 'router_mac' ? t('from a router') : '';
     return from ? t('its MAC address, {from}', { from }) : t('its MAC address');
   });
+
+  // REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — the names this node's cached answer points to, each decided as a
+  // CNAME target is. `outcome` above is the asked name's; a blocked name here is why it can still fail. The note says why
+  // there is no list, for an answer that was fetched.
+  const hopLabel: Record<string, string> = {
+    blocked: t('blocked'),
+    allowed: t('allowed'),
+    resolved: t('no rule applies'),
+    not_checked: t('not checked'),
+  };
+  const allowedRule = (domain: string) => allow?.done[domain];
+  function undoAllow(domain: string) {
+    const id = allow?.done[domain];
+    if (id) allow?.undo(domain, id);
+  }
+  const chainBlocked = $derived(x.chain?.some((h) => h.outcome === 'blocked') ?? false);
+  const showChain = $derived(!!x.chain?.length || (!!x.chainNote && (x.outcome === 'resolved' || x.outcome === 'allowed')));
 
   // REQ: API-011 — the decision as a diagram: which way this query goes.
   // REQ: API-011, FLT-013 (ADR-199) — the client group's own upstream servers (`source`) are not a route: the upstreams path, said
@@ -67,7 +93,7 @@
 {#snippet strong(s: string)}<strong translate="no">{s}</strong>{/snippet}
 
 <div class="explain">
-  <div class="notice {x.outcome === 'blocked' || x.outcome === 'refused' ? 'bad' : 'ok'}">
+  <div class="notice {x.outcome === 'blocked' || x.outcome === 'refused' || chainBlocked ? 'bad' : 'ok'}">
     <div class="row">
       <StatusBadge value={x.outcome} />
       <strong>{x.summary}</strong>
@@ -154,6 +180,41 @@
           <T ctx="explainView" msg={'Upstream group <strong>{group}</strong> (default)'} params={{ group: x.route.group }} {strong} />
         {/if}
       </p>
+    </section>
+  {/if}
+
+  {#if showChain}
+    <!-- REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — each name the cached answer points to, and what the server does with it. -->
+    <section class="card" data-testid="explain-chain">
+      <h3>{t('Names it points to')}</h3>
+      {#if x.chain?.length}
+        <ul class="rules">
+          {#each x.chain as h, i (i)}
+            <li class:winner={h.outcome === 'blocked'} class:off={h.outcome === 'not_checked'} data-testid="explain-hop">
+              <div class="row">
+                <StatusBadge value={h.outcome} label={own(hopLabel, h.outcome) ?? h.outcome} />
+                <span class="mono" translate="no">{h.name} → {h.target}</span>
+                {#if h.outcome === 'blocked' && h.rule === 'quick'}
+                  <a href="#/rules">{t('Quick rules')}</a>
+                {:else if h.outcome === 'blocked' && allow && !h.target.includes('\\')}
+                  <!-- A name written with an escape (a backslash) is shown as it is, but is not sent as a rule's domain. -->
+                  {#if allowedRule(h.target)}
+                    <span class="badge ok" data-testid="chain-allowed">{t('Allowed')}</span>
+                    <button type="button" class="link" aria-label={t('Undo allowing {name}', { name: h.target })} onclick={() => undoAllow(h.target)}>{t('Undo')}</button>
+                    <span class="muted small" data-testid="chain-allowed-hint">{t('Explain again to see the new result')}</span>
+                  {:else}
+                    <button type="button" class="small" data-testid="chain-allow" disabled={!!allow.busy[h.target]} onclick={() => allow?.run(h.target)}>{allow.busy[h.target] ? t('Allowing…') : t('Allow {name} for everyone', { name: h.target })}</button>
+                  {/if}
+                {/if}
+              </div>
+              {#if h.list || h.note}
+                <div class="muted small">{#if h.list}<span translate="no">{h.list}{h.rule ? ` · ${h.rule}` : ''}</span>{/if}{#if h.note}{h.list ? ' ' : ''}{h.note}{/if}</div>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+      {#if x.chainNote}<p class="muted small" data-testid="explain-chain-note">{x.chainNote}</p>{/if}
     </section>
   {/if}
 

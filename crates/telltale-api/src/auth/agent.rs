@@ -266,6 +266,7 @@ pub fn required(method: &Method, path: &str) -> Need {
             | "/api/v1/system/health"
             | "/api/v1/system/probes"
             | "/api/v1/system/interfaces"
+            | "/api/v1/system/sinks"
             | "/api/v1/cluster"
             | "/api/v1/explain"
             | "/api/v1/cache/stats"

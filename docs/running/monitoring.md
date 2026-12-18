@@ -404,40 +404,59 @@ buffer = 10000                  # copies held while the reader is slow
 - Read at startup: restart after changing it.
 
 ### Event sinks
-Copy every query event to your own log pipeline (Loki, Elastic, Splunk, Graylog, a SIEM) as it happens:
+Ship DNS queries, audit logs, device anomalies, and change annotations asynchronously to your own SIEM or log pipeline (**Splunk HEC**, **Grafana Loki**, **Elasticsearch / OpenSearch**, **OpenTelemetry OTLP/HTTP**, **Syslog RFC 5424 JSON / CEF**, generic HTTP webhooks, container `stdout`, or rotated local files). Configure network and `stdout` sinks in **Settings → System → External log shipping & SIEM** (admin, with guided SIEM presets, live delivery health, and one-click **Send test**), via the API (`/api/v1/telemetry/sinks/{name}`, `/api/v1/telemetry/sinks/{name}/test`, `GET /api/v1/system/sinks`), or in `telltale.toml`:
 ```toml
 [[telemetry.sink]]
+name = "splunk"
+type = "webhook"                         # batched HTTP/HTTPS POST with keep-alive
+url = "https://splunk.local:8088/services/collector/event"
+format = "splunk_hec"                    # json_lines, json_array, otlp_logs, splunk_hec, loki, elastic_bulk
+streams = ["queries", "audit", "anomalies"] # default: ["queries"]; also "annotations"
+token_file = "/run/secrets/splunk-hec"   # or inline token (redacted in API/UI); re-read every 60 s & on 401/403
+token_scheme = "Splunk"                  # default: "Bearer" (e.g. "Splunk", "ApiKey")
+compression = "gzip"                     # none (default), gzip, or zstd
+sourcetype = "telltale:dns"              # Splunk HEC (also index, source); Loki uses labels = { ... }
+batch = 500                              # events per POST
+flush_secs = 2                           # or whatever arrived in 2 s
+# spill_max_bytes = "64MiB"              # keep refused batches on disk until the collector is back
+# use_proxy = true                       # route through [outbound] proxy
+# node_only = true                       # keep on this node instead of replicating to cluster peers
+
+[[telemetry.sink]]
+name = "siem-cef"
+type = "syslog"                          # RFC 5424
+address = "tls://siem.local:6514"        # udp://, tcp://, tls:// (RFC 5425), or unix:// (config file only)
+format = "cef"                           # json (default) or cef (Sentinel / QRadar / Wazuh)
+# tls_ca_pem = "-----BEGIN CERTIFICATE-----\n..." # inline PEM (replicates across cluster); tls_ca = path (file only)
+# tls_cert_file = "/run/secrets/siem-client.crt"  # mTLS client cert (auto-reloads on disk rotation)
+# tls_key_file = "/run/secrets/siem-client.key"   # mTLS client private key (or inline tls_cert_pem / tls_key_pem)
+# tls_server_name = "siem.internal"               # optional TLS SNI / SAN hostname override
+facility = 16                            # local0
+streams = ["queries", "audit", "anomalies"]
+statuses = ["blocked"]                   # query pre-filters: statuses, rcodes, groups, min_latency_ms, sample_every
+
+[[telemetry.sink]]
+name = "stdout"
+type = "stdout"                          # NDJSON to stdout (Kubernetes DaemonSets, Fluent Bit, Vector)
+streams = ["queries", "audit"]
+
+[[telemetry.sink]]
 name = "archive"
-type = "file"                            # JSON lines, rotated
+type = "file"                            # JSON lines, rotated (config file only)
 path = "/var/log/telltale/queries.jsonl"
 max_bytes = "100MiB"                     # then queries.jsonl.1, .2, ...
 keep = 3
-
-[[telemetry.sink]]
-name = "siem"
-type = "syslog"                          # RFC 5424
-address = "udp://192.168.1.20:514"       # or tcp:// (octet-counted frames), or tls://host:6514
-# tls_ca = "/etc/telltale/siem-ca.pem"   # tls://: a private collector's CA (public roots always work)
-facility = 16                            # local0
-statuses = ["blocked"]                   # only blocks; empty means every event
-
-[[telemetry.sink]]
-name = "loki"
-type = "webhook"                         # batched HTTP POST
-url = "https://logs.example.net/ingest"
-format = "json_lines"                    # or json_array, or otlp_logs (OpenTelemetry)
-token_file = "/run/secrets/ingest-token" # sent as "Authorization: Bearer <token>"
-# token_scheme = "Splunk"                # for Splunk HEC
-batch = 500                              # events per POST
-flush_secs = 5                           # or whatever arrived in 5 s
-# spill_max_bytes = "64MiB"              # keep refused batches on disk until the collector is back
 ```
-- Each event is the same JSON object as a row of `GET /api/v1/queries` (`time`, `client`, `clientName`, `group`, `name`, `qtype`, `status`, `rcode`, `proto`, `list`, `rule`, `totalMs`, `upstreamMs`, `answers`, `node`), with the query log's `privacy_level` applied (names hashed at 1, clients removed at 2).
-- Syslog messages are `<PRI>1 <time> <host> telltale - query - <JSON>`, with severity *notice* for blocks and *informational* for the rest.
-- **Syslog over TLS** (`tls://`, RFC 5425) sends the same octet-counted frames as `tcp://`, encrypted. The collector's certificate must name the host in `address` and come from a public CA or the one in `tls_ca`.
-- Sinks never slow DNS: each one has its own buffer (`max_buffer`, 10,000 events) and thread. When a destination is slow or down, the buffer fills and new events are dropped, logged once a minute (`event sink fell behind`), and counted in `telltale_sink_dropped_total{sink}`. A webhook batch that fails is retried twice (after 1 s and 2 s), then dropped.
-- **Spill to disk** (webhook sinks, `spill_max_bytes`): instead of being dropped, a refused batch is appended to `<data_dir>/sinks/<name>.spill`. Once the collector accepts a batch again (or on the next quiet moment), the kept events go first, oldest first, up to 20 batches at a time; the file is removed when it's empty. Past `spill_max_bytes`, batches are dropped as before. The file survives restarts. Off by default, and best kept modest on an SD card.
-- Sinks are read at startup: restart after changing them.
+- **Four selectable streams (`streams`, default `["queries"]`):**
+  - `queries`: the same JSON object as a row of `GET /api/v1/queries` (`time`, `client`, `clientName`, `group`, `name`, `qtype`, `status`, `rcode`, `proto`, `list`, `rule`, `totalMs`, `upstreamMs`, `answers`, `node`), with the query log's `privacy_level` applied (names hashed at 1, clients removed at 2, and DNS query events suppressed from external sinks at level 3).
+  - `audit`: security/configuration audit records (never sampled by `sample_every`).
+  - `anomalies`: device anomaly findings (never sampled).
+  - `annotations`: change markers and operator notes (never sampled).
+- **Pre-filters (DNS query stream only):** narrow high-volume query traffic before encoding with `statuses` (`blocked`, `allowed`, `error`, `cached`, `local`, `forwarded`), `rcodes` (e.g. `["SERVFAIL", "NXDOMAIN"]`), `groups`, `min_latency_ms`, and `sample_every` (1 in N matching queries).
+- **Zero DNS hot-path impact:** query events are batched off the query path and routed on dedicated low-priority background threads. Each sink has its own bounded queue (`max_buffer`, default 10,000 events) and worker thread. When a destination is slow or unreachable, only that sink drops events (logged once a minute and counted in `telltale_sink_dropped_total{sink}`); DNS answering and the local query log never block. Webhook batches retry twice (1 s, 2 s) and expose `telltale_sink_sent_total{sink,stream}`, `telltale_sink_errors_total{sink}`, and `telltale_sink_spill_bytes{sink}`.
+- **Spill to disk** (webhook sinks, `spill_max_bytes`): instead of dropping, refused batches append to `<data_dir>/sinks/<name>.spill` and replay oldest-first once the collector recovers (up to 20 batches per pass; survives restarts; capped at `spill_max_bytes`).
+- **Mutual TLS (mTLS) & SNI override:** both `https://` webhooks and `tls://` syslog sinks support mTLS client certificates via either mounted files (`tls_cert_file` + `tls_key_file`, automatically reloaded every 60 s or on TLS error when `cert-manager` or Vault rotates certs, with `ADR-179` secret-folder checks via API/UI) or inline PEM (`tls_cert_pem` + `tls_key_pem`, where `tls_key_pem` is redacted as `(hidden)` everywhere and never replayed across target/SNI changes). Set `tls_server_name` when connecting by IP or VIP to a collector whose certificate SAN is a hostname.
+- **Live hot reload & cluster sharing:** adding, editing, disabling (`enabled = false`), or removing sinks reloads live with no restart (unchanged sinks keep running without interruption). Non-`node_only` sinks replicate across a cluster from the primary; host-path sinks (`type = "file"`, `unix://`, `tls_ca` file path) stay config-file-only and are withheld on replicas (`ADR-251`). Link-local and cloud-metadata addresses are refused for both webhooks and syslog. Under GitOps authority (`authority = "gitops"`), write controls lock while **Send test** and delivery health stay active.
 
 ## Device anomalies
 TelltaleDNS learns how each device usually behaves and points out when that changes (the **Anomalies** page, `GET /api/v1/analytics/anomalies`, and the metric `telltale_anomalies_total{kind}`, with `telltale_anomalies_muted_total{kind}` for findings a [mute](#muting-a-kind-of-finding-for-a-device) matched):

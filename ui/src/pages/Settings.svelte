@@ -20,6 +20,7 @@
   import ApiExplorerStub from '../lib/components/ApiExplorerStub.svelte';
   import SettingsTransferStub from '../lib/components/SettingsTransferStub.svelte';
   import UpdateNowStub from '../lib/components/UpdateNowStub.svelte';
+  import LogShippingSinks from '../lib/components/LogShippingSinks.svelte';
   import { tr } from '../lib/i18n';
   import T from '../lib/i18n/T.svelte';
   import { useArmed, useBusy, useCopied } from '../lib/ui-helpers.svelte';
@@ -1515,6 +1516,10 @@
     <ConfigEditor kind="probe" path="probe-settings" singleton role="admin" title={t('Listener probe settings')} noun={t('probe settings')} help="probes" fields={probeFields}
       summary={(d) => d.enabled === false ? t('off') : t('every {secs} s · cert warn {days} d', { secs: String(d.interval_secs ?? 30), days: String(d.cert_warn_days ?? 14) })}
       onchanged={() => void loadProbes()} />
+    {#if can('admin')}
+      <!-- REQ: OBS-010, API-002 (M59, ADR-292) — external log shipping & SIEM sinks. -->
+      <LogShippingSinks />
+    {/if}
     <!-- REQ: OBS-020 (ADR-107) — can clients reach each listener? -->
     <section class="card" data-testid="probes">
       <h2>{t('Listener checks')}<HelpButton id="probes" /></h2>

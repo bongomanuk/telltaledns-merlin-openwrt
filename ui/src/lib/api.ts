@@ -97,7 +97,7 @@ function newKey(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export type EntryPath = 'upstreams' | 'upstream-groups' | 'lists' | 'groups' | 'alerts/destinations' | 'alerts/rules' | 'alerts/settings' | 'schedules' | 'anomaly-mutes' | 'ratelimit' | 'exclusions' | 'simulate-settings' | 'reverse-dns' | 'cluster/rollout-settings' | 'routers' | 'listen-interfaces' | 'outbound-proxy' | 'kubernetes/map' | 'dnssec' | 'special' | 'slo-settings' | 'upstream-check' | 'local-settings' | 'identify-settings' | 'zones' | 'access' | 'agents-settings' | 'updates-settings' | 'probe-settings' | 'drill-settings' | 'clients-settings' | 'filter-settings' | 'kubernetes-settings';
+export type EntryPath = 'upstreams' | 'upstream-groups' | 'lists' | 'groups' | 'alerts/destinations' | 'alerts/rules' | 'alerts/settings' | 'schedules' | 'anomaly-mutes' | 'ratelimit' | 'exclusions' | 'simulate-settings' | 'reverse-dns' | 'cluster/rollout-settings' | 'routers' | 'listen-interfaces' | 'outbound-proxy' | 'kubernetes/map' | 'dnssec' | 'special' | 'slo-settings' | 'upstream-check' | 'local-settings' | 'identify-settings' | 'zones' | 'access' | 'agents-settings' | 'updates-settings' | 'probe-settings' | 'drill-settings' | 'clients-settings' | 'filter-settings' | 'kubernetes-settings' | 'telemetry/sinks';
 
 function encodeEntryName(path: EntryPath, name: string): string {
   // REQ: FLT-017 — kubernetes/map keys keep their slashes (`namespace/kind/name`).
@@ -377,6 +377,9 @@ export const api = {
   // REQ: OBS-010 (T9.6)
   alertsStatus: () => get<S['AlertsStatus']>('/alerts'),
   alertTest: (name: string) => post<S['AlertTest']>(`/alerts/destinations/${encodeURIComponent(name)}/test`),
+  // REQ: OBS-010 (ADR-292, M59) — external log shipping / SIEM sinks delivery health and test send.
+  systemSinks: () => get<S['SystemSinksView']>('/system/sinks'),
+  telemetrySinkTest: (name: string) => post<S['SinkTest']>(`/telemetry/sinks/${encodeURIComponent(name)}/test`),
   // REQ: API-002 (T9.12) — pre-save checks of a draft.
   checkUpstream: (body: Record<string, unknown>) => post<S['CheckResult']>('/checks/upstream', body),
   checkList: (body: Record<string, unknown>) => post<S['CheckResult']>('/checks/list', body),

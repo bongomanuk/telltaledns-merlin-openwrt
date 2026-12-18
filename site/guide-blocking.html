@@ -118,7 +118,7 @@ block_ttl = 60              # how long clients may cache the block
 ede = "filtered"            # "blocked" (EDE 15, default) or "filtered" (EDE 17: parental controls)
 ede_text = true             # name the list in the EDE text (false hides list names)</code></pre>
   <p><code>null_ip</code> is the default, as in Pi-hole and Technitium: apps treat it as unreachable and give up quickly, while NXDOMAIN makes some apps retry or fall back to another resolver. In the UI, <code>block_mode</code>, <code>block_ips</code> (for <code>custom_ip</code>), <code>block_ttl</code>, <code>ede</code>, and <code>ede_text</code> are all in the group's editor in the Advanced view.</p>
-  <p><b>CNAMEs are checked too:</b> if an answer leads through a CNAME to a blocked name, the client gets its block answer. When rules disagree, the most important one wins:</p>
+  <p><b>CNAMEs are checked too:</b> if an answer leads through a CNAME to a blocked name, the client gets its block answer. A quick allow on the name asked does not cover the names it points to: allow the blocked one (<a href="#explain">Explain</a> names it). When rules disagree, the most important one wins:</p>
   <ol class="guide">
     <li>Important allow (<code>@@||cdn.example.com^$important</code>)</li>
     <li>Important block (<code>||ads.example.com^$important</code>)</li>
@@ -270,6 +270,7 @@ mode = "shadow"          # enforce (the default) or shadow</code></pre>
     <div class="panel" id="explain-ui"><h3>Web UI</h3>
       <ul>
         <li>In the <b>query log</b>, press <b>Allow</b> on a blocked row, or <b>Explain &amp; rule</b> on any query and use <b>Make a quick rule</b>.</li>
+        <li>A row marked <code>cname</code> was blocked for a name the answer points to, not for the name asked. Its <b>Which name?</b> button opens <b>Explain &amp; rule</b>, where <b>Names it points to</b> shows the blocked name and offers <b>Allow {name} for everyone</b> (with <b>Undo</b>).</li>
         <li>The <b>Explain</b> page answers for any name and any device.</li>
       </ul>
     </div>
@@ -290,7 +291,7 @@ mode = "shadow"          # enforce (the default) or shadow</code></pre>
       </ul>
     </div>
   </div>
-  <p class="muted">Explain covers the query name only. To see why a CNAME target was blocked, explain the target name. More in the <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#why-was-it-blocked-explain">detailed docs</a>.</p>
+  <p class="muted">Explain also lists the names the answer points to (CNAME), from the answer this server still has cached: a name you allowed can still fail because one of them is blocked. After the answer expires, ask for the name again, then explain it. In a cluster the list comes from the node that answers; the command line has no cache and doesn't show it. More in the <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#why-was-it-blocked-explain">detailed docs</a>.</p>
 </section>
 
 <section id="trouble">

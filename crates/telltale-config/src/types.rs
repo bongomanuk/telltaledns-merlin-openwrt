@@ -94,6 +94,85 @@ impl JsonSchema for SafeString {
     }
 }
 
+/// REQ: OBS-010 (T59.6, ADR-292) — a multi-line PEM block string that permits LF/CR line breaks
+/// (`\n`, `\r`) while rejecting all other control characters (NUL, tab, ESC, C1, ...).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct PemString(String);
+
+impl PemString {
+    /// Validates and wraps `s`, allowing `\n` and `\r` for PEM line breaks.
+    pub fn new(s: impl Into<String>) -> Result<Self, String> {
+        let s = s.into();
+        if let Some(c) = s
+            .chars()
+            .find(|c| c.is_control() && !matches!(c, '\n' | '\r'))
+        {
+            return Err(format!(
+                "control character U+{:04X} is not allowed",
+                u32::from(c)
+            ));
+        }
+        Ok(Self(s))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Deref for PemString {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for PemString {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for PemString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl fmt::Display for PemString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Serialize for PemString {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for PemString {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        PemString::new(s).map_err(de::Error::custom)
+    }
+}
+
+impl JsonSchema for PemString {
+    fn schema_name() -> Cow<'static, str> {
+        "PemString".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "pattern": "^[^\\u0000-\\u0009\\u000B-\\u000C\\u000E-\\u001F\\u007F-\\u009F]*$"
+        })
+    }
+}
+
 /// A byte count, written either as an integer (`33554432`) or with a unit
 /// (`"32MiB"`, `"2 GiB"`, `"500MB"`).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]

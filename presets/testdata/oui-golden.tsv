@@ -1,0 +1,801 @@
+# Full-MAC cases for the embedded vendor table (REQ: OBS-025, NFR-001): MAC, tab, the vendor
+# `lookup` must answer (`-` = none). Derived from the TTOUI1 table of 2026-10-09 (the content
+# digest in oui-golden.digest covers every entry; these cases cover the full-MAC lookup rules).
+00:55:DA:05:66:77	Shinko Technos
+FC:E4:98:E5:66:77	TIH Microelectronics
+00:00:00:11:22:33	XEROX
+FC:FF:AA:11:22:33	IEEE Registration Authority
+0C:BF:B4:95:66:77	VirtualV Trading
+1C:88:79:15:66:77	ANDRA Sp. z o. o
+2C:26:5F:95:66:77	Brüel & Kjaer Vibro
+38:73:EA:15:66:77	KingWay Information
+48:65:EE:C5:66:77	DNV GL
+58:20:8A:65:66:77	Shangyin Intelligence Technology
+68:79:12:E5:66:77	Ametek Solidstate Controls
+78:72:64:A5:66:77	Typhoon HIL
+84:E0:F4:A5:66:77	iSolution
+94:C9:B7:45:66:77	Zhejiang Hengjie Communication
+A4:11:63:B5:66:77	Moog Music
+B4:DF:43:15:66:77	UTA WIRELESS
+C8:2C:2B:85:66:77	Verifone Systems (China),lnc
+D0:9F:D9:B5:66:77	Cablewireless Laboratory
+E8:6C:C7:45:66:77	Koal Software
+F4:97:9D:D5:66:77	Huitec printer solution
+00:01:90:11:22:33	SMK-M
+00:03:20:11:22:33	Xpeed
+00:04:B0:11:22:33	ELESIGN
+00:06:40:11:22:33	White Rock Networks
+00:07:D0:11:22:33	Automat Engenharia de Automaç
+00:09:7B:11:22:33	Cisco Systems
+00:0B:0C:11:22:33	Agile Systems
+00:0C:9C:11:22:33	Chongho information & communicat
+00:0E:2C:11:22:33	Netcodec
+00:0F:BC:11:22:33	Onkey
+00:11:4C:11:22:33	caffeina applied research
+00:12:DC:11:22:33	SunCorp Industrial
+00:14:6C:11:22:33	NETGEAR
+00:15:FC:11:22:33	Littelfuse Startco
+00:17:8C:11:22:33	Independent Witness
+00:19:1C:11:22:33	Sensicast Systems
+00:1A:AC:11:22:33	Corelatus
+00:1C:3C:11:22:33	Seon Design
+00:1F:5C:11:22:33	Nokia Danmark
+00:20:EC:11:22:33	TECHWARE SYSTEMS
+00:22:7C:11:22:33	Woori SMT
+00:24:0C:11:22:33	DELEC
+00:25:A1:11:22:33	Enalasys
+00:2E:C7:11:22:33	HUAWEI
+00:40:61:11:22:33	DATATECH ENTERPRISES
+00:50:EA:11:22:33	XEL COMMUNICATIONS
+00:80:10:11:22:33	COMMODORE
+00:90:80:11:22:33	NOT
+00:A0:F3:11:22:33	STAUBLI
+00:C3:F4:11:22:33	Samsung
+00:E0:4A:11:22:33	ZX
+04:56:04:11:22:33	Gionee Communication Equipment
+08:00:60:11:22:33	INDUSTRIAL NETWORKING
+08:E5:DA:11:22:33	NANJING FUJITSU COMPUTER PRODUCT
+0C:D2:B5:11:22:33	Binatone Telecommunication Pvt
+10:B5:88:11:22:33	Apple
+14:9F:43:11:22:33	Cisco Meraki
+18:93:D7:11:22:33	Texas Instruments
+1C:82:59:11:22:33	3xLOGIC
+20:7B:D2:11:22:33	ASIX
+24:77:03:11:22:33	Intel Corporate
+28:70:4E:11:22:33	Ubiquiti
+2C:53:4A:11:22:33	Shenzhen Winyao Electronic
+30:44:87:11:22:33	Hefei Radio Communication
+34:31:11:11:22:33	Samsung
+38:09:FB:11:22:33	Apple
+38:F8:CA:11:22:33	OWIN
+3C:DF:A9:11:22:33	Commscope
+40:D2:8A:11:22:33	Nintendo
+44:BD:8D:11:22:33	Espressif
+48:A9:8A:11:22:33	Routerboard.com
+4C:A7:4B:11:22:33	Alcatel Lucent
+50:7B:91:11:22:33	Sigmastar
+54:67:E6:11:22:33	SHENZHEN MTC
+58:76:AC:11:22:33	SERNET (SUZHOU)
+5C:70:17:11:22:33	Apple
+60:5B:30:11:22:33	Dell
+64:47:E0:11:22:33	Feitian
+68:2C:7B:11:22:33	Cisco Systems
+6C:1E:90:11:22:33	Hansol Technics
+70:13:84:11:22:33	Apple
+70:F9:27:11:22:33	Samsung
+74:D8:73:11:22:33	GUANGDONG GENIUS
+78:A7:14:11:22:33	Amphenol
+7C:8D:91:11:22:33	Shanghai Hongzhuo Information
+80:6C:BC:11:22:33	NET New Electronic
+84:67:9A:11:22:33	Arm
+88:4A:EA:11:22:33	Texas Instruments
+8C:3C:4A:11:22:33	NAKAYO
+90:1F:09:11:22:33	Silicon Laboratories
+90:FE:E2:11:22:33	ISIF
+94:E9:6A:11:22:33	Apple
+98:DF:82:11:22:33	Hangzhou Hikvision Digital
+9C:C8:93:11:22:33	Juniper Networks
+A0:B4:37:11:22:33	GD Mission Systems
+A4:A4:90:11:22:33	Samsung
+A8:96:8A:11:22:33	Apple
+AC:84:C9:11:22:33	Sagemcom Broadband
+B0:7B:25:11:22:33	Dell
+B4:6C:47:11:22:33	Panasonic Appliances
+B8:63:92:11:22:33	GUANGDONG GENIUS
+BC:44:B0:11:22:33	Elastifile
+C0:3E:75:11:22:33	HUAWEI
+C4:39:3A:11:22:33	SMC Networks
+C8:1E:E7:11:22:33	Apple
+CC:0C:DA:11:22:33	Miljovakt
+CC:F7:35:11:22:33	Amazon
+D0:F3:F5:11:22:33	Huawei Device
+D4:D5:1B:11:22:33	HUAWEI
+D8:BB:C1:11:22:33	Micro-Star INTL
+DC:B4:E8:11:22:33	Byos
+E0:AE:A2:11:22:33	HUAWEI
+E4:9D:73:11:22:33	Edgecore Networks
+E8:A0:ED:11:22:33	Hangzhou Hikvision Digital
+EC:89:F5:11:22:33	Lenovo Mobile Communication
+F0:8B:FE:11:22:33	COSTEL
+F4:70:AB:11:22:33	vivo Mobile Communication
+F8:5C:4D:11:22:33	Nokia
+FC:3D:93:11:22:33	LONGCHEER TELECOMMUNICATION
+00:15:34:11:22:33	A Beltrónica-Companhia de Comun
+00:0A:EA:11:22:33	ADAM ELEKTRONIK LTD. ŞTI
+88:2B:D7:11:22:33	ADDÉNERGIE
+DC:C0:EB:11:22:33	ASSA ABLOY CÔTE PICARDE
+50:69:5A:11:22:33	AiFamous（shenzhen）Technology
+00:22:D2:11:22:33	All Earth Comércio de Eletrôni
+D0:DA:24:C5:66:77	Alloop（Hong kong）Limited
+00:18:C1:11:22:33	Almitec Informática e Comércio
+50:3A:7D:11:22:33	AlphaTech PLC Int’l
+C0:18:8C:11:22:33	Altus Sistemas de Automação
+8C:1C:DA:45:66:77	Anntec （Beijing）
+FC:A4:7A:25:66:77	Ant Financial（Hang Zhou）Netw
+B0:C5:CA:E5:66:77	Audio Elektronik İthalat İhrac
+44:6F:D8:25:66:77	BAYKON Endüstriyel Kontrol Sist
+00:0E:11:11:22:33	BDT Büro und Datentechnik GmbH
+18:C3:E4:75:66:77	BRS Sistemas Eletrônicos
+38:B4:D3:11:22:33	BSH Hausgeräte
+30:42:25:11:22:33	BURG-WÄCHTER
+2C:1B:8E:11:22:33	BYD Semiconductor Co，Ltd
+78:D8:00:55:66:77	Björkviks Consulting
+48:0B:B2:85:66:77	BravoCom（xiamen）TechCo.Ltd
+14:7E:A1:11:22:33	Britania Eletrônicos
+74:1A:E0:75:66:77	BÄR Bahnsicherung
+00:11:7B:11:22:33	Büchi Labortechnik
+64:62:66:55:66:77	Bühler
+DC:B0:58:11:22:33	Bürkert Werke
+9C:F6:DD:95:66:77	CAMA（Luoyang）Electronics Co
+0C:EF:AF:D5:66:77	CJSC «Svyaz Engineering»
+4C:91:7A:85:66:77	Camsat Przemysław Gralak
+34:46:63:05:66:77	China Drive Electric Co.,Ltd（Z
+4C:AD:DF:11:22:33	Công ty Cổ phần Thiết b
+0C:73:EB:D5:66:77	D-Link （Shanghai）Limited
+90:6D:C8:11:22:33	DLG Automação Industrial Ltda
+10:88:0F:11:22:33	Daruma Telecomunicações e Info
+38:B1:9E:95:66:77	Doepke Schaltgeräte
+F0:E5:C3:11:22:33	Drägerwerk AG & Co. KG aA
+28:2C:02:45:66:77	EFENTO T P SZYDŁOWSKI K ZARĘBA
+B8:2A:DC:11:22:33	EFR Europäische Funk-Rundsteuer
+00:08:85:11:22:33	EMS Dr. Thomas Wünsche
+84:89:EC:B5:66:77	EPSa Elektronik & Präzisionsbau
+78:CA:83:A5:66:77	Eksagate Elektronik Mühendislik
+A8:17:58:11:22:33	Elektronik System i Umeå
+F8:80:96:11:22:33	Elsys Equipamentos Eletrônicos
+48:65:EE:B5:66:77	EnBW Energie Baden-Württemberg
+4C:E1:73:75:66:77	Ersúles
+00:22:02:11:22:33	Excito Elektronik i Skåne
+00:1D:CB:11:22:33	Exéns Development
+9C:5C:8D:11:22:33	FIREMAX INDÚSTRIA E COMÉRCIO D
+C8:F1:0A:A5:66:77	FSG Fernsteuergeräte Mess- und
+2C:3A:28:11:22:33	Fagor Electrónica
+94:2E:63:11:22:33	Finsécur
+F8:2B:E6:25:66:77	Flextronics Computing（SuZhou)C
+00:0B:61:11:22:33	Friedrich Lütze GmbH &
+C8:2C:2B:E5:66:77	Fränkische Rohrwerke Gebr. Kirc
+00:0C:F2:11:22:33	GAMESA Eólica
+00:26:7B:11:22:33	GSI Helmholtzzentrum für Schwer
+00:14:AD:11:22:33	Gassner Wiege- und Meßtechnik
+8C:70:86:11:22:33	Gesellschaft für Sonder-EDV-Anl
+00:16:2F:11:22:33	Geutebrück
+D8:86:0B:75:66:77	Grünbeck Wasseraufbereitung
+24:A1:0D:E5:66:77	Gönnheimer Elektronic
+58:82:1D:11:22:33	H. Schomäcker
+88:3C:C5:C5:66:77	HDL da Amazônia Industria Eletr
+04:58:5D:D5:66:77	HDS Otomasyon Güvenlik ve Yaz
+EC:BA:34:15:66:77	Heizomat Gerätebau
+B4:A2:EB:A5:66:77	Hengkang（Hangzhou）Co
+00:0E:0D:11:22:33	Hesch Schröder
+00:09:E5:11:22:33	Hottinger Brüel & Kjaer
+00:80:DA:11:22:33	Hottinger Brüel & Kjær
+80:1D:0D:15:66:77	Hörmann Warnsysteme
+20:0E:95:11:22:33	IEC – TC9 WG43
+04:E1:C8:11:22:33	IMS Soluções em Energia Ltda
+A4:11:63:15:66:77	INTER CONTROL Hermann Köhler El
+94:11:DA:11:22:33	ITF Fröschl
+10:F9:EB:11:22:33	Industria Fueguina de Relojería
+00:0B:41:11:22:33	Ing. Büro Dr. Beutlhauser
+4C:91:7A:15:66:77	Inster Tecnología y Comunicacio
+00:23:9F:11:22:33	Institut für Prüftechnik
+00:1D:40:11:22:33	Intel – GE Care Innovations
+A4:3B:FA:D5:66:77	JSC “Component-ASU”
+D8:2D:40:11:22:33	Janz - Contagem e Gestão de Flu
+00:22:71:11:22:33	Jäger Computergesteuerte Meßte
+60:89:B7:11:22:33	KAEL MÜHENDİSLİK ELEKTRONİK
+EC:74:CD:75:66:77	KONČAR - Electrical Engineering
+00:05:9C:11:22:33	Kleinknecht GmbH, Ing. Büro
+00:0B:38:11:22:33	Knürr
+00:26:4F:11:22:33	Krüger &Gothe
+CC:1E:AB:11:22:33	LEDATEL sp. z o.o. i Wspólnicy
+00:55:DA:75:66:77	LUCISTECHNOLOGIES（SHANGHAI）C
+3C:6A:2C:65:66:77	La Barrière Automatique
+A4:53:EE:35:66:77	Larva.io OÜ
+EC:BA:34:75:66:77	MEVA AVİYONİK SİSTEMLER TEKNO
+98:F9:C7:A5:66:77	MSB Elektronik und Gerätebau
+00:80:B6:11:22:33	Mercury Systems – Trusted Miss
+00:0E:93:11:22:33	Milénio 3 Sistemas Electrónico
+64:D4:F0:11:22:33	NETVUE，INC
+38:F7:CD:45:66:77	NORDI TELEKOMMUNIKATSIOONI OÜ
+D0:A3:11:11:22:33	Neuberger Gebäudeautomation
+00:25:F3:11:22:33	Nordwestdeutsche Zählerrevision
+00:0D:BA:11:22:33	Océ Document
+F8:1D:78:95:66:77	Ophrys Systèmes
+00:6A:5E:E5:66:77	Oppermann Regelgeräte
+D0:7F:C4:11:22:33	Ou Wei Technology Co.，Ltd. of
+A4:B8:18:11:22:33	PENTA Gesellschaft für elektron
+CC:19:A8:11:22:33	PT Inovação e Sistemas
+08:0A:4E:11:22:33	Planet Bingo® — 3rd Rock Gami
+78:39:2D:E5:66:77	Planeta Informática Ltda
+00:22:C2:11:22:33	Proview Eletrônica do Brasil LT
+00:03:5F:11:22:33	Prüftechnik Condition Monitorin
+00:1D:F7:11:22:33	R. STAHL Schaltgeräte
+00:13:89:11:22:33	Redes de Telefonía Móvil
+58:B5:68:11:22:33	SECURITAS DIRECT ESPAÑA, SAU
+8C:AE:49:25:66:77	SEVERIN Elektrogeräte
+1C:87:79:25:66:77	SMARTMOVT TECHNOLOGY Co.，
+EC:F6:BD:11:22:33	SNCF MOBILITÉS
+1C:FD:08:C5:66:77	Shanghai YottaTech Co Ltd (上
+88:A9:A7:65:66:77	Sieper Lüdenscheid GmbH &
+54:08:3B:A5:66:77	Silex Ipari Automatizálási Zrt
+24:DA:B6:11:22:33	Sistemas de Gestión Energética
+7C:BC:84:65:66:77	Société de Transport de Montr
+44:03:77:75:66:77	Stara S/A Indústria de Implemen
+00:1F:EC:11:22:33	Synapse Électronique
+00:07:92:11:22:33	Sütron Electronic
+A4:ED:43:E5:66:77	TOEC TECHNOLOGY CO.，LTD
+84:68:C8:11:22:33	TOTOLINK TECHNOLOGY INT‘L
+08:DA:33:E5:66:77	Telo Communication（Shenzhen
+00:14:13:11:22:33	Trebing & Himstedt Prozeßautoma
+30:08:4D:11:22:33	Trumpf Hüttinger
+00:1A:90:11:22:33	Trópico Sistemas e Telecomunica
+D0:A0:11:35:66:77	V-Count Teknoloji A.Ş
+94:BA:31:11:22:33	Visiontec da Amazônia Ltda
+F8:2B:E6:65:66:77	Wayren OÜ
+14:ED:A5:11:22:33	Wächter GmbH Sicherheitssystem
+00:15:7E:11:22:33	Weidmüller Interface GmbH &
+48:91:53:11:22:33	Weinmann Geräte für Medizin Gm
+00:C0:D5:11:22:33	Werbeagentur Jürgen Siebert
+A0:24:90:C5:66:77	WiE GmbH - Werk für industriell
+14:16:9E:11:22:33	Wingtech Group (HongKong）Limit
+AC:64:DD:75:66:77	Wittmann Kunststoffgeräte
+00:18:DA:11:22:33	Würth Elektronik eiSos GmbH &
+44:AD:19:11:22:33	XINGFEI （H.K）LIMITED
+50:A4:D0:85:66:77	XinLian'AnBao（Beijing）Techno
+E0:B6:F5:85:66:77	Yuneec International（China）C
+E4:1E:0A:05:66:77	Zavod № 423
+74:33:36:25:66:77	Zoller + Fröhlich
+D8:60:B0:11:22:33	bioMérieux Italia
+00:26:28:11:22:33	companytec automação e control
+B4:E8:5C:11:22:33	fünfeinhalb Funksysteme
+94:D8:6B:11:22:33	nass magnet Hungária Kft
+44:D5:F2:C5:66:77	neocontrol soluções em automa
+F8:E7:B5:11:22:33	µTech Tecnologia LTDA
+00:1B:A1:11:22:33	Åmic
+48:BC:A6:11:22:33	​ASUNG TECHNO
+90:88:A9:25:66:77	合肥乾盾智能科技有限
+3C:2C:94:11:22:33	杭州德澜科技有限公司
+04:20:8A:11:22:33	浙江路川科技有限公司
+D0:AA:5F:55:66:77	深圳麦源实业有限公司
+0C:BF:B4:B5:66:77	대한전력전자
+54:36:9B:11:22:33	1Verge Internet Technology (Beij
+00:19:29:11:22:33	2M2B Montadora de Maquinas Bahia
+A0:3E:6B:85:66:77	718th Research Institute of CSIC
+CC:F7:22:85:66:77	75F Engineering Services India P
+00:26:7D:11:22:33	A-Max Technology Macao Commercia
+00:1B:45:11:22:33	ABB AS, Division Automation Prod
+80:7A:7F:11:22:33	ABB Genway Xiamen Electrical Equ
+00:69:67:F9:44:55	IEEE Registration Authority
+00:6A:5E:F9:44:55	IEEE Registration Authority
+00:8D:F4:F9:44:55	IEEE Registration Authority
+04:11:19:F9:44:55	IEEE Registration Authority
+04:58:5D:F9:44:55	IEEE Registration Authority
+04:71:4B:F9:44:55	IEEE Registration Authority
+04:A1:6F:F9:44:55	IEEE Registration Authority
+04:C3:E6:F9:44:55	IEEE Registration Authority
+04:C9:8B:F9:44:55	IEEE Registration Authority
+04:D1:6E:F9:44:55	IEEE Registration Authority
+04:EC:A9:F9:44:55	IEEE Registration Authority
+04:EE:E8:F9:44:55	IEEE Registration Authority
+08:25:32:F9:44:55	IEEE Registration Authority
+08:26:AE:F9:44:55	IEEE Registration Authority
+08:3C:03:F9:44:55	IEEE Registration Authority
+08:63:32:F9:44:55	IEEE Registration Authority
+08:DA:33:F9:44:55	IEEE Registration Authority
+08:ED:02:F9:44:55	IEEE Registration Authority
+08:F8:0D:F9:44:55	IEEE Registration Authority
+0C:0E:C1:F9:44:55	IEEE Registration Authority
+0C:47:A9:F9:44:55	IEEE Registration Authority
+0C:5C:B5:F9:44:55	IEEE Registration Authority
+0C:73:EB:F9:44:55	IEEE Registration Authority
+0C:7F:ED:F9:44:55	IEEE Registration Authority
+0C:86:29:F9:44:55	IEEE Registration Authority
+0C:BF:B4:F9:44:55	IEEE Registration Authority
+0C:CC:47:F9:44:55	IEEE Registration Authority
+0C:EF:AF:05:66:77	Kenmore
+0C:FE:5D:F9:44:55	IEEE Registration Authority
+10:06:48:F9:44:55	IEEE Registration Authority
+10:07:23:D9:44:55	IEEE Registration Authority
+10:54:D2:F9:44:55	IEEE Registration Authority
+10:63:A3:F9:44:55	IEEE Registration Authority
+10:DC:B6:F9:44:55	IEEE Registration Authority
+14:1F:BA:05:66:77	Shenzhen Mining
+14:4F:D7:F9:44:55	IEEE Registration Authority
+14:AE:85:F9:44:55	IEEE Registration Authority
+18:45:B3:F9:44:55	IEEE Registration Authority
+18:66:96:F9:44:55	IEEE Registration Authority
+18:74:E2:F9:44:55	IEEE Registration Authority
+18:9B:A5:F9:44:55	IEEE Registration Authority
+18:A5:9C:F9:44:55	IEEE Registration Authority
+18:C3:E4:F9:44:55	IEEE Registration Authority
+18:C3:F4:F9:44:55	IEEE Registration Authority
+18:D7:93:F9:44:55	IEEE Registration Authority
+18:FD:CB:F9:44:55	IEEE Registration Authority
+1C:21:D1:05:66:77	Toyo System
+1C:59:74:F9:44:55	IEEE Registration Authority
+1C:82:59:F9:44:55	IEEE Registration Authority
+1C:A0:D3:F9:44:55	IEEE Registration Authority
+1C:A0:EF:F9:44:55	IEEE Registration Authority
+1C:AE:3E:F9:44:55	IEEE Registration Authority
+1C:C0:E1:F9:44:55	IEEE Registration Authority
+1C:CA:E3:05:66:77	Private
+1C:FD:08:F9:44:55	IEEE Registration Authority
+20:0A:0D:F9:44:55	IEEE Registration Authority
+20:2B:DA:F9:44:55	IEEE Registration Authority
+20:85:93:F9:44:55	IEEE Registration Authority
+20:B3:7F:F9:44:55	IEEE Registration Authority
+20:CE:2A:F9:44:55	IEEE Registration Authority
+24:15:10:F9:44:55	IEEE Registration Authority
+24:4E:7B:F9:44:55	IEEE Registration Authority
+24:5D:FC:F9:44:55	IEEE Registration Authority
+24:86:25:F9:44:55	IEEE Registration Authority
+24:A1:0D:F9:44:55	IEEE Registration Authority
+24:A3:F0:F9:44:55	IEEE Registration Authority
+28:2C:02:F9:44:55	IEEE Registration Authority
+28:36:13:F9:44:55	IEEE Registration Authority
+28:36:38:F9:44:55	IEEE Registration Authority
+28:B7:7C:F9:44:55	IEEE Registration Authority
+28:F5:37:F9:44:55	IEEE Registration Authority
+28:F8:C6:F9:44:55	IEEE Registration Authority
+28:FD:80:05:66:77	Millcode
+2C:16:BD:F9:44:55	IEEE Registration Authority
+2C:26:5F:05:66:77	XIAMEN VORLINK IOT
+2C:27:9E:F9:44:55	IEEE Registration Authority
+2C:48:35:F9:44:55	IEEE Registration Authority
+2C:69:1D:F9:44:55	IEEE Registration Authority
+2C:6A:6F:05:66:77	Shanghai Shuncom Electronic
+2C:7A:F4:F9:44:55	IEEE Registration Authority
+2C:C4:4F:F9:44:55	IEEE Registration Authority
+2C:D1:41:05:66:77	iCIRROUND
+30:09:F9:F9:44:55	IEEE Registration Authority
+30:0A:60:F9:44:55	IEEE Registration Authority
+30:1F:9A:F9:44:55	IEEE Registration Authority
+30:3D:51:F9:44:55	IEEE Registration Authority
+30:43:D7:F9:44:55	IEEE Registration Authority
+30:49:50:F9:44:55	IEEE Registration Authority
+30:BB:28:F9:44:55	IEEE Registration Authority
+34:00:8A:F9:44:55	IEEE Registration Authority
+34:04:9E:F9:44:55	IEEE Registration Authority
+34:29:8F:F9:44:55	IEEE Registration Authority
+34:46:63:F9:44:55	IEEE Registration Authority
+34:B5:F3:F9:44:55	IEEE Registration Authority
+34:C8:D6:F9:44:55	IEEE Registration Authority
+34:D0:B8:F9:44:55	IEEE Registration Authority
+34:D7:F5:F9:44:55	IEEE Registration Authority
+34:E1:D1:F9:44:55	IEEE Registration Authority
+38:05:25:F9:44:55	IEEE Registration Authority
+38:1F:26:F9:44:55	IEEE Registration Authority
+38:3A:21:F9:44:55	IEEE Registration Authority
+38:73:EA:F9:44:55	IEEE Registration Authority
+38:A8:CD:F9:44:55	IEEE Registration Authority
+38:B1:4E:F9:44:55	IEEE Registration Authority
+38:B1:9E:F9:44:55	IEEE Registration Authority
+38:B8:EB:F9:44:55	IEEE Registration Authority
+38:F7:CD:F9:44:55	IEEE Registration Authority
+38:FD:FE:F9:44:55	IEEE Registration Authority
+3C:24:F0:F9:44:55	IEEE Registration Authority
+3C:39:E7:D9:44:55	IEEE Registration Authority
+3C:42:7E:F9:44:55	IEEE Registration Authority
+3C:6A:2C:F9:44:55	IEEE Registration Authority
+3C:DC:03:F9:44:55	IEEE Registration Authority
+3C:FA:D3:F9:44:55	IEEE Registration Authority
+40:11:75:F9:44:55	IEEE Registration Authority
+40:2C:76:F9:44:55	IEEE Registration Authority
+40:48:FD:F9:44:55	IEEE Registration Authority
+40:ED:98:F9:44:55	IEEE Registration Authority
+40:F3:85:F9:44:55	IEEE Registration Authority
+44:03:77:F9:44:55	IEEE Registration Authority
+44:6F:D8:F9:44:55	IEEE Registration Authority
+44:A9:2C:F9:44:55	IEEE Registration Authority
+44:D5:F2:F9:44:55	IEEE Registration Authority
+48:08:EB:F9:44:55	IEEE Registration Authority
+48:0B:B2:F9:44:55	IEEE Registration Authority
+48:5E:0E:F9:44:55	IEEE Registration Authority
+48:65:EE:F9:44:55	IEEE Registration Authority
+48:DA:35:F9:44:55	IEEE Registration Authority
+48:E6:63:F9:44:55	IEEE Registration Authority
+48:E6:C6:F9:44:55	IEEE Registration Authority
+4C:4B:F9:F9:44:55	IEEE Registration Authority
+4C:65:A8:F9:44:55	IEEE Registration Authority
+4C:6E:44:F9:44:55	IEEE Registration Authority
+4C:74:A7:F9:44:55	IEEE Registration Authority
+4C:81:BE:F9:44:55	IEEE Registration Authority
+4C:91:7A:F9:44:55	IEEE Registration Authority
+4C:93:A6:F9:44:55	IEEE Registration Authority
+4C:BC:98:F9:44:55	IEEE Registration Authority
+4C:E1:73:F9:44:55	IEEE Registration Authority
+4C:EA:41:F9:44:55	IEEE Registration Authority
+50:0B:91:F9:44:55	IEEE Registration Authority
+50:19:11:F9:44:55	IEEE Registration Authority
+50:48:2C:F9:44:55	IEEE Registration Authority
+50:62:55:F9:44:55	IEEE Registration Authority
+50:A0:30:F9:44:55	IEEE Registration Authority
+50:A4:D0:F9:44:55	IEEE Registration Authority
+50:DE:19:F9:44:55	IEEE Registration Authority
+50:FA:CB:F9:44:55	IEEE Registration Authority
+50:FF:99:F9:44:55	IEEE Registration Authority
+54:08:3B:F9:44:55	IEEE Registration Authority
+54:91:AF:F9:44:55	IEEE Registration Authority
+54:9A:11:05:66:77	Shenzhen Excera
+54:A4:93:F9:44:55	IEEE Registration Authority
+58:20:8A:F9:44:55	IEEE Registration Authority
+58:23:BC:F9:44:55	IEEE Registration Authority
+58:47:CA:F9:44:55	IEEE Registration Authority
+58:48:49:F9:44:55	IEEE Registration Authority
+58:76:07:F9:44:55	IEEE Registration Authority
+58:95:D8:F9:44:55	IEEE Registration Authority
+58:AD:08:F9:44:55	IEEE Registration Authority
+58:C4:1E:F9:44:55	IEEE Registration Authority
+58:E8:76:F9:44:55	IEEE Registration Authority
+58:FC:DB:05:66:77	Spang Power
+5C:5A:4C:F9:44:55	IEEE Registration Authority
+5C:5C:75:F9:44:55	IEEE Registration Authority
+5C:6A:EC:F9:44:55	IEEE Registration Authority
+5C:85:7E:F9:44:55	IEEE Registration Authority
+5C:87:D8:F9:44:55	IEEE Registration Authority
+5C:F2:86:F9:44:55	IEEE Registration Authority
+5C:F8:38:F9:44:55	IEEE Registration Authority
+60:15:92:F9:44:55	IEEE Registration Authority
+60:15:9F:F9:44:55	IEEE Registration Authority
+60:95:CE:F9:44:55	IEEE Registration Authority
+60:A4:34:F9:44:55	IEEE Registration Authority
+60:D7:E3:F9:44:55	IEEE Registration Authority
+64:31:39:F9:44:55	IEEE Registration Authority
+64:33:B5:F9:44:55	IEEE Registration Authority
+64:62:66:F9:44:55	IEEE Registration Authority
+64:FB:81:05:66:77	SHANGHAI SIMCOM
+68:79:12:F9:44:55	IEEE Registration Authority
+68:91:D0:F9:44:55	IEEE Registration Authority
+68:DA:73:F9:44:55	IEEE Registration Authority
+6C:15:24:F9:44:55	IEEE Registration Authority
+6C:27:C8:F9:44:55	IEEE Registration Authority
+6C:2A:DF:F9:44:55	IEEE Registration Authority
+6C:47:80:F9:44:55	IEEE Registration Authority
+6C:5C:3D:F9:44:55	IEEE Registration Authority
+6C:93:08:F9:44:55	IEEE Registration Authority
+6C:DF:FB:F9:44:55	IEEE Registration Authority
+70:06:92:F9:44:55	IEEE Registration Authority
+70:50:E7:F9:44:55	IEEE Registration Authority
+70:5A:6F:F9:44:55	IEEE Registration Authority
+70:69:79:F9:44:55	IEEE Registration Authority
+70:F8:E7:F9:44:55	IEEE Registration Authority
+74:19:F8:05:66:77	Marmitek
+74:1A:E0:F9:44:55	IEEE Registration Authority
+74:25:84:F9:44:55	IEEE Registration Authority
+74:33:36:F9:44:55	IEEE Registration Authority
+74:5B:C5:F9:44:55	IEEE Registration Authority
+74:A2:35:F9:44:55	IEEE Registration Authority
+74:E1:4A:05:66:77	Altenburger Electronic
+74:F8:DB:05:66:77	Enercon
+78:13:05:F9:44:55	IEEE Registration Authority
+78:39:2D:F9:44:55	IEEE Registration Authority
+78:5E:E8:F9:44:55	IEEE Registration Authority
+78:72:64:F9:44:55	IEEE Registration Authority
+78:78:35:F9:44:55	IEEE Registration Authority
+78:C2:C0:05:66:77	Shenzhen ELI
+78:CA:83:F9:44:55	IEEE Registration Authority
+78:D4:F1:F9:44:55	IEEE Registration Authority
+78:D8:00:F9:44:55	IEEE Registration Authority
+78:E9:96:F9:44:55	IEEE Registration Authority
+7C:45:F9:F9:44:55	IEEE Registration Authority
+7C:47:7C:F9:44:55	IEEE Registration Authority
+7C:70:BC:05:66:77	Shanghai magcomm communication
+7C:83:34:F9:44:55	IEEE Registration Authority
+7C:BA:CC:F9:44:55	IEEE Registration Authority
+7C:BC:84:F9:44:55	IEEE Registration Authority
+7C:CB:E2:F9:44:55	IEEE Registration Authority
+7C:E4:A1:F9:44:55	IEEE Registration Authority
+80:02:F4:F9:44:55	IEEE Registration Authority
+80:0A:80:79:44:55	IEEE Registration Authority
+80:1D:0D:F9:44:55	IEEE Registration Authority
+80:77:86:F9:44:55	IEEE Registration Authority
+80:7B:85:05:66:77	Shiroshita Industrial
+80:A5:79:F9:44:55	IEEE Registration Authority
+80:E4:DA:05:66:77	Wheatstone
+84:11:C2:F9:44:55	IEEE Registration Authority
+84:89:EC:F9:44:55	IEEE Registration Authority
+84:8B:CD:F9:44:55	IEEE Registration Authority
+84:B3:86:F9:44:55	IEEE Registration Authority
+84:E0:F4:F9:44:55	IEEE Registration Authority
+88:3C:C5:F9:44:55	IEEE Registration Authority
+88:5D:90:05:66:77	FOSHAN HUAGUO OPTICAL
+88:5F:E8:F9:44:55	IEEE Registration Authority
+88:A6:EF:F9:44:55	IEEE Registration Authority
+88:A9:A7:F9:44:55	IEEE Registration Authority
+88:C9:B3:F9:44:55	IEEE Registration Authority
+8C:14:7D:F9:44:55	IEEE Registration Authority
+8C:19:2D:F9:44:55	IEEE Registration Authority
+8C:1C:DA:F9:44:55	IEEE Registration Authority
+8C:47:6E:F9:44:55	IEEE Registration Authority
+8C:51:09:F9:44:55	IEEE Registration Authority
+8C:55:70:F9:44:55	IEEE Registration Authority
+8C:59:3C:F9:44:55	IEEE Registration Authority
+8C:5D:B2:F9:44:55	IEEE Registration Authority
+8C:A6:82:F9:44:55	IEEE Registration Authority
+8C:AE:49:F9:44:55	IEEE Registration Authority
+8C:C8:F4:F9:44:55	IEEE Registration Authority
+90:15:64:19:44:55	IEEE Registration Authority
+90:4E:91:F9:44:55	IEEE Registration Authority
+90:88:A9:F9:44:55	IEEE Registration Authority
+90:A9:F7:F9:44:55	IEEE Registration Authority
+90:C6:82:05:66:77	Shenzhen Lencotion
+90:E2:FC:F9:44:55	IEEE Registration Authority
+90:F4:21:F9:44:55	IEEE Registration Authority
+94:05:BB:F9:44:55	IEEE Registration Authority
+94:3E:FD:F9:44:55	IEEE Registration Authority
+94:C9:B7:F9:44:55	IEEE Registration Authority
+94:CC:04:F9:44:55	IEEE Registration Authority
+94:FB:A7:F9:44:55	IEEE Registration Authority
+98:02:D8:05:66:77	Stoerk-Tronic, Stoerk GmbH & Co
+98:06:37:F9:44:55	IEEE Registration Authority
+98:27:82:F9:44:55	IEEE Registration Authority
+98:6D:35:F9:44:55	IEEE Registration Authority
+98:6E:E8:F9:44:55	IEEE Registration Authority
+98:80:BB:F9:44:55	IEEE Registration Authority
+98:8F:E0:F9:44:55	IEEE Registration Authority
+98:AA:FC:F9:44:55	IEEE Registration Authority
+98:F9:C7:F9:44:55	IEEE Registration Authority
+98:FC:84:F9:44:55	IEEE Registration Authority
+9C:43:1E:F9:44:55	IEEE Registration Authority
+9C:69:B4:F9:44:55	IEEE Registration Authority
+9C:E4:50:F9:44:55	IEEE Registration Authority
+9C:E5:49:F9:44:55	IEEE Registration Authority
+9C:F6:DD:F9:44:55	IEEE Registration Authority
+A0:02:4A:F9:44:55	IEEE Registration Authority
+A0:19:B2:F9:44:55	IEEE Registration Authority
+A0:22:4E:F9:44:55	IEEE Registration Authority
+A0:24:90:F9:44:55	IEEE Registration Authority
+A0:28:33:F9:44:55	IEEE Registration Authority
+A0:3E:6B:05:66:77	s&t embedded
+A0:BB:3E:05:66:77	Link Labs
+A0:C5:F2:F9:44:55	IEEE Registration Authority
+A4:11:63:F9:44:55	IEEE Registration Authority
+A4:3B:FA:05:66:77	Chengdu Territory
+A4:4F:29:05:66:77	Dermalog Identification Systems
+A4:4F:3E:F9:44:55	IEEE Registration Authority
+A4:53:EE:F9:44:55	IEEE Registration Authority
+A4:58:0F:F9:44:55	IEEE Registration Authority
+A4:59:D3:F9:44:55	IEEE Registration Authority
+A4:DA:22:F9:44:55	IEEE Registration Authority
+A4:ED:43:F9:44:55	IEEE Registration Authority
+A8:3F:A1:F9:44:55	IEEE Registration Authority
+A8:5B:36:F9:44:55	IEEE Registration Authority
+AC:1D:DF:F9:44:55	IEEE Registration Authority
+AC:64:DD:F9:44:55	IEEE Registration Authority
+AC:86:D1:F9:44:55	IEEE Registration Authority
+AC:EF:92:F9:44:55	IEEE Registration Authority
+B0:1F:81:05:66:77	Dalian GigaTec
+B0:47:5E:F9:44:55	IEEE Registration Authority
+B0:B3:53:F9:44:55	IEEE Registration Authority
+B0:C5:CA:05:66:77	EM-Tech
+B0:CC:CE:F9:44:55	IEEE Registration Authority
+B0:FD:0B:F9:44:55	IEEE Registration Authority
+B0:FF:72:F9:44:55	IEEE Registration Authority
+B4:37:D1:05:66:77	Lezyne INC USA
+B4:4B:D6:F9:44:55	IEEE Registration Authority
+B4:4D:43:F9:44:55	IEEE Registration Authority
+B4:A2:EB:F9:44:55	IEEE Registration Authority
+B4:AB:F3:F9:44:55	IEEE Registration Authority
+B4:DF:43:F9:44:55	IEEE Registration Authority
+B8:4C:87:F9:44:55	IEEE Registration Authority
+B8:D8:12:05:66:77	Glamo
+BC:31:98:F9:44:55	IEEE Registration Authority
+BC:34:00:05:66:77	Redvision CCTV
+BC:66:41:05:66:77	InSync
+BC:97:40:F9:44:55	IEEE Registration Authority
+BC:DF:E1:F9:44:55	IEEE Registration Authority
+C0:22:F1:F9:44:55	IEEE Registration Authority
+C0:48:2F:F9:44:55	IEEE Registration Authority
+C0:61:9A:F9:44:55	IEEE Registration Authority
+C0:83:59:F9:44:55	IEEE Registration Authority
+C0:9B:F4:F9:44:55	IEEE Registration Authority
+C0:D3:91:F9:44:55	IEEE Registration Authority
+C0:EA:C3:F9:44:55	IEEE Registration Authority
+C0:FB:F9:F9:44:55	IEEE Registration Authority
+C4:7C:8D:F9:44:55	IEEE Registration Authority
+C4:83:72:F9:44:55	IEEE Registration Authority
+C4:95:4D:F9:44:55	IEEE Registration Authority
+C4:98:94:F9:44:55	IEEE Registration Authority
+C4:A1:0E:F9:44:55	IEEE Registration Authority
+C4:A5:59:F9:44:55	IEEE Registration Authority
+C4:CC:37:F9:44:55	IEEE Registration Authority
+C4:FF:84:F9:44:55	IEEE Registration Authority
+C4:FF:BC:F9:44:55	IEEE Registration Authority
+C8:2C:2B:F9:44:55	IEEE Registration Authority
+C8:5C:E2:F9:44:55	IEEE Registration Authority
+C8:63:14:F9:44:55	IEEE Registration Authority
+C8:6B:BC:F9:44:55	IEEE Registration Authority
+C8:8E:D1:05:66:77	AISWORLD PRIVATE
+C8:F1:0A:F9:44:55	IEEE Registration Authority
+C8:F5:D6:F9:44:55	IEEE Registration Authority
+C8:FF:BF:F9:44:55	IEEE Registration Authority
+CC:1B:E0:05:66:77	Microtech System
+CC:22:37:F9:44:55	IEEE Registration Authority
+CC:39:53:F9:44:55	IEEE Registration Authority
+CC:4F:5C:F9:44:55	IEEE Registration Authority
+CC:82:7B:F9:44:55	IEEE Registration Authority
+CC:C2:61:F9:44:55	IEEE Registration Authority
+CC:D3:1E:F9:44:55	IEEE Registration Authority
+CC:D3:9D:F9:44:55	IEEE Registration Authority
+CC:E7:DE:F9:44:55	IEEE Registration Authority
+CC:F7:22:09:44:55	IEEE Registration Authority
+D0:14:11:F9:44:55	IEEE Registration Authority
+D0:15:BB:F9:44:55	IEEE Registration Authority
+D0:16:F0:F9:44:55	IEEE Registration Authority
+D0:22:12:39:44:55	IEEE Registration Authority
+D0:5F:64:F9:44:55	IEEE Registration Authority
+D0:76:50:05:66:77	CentrAlert
+D0:93:95:F9:44:55	IEEE Registration Authority
+D0:96:86:F9:44:55	IEEE Registration Authority
+D0:9F:D9:F9:44:55	IEEE Registration Authority
+D0:A0:11:F9:44:55	IEEE Registration Authority
+D0:AA:5F:F9:44:55	IEEE Registration Authority
+D0:C8:57:F9:44:55	IEEE Registration Authority
+D0:D9:4F:F9:44:55	IEEE Registration Authority
+D0:DA:24:F9:44:55	IEEE Registration Authority
+D4:20:00:F9:44:55	IEEE Registration Authority
+D4:25:CC:F9:44:55	IEEE Registration Authority
+D4:61:37:F9:44:55	IEEE Registration Authority
+D4:7C:44:F9:44:55	IEEE Registration Authority
+D4:A0:FB:F9:44:55	IEEE Registration Authority
+D4:BA:BA:F9:44:55	IEEE Registration Authority
+D8:86:0B:F9:44:55	IEEE Registration Authority
+DC:36:43:F9:44:55	IEEE Registration Authority
+DC:44:27:05:66:77	Suritel
+DC:4A:9E:F9:44:55	IEEE Registration Authority
+DC:76:C3:F9:44:55	IEEE Registration Authority
+DC:E5:33:F9:44:55	IEEE Registration Authority
+E0:23:3B:F9:44:55	IEEE Registration Authority
+E0:38:2D:F9:44:55	IEEE Registration Authority
+E0:3C:1C:F9:44:55	IEEE Registration Authority
+E0:5A:9F:F9:44:55	IEEE Registration Authority
+E0:B6:F5:F9:44:55	IEEE Registration Authority
+E4:1E:0A:F9:44:55	IEEE Registration Authority
+E4:4C:C7:F9:44:55	IEEE Registration Authority
+E4:95:6E:05:66:77	SMC Networks
+E8:18:63:89:44:55	IEEE Registration Authority
+E8:6C:C7:F9:44:55	IEEE Registration Authority
+E8:78:29:F9:44:55	IEEE Registration Authority
+E8:B4:70:F9:44:55	IEEE Registration Authority
+E8:F6:D7:F9:44:55	IEEE Registration Authority
+E8:FF:1E:F9:44:55	IEEE Registration Authority
+EC:5B:CD:F9:44:55	IEEE Registration Authority
+EC:74:CD:F9:44:55	IEEE Registration Authority
+EC:9A:0C:F9:44:55	IEEE Registration Authority
+EC:9F:0D:F9:44:55	IEEE Registration Authority
+EC:A7:B1:F9:44:55	IEEE Registration Authority
+EC:BA:34:F9:44:55	IEEE Registration Authority
+F0:12:04:F9:44:55	IEEE Registration Authority
+F0:22:1D:F9:44:55	IEEE Registration Authority
+F0:23:B9:F9:44:55	IEEE Registration Authority
+F0:2A:2B:F9:44:55	IEEE Registration Authority
+F0:40:AF:F9:44:55	IEEE Registration Authority
+F0:41:C8:F9:44:55	IEEE Registration Authority
+F0:AC:D7:F9:44:55	IEEE Registration Authority
+F0:D7:AF:F9:44:55	IEEE Registration Authority
+F4:0E:11:05:66:77	realphone
+F4:1A:79:F9:44:55	IEEE Registration Authority
+F4:20:55:F9:44:55	IEEE Registration Authority
+F4:3A:FA:F9:44:55	IEEE Registration Authority
+F4:69:D5:F9:44:55	IEEE Registration Authority
+F4:70:0C:F9:44:55	IEEE Registration Authority
+F4:90:CB:F9:44:55	IEEE Registration Authority
+F4:97:9D:F9:44:55	IEEE Registration Authority
+F4:A4:54:F9:44:55	IEEE Registration Authority
+F8:02:78:05:66:77	Digatron Power
+F8:1D:78:F9:44:55	IEEE Registration Authority
+F8:2B:E6:F9:44:55	IEEE Registration Authority
+F8:75:28:F9:44:55	IEEE Registration Authority
+F8:7A:39:F9:44:55	IEEE Registration Authority
+F8:8A:3C:F9:44:55	IEEE Registration Authority
+F8:B5:68:F9:44:55	IEEE Registration Authority
+F8:C9:D6:F9:44:55	IEEE Registration Authority
+FC:61:79:F9:44:55	IEEE Registration Authority
+FC:A2:DF:F9:44:55	IEEE Registration Authority
+FC:A4:7A:F9:44:55	IEEE Registration Authority
+FC:CD:2F:F9:44:55	IEEE Registration Authority
+FC:D2:B6:F9:44:55	IEEE Registration Authority
+FC:E4:98:F9:44:55	IEEE Registration Authority
+04:C9:8B:05:66:77	SERNET (SUZHOU)
+08:ED:02:05:66:77	D2SLink Systems
+0C:CC:47:05:66:77	Shenzhen Jooan
+14:4F:D7:05:66:77	Annapurna labs
+18:D7:93:05:66:77	Shenzhen JieXingTong
+24:5D:FC:05:66:77	CompanyDeep
+28:F8:C6:05:66:77	2iC-Care
+2C:C4:4F:05:66:77	Shenzhen Syeconmax
+34:00:8A:05:66:77	Angee
+38:05:25:05:66:77	Groeneveld-BEKA
+38:FD:FE:05:66:77	Edge I&D
+40:48:FD:05:66:77	BEIJING C&W ELECTRONICS(GROUP)CO
+48:5E:0E:05:66:77	Shanghai Kanghai Information Sys
+4C:81:BE:05:66:77	Polaris Elektronik
+50:62:55:05:66:77	Ufanet SC
+54:A4:93:05:66:77	Intelligent Surveillance
+58:E8:76:05:66:77	Zhuhai Raysharp
+60:15:92:05:66:77	S Labs sp. z o.o
+68:79:12:05:66:77	PCTEL
+6C:DF:FB:05:66:77	Shenzhen HDCVT
+74:33:36:05:66:77	Huzhou Luxshare Precision Indust
+78:78:35:05:66:77	ATsens
+7C:83:34:05:66:77	Thermalimage
+8C:51:09:05:66:77	TianJin JointOptic
+90:88:A9:05:66:77	shenzhen zovoton electronic
+94:FB:A7:05:66:77	Reichert
+98:F9:C7:05:66:77	SHENZHEN HUNTKEY ELECTRIC
+A0:22:4E:05:66:77	Kyung In
+A4:4F:3E:05:66:77	United Automotive Electronic Sys
+AC:64:DD:05:66:77	Jia-Teng
+B0:FF:72:05:66:77	ShenYang LeShun
+BC:31:98:05:66:77	THINKCAR
+C0:9B:F4:05:66:77	Annapurna labs
+C4:A5:59:05:66:77	Archermind Japan
+C8:F1:0A:05:66:77	Clever Logger
+CC:D3:1E:05:66:77	SAMIM
+D4:20:00:05:66:77	Wattsense
+DC:4A:9E:05:66:77	Dongguan Huili electroacoustic I
+E4:4C:C7:05:66:77	Alert Alarm
+EC:74:CD:05:66:77	Nexxus Networks
+F0:40:AF:05:66:77	Colorlight Cloud
+F4:70:0C:05:66:77	HYUNSUNG CONVERGENCE
+F8:8A:3C:05:66:77	ART
+1C:87:74:F9:44:55	-
+1C:87:74:05:66:77	Philips Personal Health Solution
+1C:87:76:F9:44:55	-
+1C:87:76:05:66:77	Dspread Technology (Beijing)
+1C:87:79:F9:44:55	-
+1C:87:79:05:66:77	Wurm GmbH & Co. KG Elektronische
+1C:88:79:F9:44:55	-
+1C:88:79:05:66:77	Newps
+40:A3:6B:E9:44:55	-
+40:A3:6B:05:66:77	Fin Robotics
+70:88:6B:39:44:55	-
+70:88:6B:05:66:77	Veracity UK
+84:39:BE:79:44:55	-
+84:39:BE:05:66:77	HINO ENGINEERING
+C4:82:72:F9:44:55	-
+C4:82:72:05:66:77	Gabriel Tecnologia
+C8:98:DB:F9:44:55	-
+C8:98:DB:05:66:77	Unicore Communications
+02:07:01:11:22:33	-
+02:1C:7C:11:22:33	-
+02:60:86:11:22:33	-
+02:60:8C:11:22:33	-
+02:70:01:11:22:33	-
+02:70:B0:11:22:33	-
+02:70:B3:11:22:33	-
+02:9D:8E:11:22:33	-
+02:AA:3C:11:22:33	-
+02:BB:01:11:22:33	-
+02:C0:8C:11:22:33	-
+02:CF:1C:11:22:33	-
+02:E6:D3:11:22:33	-
+AA:00:00:11:22:33	-
+AA:00:01:11:22:33	-
+AA:00:02:11:22:33	-
+AA:00:03:11:22:33	-
+AA:00:04:11:22:33	-
+3A:11:22:33:44:55	-
+FF:FF:FF:FF:FF:FF	-
+00:00:00:00:00:00	XEROX
+D0:4D:2C:11:22:33	Roku

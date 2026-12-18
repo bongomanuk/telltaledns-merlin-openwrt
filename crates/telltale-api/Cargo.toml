@@ -42,6 +42,13 @@ totp-rs = { version = "6.0.0", default-features = false, features = ["std"] }
 # axum).
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
 utoipa = { version = "6.0.0", features = ["macros"] }
+# REQ: NFR-001, API-001 (ADR-290) — the embedded OpenAPI document is stored zstd-compressed and
+# decoded on demand. Already in the tree (telltale, telltale-filter, telltale-store).
+zstd = { version = "0.14.0", default-features = false }
+
+[build-dependencies]
+# The build script compresses `docs/api/openapi.json` (ADR-290).
+zstd = { version = "0.14.0", default-features = false }
 
 [dev-dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

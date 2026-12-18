@@ -233,6 +233,16 @@ pub(crate) fn admin_settings_routes(backend: Arc<dyn Backend>, auth: Arc<Auth>) 
             "/api/v1/kubernetes-settings/default",
             put(put_kubernetes_settings).delete(delete_kubernetes_settings),
         )
+        // REQ: OBS-010, API-002 (T59.3, ADR-292) — external log & SIEM sinks hold endpoints,
+        // credentials, and raw query/audit streams: administrators only, never agents.
+        .route(
+            "/api/v1/telemetry/sinks/{name}",
+            put(put_telemetry_sink).delete(delete_telemetry_sink),
+        )
+        .route(
+            "/api/v1/telemetry/sinks/{name}/test",
+            axum::routing::post(test_telemetry_sink),
+        )
         .with_state((backend, auth))
 }
 
@@ -1088,6 +1098,114 @@ pub(crate) async fn test_alert_destination(
     if p.agent.is_some() && !r.ok {
         r.error = Some(AGENT_ALERT_TEST_ERROR.to_owned());
     }
+    Ok(Json(r))
+}
+
+/// Add or change an external log / SIEM event sink (OBS-010, T59.3, ADR-292).
+///
+/// The body has the same fields as `[[telemetry.sink]]` in `telltale.toml` (the name comes from
+/// the path). Host filesystem paths (`type = "file"`, `path`, `unix://` syslog, `tls_ca` file
+/// path) can only be set in the configuration file (422); use inline `token`, `headers`, and
+/// `tls_ca_pem` from the API or web UI. Administrators only (agents are refused).
+#[utoipa::path(put, path = "/api/v1/telemetry/sinks/{name}", tag = "config",
+    params(("name" = String, Path, description = "The sink name."), DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied live without restarting (or, with dryRun, what would change)."),
+        (status = 403, body = Problem, description = "Requires administrator role."),
+        (status = 409, body = Problem, description = "Managed by GitOps (`gitops_managed`), or `Idempotency-Key` conflict."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version."),
+        (status = 422, body = Problem, description = "Invalid sink configuration or host-file path supplied via API."),
+        (status = 503, body = Problem, description = "Too many configuration changes running at once."),
+    ))]
+pub(crate) async fn put_telemetry_sink(
+    State((backend, auth)): State<Ctx>,
+    Path(name): Path<String>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    let input = match body(b) {
+        Ok(i) => i,
+        Err(p) => return p.into_response(),
+    };
+    let request = format!("PUT /telemetry/sinks/{name} {}", json_of(&input));
+    write(
+        backend,
+        auth,
+        headers,
+        ext,
+        dry(&q),
+        request,
+        name,
+        Op::Managed(ManagedKind::TelemetrySink, Some(input)),
+    )
+    .await
+}
+
+/// Remove or hide an external log / SIEM event sink (OBS-010, T59.3, ADR-292).
+///
+/// Administrators only (agents are refused).
+#[utoipa::path(delete, path = "/api/v1/telemetry/sinks/{name}", tag = "config",
+    params(("name" = String, Path, description = "The sink name."), DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "Removed live without restarting."),
+        (status = 403, body = Problem, description = "Requires administrator role."),
+        (status = 404, body = Problem, description = "No sink by that name."),
+        (status = 409, body = Problem, description = "Managed by GitOps (`gitops_managed`), or `Idempotency-Key` conflict."),
+        (status = 503, body = Problem, description = "Too many configuration changes running at once."),
+    ))]
+pub(crate) async fn delete_telemetry_sink(
+    State((backend, auth)): State<Ctx>,
+    Path(name): Path<String>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    let request = format!("DELETE /telemetry/sinks/{name}");
+    write(
+        backend,
+        auth,
+        headers,
+        ext,
+        dry(&q),
+        request,
+        name,
+        Op::Managed(ManagedKind::TelemetrySink, None),
+    )
+    .await
+}
+
+/// Send one synthetic test event to an external log / SIEM sink (OBS-010, T59.3, ADR-292).
+///
+/// Runs from this node with a 5-second timeout and returns delivery status and latency. Allowed
+/// even under `GitOps` authority (`ADR-048`). Administrators only (agents are refused).
+#[utoipa::path(post, path = "/api/v1/telemetry/sinks/{name}/test", tag = "config",
+    params(("name" = String, Path, description = "The sink name.")),
+    responses(
+        (status = 200, body = crate::model::SinkTest, description = "Delivered, or why not."),
+        (status = 403, body = Problem, description = "Requires administrator role."),
+        (status = 404, body = Problem, description = "No sink by that name."),
+    ))]
+pub(crate) async fn test_telemetry_sink(
+    State((backend, auth)): State<Ctx>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Result<Json<crate::model::SinkTest>, Problem> {
+    let p = principal(&ext)?;
+    let mut r = backend.telemetry_sink_test(&name, by_admin(&p)).await?;
+    if let Some(e) = r.error.as_mut() {
+        *e = crate::secret_fields::hide_urls_in_text(e);
+    }
+    let actor = auth.actor(&p, remote(&auth, &ext, &headers), reason(&headers));
+    auth.record(
+        &actor,
+        "telemetry_sink.test",
+        &name,
+        &serde_json::json!({ "ok": r.ok, "latencyMs": r.latency_ms, "error": r.error }),
+    );
     Ok(Json(r))
 }
 
@@ -3435,6 +3553,7 @@ impl Op {
             Self::Managed(ManagedKind::ClientsSettings, _) => "clients_settings",
             Self::Managed(ManagedKind::FilterSettings, _) => "filter_settings",
             Self::Managed(ManagedKind::KubernetesSettings, _) => "kubernetes_settings",
+            Self::Managed(ManagedKind::TelemetrySink, _) => "telemetry_sink",
         }
     }
     fn deleting(&self) -> bool {

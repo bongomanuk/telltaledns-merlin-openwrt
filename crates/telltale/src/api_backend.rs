@@ -1550,6 +1550,7 @@ impl ApiBackend {
         qtype: u16,
         outcome: crate::explain::Outcome,
         groups: &[String],
+        view: Option<u16>,
     ) -> Vec<telltale_api::model::AnswerRecord> {
         use crate::explain::Outcome;
         let Ok(n) = telltale_proto::NameBuf::from_presentation(name.trim()) else {
@@ -1589,19 +1590,69 @@ impl ApiBackend {
                 }
                 Vec::new()
             }
-            Outcome::Resolved | Outcome::Allowed => {
-                let now = std::time::Instant::now();
-                let entries = self.src.cache.inspect_with_wire(&n, now);
-                let chosen = entries
-                    .iter()
-                    .find(|(e, _)| e.qtype == qtype && !e.dnssec_ok && !e.checking_disabled)
-                    .or_else(|| entries.iter().find(|(e, _)| e.qtype == qtype));
-                match chosen {
-                    Some((e, wire)) => crate::records::decode_answers(wire, e.age_secs),
-                    None => Vec::new(),
-                }
-            }
+            Outcome::Resolved | Outcome::Allowed => match self.explain_cached(&n, qtype, view) {
+                Some((e, wire)) => crate::records::decode_answers(&wire, e.age_secs),
+                None => Vec::new(),
+            },
             Outcome::Refused | Outcome::Special | Outcome::Blocked => Vec::new(),
+        }
+    }
+
+    /// REQ: FLT-013, FLT-007 (ADR-246, ADR-291) — the entry of this node's cache an explanation
+    /// reads (its answer records and the names it points to): for the type asked, the one
+    /// cached for the explained client's routing view (`view`, from the route that would answer)
+    /// without DO or CD, else any one without them, else any. A cached answer keeps no client
+    /// subnet, so one cached per subnet (`ecs = "client"`) is whichever this finds first.
+    fn explain_cached(
+        &self,
+        name: &telltale_proto::NameBuf,
+        qtype: u16,
+        view: Option<u16>,
+    ) -> Option<(telltale_cache::EntryInfo, Vec<u8>)> {
+        let entries = self
+            .src
+            .cache
+            .inspect_with_wire(name, std::time::Instant::now());
+        let of_type = |(e, _): &&(telltale_cache::EntryInfo, Vec<u8>)| e.qtype == qtype;
+        let plain =
+            |(e, _): &&(telltale_cache::EntryInfo, Vec<u8>)| !e.dnssec_ok && !e.checking_disabled;
+        entries
+            .iter()
+            .filter(of_type)
+            .find(|x| plain(x) && view.is_some_and(|v| x.0.view == v))
+            .or_else(|| entries.iter().filter(of_type).find(plain))
+            .or_else(|| entries.iter().find(of_type))
+            .cloned()
+    }
+
+    /// REQ: FLT-007, FLT-013 (ADR-291) — the cached answer an explanation reads the names it
+    /// points to from, or why there is none: this node's cache only (a cluster's other nodes
+    /// may hold other answers), not at a privacy level that hides names, and only a fresh one (a
+    /// stale answer the pipeline may still serve is not read).
+    fn explain_chain_source(
+        &self,
+        name: &str,
+        qtype: u16,
+        view: Option<u16>,
+        privacy: u8,
+    ) -> crate::explain::CachedAnswer {
+        use crate::explain::CachedAnswer;
+        if privacy >= 1 {
+            return CachedAnswer::Unavailable(format!(
+                "query-log privacy level {privacy} hides names, so the names an answer points to are not shown"
+            ));
+        }
+        let Ok(n) = telltale_proto::NameBuf::from_presentation(name.trim()) else {
+            return CachedAnswer::Unavailable("the name can't be looked up in the cache".into());
+        };
+        match self.explain_cached(&n, qtype, view) {
+            None => CachedAnswer::Unavailable(
+                "this node has no cached answer for this name and type (not asked here yet, or evicted): query the name again, then explain it".into(),
+            ),
+            Some((e, _)) if e.age_secs >= e.ttl => CachedAnswer::Unavailable(
+                "the cached answer on this node is no longer fresh, and Explain reads only fresh answers (a block can still apply to a stale answer while it is being served): query the name again, then explain it".into(),
+            ),
+            Some((_, wire)) => CachedAnswer::Wire(wire),
         }
     }
 
@@ -2893,18 +2944,24 @@ impl Backend for ApiBackend {
             site: p.site.as_deref().filter(|s| !s.is_empty()),
         };
         let cfg = self.src.config.load();
-        let e = self
-            .src
-            .pipeline
-            .explain(&req, crate::lists::source_reader(&cfg))
-            .map_err(|e| Problem::invalid(e).hint("Pass a domain name such as ads.example.com."))?;
+        // REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — the names the cached answer points to.
+        // At query-log privacy level 1 and above names are hashed in the log, so none is shown.
+        let privacy = cfg.telemetry.qlog.privacy_level;
+        let cached = |view: Option<u16>| self.explain_chain_source(&p.name, qtype, view, privacy);
+        let e = crate::explain::explain_pipeline(
+            &self.src.pipeline,
+            &req,
+            crate::lists::source_reader(&cfg),
+            &cached,
+        )
+        .map_err(|e| Problem::invalid(e).hint("Pass a domain name such as ads.example.com."))?;
         // REQ: FLT-013, AGT-004 (ADR-183) — at query-log privacy level 2 and above (clients hidden)
         // the node's own knowledge of the client's MAC isn't shown, as the identity's `recognition`
         // isn't; a MAC the caller gave is theirs and comes back.
         let hide_mac = mac.is_none() && cfg.telemetry.qlog.privacy_level >= 2;
         // REQ: FLT-013 (ADR-246, GitHub issue #152) — live answer records from local data or
         // this node's cache.
-        let records = self.explain_records(&e.name, e.qtype, e.outcome, &e.client.groups);
+        let records = self.explain_records(&e.name, e.qtype, e.outcome, &e.client.groups, e.view);
         Ok(Explanation {
             name: e.name,
             qtype: qtype_name(e.qtype),
@@ -2971,6 +3028,19 @@ impl Backend for ApiBackend {
                 source: r.source.to_owned(),
             }),
             records,
+            chain: e
+                .chain
+                .into_iter()
+                .map(|h| telltale_api::model::ExplainChainHop {
+                    name: h.name,
+                    target: h.target,
+                    outcome: label(&h.outcome),
+                    list: h.list,
+                    rule: h.rule.map(str::to_owned),
+                    note: h.note,
+                })
+                .collect(),
+            chain_note: e.chain_note,
             notes: e.notes,
         })
     }
@@ -4053,6 +4123,100 @@ impl Backend for ApiBackend {
             })
         })
     }
+    // REQ: OBS-010 (T59.3, ADR-292) — sends one synthetic test event to external sink `name`.
+    fn telemetry_sink_test(
+        &self,
+        name: &str,
+        by_admin: bool,
+    ) -> telltale_api::BoxFuture<Result<telltale_api::model::SinkTest, Problem>> {
+        let cfg = self.src.config.load_full();
+        let sink = cfg
+            .telemetry
+            .sink
+            .iter()
+            .find(|s| s.name.as_str() == name)
+            .cloned();
+        let node = crate::http::node_name(&cfg);
+        let name = name.to_owned();
+        let data_dir = cfg.node.data_dir.to_string();
+        let proxy = cfg.outbound.proxy.as_deref().map(str::to_owned);
+        let own_file = self.src.file_config.load_full();
+        Box::pin(async move {
+            let s =
+                sink.ok_or_else(|| Problem::not_found(format!("no telemetry sink `{name}`")))?;
+            // REQ: OBS-010 (ADR-179) — refuse reading a credential file outside allowed secret
+            // folders unless this node's own config file defines the identical sink.
+            let defined_in_file = own_file.telemetry.sink.iter().any(|o| o == &s);
+            if !defined_in_file {
+                for (field, p) in s.credential_files() {
+                    if !crate::secret_path::allowed(p.as_str(), &data_dir) {
+                        return Ok(telltale_api::model::SinkTest {
+                            ok: false,
+                            latency_ms: 0,
+                            error: Some(format!("`{field}`: use {}", crate::secret_path::places())),
+                        });
+                    }
+                }
+            }
+            let started = std::time::Instant::now();
+            let res = crate::sinks::send_test_event(&s, proxy.as_deref(), &node).await;
+            let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let res = res.map_err(|e| match &s.tls_ca {
+                Some(ca) if !by_admin && e.contains(ca.as_str()) => {
+                    "the private CA file (`tls_ca`) couldn't be used".to_owned()
+                }
+                _ => e,
+            });
+            Ok(telltale_api::model::SinkTest {
+                ok: res.is_ok(),
+                latency_ms,
+                error: res.err(),
+            })
+        })
+    }
+    // REQ: OBS-010 (T59.3, ADR-292) — live per-sink delivery health on this node (no credentials).
+    fn system_sinks(&self) -> telltale_api::model::SystemSinksView {
+        let cfg = self.src.config.load();
+        let node = crate::http::node_name(&cfg);
+        let items = self
+            .src
+            .sinks
+            .as_ref()
+            .map(|s| {
+                s.health()
+                    .into_iter()
+                    .map(|h| telltale_api::model::SystemSinkRow {
+                        name: h.name,
+                        kind: serde_json::to_value(h.kind)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .unwrap_or_default(),
+                        format: serde_json::to_value(h.format)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .unwrap_or_default(),
+                        streams: h
+                            .streams
+                            .into_iter()
+                            .map(|st| st.label().to_owned())
+                            .collect(),
+                        enabled: h.enabled,
+                        sent_total: h.sent_total,
+                        dropped_total: h.dropped_total,
+                        errors_total: h.errors_total,
+                        spill_bytes: h.spill_bytes,
+                        last_ok_unix: h.last_ok_unix,
+                        last_error: h.last_error,
+                        node: Some(node.clone()),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        telltale_api::model::SystemSinksView {
+            items,
+            missing_nodes: Vec::new(),
+        }
+    }
 
     // REQ: API-002 (T9.12) — a draft upstream asked the root's NS records, as health checks do.
     fn check_upstream(
@@ -4522,6 +4686,16 @@ impl Backend for ApiBackend {
                 &cfg.alerts.destination,
                 &file.alerts.destination,
                 &e.alert_destinations,
+                &mut out,
+            );
+        }
+        // REQ: OBS-010 (T59.3, ADR-292) — external log & SIEM sinks (admin-only, redacted).
+        if want("telemetry_sink") {
+            rows(
+                "telemetry_sink",
+                &cfg.telemetry.sink,
+                &file.telemetry.sink,
+                &e.telemetry_sinks,
                 &mut out,
             );
         }
@@ -6240,6 +6414,7 @@ fn kind_name(k: ManagedKind) -> &'static str {
         ManagedKind::List => crate::managed::LIST,
         ManagedKind::Group => crate::managed::GROUP,
         ManagedKind::AlertDestination => crate::managed::ALERT_DESTINATION,
+        ManagedKind::TelemetrySink => crate::managed::TELEMETRY_SINK,
         ManagedKind::AlertRule => crate::managed::ALERT_RULE,
         ManagedKind::Schedule => crate::managed::SCHEDULE,
         ManagedKind::AnomalyMute => crate::managed::ANOMALY_MUTE,
@@ -6909,6 +7084,12 @@ fn managed_impact(src: &Sources, kind: ManagedKind, name: &str, setting: bool) -
         (ManagedKind::AlertDestination | ManagedKind::AlertRule, _) => {
             "Applies at the next alert check; firing alerts of a changed rule start over.".into()
         }
+        (ManagedKind::TelemetrySink, true) => {
+            "Applies live on every node, with no restart; unchanged sinks keep their buffers and connections.".into()
+        }
+        (ManagedKind::TelemetrySink, false) => {
+            "The sink stops cleanly (or reverts to the config file's definition) with no restart.".into()
+        }
         (ManagedKind::RateLimit, true) => {
             "Applies on the next query, with no restart; every client's count starts over.".into()
         }
@@ -7186,6 +7367,7 @@ fn plan_managed_with(
             | ManagedKind::KubernetesMap
             | ManagedKind::Router
             | ManagedKind::Zone
+            | ManagedKind::TelemetrySink
     ) {
         return plan_override(src, state, w, restored);
     }
@@ -8396,6 +8578,7 @@ fn shape_checked(
         ManagedKind::Upstream => typed::<telltale_config::Upstream>(name, body),
         ManagedKind::List => typed::<telltale_config::FilterList>(name, body),
         ManagedKind::AlertDestination => typed::<telltale_config::AlertDestination>(name, body),
+        ManagedKind::TelemetrySink => typed::<telltale_config::SinkConfig>(name, body),
         _ => Ok(body.clone()),
     }
 }
@@ -8582,6 +8765,111 @@ pub(crate) fn credential_place(
     Ok(())
 }
 
+/// REQ: API-002, OBS-010 (T59.3, ADR-180, ADR-284, ADR-292) — refuses host filesystem paths on
+/// `PUT /api/v1/telemetry/sinks/{name}` (`type = "file"`, `path`, `unix://` syslog, `tls_ca`).
+fn sink_host_path_guard(body: &serde_json::Value) -> Result<(), Problem> {
+    let Some(o) = body.as_object() else {
+        return Ok(());
+    };
+    let non_empty = |k: &str| {
+        o.get(k)
+            .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
+    };
+    let bad_field = if o.get("type").and_then(serde_json::Value::as_str) == Some("file") {
+        Some("type")
+    } else if non_empty("path") {
+        Some("path")
+    } else if o
+        .get("address")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(telltale_config::sink_fields::is_unix_syslog_address)
+    {
+        Some("address")
+    } else if non_empty("tls_ca") {
+        Some("tls_ca")
+    } else {
+        None
+    };
+    if let Some(field) = bad_field {
+        return Err(Problem::new(
+            Code::InvalidConfig,
+            format!("telemetry sink `{field}` can only be set in the configuration file"),
+        )
+        .hint("For API or web UI configuration, use inline `tls_ca_pem`, `token`, `headers`, or network/stdout sink types."));
+    }
+    Ok(())
+}
+
+/// REQ: OBS-010, API-002 (T59.3, ADR-179, ADR-292) — `token_file` and `headers_file` set via the
+/// API must live in an allowed secrets directory.
+fn sink_credential_place(s: &telltale_config::SinkConfig, data_dir: &str) -> Result<(), Problem> {
+    for (field, p) in s.credential_files() {
+        if !crate::secret_path::allowed(p.as_str(), data_dir) {
+            return Err(Problem::new(
+                Code::InvalidConfig,
+                format!("`{field}`: use {}", crate::secret_path::places()),
+            )
+            .hint("Keep the file in a Docker or Compose secret (/run/secrets/), a Kubernetes Secret (the Helm chart's secretMounts, /etc/telltale-secrets/), or the data directory's secrets/ folder, or use inline `token`/`headers`."));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod sink_guard_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn obs_010_sink_host_path_and_secret_folder_guards() {
+        for bad in [
+            json!({"type": "file", "path": "/var/log/a.jsonl"}),
+            json!({"type": "stdout", "path": "/tmp/x"}),
+            json!({"type": "syslog", "address": "unix:///dev/log"}),
+            json!({"type": "webhook", "url": "https://siem.test/v1", "tls_ca": "/etc/ca.pem"}),
+        ] {
+            let err = sink_host_path_guard(&bad).unwrap_err();
+            assert_eq!(err.code, Code::InvalidConfig);
+            assert!(
+                err.detail
+                    .contains("can only be set in the configuration file"),
+                "{}",
+                err.detail
+            );
+        }
+        // Inline PEM CA, inline token, network syslog, stdout all pass host-path guard.
+        for ok in [
+            json!({"type": "stdout"}),
+            json!({"type": "syslog", "address": "tls://siem.test:6514", "tls_ca_pem": "PEM"}),
+            json!({"type": "webhook", "url": "https://siem.test/v1", "token": "t"}),
+        ] {
+            assert!(sink_host_path_guard(&ok).is_ok());
+        }
+
+        // ADR-179 secret-folder check on token_file / headers_file.
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_str().unwrap();
+        let bad_file: telltale_config::SinkConfig = serde_json::from_value(json!({
+            "name": "w", "type": "webhook", "url": "https://siem.test/v1", "token_file": "/etc/passwd"
+        }))
+        .unwrap();
+        assert_eq!(
+            sink_credential_place(&bad_file, data_dir).unwrap_err().code,
+            Code::InvalidConfig
+        );
+
+        let secrets_dir = dir.path().join("secrets");
+        std::fs::create_dir_all(&secrets_dir).unwrap();
+        let good_tok = secrets_dir.join("siem.tok");
+        std::fs::write(&good_tok, "tok").unwrap();
+        let ok_file: telltale_config::SinkConfig = serde_json::from_value(json!({
+            "name": "w", "type": "webhook", "url": "https://siem.test/v1", "token_file": good_tok.to_str().unwrap()
+        }))
+        .unwrap();
+        assert!(sink_credential_place(&ok_file, data_dir).is_ok());
+    }
+}
+
 /// REQ: UPS-011, API-002 (ADR-180) — an upstream group or a client group written through the API
 /// (`entries`, with the write in them) that names what the merge leaves out because it names a
 /// program or a local socket (a plugin upstream, a forward's plugin server, an upstream group left
@@ -8753,10 +9041,30 @@ fn plan_override(
             .iter()
             .find(|d| d.name() == name)
             .and_then(|d| serde_json::to_value(d).ok()),
+        ManagedKind::TelemetrySink => before_cfg
+            .telemetry
+            .sink
+            .iter()
+            .find(|s| s.name() == name)
+            .and_then(|s| serde_json::to_value(s).ok()),
         _ => None,
     };
+    // REQ: API-002, OBS-010 (T59.3, ADR-180, ADR-284, ADR-292) — host filesystem paths
+    // (`type = "file"`, `path`, `unix://` syslog, `tls_ca` file path) can only be set in the
+    // configuration file; use inline `token`, `headers`, and `tls_ca_pem` from the API/UI.
+    if w.kind == ManagedKind::TelemetrySink
+        && let Some(body) = w.body.as_ref()
+    {
+        sink_host_path_guard(body)?;
+    }
     let kept_body = match (w.kind, w.body.as_ref()) {
-        (ManagedKind::Upstream | ManagedKind::List | ManagedKind::AlertDestination, Some(body)) => {
+        (
+            ManagedKind::Upstream
+            | ManagedKind::List
+            | ManagedKind::AlertDestination
+            | ManagedKind::TelemetrySink,
+            Some(body),
+        ) => {
             let (body, put_back) = restore_credentials(w.kind, &name, body, stored_def.as_ref())?;
             restored.merge(put_back);
             Some(body)
@@ -8795,6 +9103,13 @@ fn plan_override(
                 .iter()
                 .find(|u| u.name() == name),
             &mut entries.alert_destinations,
+        )?,
+        ManagedKind::TelemetrySink => override_step(
+            &name,
+            kept_body.as_ref(),
+            file.telemetry.sink.iter().any(|u| u.name() == name),
+            before_cfg.telemetry.sink.iter().find(|u| u.name() == name),
+            &mut entries.telemetry_sinks,
         )?,
         ManagedKind::AlertRule => override_step(
             &name,
@@ -8868,6 +9183,12 @@ fn plan_override(
     {
         credential_place(d, own.node.data_dir.as_str())?;
     }
+    if w.kind == ManagedKind::TelemetrySink
+        && let Some((_, crate::managed::Ovr::Set(s))) =
+            entries.telemetry_sinks.iter().find(|(n, _)| *n == name)
+    {
+        sink_credential_place(s, own.node.data_dir.as_str())?;
+    }
     // REQ: UPS-011, API-002 (ADR-180) — the node's own files say which plugin upstreams exist.
     left_out_guard(w.kind, &name, &own, &entries)?;
     let merged =
@@ -8909,6 +9230,7 @@ fn plan_override(
         ManagedKind::UpstreamGroup => named_json(&merged.upstream_group, &name),
         ManagedKind::List => named_json(&merged.list, &name),
         ManagedKind::AlertDestination => named_json(&merged.alerts.destination, &name),
+        ManagedKind::TelemetrySink => named_json(&merged.telemetry.sink, &name),
         ManagedKind::AlertRule => named_json(&merged.alerts.rule, &name),
         ManagedKind::Schedule => named_json(&merged.schedule, &name),
         ManagedKind::Router => named_json(&merged.router, &name),
@@ -9854,6 +10176,7 @@ fn keep_in_git(
         ManagedKind::List => "list",
         ManagedKind::Group => "group",
         ManagedKind::AlertDestination => "alerts.destination",
+        ManagedKind::TelemetrySink => "telemetry.sink",
         ManagedKind::AlertRule => "alerts.rule",
         ManagedKind::Schedule => "schedule",
         ManagedKind::AnomalyMute => "anomaly_mute",
@@ -11503,6 +11826,10 @@ mod rule_device_tests;
 #[cfg(test)]
 #[path = "api_backend_explain_mac_tests.rs"]
 mod explain_mac_tests;
+
+#[cfg(test)]
+#[path = "api_backend_explain_chain_tests.rs"]
+mod explain_chain_tests;
 
 // REQ: FLT-006, API-010, AGT-004 (ADR-183) — an identity says how its address is recognized, and
 // by which MAC, to who may see MACs.

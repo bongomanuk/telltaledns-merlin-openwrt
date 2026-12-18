@@ -29,10 +29,11 @@ telltale-git = { version = "0.13.0", path = "../telltale-git" }
 blake3 = "1.8.7"
 arc-swap = "1.9.2"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "tower-log"] }
-# REQ: API-003 (ADR-149) — the API listener over TLS (and a plain-HTTP redirect on the same
-# port) serves connections itself; hyper and hyper-util are already in the tree (axum,
-# telltale-net, telltale-cluster).
-hyper = { version = "1.11.1", default-features = false, features = ["server", "http1"] }
+# REQ: API-003 (ADR-149), OBS-010 (ADR-292) — the API listener over TLS (and a plain-HTTP
+# redirect on the same port) and keep-alive event sink webhooks use hyper/http-body-util,
+# already in the tree (axum, telltale-filter, telltale-net, telltale-cluster).
+http-body-util = "0.1.5"
+hyper = { version = "1.11.1", default-features = false, features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio", "service"] }
 # REQ: API-003 (ADR-149) — the API's self-signed certificate; already in the tree
 # (telltale-cluster's PKI).

@@ -3,3 +3,15 @@ MA-L,F0EE7A,"Apple, Inc.",1 Infinite Loop Cupertino CA US 95014
 MA-L,D04D2C,"Roku, Inc.",Los Gatos CA US
 MA-L,C85CE2,IEEE Registration Authority,445 Hoes Lane Piscataway NJ US 08554
 MA-L,ZZZZZZ,Not a prefix,
+MA-S,001199,Wrong Registry Co,Nowhere
+MA-L,001122,"Acme Alpha Networks, Ltd.",1 Road Somewhere
+MA-L,001123,"Acme Beta Networks, Ltd.",2 Road Somewhere
+MA-L,001124,Acme Beta Networks GmbH,3 Road Somewhere
+MA-L,001125,Acme Alpha Labs,4 Road Somewhere
+MA-L,001126,Acme Alpine,5 Road Somewhere
+MA-L,0011FF,Müller Elektronik GmbH,Hamburg DE
+MA-L,3C0001,株式会社 サンプル,Tokyo JP
+MA-L,00AA00,Zäééééééééééééééééééé Überlänge,Long name with two-byte letters
+MA-L,00AA01,Abcdefghij Klmnopqrst Uvwxyzabcdefghij Klmnopqrst,Long name with one-byte letters
+MA-L,020000,Locally Flagged,Private bit set: no lookup reaches it
+MA-L,0C0001,Bare Prefix Only,No MA-M children

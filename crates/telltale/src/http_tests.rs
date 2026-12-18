@@ -104,6 +104,7 @@ pub(crate) fn sources_in(dir: &std::path::Path) -> Sources {
         shadow: Arc::new(crate::shadow::Shadow::new(0, 0)),
         traces: Arc::default(),
         client_history: Arc::default(),
+        sinks: None,
     }
 }
 

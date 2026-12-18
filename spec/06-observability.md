@@ -104,6 +104,9 @@ A custom, append-only columnar segment format optimized for "filter by time, cli
 | `telltale_blocked_total` | counter | `node, group, list` (cardinality bounded by #lists) |
 | `telltale_client_queries_total` | counter | `node, client` **opt-in**, top-N capped (default off; N=100) |
 | `telltale_telemetry_dropped_total`, `telltale_qlog_write_seconds`, `telltale_qlog_bytes` | | `node` |
+| `telltale_sink_dropped_total`, `telltale_sink_errors_total` (OBS-010, ADR-292) | counter | `sink` |
+| `telltale_sink_sent_total` (OBS-010, ADR-292) | counter | `sink, stream` |
+| `telltale_sink_spill_bytes` (OBS-010, ADR-292) | gauge | `sink` |
 | `telltale_cluster_snapshot_lag`, `telltale_cluster_peer_up`, `telltale_cluster_role` | gauge | `node, peer` |
 | `telltale_federated_refused_total` (CLU-004, ADR-174) | counter | `reason` (`waits`, `spent`, `ceiling`, `bytes`) |
 | `telltale_cluster_join_refused_total` (CLU-009) | counter | `reason` (`secret`, `limit`, `request`) |
@@ -125,7 +128,7 @@ A custom, append-only columnar segment format optimized for "filter by time, cli
 ### Others
 - **OTLP (P1):** the same metric set via OTLP/HTTP; optional QueryEvent export as OTel logs.
 - **dnstap (P1):** CLIENT_QUERY/CLIENT_RESPONSE and FORWARDER_QUERY/RESPONSE messages over Frame Streams (Unix or TCP), with sampling.
-- **Sinks (P1):** JSON-lines file (rotated), syslog RFC 5424 (UDP/TCP/TLS), and batched HTTP webhook (e.g., Loki, Elastic, Splunk HEC) with retry and a disk spill cap.
+- **Sinks (P1, ADR-292):** JSON-lines file (rotated), container `stdout` JSONL, syslog RFC 5424 (`udp://`, `tcp://`, `tls://`, `unix://`; `json` or `cef`), and batched HTTP webhook (`json_lines`, `json_array`, `otlp_logs`, `splunk_hec`, `loki`, `elastic_bulk`) with retry, compression (`gzip`/`zstd`), HTTP keep-alive, disk spill cap, selectable streams (`queries`, `audit`, `anomalies`, `annotations`), live hot reload, and full API/UI parity with GitOps guardrails (`ADR-284`).
 - **Grafana:** ship `deploy/grafana/telltale-dashboard.json` built on the Prometheus metrics.
 
 ### 5.1 Exemplars and traces (OBS-017, ADR-110)

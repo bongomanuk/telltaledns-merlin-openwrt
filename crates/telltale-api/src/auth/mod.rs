@@ -402,6 +402,19 @@ struct Failures {
     locked_until: u64,
 }
 
+/// REQ: OBS-010 (T59.2, ADR-292) — non-blocking hook called after an audit entry is persisted.
+pub type AuditHook = Arc<dyn Fn(&telltale_store::state::AuditEntry) + Send + Sync>;
+
+struct AuditHookSlot(std::sync::OnceLock<AuditHook>);
+
+impl std::fmt::Debug for AuditHookSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("AuditHookSlot")
+            .field(&self.0.get().is_some())
+            .finish()
+    }
+}
+
 /// The authentication service.
 #[derive(Debug)]
 pub struct Auth {
@@ -434,6 +447,8 @@ pub struct Auth {
     request_key: Mutex<[u8; 32]>,
     /// REQ: API-002, AGT-003 (ADR-181) — the configuration changes running on this node.
     write_gate: Arc<crate::config_api::WriteGate>,
+    /// REQ: OBS-010 (T59.2, ADR-292) — non-blocking audit sink fan-out hook.
+    audit_hook: AuditHookSlot,
 }
 
 /// A slot for one password check; given back when dropped.
@@ -519,7 +534,14 @@ impl Auth {
             proxy_hint: routes::ProxyHint::new(),
             request_key: Mutex::new(rand::random()),
             write_gate: Arc::new(crate::config_api::WriteGate::new()),
+            audit_hook: AuditHookSlot(std::sync::OnceLock::new()),
         }
+    }
+
+    /// REQ: OBS-010 (T59.2, ADR-292) — installs a non-blocking observer notified on every
+    /// persisted audit log entry (external SIEM sinks).
+    pub fn set_audit_hook(&self, hook: AuditHook) {
+        let _ = self.audit_hook.0.set(hook);
     }
 
     /// REQ: API-002, AGT-003 (ADR-181) — the configuration changes running on this node: the
@@ -1537,14 +1559,21 @@ impl Auth {
             detail: &detail,
             reason: who.reason.as_deref(),
         };
-        if let Err(e) = self.state.audit_append(&entry) {
-            tracing::error!(action, target, "audit log write failed: {e}");
-            let mut gap = self
-                .audit_gap
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let missed = gap.as_ref().map_or(0, |(n, _)| *n) + 1;
-            *gap = Some((missed, e.to_string()));
+        match self.state.audit_append(&entry) {
+            Ok(saved) => {
+                if let Some(hook) = self.audit_hook.0.get() {
+                    hook(&saved);
+                }
+            }
+            Err(e) => {
+                tracing::error!(action, target, "audit log write failed: {e}");
+                let mut gap = self
+                    .audit_gap
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let missed = gap.as_ref().map_or(0, |(n, _)| *n) + 1;
+                *gap = Some((missed, e.to_string()));
+            }
         }
     }
 

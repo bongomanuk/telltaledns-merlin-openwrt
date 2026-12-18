@@ -12274,6 +12274,28 @@
         }
       }
     },
+    "/api/v1/system/sinks": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Live delivery health of external log & SIEM event sinks (OBS-010, T59.3, ADR-292).",
+        "description": "Reports per-sink counts (`sentTotal`, `droppedTotal`, `errorsTotal`, `spillBytes`), last\nsuccessful delivery time, and last error across the node or cluster. Never includes\ncredentials or secret URLs.",
+        "operationId": "system_sinks",
+        "responses": {
+          "200": {
+            "description": "Per-sink delivery health across the node or cluster.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SystemSinksView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/system/support-package": {
       "post": {
         "tags": [
@@ -12407,6 +12429,277 @@
           },
           "403": {
             "description": "Needs the admin role.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/telemetry/sinks/{name}": {
+      "put": {
+        "tags": [
+          "config"
+        ],
+        "summary": "Add or change an external log / SIEM event sink (OBS-010, T59.3, ADR-292).",
+        "description": "The body has the same fields as `[[telemetry.sink]]` in `telltale.toml` (the name comes from\nthe path). Host filesystem paths (`type = \"file\"`, `path`, `unix://` syslog, `tls_ca` file\npath) can only be set in the configuration file (422); use inline `token`, `headers`, and\n`tls_ca_pem` from the API or web UI. Administrators only (agents are refused).",
+        "operationId": "put_telemetry_sink",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The sink name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dryRun",
+            "in": "query",
+            "description": "Validate and report the change without applying it.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "simulate",
+            "in": "query",
+            "description": "REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,\n`7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the\nchange would have done to those queries (`simulation`). `auto`: only when\n`[simulate] plans_by_default` is on.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "simulateUntil",
+            "in": "query",
+            "description": "REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).\nDefault now.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Applied live without restarting (or, with dryRun, what would change).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigChange"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires administrator role.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Managed by GitOps (`gitops_managed`), or `Idempotency-Key` conflict.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "The configuration changed since the If-Match version.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid sink configuration or host-file path supplied via API.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes running at once.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "config"
+        ],
+        "summary": "Remove or hide an external log / SIEM event sink (OBS-010, T59.3, ADR-292).",
+        "description": "Administrators only (agents are refused).",
+        "operationId": "delete_telemetry_sink",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The sink name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dryRun",
+            "in": "query",
+            "description": "Validate and report the change without applying it.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "simulate",
+            "in": "query",
+            "description": "REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,\n`7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the\nchange would have done to those queries (`simulation`). `auto`: only when\n`[simulate] plans_by_default` is on.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "simulateUntil",
+            "in": "query",
+            "description": "REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).\nDefault now.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Removed live without restarting.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigChange"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires administrator role.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No sink by that name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Managed by GitOps (`gitops_managed`), or `Idempotency-Key` conflict.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes running at once.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/telemetry/sinks/{name}/test": {
+      "post": {
+        "tags": [
+          "config"
+        ],
+        "summary": "Send one synthetic test event to an external log / SIEM sink (OBS-010, T59.3, ADR-292).",
+        "description": "Runs from this node with a 5-second timeout and returns delivery status and latency. Allowed\neven under `GitOps` authority (`ADR-048`). Administrators only (agents are refused).",
+        "operationId": "test_telemetry_sink",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The sink name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Delivered, or why not.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SinkTest"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires administrator role.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No sink by that name.",
             "content": {
               "application/json": {
                 "schema": {
@@ -18579,6 +18872,55 @@
           }
         }
       },
+      "ExplainChainHop": {
+        "type": "object",
+        "description": "REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — one name a cached answer points to with a\nCNAME record, and what the server does with it.",
+        "required": [
+          "name",
+          "target",
+          "outcome"
+        ],
+        "properties": {
+          "list": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The list that decides, or the quick rule (`quick rule: ...`).",
+            "example": "ads"
+          },
+          "name": {
+            "type": "string",
+            "description": "The name that has the CNAME record.",
+            "example": "wl.spotify.com"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A short remark: the listed name that matched (and its line, for a blocked name), why\nthe name wasn't checked, or that earlier names are left out."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`blocked` (this name replaces the answer with the block answer), `allowed` (a quick rule\nor an allow rule decides for it), `resolved` (no rule applies) or `not_checked` (an\nearlier name already blocked the answer, or blocking is paused).",
+            "example": "blocked"
+          },
+          "rule": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What kind of rule decides: `domain`, `modifier`, `regex` or `quick`.",
+            "example": "domain"
+          },
+          "target": {
+            "type": "string",
+            "description": "The name it points to.",
+            "example": "thirdparty.bnc.lt"
+          }
+        }
+      },
       "ExplainClient": {
         "type": "object",
         "required": [
@@ -18820,6 +19162,20 @@
                 "type": "null"
               }
             ]
+          },
+          "chain": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExplainChainHop"
+            },
+            "description": "REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — the names this name's cached answer\npoints to (its CNAME records, in answer order), each decided as the server decides a CNAME\ntarget: quick rules first, then the lists. The first blocked name replaces the answer\nand later ones are not checked. Read from this node's cache, so it is empty (see\n`chainNote`) when the answer isn't cached here. `outcome` stays about the queried name; a\nblocked name leads `summary`. The answer filter (`answers`) isn't part of it."
+          },
+          "chainNote": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "REQ: FLT-007, FLT-013 (ADR-291) — why `chain` is empty (or cut short): no cached answer on\nthis node, one that is no longer fresh, a name hidden by the query-log privacy level, an outcome that\nisn't an upstream answer, or no CNAME in the answer."
           },
           "client": {
             "$ref": "#/components/schemas/ExplainClient"
@@ -27408,6 +27764,32 @@
           }
         }
       },
+      "SinkTest": {
+        "type": "object",
+        "description": "REQ: OBS-010 (T59.3, ADR-292) — result of `POST /api/v1/telemetry/sinks/{name}/test`.",
+        "required": [
+          "ok",
+          "latencyMs"
+        ],
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it wasn't delivered (credentials scrubbed)."
+          },
+          "latencyMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Round-trip delivery time in milliseconds.",
+            "minimum": 0
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      },
       "SiteGroups": {
         "type": "object",
         "description": "REQ: FLT-005 (ADR-220) — the groups a device gets at one site: the one a node of that site\nannounces (`[cluster] site` as it was when the node created or joined the cluster).",
@@ -28001,6 +28383,102 @@
             "type": "string",
             "description": "TelltaleDNS version.",
             "example": "0.1.0"
+          }
+        }
+      },
+      "SystemSinkRow": {
+        "type": "object",
+        "description": "REQ: OBS-010 (T59.3, ADR-292) — live delivery health of one external event sink on one node.\nContains zero credentials or secret URLs.",
+        "required": [
+          "name",
+          "type",
+          "format",
+          "streams",
+          "enabled",
+          "sentTotal",
+          "droppedTotal",
+          "errorsTotal",
+          "spillBytes"
+        ],
+        "properties": {
+          "droppedTotal": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "errorsTotal": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "format": {
+            "type": "string"
+          },
+          "lastError": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lastOkUnix": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "node": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sentTotal": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "spillBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "streams": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "type": {
+            "type": "string"
+          }
+        }
+      },
+      "SystemSinksView": {
+        "type": "object",
+        "description": "REQ: OBS-010 (T59.3, ADR-292) — response of `GET /api/v1/system/sinks` (federated across\ncluster nodes).",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SystemSinkRow"
+            }
+          },
+          "missingNodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },

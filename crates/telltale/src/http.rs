@@ -128,6 +128,8 @@ pub(crate) struct Sources {
     /// REQ: OBS-001, OBS-004 (ADR-218) — the node's client-ID history as this process holds it:
     /// which `client_ref` was which device when, the key to naming this node's own query-log rows.
     pub(crate) client_history: Arc<crate::client_ids::History>,
+    /// REQ: OBS-010 (T59.1, ADR-292) — live external event sink manager (hot-reloadable).
+    pub(crate) sinks: Option<Arc<crate::sinks::SinkManager>>,
 }
 
 /// REQ: UPS-011, CLU-003 (ADR-251) — what a node runs and what it publishes, as one value: the
@@ -1195,6 +1197,62 @@ fn render_annotations(w: &mut PromWriter, src: &Sources) {
     }
 }
 
+/// REQ: OBS-010 (T9.19, T59.2, ADR-292) — Prometheus metrics for external event sinks.
+fn render_sinks(w: &mut PromWriter, sinks: &crate::sinks::SinkManager) {
+    let drops = sinks.drops();
+    if !drops.is_empty() {
+        let f = w.family(
+            "telltale_sink_dropped_total",
+            "counter",
+            "Events an event sink dropped: its buffer was full, or its collector refused a batch (and it couldn't be kept on disk).",
+        );
+        for (name, n) in &drops {
+            f.sample(
+                "telltale_sink_dropped_total",
+                &[("sink", name.as_str())],
+                *n,
+            );
+        }
+    }
+    let sent = sinks.sent();
+    if !sent.is_empty() {
+        let f = w.family(
+            "telltale_sink_sent_total",
+            "counter",
+            "Events successfully delivered by each event sink, by stream.",
+        );
+        for (name, stream, n) in &sent {
+            f.sample(
+                "telltale_sink_sent_total",
+                &[("sink", name.as_str()), ("stream", *stream)],
+                *n,
+            );
+        }
+    }
+    let errors = sinks.errors();
+    if !errors.is_empty() {
+        let f = w.family(
+            "telltale_sink_errors_total",
+            "counter",
+            "Transport, HTTP, or write errors encountered by each event sink.",
+        );
+        for (name, n) in &errors {
+            f.sample("telltale_sink_errors_total", &[("sink", name.as_str())], *n);
+        }
+    }
+    let spill = sinks.spill_bytes();
+    if !spill.is_empty() {
+        let f = w.family(
+            "telltale_sink_spill_bytes",
+            "gauge",
+            "Current bytes queued on disk in each webhook sink's spill file.",
+        );
+        for (name, n) in &spill {
+            f.sample("telltale_sink_spill_bytes", &[("sink", name.as_str())], *n);
+        }
+    }
+}
+
 fn render_process(w: &mut PromWriter, src: &Sources) {
     w.family("telltale_build_info", "gauge", "Build information.")
         .sample(
@@ -1219,21 +1277,9 @@ fn render_process(w: &mut PromWriter, src: &Sources) {
         "1 if a newer build exists on this build's channel (from the signed release index).",
     )
     .sample("telltale_update_available", &[], u64::from(available));
-    // REQ: OBS-010 (T9.19) — events each sink dropped.
-    let drops = crate::sinks::drops();
-    if !drops.is_empty() {
-        let f = w.family(
-            "telltale_sink_dropped_total",
-            "counter",
-            "Query events an event sink dropped: its buffer was full, or its collector refused a batch (and it couldn't be kept on disk).",
-        );
-        for (name, n) in &drops {
-            f.sample(
-                "telltale_sink_dropped_total",
-                &[("sink", name.as_str())],
-                *n,
-            );
-        }
+    // REQ: OBS-010 (T9.19, T59.1, T59.2, ADR-292) — event sink delivery counters and spill gauge.
+    if let Some(sinks) = &src.sinks {
+        render_sinks(w, sinks);
     }
     // REQ: OBS-007 (review 04-08) — dnstap copies that never reached the reader.
     if let Some(tap) = src.pipeline.dnstap.get() {

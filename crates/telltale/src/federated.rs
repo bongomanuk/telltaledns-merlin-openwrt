@@ -180,6 +180,8 @@ enum Read {
     Health,
     /// REQ: OBS-020 — the peer's own probes (older peers don't know it).
     Probes,
+    /// REQ: OBS-010 (T59.3, ADR-292) — live external event sink health on this node (older peers don't know it).
+    SystemSinks,
     /// REQ: OBS-030 — the peer's own exemplars (older peers don't know it).
     Exemplars {
         from_us: u64,
@@ -393,6 +395,7 @@ fn answer(b: &dyn Backend, r: Read) -> Result<Vec<u8>, String> {
         Read::Anomalies { since_s } => serde_json::to_vec(&b.anomalies(since_s)),
         Read::Health => serde_json::to_vec(&b.health()),
         Read::Probes => serde_json::to_vec(&b.probes()),
+        Read::SystemSinks => serde_json::to_vec(&b.system_sinks()),
         Read::SloParts { q } => serde_json::to_vec(&b.slo_parts(&q)),
         Read::HeatmapKey { q } => serde_json::to_vec(&b.heatmap_key(&q).map_err(text)?),
         Read::HeatmapNetwork { q } => serde_json::to_vec(&b.heatmap_network(&q)),
@@ -2770,6 +2773,28 @@ impl Backend for Federated {
         by_admin: bool,
     ) -> telltale_api::BoxFuture<Result<telltale_api::model::AlertTest, Problem>> {
         self.local.alert_test(name, by_admin)
+    }
+    fn telemetry_sink_test(
+        &self,
+        name: &str,
+        by_admin: bool,
+    ) -> telltale_api::BoxFuture<Result<telltale_api::model::SinkTest, Problem>> {
+        self.local.telemetry_sink_test(name, by_admin)
+    }
+    // REQ: OBS-010 (T59.3, ADR-292) — live per-sink delivery health across every cluster node.
+    fn system_sinks(&self) -> telltale_api::model::SystemSinksView {
+        let mut items = Vec::new();
+        if self.with_me() {
+            items.extend(self.local.system_sinks().items);
+        }
+        for part in self.everyone::<telltale_api::model::SystemSinksView>(|| Read::SystemSinks) {
+            items.extend(part.items);
+        }
+        items.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.node.cmp(&b.node)));
+        telltale_api::model::SystemSinksView {
+            items,
+            missing_nodes: self.missing_nodes(),
+        }
     }
     // REQ: API-002 (T9.12) — checks run where the request landed.
     fn check_upstream(

@@ -54,7 +54,7 @@ pub(crate) const MAX_ROWS: usize = 500;
 /// compile until placed); the one-section kinds are placed by [`present_singles`], which is not
 /// checked by the compiler, so a test (`ops_005_every_managed_kind_is_compared`) holds the list to
 /// [`kind_name`]'s.
-pub(crate) const KINDS: [&str; 37] = [
+pub(crate) const KINDS: [&str; 38] = [
     "client",
     "record",
     "forward",
@@ -66,6 +66,7 @@ pub(crate) const KINDS: [&str; 37] = [
     "schedule",
     "anomaly_mute",
     "alert_destination",
+    "telemetry_sink",
     "alert_rule",
     "router",
     "zone",
@@ -106,6 +107,7 @@ const fn kind_name(kind: ManagedKind) -> &'static str {
         ManagedKind::List => "list",
         ManagedKind::Group => "group",
         ManagedKind::AlertDestination => "alert_destination",
+        ManagedKind::TelemetrySink => "telemetry_sink",
         ManagedKind::AlertRule => "alert_rule",
         ManagedKind::Schedule => "schedule",
         ManagedKind::AnomalyMute => "anomaly_mute",
@@ -368,6 +370,7 @@ impl<'a> Side<'a> {
             "schedule" => named(items(&cfg.schedule, |_| true)),
             "anomaly_mute" => named(items(&cfg.anomaly_mute, |_| true)),
             "alert_destination" => named(items(&cfg.alerts.destination, |_| true)),
+            "telemetry_sink" => named(items(&cfg.telemetry.sink, |_| true)),
             "alert_rule" => named(items(&cfg.alerts.rule, |_| true)),
             "router" => named(items(&cfg.router, |_| true)),
             "zone" => named(items(&cfg.zone, |_| true)),
@@ -583,6 +586,7 @@ fn stored_rows(e: &Entries) -> Vec<Stored> {
         lists,
         groups,
         alert_destinations,
+        telemetry_sinks,
         alert_rules,
         schedules,
         anomaly_mutes,
@@ -670,6 +674,10 @@ fn stored_rows(e: &Entries) -> Vec<Stored> {
         Stored {
             kind: "alert_destination",
             rows: vals(alert_destinations),
+        },
+        Stored {
+            kind: "telemetry_sink",
+            rows: vals(telemetry_sinks),
         },
         Stored {
             kind: "alert_rule",

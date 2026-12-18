@@ -10,9 +10,11 @@ use std::net::IpAddr;
 use serde::Serialize;
 use telltale_config::BlockMode;
 use telltale_filter::explain::{Explained, explain as explain_rules};
-use telltale_filter::matcher::{ClientCtx, Tier};
+use telltale_filter::matcher::{Attribution, ClientCtx, Decision, RuleRef, Scratch, Tier};
 use telltale_policy::{ClientTable, IdSource, Neighbors, Pause, RewriteTarget, Special, Workloads};
-use telltale_proto::{NameBuf, Query, build_query, class, parse_query, rcode};
+use telltale_proto::{
+    NameBuf, Query, Section, build_query, class, parse_query, rcode, read_name, records, rtype,
+};
 use telltale_upstream::Question;
 
 use crate::pipeline::{Dynamic, FilterState, Pipeline, ScheduleNow, unix_now};
@@ -51,8 +53,71 @@ pub(crate) struct Explanation {
     /// The upstream group a forwarded query goes to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) route: Option<RouteInfo>,
+    /// REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — the names this node's cached answer
+    /// points to (its CNAME records, in answer order), each decided the way the pipeline decides
+    /// a CNAME target. Empty with a `chain_note` when the answer can't be read.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) chain: Vec<ChainHop>,
+    /// REQ: FLT-007, FLT-013 (ADR-291) — why `chain` is empty, or cut short.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) chain_note: Option<String>,
+    /// The routing view of the upstream group the query goes to: which cached entry is this
+    /// client's (REQ: FLT-007, ADR-291). Not part of the explanation's text.
+    #[serde(skip)]
+    pub(crate) view: Option<u16>,
     pub(crate) notes: Vec<String>,
 }
+
+/// REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — what happens to one name a cached answer
+/// points to.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ChainHop {
+    /// The name that has the CNAME record.
+    pub(crate) name: String,
+    /// The name it points to.
+    pub(crate) target: String,
+    pub(crate) outcome: HopOutcome,
+    /// The list, or `quick rule: ...`, that decides.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) list: Option<String>,
+    /// `domain`, `modifier`, `regex` or `quick`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) rule: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) note: Option<String>,
+}
+
+/// REQ: FLT-007, FLT-013 (ADR-291) — a CNAME target's verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HopOutcome {
+    /// The answer is replaced by the block answer because of this name.
+    Blocked,
+    /// A quick allow or an allow rule decides for this name.
+    Allowed,
+    /// No rule applies (or no filter is loaded).
+    Resolved,
+    /// Not decided: an earlier name already blocked the answer, or blocking is paused.
+    NotChecked,
+}
+
+/// REQ: FLT-007, FLT-013 (ADR-291) — the answer the chain is read from.
+#[derive(Debug)]
+pub(crate) enum CachedAnswer {
+    /// The wire answer this node has cached for the explained name and type.
+    Wire(Vec<u8>),
+    /// Why there is none to read (said to the user in `chain_note`).
+    Unavailable(String),
+}
+
+/// Reads the cached answer of the explained name for a routing view (`None`: no route chose one).
+/// A reader that has no cache, such as the offline `telltale explain`, says why it can't.
+pub(crate) type CachedReader<'a> = &'a dyn Fn(Option<u16>) -> CachedAnswer;
+
+/// The most CNAME targets decided, as many as an answer's records are decoded for (`records.rs`).
+const MAX_CHAIN_SCAN: usize = 64;
+/// The most hops an explanation lists, always with the blocking one.
+const MAX_CHAIN_SHOWN: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -180,13 +245,80 @@ pub(crate) struct State<'a> {
     pub(crate) schedules: &'a ScheduleNow,
 }
 
-/// Explains `req` against `st`, reading list sources through `source(list name)`.
+/// Explains `req` against `st`, reading list sources through `source(list name)`. Without a cache
+/// to read: `chain` is empty (REQ: FLT-007, ADR-291).
 // REQ: FLT-013
-#[allow(clippy::too_many_lines)] // the pipeline's steps, in order
 pub(crate) fn explain(
     st: &State<'_>,
     req: &Request<'_>,
     source: impl Fn(&str) -> Option<Vec<u8>>,
+) -> Result<Explanation, String> {
+    let mut e = explain_with(st, req, source, &|_| {
+        CachedAnswer::Unavailable("there is no cache to read here".into())
+    })?;
+    // What this says is for a running node; the command line's output stays as it was.
+    e.chain_note = None;
+    Ok(e)
+}
+
+/// [`explain`], with the cached answer of the explained name read through `cached` for the names
+/// it points to (REQ: FLT-007, FLT-013, ADR-291): the chain is decided here, with the identity,
+/// the list mask, the pause and the quick rules the explanation already works from.
+pub(crate) fn explain_with(
+    st: &State<'_>,
+    req: &Request<'_>,
+    source: impl Fn(&str) -> Option<Vec<u8>>,
+    cached: CachedReader<'_>,
+) -> Result<Explanation, String> {
+    let mut e = explain_steps(st, req, &source, cached)?;
+    if e.chain.is_empty() && e.chain_note.is_none() {
+        e.chain_note = Some(chain_ineligible(e.outcome).into());
+    }
+    Ok(e)
+}
+
+/// [`explain_with`] on a running pipeline's state: what `GET /api/v1/explain` answers with.
+/// (`Pipeline::explain` is the same without a cache to read.)
+pub(crate) fn explain_pipeline(
+    p: &Pipeline,
+    req: &Request<'_>,
+    source: impl Fn(&str) -> Option<Vec<u8>>,
+    cached: CachedReader<'_>,
+) -> Result<Explanation, String> {
+    let dynamic = p.current();
+    let filter = p.filter.load();
+    let schedules = p.schedules.load();
+    let st = State {
+        dynamic: &dynamic,
+        filter: filter.as_deref(),
+        neighbors: &p.neighbors,
+        workloads: &p.workloads,
+        pause: &p.pause,
+        schedules: &schedules,
+    };
+    explain_with(&st, req, source, cached)
+}
+
+/// REQ: FLT-007 (ADR-291) — why an outcome that reads no cached answer has no chain.
+fn chain_ineligible(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Blocked => "the name itself is blocked, so no answer is fetched for it",
+        Outcome::Refused => "the query is refused, so no answer is fetched for it",
+        Outcome::Special | Outcome::Local => {
+            "this answer is made here and not fetched, so it points to no other names"
+        }
+        Outcome::Allowed | Outcome::Resolved => {
+            "this answer comes from a rewrite or a list rule and not from a fetched answer, so there is no cached answer to read"
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)] // the pipeline's steps, in order
+fn explain_steps(
+    st: &State<'_>,
+    req: &Request<'_>,
+    source: &impl Fn(&str) -> Option<Vec<u8>>,
+    cached: CachedReader<'_>,
 ) -> Result<Explanation, String> {
     let name = NameBuf::from_presentation(req.name).map_err(|e| format!("name: {e}"))?;
     let mut buf = [0u8; 512];
@@ -279,6 +411,9 @@ pub(crate) fn explain(
         paused_until: None,
         filter: None,
         route: None,
+        chain: Vec::new(),
+        chain_note: None,
+        view: None,
         notes: Vec::new(),
     };
     // REQ: FLT-005 (ADR-220) — the answer says whose groups it gives.
@@ -420,6 +555,7 @@ pub(crate) fn explain(
     // Step 7+: where a forwarded query goes.
     let groups = clients.group_names(ident);
     let selection = st.dynamic.router.select(&Question::from_query(&q), groups);
+    e.view = selection.as_ref().map(|s| s.view);
     // Same rules as the pipeline's `resolve_or_defer`.
     if special == Some(Special::PrivatePtr)
         && crate::pipeline::private_ptr_answered_here(selection.as_ref())
@@ -449,13 +585,338 @@ pub(crate) fn explain(
         e.notes
             .push("no upstream group serves this query: answered REFUSED".into());
     }
+    // REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — the names this node's cached answer
+    // points to, each decided as the pipeline decides a CNAME target.
+    if matches!(e.outcome, Outcome::Resolved | Outcome::Allowed) {
+        let cx = ChainCx {
+            policy,
+            filter: st.filter,
+            clients,
+            ident,
+            client: req.client,
+            client_id: req.client_id,
+            device: device.as_deref(),
+            group,
+            pause: st.pause,
+            qtype: req.qtype,
+        };
+        let answer = cached(e.view);
+        fill_chain(&mut e, &cx, answer, source);
+    }
     if st.filter.is_some() {
-        e.notes.push(
-            "CNAME targets in the upstream answer are checked too (FLT-007); explain a target name to see its rules"
-                .into(),
-        );
+        e.notes.push(if e.chain.is_empty() {
+            "CNAME targets in the upstream answer are checked too (FLT-007); any target can be explained by its name".into()
+        } else {
+            "CNAME targets in the upstream answer are checked too (FLT-007); the names this node's cached answer points to are in `chain`, and any target can be explained by its name".into()
+        });
     }
     Ok(e)
+}
+
+/// What deciding a CNAME target reads (the same inputs as the explanation's own decision).
+struct ChainCx<'a> {
+    policy: &'a crate::pipeline::Policy,
+    filter: Option<&'a FilterState>,
+    clients: &'a ClientTable,
+    ident: telltale_policy::Identity,
+    client: IpAddr,
+    client_id: Option<&'a str>,
+    device: Option<&'a str>,
+    group: &'a telltale_policy::Group,
+    pause: &'a Pause,
+    qtype: u16,
+}
+
+/// What walking an answer's CNAME records found.
+#[derive(Default)]
+struct ChainWalk {
+    hops: Vec<ChainHop>,
+    /// The hop that blocks the answer, and what blocks it, in words.
+    blocked: Option<(usize, String)>,
+    /// The answer has more CNAME records than are decided.
+    more: bool,
+    /// The answer could not be read, or only up to a point.
+    unreadable: bool,
+}
+
+/// REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — fills `e.chain` (and says in the summary
+/// when a name the answer points to is blocked) from the cached answer `answer`. `e.outcome` is
+/// about the queried name and stays as it is.
+fn fill_chain(
+    e: &mut Explanation,
+    cx: &ChainCx<'_>,
+    answer: CachedAnswer,
+    source: &impl Fn(&str) -> Option<Vec<u8>>,
+) {
+    let wire = match answer {
+        CachedAnswer::Wire(w) => w,
+        CachedAnswer::Unavailable(why) => {
+            e.chain_note = Some(why);
+            return;
+        }
+    };
+    let walk = walk_chain(cx, &wire, source);
+    if walk.hops.is_empty() {
+        e.chain_note = Some(if walk.unreadable {
+            "the cached answer can't be read, so the names it points to are not shown".into()
+        } else {
+            "the cached answer has no CNAME records, so it points to no other names".into()
+        });
+        return;
+    }
+    if let Some((i, what)) = &walk.blocked
+        && let Some(hop) = walk.hops.get(*i)
+    {
+        let own = if e.outcome == Outcome::Allowed {
+            "the name is allowed"
+        } else {
+            "no rule blocks the name"
+        };
+        e.summary = format!(
+            "{own}, but the name it points to, {}, is blocked by {what} for group {}: answered {} (the name itself: {})",
+            hop.target,
+            cx.group.name,
+            block_answer_text(cx.group.block.mode),
+            e.summary
+        );
+    }
+    let total = walk.hops.len();
+    let blocked_at = walk.blocked.as_ref().map(|(i, _)| *i);
+    let mut hops = walk.hops;
+    let mut notes = Vec::new();
+    if total > MAX_CHAIN_SHOWN {
+        match blocked_at {
+            // The blocking name is always listed, even when it is past the cut.
+            Some(b) if b >= MAX_CHAIN_SHOWN => {
+                let blocking = hops.swap_remove(b);
+                hops.truncate(MAX_CHAIN_SHOWN);
+                if b > MAX_CHAIN_SHOWN {
+                    let cut = b - MAX_CHAIN_SHOWN;
+                    if let Some(last) = hops.last_mut() {
+                        let text =
+                            format!("{cut} more names before the blocked one are not listed");
+                        last.note = Some(match last.note.take() {
+                            Some(n) => format!("{n}; {text}"),
+                            None => text,
+                        });
+                    }
+                }
+                hops.push(blocking);
+                if hops.len() < total {
+                    notes.push(format!(
+                        "the answer points to {total} names; {} are listed, up to the blocked one",
+                        hops.len()
+                    ));
+                }
+            }
+            _ => {
+                hops.truncate(MAX_CHAIN_SHOWN);
+                notes.push(format!(
+                    "the answer points to {total} names; the first {MAX_CHAIN_SHOWN} are listed"
+                ));
+            }
+        }
+    }
+    if walk.unreadable {
+        notes.push(
+            "the cached answer is cut short: only the names before the cut are listed".into(),
+        );
+    }
+    if walk.more {
+        notes.push(format!(
+            "the answer has more than {MAX_CHAIN_SCAN} CNAME records; only the first {MAX_CHAIN_SCAN} are decided here"
+        ));
+    }
+    e.chain = hops;
+    if !notes.is_empty() {
+        e.chain_note = Some(notes.join("; "));
+    }
+}
+
+/// REQ: FLT-007 (ADR-291) — decides each CNAME target of `wire`, as `Pipeline::cname_block` does
+/// (the agreement test `flt_007_explain_chain_agrees_with_cname_block` holds the two together): in
+/// answer order, a quick rule first (a quick block does not apply while the group is paused), then
+/// the lists, with the queried type; while blocking is paused no list decides and the walk ends;
+/// the first block wins and the names after it are not decided. List lines are read from disk
+/// only for the blocking name.
+fn walk_chain(
+    cx: &ChainCx<'_>,
+    wire: &[u8],
+    source: &impl Fn(&str) -> Option<Vec<u8>>,
+) -> ChainWalk {
+    const AFTER_BLOCK: &str = "an earlier name already blocks the answer";
+    const PAUSED: &str = "blocking is paused for this group";
+    let mut out = ChainWalk::default();
+    let Ok(iter) = records(wire) else {
+        out.unreadable = true;
+        return out;
+    };
+    let mut owner = NameBuf::default();
+    let mut target = NameBuf::default();
+    let mut scratch = Scratch::default();
+    // Why the names from here on are not decided.
+    let mut stopped: Option<&'static str> = None;
+    for r in iter {
+        let Ok(r) = r else {
+            out.unreadable = true;
+            break;
+        };
+        if r.section != Section::Answer || r.rtype != rtype::CNAME {
+            continue;
+        }
+        if read_name(wire, r.rdata_off, &mut target).is_err() {
+            continue;
+        }
+        if out.hops.len() >= MAX_CHAIN_SCAN {
+            out.more = true;
+            break;
+        }
+        let mut hop = ChainHop {
+            name: if read_name(wire, r.name_off, &mut owner).is_ok() {
+                owner.display().to_string()
+            } else {
+                ".".to_owned()
+            },
+            target: target.display().to_string(),
+            outcome: HopOutcome::Resolved,
+            list: None,
+            rule: None,
+            note: None,
+        };
+        if let Some(why) = stopped {
+            hop.outcome = HopOutcome::NotChecked;
+            hop.note = Some(why.to_owned());
+            out.hops.push(hop);
+            continue;
+        }
+        let wire_name = target.as_wire();
+        // REQ: FLT-005 (ADR-067) — quick rules decide CNAME targets too, before the lists.
+        if !cx.policy.quick.is_empty()
+            && let Some((allow, desc)) = quick_decision(
+                cx.policy, wire_name, cx.ident, cx.client, cx.clients, cx.pause,
+            )
+        {
+            hop.list = Some(format!("quick rule: {desc}"));
+            hop.rule = Some("quick");
+            if allow {
+                hop.outcome = HopOutcome::Allowed;
+            } else {
+                hop.outcome = HopOutcome::Blocked;
+                out.blocked = Some((out.hops.len(), format!("a quick rule ({desc})")));
+                stopped = Some(AFTER_BLOCK);
+            }
+            out.hops.push(hop);
+            continue;
+        }
+        let Some(f) = cx.filter else {
+            out.hops.push(hop);
+            continue;
+        };
+        if cx.pause.is_paused(&cx.group.name, unix_now) {
+            hop.outcome = HopOutcome::NotChecked;
+            hop.note = Some(PAUSED.to_owned());
+            stopped = Some(PAUSED);
+            out.hops.push(hop);
+            continue;
+        }
+        let Some(verdict) = list_verdict(cx, f, wire_name, &mut scratch, source) else {
+            out.hops.push(hop);
+            continue;
+        };
+        hop.rule = Some(verdict.rule);
+        hop.note = verdict.note;
+        hop.list = Some(verdict.list.clone());
+        if verdict.block {
+            hop.outcome = HopOutcome::Blocked;
+            out.blocked = Some((out.hops.len(), format!("list {}", verdict.list)));
+            stopped = Some(AFTER_BLOCK);
+        } else {
+            hop.outcome = HopOutcome::Allowed;
+        }
+        out.hops.push(hop);
+    }
+    out
+}
+
+/// What the lists say of a CNAME target.
+struct ListVerdict {
+    /// A block (else an allow).
+    block: bool,
+    list: String,
+    /// `domain`, `modifier` or `regex`.
+    rule: &'static str,
+    /// The listed name and, for a block, its line.
+    note: Option<String>,
+}
+
+/// REQ: FLT-007, FLT-013 (ADR-291) — the lists' decision for the CNAME target `target` (wire format),
+/// as `Pipeline::decide_for` takes it (`Matcher::decide`), or `None` when no rule applies. The
+/// lines of a list are read from its source only for a block (`source`).
+fn list_verdict(
+    cx: &ChainCx<'_>,
+    state: &FilterState,
+    target: &[u8],
+    scratch: &mut Scratch,
+    source: &impl Fn(&str) -> Option<Vec<u8>>,
+) -> Option<ListVerdict> {
+    let ctx = ClientCtx {
+        ip: cx.client,
+        name: cx.device,
+        client_id: cx.client_id,
+    };
+    let mask = state.mask(cx.ident);
+    let (decided, block) = match state.matcher.decide(target, cx.qtype, &ctx, mask, scratch) {
+        Decision::None => return None,
+        Decision::Allow(a) => (a, false),
+        Decision::Block(a) => (a, true),
+    };
+    let rule = match decided.rule {
+        RuleRef::Domain { .. } => "domain",
+        RuleRef::ModRule { .. } => "modifier",
+        RuleRef::Regex { .. } => "regex",
+    };
+    let list = state
+        .matcher
+        .snapshot()
+        .and_then(|snap| snap.list_name(decided.list))
+        .map_or_else(|| format!("#{}", decided.list), str::to_owned);
+    let matches = state.matcher.matches(target, cx.qtype, &ctx, mask);
+    let note = if block {
+        rule_text(state, target, &matches, &decided, source)
+    } else {
+        rule_text(state, target, &matches, &decided, &|_: &str| None)
+    };
+    Some(ListVerdict {
+        block,
+        list,
+        rule,
+        note,
+    })
+}
+
+/// REQ: FLT-013, FLT-007 (ADR-291) — the rule `decided` names, as a short text: the listed name
+/// and what it covers, and the first line in the list's source when `source` has it.
+fn rule_text(
+    state: &FilterState,
+    name: &[u8],
+    matches: &[telltale_filter::matcher::Match],
+    decided: &Attribution,
+    source: &impl Fn(&str) -> Option<Vec<u8>>,
+) -> Option<String> {
+    let explained = explain_rules(&state.matcher, name, matches, source);
+    let rule = explained
+        .rules
+        .iter()
+        .find(|rule| rule.winner && rule.list_id == decided.list)?;
+    let what = match (&rule.name, rule.scope) {
+        (Some(listed), Some(covers)) => format!("{listed} ({})", scope_text(covers)),
+        (None, Some(covers)) => format!("modifier rule ({})", scope_text(covers)),
+        _ => "regex".to_owned(),
+    };
+    Some(match rule.lines.first() {
+        Some(line) => format!("{what}; {}:{} {}", rule.list, line.line, line.text),
+        None => what,
+    })
 }
 
 /// The quick rule deciding `name` for this client, as (allow, a description), or `None`. A

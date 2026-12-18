@@ -3769,12 +3769,21 @@
       },
       "additionalProperties": false
     },
+    "SinkCompression": {
+      "description": "REQ: OBS-010 (T59.2, ADR-292) — webhook HTTP payload compression.",
+      "type": "string",
+      "enum": [
+        "none",
+        "gzip",
+        "zstd"
+      ]
+    },
     "SinkConfig": {
       "description": "REQ: OBS-010 (T7.13, `spec/06` §5) — one event sink: every query event (after the query\nlog's privacy level) as one JSON object, written off the query path; a sink that can't\nkeep up drops events (counted), never slows DNS.",
       "type": "object",
       "properties": {
         "address": {
-          "description": "`syslog`: `udp://host:514`, `tcp://host:514`, or (T9.11) `tls://host:6514` (RFC 5425).",
+          "description": "`syslog`: `udp://host:514`, `tcp://host:514`, `tls://host:6514` (RFC 5425), or\n`unix:///dev/log` (config-file only).",
           "type": [
             "string",
             "null"
@@ -3787,6 +3796,14 @@
           "format": "uint32",
           "default": 500,
           "minimum": 0
+        },
+        "compression": {
+          "description": "REQ: OBS-010 (T59.2, ADR-292) — `webhook`: HTTP payload compression (`none`, `gzip`, `zstd`).",
+          "$ref": "#/$defs/SinkCompression"
+        },
+        "enabled": {
+          "description": "REQ: OBS-010 (T59.2, ADR-292) — toggle a sink off without losing its configuration.",
+          "type": "boolean"
         },
         "facility": {
           "description": "`syslog`: the facility number (16 = local0).",
@@ -3803,9 +3820,44 @@
           "minimum": 0
         },
         "format": {
-          "description": "`webhook`: `json_lines` (Loki-style collectors, Vector, Fluent Bit) or `json_array`.",
+          "description": "Payload format:\n- `webhook`: `json_lines`, `json_array`, `otlp_logs`, `splunk_hec`, `loki`, `elastic_bulk`\n- `syslog`: `json_lines` / `json` (default) or `cef`\n- `file` / `stdout`: `json_lines`",
           "$ref": "#/$defs/SinkFormat",
           "default": "json_lines"
+        },
+        "groups": {
+          "description": "REQ: OBS-010 (T59.2, ADR-292) — query filter: only these client group names; empty means all.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+          }
+        },
+        "headers": {
+          "description": "REQ: OBS-010 (T59.2, ADR-292) — `webhook`: extra HTTP headers (`DD-API-KEY`,\n`X-Scope-OrgID`, etc.; values redacted as secrets).",
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[^\\u0000-\\u001F\\u007F-\\u009F]*$": {
+              "type": "string",
+              "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+            }
+          }
+        },
+        "headers_file": {
+          "description": "REQ: OBS-010 (T59.2, ADR-292) — `webhook`: a file of `Name: Value` HTTP headers.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
+        "index": {
+          "description": "REQ: OBS-010 (T59.2, ADR-292) — `splunk_hec` / `elastic_bulk`: target index name.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         },
         "keep": {
           "description": "`file`: rotated files kept.",
@@ -3813,6 +3865,17 @@
           "format": "uint32",
           "default": 3,
           "minimum": 0
+        },
+        "labels": {
+          "description": "REQ: OBS-010 (T59.2, ADR-292) — `loki`: extra static stream labels (at most 8).",
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[^\\u0000-\\u001F\\u007F-\\u009F]*$": {
+              "type": "string",
+              "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+            }
+          }
         },
         "max_buffer": {
           "description": "Events held while the destination is slow or down; beyond it, events are dropped.",
@@ -3835,13 +3898,53 @@
             }
           ]
         },
+        "min_latency_ms": {
+          "description": "REQ: OBS-010 (T59.2, ADR-292) — query filter: minimum total latency in milliseconds (`0` = all).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
         "name": {
           "description": "Unique name (logs and metrics).",
           "type": "string",
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         },
+        "node_only": {
+          "description": "REQ: CLU-006, OBS-010 (T59.2, ADR-292) — keep this sink on this node only in a cluster.",
+          "type": "boolean"
+        },
         "path": {
-          "description": "`file`: the file to append to.",
+          "description": "`file`: the file to append to (config-file only).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
+        "rcodes": {
+          "description": "REQ: OBS-010 (T59.2, ADR-292) — query filter: only these RCODEs (`NXDOMAIN`, `SERVFAIL`,\n...); empty means all.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+          }
+        },
+        "sample_every": {
+          "description": "REQ: OBS-010 (T59.2, ADR-292) — query filter: ship 1 in N matching queries (`1` = all).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "source": {
+          "description": "REQ: OBS-010 (T59.2, ADR-292) — `splunk_hec`: event `source` field.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
+        "sourcetype": {
+          "description": "REQ: OBS-010 (T59.2, ADR-292) — `splunk_hec`: event `sourcetype` field.",
           "type": [
             "string",
             "null"
@@ -3877,8 +3980,71 @@
             "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
           }
         },
+        "streams": {
+          "description": "REQ: OBS-010 (T59.2, ADR-292) — event streams shipped by this sink (`queries`, `audit`,\n`anomalies`, `annotations`). Defaults to `[\"queries\"]`.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SinkStream"
+          }
+        },
         "tls_ca": {
-          "description": "`syslog` over `tls://`: a PEM file of CAs trusted besides the public roots (a private\ncollector's CA).",
+          "description": "`syslog` over `tls://` or `webhook` over `https://`: a PEM file of CAs trusted besides\nthe public roots (config-file only).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
+        "tls_ca_pem": {
+          "description": "REQ: OBS-010 (T59.2, ADR-292) — inline PEM CA certificate(s) trusted besides the public\nroots (`tls://` syslog or `https://` webhook; writable from API/UI).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u0009\\u000B-\\u000C\\u000E-\\u001F\\u007F-\\u009F]*$"
+        },
+        "tls_cert_file": {
+          "description": "REQ: OBS-010 (T59.6, ADR-292) — mTLS client certificate chain PEM file (`tls://` syslog\nor `https://` webhook; auto-reloaded on disk rotation; `ADR-179` secret-folder guard via API/UI).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
+        "tls_cert_pem": {
+          "description": "REQ: OBS-010 (T59.6, ADR-292) — inline PEM mTLS client certificate chain (replicates across cluster).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u0009\\u000B-\\u000C\\u000E-\\u001F\\u007F-\\u009F]*$"
+        },
+        "tls_key_file": {
+          "description": "REQ: OBS-010 (T59.6, ADR-292) — mTLS client private key PEM file paired with `tls_cert_file`\n(`ADR-179` secret-folder guard via API/UI).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
+        "tls_key_pem": {
+          "description": "REQ: OBS-010 (T59.6, ADR-292) — inline PEM mTLS client private key paired with `tls_cert_pem`\n(redacted as `(hidden)` in API, diff, audit, `keepInGit`, and support bundles).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u0009\\u000B-\\u000C\\u000E-\\u001F\\u007F-\\u009F]*$"
+        },
+        "tls_server_name": {
+          "description": "REQ: OBS-010 (T59.6, ADR-292) — optional TLS SNI / server certificate hostname override\n(e.g., when connecting by IP/VIP to a collector whose certificate SAN is a DNS name).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
+        "token": {
+          "description": "REQ: OBS-010 (T59.2, ADR-292) — `webhook`: inline authorization token (redacted in API,\ndiff, audit, and support bundles).",
           "type": [
             "string",
             "null"
@@ -3900,16 +4066,20 @@
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         },
         "type": {
-          "description": "`file` (JSON lines, rotated), `syslog` (RFC 5424), or `webhook` (batched HTTP POST).",
+          "description": "`file` (JSON lines, rotated), `stdout` (JSON lines to stdout), `syslog` (RFC 5424),\nor `webhook` (batched HTTP POST).",
           "$ref": "#/$defs/SinkKind"
         },
         "url": {
-          "description": "`webhook`: where batches are posted (newline-delimited JSON, or a JSON array with\n`format = \"json_array\"`).",
+          "description": "`webhook`: where batches are posted.",
           "type": [
             "string",
             "null"
           ],
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
+        "use_proxy": {
+          "description": "REQ: OBS-010 (T59.2, ADR-292) — `webhook`: route through `[outbound] proxy`.",
+          "type": "boolean"
         }
       },
       "additionalProperties": false,
@@ -3919,7 +4089,7 @@
       ]
     },
     "SinkFormat": {
-      "description": "A webhook sink's body format.",
+      "description": "A sink's payload format.",
       "oneOf": [
         {
           "type": "string",
@@ -3932,6 +4102,31 @@
           "description": "REQ: OBS-006 (T7.17) — OpenTelemetry logs (OTLP/HTTP JSON): point `url` at\n`<collector>/v1/logs`.",
           "type": "string",
           "const": "otlp_logs"
+        },
+        {
+          "description": "REQ: OBS-010 (T59.2, ADR-292) — Splunk HTTP Event Collector (`/services/collector/event`).",
+          "type": "string",
+          "const": "splunk_hec"
+        },
+        {
+          "description": "REQ: OBS-010 (T59.2, ADR-292) — Grafana Loki Push API (`/loki/api/v1/push`).",
+          "type": "string",
+          "const": "loki"
+        },
+        {
+          "description": "REQ: OBS-010 (T59.2, ADR-292) — Elasticsearch / `OpenSearch` NDJSON `_bulk`.",
+          "type": "string",
+          "const": "elastic_bulk"
+        },
+        {
+          "description": "REQ: OBS-010 (T59.2, ADR-292) — Syslog RFC 5424 JSON payload (explicit alias for default).",
+          "type": "string",
+          "const": "json"
+        },
+        {
+          "description": "REQ: OBS-010 (T59.2, ADR-292) — Syslog RFC 5424 Common Event Format (CEF).",
+          "type": "string",
+          "const": "cef"
         }
       ]
     },
@@ -3940,8 +4135,19 @@
       "type": "string",
       "enum": [
         "file",
+        "stdout",
         "syslog",
         "webhook"
+      ]
+    },
+    "SinkStream": {
+      "description": "REQ: OBS-010 (T59.2, ADR-292) — event streams selectable per sink.",
+      "type": "string",
+      "enum": [
+        "queries",
+        "audit",
+        "anomalies",
+        "annotations"
       ]
     },
     "SloConfig": {

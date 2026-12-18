@@ -122,6 +122,19 @@ pub fn shared_part(cfg: &Config) -> Value {
             c.insert("rollout".into(), r);
             m.insert("cluster".into(), Value::Object(c));
         }
+        // REQ: OBS-010, CLU-003, CLU-006, CLU-010 (T59.3, ADR-292) — non-`node_only` event sinks
+        // travel with the shared part so every resolver pod/replica ships its own queries. Older
+        // replicas skip `"telemetry"` (`NODE_LOCAL`) without rejecting the version; when no shared
+        // sinks exist, `"telemetry"` is omitted completely.
+        let shared_sinks: Vec<&crate::SinkConfig> =
+            cfg.telemetry.sink.iter().filter(|s| !s.node_only).collect();
+        if !shared_sinks.is_empty()
+            && let Ok(s) = serde_json::to_value(&shared_sinks)
+        {
+            let mut t = Map::new();
+            t.insert("sink".into(), s);
+            m.insert("telemetry".into(), Value::Object(t));
+        }
         // REQ: CLU-010 — sections left at their defaults aren't sent: a replica one version
         // behind would refuse a section it doesn't know even when nobody uses it. Replicas
         // read a missing section as the default (`with_shared`).
@@ -193,6 +206,28 @@ pub fn with_shared(local: &Config, shared: &Value) -> Result<Config, Vec<ConfigE
         .or_else(|| serde_json::to_value(crate::RolloutConfig::default()).ok());
     if let (Some(r), Some(Value::Object(c))) = (rollout, merged.get_mut("cluster")) {
         c.insert("rollout".into(), r);
+    }
+    // REQ: OBS-010, CLU-003, CLU-006, CLU-010 (T59.3, ADR-292) — the primary's shared
+    // `[[telemetry.sink]]` entries plus this node's own `node_only = true` sinks (node-only wins
+    // on duplicate name); the rest of `[telemetry]` stays this node's.
+    if let Some(Value::Object(t)) = merged.get_mut("telemetry") {
+        let mut own_sinks: Vec<Value> = match t.get("sink") {
+            Some(Value::Array(list)) => list.iter().filter(|v| node_only(v)).cloned().collect(),
+            _ => Vec::new(),
+        };
+        let mut combined: Vec<Value> = match shared.get("telemetry").and_then(|st| st.get("sink")) {
+            Some(Value::Array(list)) => list.clone(),
+            _ => Vec::new(),
+        };
+        if !own_sinks.is_empty() {
+            combined.retain(|v| !own_sinks.iter().any(|o| o.get("name") == v.get("name")));
+            combined.append(&mut own_sinks);
+        }
+        if combined.is_empty() {
+            t.remove("sink");
+        } else {
+            t.insert("sink".into(), Value::Array(combined));
+        }
     }
     for (k, v) in shared {
         if NODE_LOCAL.contains(&k.as_str()) {
@@ -301,6 +336,30 @@ pub fn withhold_plugins(
     })?;
     validate_config(&out)?;
     Ok((out, left))
+}
+
+/// REQ: OBS-010, CLU-003 (T59.3, ADR-251, ADR-292) — removes shared `[[telemetry.sink]]` entries
+/// that bind to host filesystem paths (`type = "file"`, `path`, `unix://` syslog, `tls_ca` file
+/// path) or credential files (`token_file`, `headers_file`) unless the sink is `node_only` or
+/// `own` (this node's own config file) defines the exact same sink. Returns the adjusted config
+/// and the names of any withheld sinks.
+#[must_use]
+pub fn withhold_host_path_sinks(cfg: &Config, own: &Config) -> (Config, Vec<String>) {
+    let mut withheld = Vec::new();
+    let mut out = cfg.clone();
+    out.telemetry.sink.retain(|s| {
+        let needs_local_trust =
+            s.host_path_field().is_some() || s.credential_files().next().is_some();
+        if !needs_local_trust
+            || s.node_only
+            || own.telemetry.sink.iter().any(|o| !o.node_only && o == s)
+        {
+            return true;
+        }
+        withheld.push(s.name.to_string());
+        false
+    });
+    (out, withheld)
 }
 
 /// REQ: UPS-011 (ADR-251) — `merged` without the references to the upstreams in `left.upstreams`,
@@ -1510,5 +1569,69 @@ args = [\"--zone\", \"lab\"]
         ));
         let (_, _, none) = received_and_run(&load(""), &plain);
         assert!(none.is_empty());
+    }
+
+    // REQ: OBS-010, CLU-003, CLU-006, CLU-010 (T59.3, ADR-292) — non-`node_only` telemetry sinks
+    // travel in `shared_part` under `telemetry.sink` only when present (so older replicas that skip
+    // `NODE_LOCAL` "telemetry" accept the version); `node_only` sinks stay on their node, and
+    // host-path / credential-file shared sinks are withheld unless the node's own file defines them.
+    #[test]
+    fn clu_010_telemetry_sinks_share_safely_and_withhold_host_paths() {
+        assert!(shared_part(&load("")).get("telemetry").is_none());
+
+        let primary = load(
+            r#"
+[[telemetry.sink]]
+name = "siem"
+type = "webhook"
+url = "https://siem.example/v1"
+token = "tok"
+
+[[telemetry.sink]]
+name = "local-only"
+type = "file"
+path = "/var/log/primary.jsonl"
+node_only = true
+
+[[telemetry.sink]]
+name = "shared-file"
+type = "file"
+path = "/var/log/shared.jsonl"
+"#,
+        );
+        let shared = shared_part(&primary);
+        let sinks = shared["telemetry"]["sink"].as_array().unwrap();
+        assert_eq!(sinks.len(), 2, "node_only stays off the wire: {shared}");
+        assert!(sinks.iter().all(|s| s["name"] != "local-only"));
+
+        let replica_own = load(
+            r#"
+[telemetry.qlog]
+retention_days = 3
+
+[[telemetry.sink]]
+name = "replica-local"
+type = "file"
+path = "/var/log/replica.jsonl"
+node_only = true
+"#,
+        );
+        let merged = with_shared(&replica_own, &shared).unwrap();
+        assert_eq!(
+            merged.telemetry.qlog.retention_days, 3,
+            "local telemetry kept"
+        );
+        let names: Vec<&str> = merged
+            .telemetry
+            .sink
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(names, ["siem", "shared-file", "replica-local"]);
+
+        let (run, withheld) = withhold_host_path_sinks(&merged, &replica_own);
+        assert_eq!(withheld, ["shared-file"]);
+        let run_names: Vec<&str> = run.telemetry.sink.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(run_names, ["siem", "replica-local"]);
     }
 }

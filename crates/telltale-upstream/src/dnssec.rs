@@ -2998,6 +2998,12 @@ fn ds_denial_verdict(answer: DsAnswer<'_>, apex: &Name) -> Option<bool> {
         // Opt-Out denial comes back as an ordinary response, above.
         DsAnswer::Denial { proof, response } => {
             tracing::debug!(%apex, ?proof, authorities = response.authorities.len(), "DNSSEC: unsigned-zone proof: a DS denial without a secure proof proves nothing");
+            // REQ: DNS-011 (ADR-184) — what the refused answer was made of (#217), failure path only.
+            crate::dnssec_ds_shape::log_missing_proof(
+                apex,
+                response,
+                crate::dnssec_ds_shape::why_of_refusal(response),
+            );
             return None;
         }
     };
@@ -3011,12 +3017,22 @@ fn ds_denial_verdict(answer: DsAnswer<'_>, apex: &Name) -> Option<bool> {
     // name inside a signed zone has a secure DS denial too, and whether `apex` has an SOA came
     // from an unvalidated answer.
     let cut = denies_ds_at_cut(&r.authorities, apex) || denies_ds_by_opt_out(&r.authorities, apex);
-    match (has_ds, other, verdict(r)) {
+    let proved = match (has_ds, other, verdict(r)) {
         (true, _, Verdict::Secure) => Some(true),
         (false, false, Verdict::Secure) if cut => Some(false),
         (false, false, Verdict::Insecure) if insecure_tld(&r.authorities, apex) => Some(false),
         _ => None,
+    };
+    // REQ: DNS-011 (ADR-184) — a negative answer that proves nothing is described once in a while
+    // (#217): the log reads the answer on this failure path only, and the result is untouched.
+    if proved.is_none() && !has_ds && !other {
+        crate::dnssec_ds_shape::log_missing_proof(
+            apex,
+            r,
+            crate::dnssec_ds_shape::why_of_response(r),
+        );
     }
+    proved
 }
 
 /// REQ: DNS-011 (ADR-184) — an answer the validating handle found insecure proves that `apex`
@@ -4791,6 +4807,9 @@ mod chain_tests {
 #[allow(clippy::unwrap_used)]
 #[path = "dnssec_ds_proof_tests.rs"]
 mod ds_proof_tests;
+#[cfg(test)]
+#[path = "dnssec_ds_shape_tests.rs"]
+mod ds_shape_tests;
 
 #[cfg(test)]
 mod tests {

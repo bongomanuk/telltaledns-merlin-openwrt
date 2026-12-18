@@ -211,6 +211,7 @@ fn managed_action(kind: ManagedKind) -> &'static str {
         ManagedKind::ClientsSettings => "clients_settings",
         ManagedKind::FilterSettings => "filter_settings",
         ManagedKind::KubernetesSettings => "kubernetes_settings",
+        ManagedKind::TelemetrySink => "telemetry_sink",
     }
 }
 

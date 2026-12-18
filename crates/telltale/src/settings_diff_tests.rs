@@ -901,8 +901,8 @@ fn ops_005_every_managed_kind_is_compared() {
         Access, Agents, AlertDestination, AlertRule, AlertsSettings, AnomalyMute, ClientsSettings,
         Dnssec, Drill, Exclusions, FilterSettings, Forward, Group, Identify, KubernetesMap,
         KubernetesSettings, List, ListenInterfaces, Local, OutboundProxy, Probe, RateLimit, Record,
-        ReverseDns, Rollout, Router, Rule, Schedule, Simulate, Slo, Special, Updates,
-        Upstream as Up, UpstreamCheck, UpstreamGroup, Zone,
+        ReverseDns, Rollout, Router, Rule, Schedule, Simulate, Slo, Special, TelemetrySink,
+        Updates, Upstream as Up, UpstreamCheck, UpstreamGroup, Zone,
     };
     let all = [
         Record,
@@ -941,6 +941,7 @@ fn ops_005_every_managed_kind_is_compared() {
         ClientsSettings,
         FilterSettings,
         KubernetesSettings,
+        TelemetrySink,
     ];
     for k in all {
         assert!(KINDS.contains(&kind_name(k)), "{k:?}");

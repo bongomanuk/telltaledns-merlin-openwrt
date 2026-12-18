@@ -1,2 +1,9 @@
 Registry,Assignment,Organization Name,Organization Address
 MA-M,C85CE27,SYNERGY SYSTEMS AND SOLUTIONS,Faridabad HARYANA IN 121001
+MA-M,C85CE28,Synergy Systems Two,Faridabad HARYANA IN 121001
+MA-M,C85CE2F,Apple Inc,Cupertino CA US
+MA-M,70B3D55,Standalone Widgets Ltd,No MA-L parent in this table
+MA-M,70B3D56,Standalone Gadgets,No MA-L parent in this table
+MA-M,70B3D57,Müller Elektronik,Hamburg DE
+MA-M,70B3D5F,Standalone Gadgets,A vendor used twice in MA-M
+MA-M,001125A,Acme Alpha Labs,Sits under an MA-L prefix with the same vendor

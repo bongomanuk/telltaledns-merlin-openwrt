@@ -29,13 +29,22 @@ then suggests a name and, when a group asks for that class, a group. It never ch
 - Built by `presets/build-oui.py` from IEEE's public MA-L and MA-M CSV exports (the registry is
   public data; note the source URLs, download date, and that no third-party `manuf` file is used in
   the script header and in `docs/analysis.md`'s licensing notes).
-- Format: a sorted table of `(prefix_bits: u8, prefix: u64, vendor_idx: u16)` with a vendor string
-  table (deduplicated, UTF-8, ≤ 48 bytes each, "Inc."/"Ltd." normalized away) — binary search by
-  longest prefix (MA-M 28-bit before MA-L 24-bit). Reproducible: same CSV → same bytes (sorted,
-  no timestamps). Expect ~35k entries → roughly 250–350 KiB; embed with `include_bytes!` and report
-  the compressed size in the PR against the 16.25 MiB image gate (OPS-001). If it pushes the image over,
-  drop MA-M first, then zstd-compress and decompress at start (measure cold-start cost; T10.4 is
-  already tight).
+- Format `TTOUI2` (ADR-289; the full layout is in the header of `presets/build-oui.py`): a 36-byte
+  header, the vendor names (deduplicated, sorted, UTF-8, at most 32 bytes each, "Inc."/"Ltd."
+  normalized away) front-coded in blocks of 64, and for each registry (MA-M 28-bit, MA-L 24-bit) a
+  directory with the first prefix of every block of 128 entries, a stream of LEB128 deltas for the
+  rest of the block, and one `u16` vendor index per entry. A lookup is a binary search over the
+  directory, a walk of at most 127 deltas, then the decoding of at most 63 names from the name
+  block's anchor into a 32-byte stack buffer; the MA-M entry for the 28-bit prefix wins over the
+  MA-L entry for the 24-bit one. Reproducible: same CSV, same bytes (sorted, no timestamps); the
+  builder decodes what it wrote and refuses output that does not read back to its input.
+- Size: 25,439 vendors, 6,628 MA-M and 40,316 MA-L prefixes in 472 KB raw, 272 KB gzipped
+  (`TTOUI1`, the first layout, was 643 KB and 380 KB: fixed-size entries and a flat name list).
+  The embedded table's content digest is in `presets/testdata/oui-golden.digest`; a table the
+  reader does not understand means "no vendor", never an error.
+- Embedded with `include_bytes!`; the size is reported against the 16.25 MiB image gate (OPS-001).
+  If the image goes over again, drop MA-M first, or compress the whole table and decompress it
+  at start (measure the cold-start cost).
 - `telltale_proto`-free: a tiny `oui` module in `crates/telltale/src/identify/oui.rs`.
 
 ### 3.2 `presets/devices.toml` — signatures

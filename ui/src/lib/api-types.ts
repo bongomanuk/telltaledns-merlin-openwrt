@@ -3611,6 +3611,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/system/sinks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Live delivery health of external log & SIEM event sinks (OBS-010, T59.3, ADR-292).
+         * @description Reports per-sink counts (`sentTotal`, `droppedTotal`, `errorsTotal`, `spillBytes`), last
+         *     successful delivery time, and last error across the node or cluster. Never includes
+         *     credentials or secret URLs.
+         */
+        get: operations["system_sinks"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/system/support-package": {
         parameters: {
             query?: never;
@@ -3696,6 +3718,54 @@ export interface paths {
          *     status stays `off` and nothing leaves the node. Needs the admin role.
          */
         post: operations["update_check"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/telemetry/sinks/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Add or change an external log / SIEM event sink (OBS-010, T59.3, ADR-292).
+         * @description The body has the same fields as `[[telemetry.sink]]` in `telltale.toml` (the name comes from
+         *     the path). Host filesystem paths (`type = "file"`, `path`, `unix://` syslog, `tls_ca` file
+         *     path) can only be set in the configuration file (422); use inline `token`, `headers`, and
+         *     `tls_ca_pem` from the API or web UI. Administrators only (agents are refused).
+         */
+        put: operations["put_telemetry_sink"];
+        post?: never;
+        /**
+         * Remove or hide an external log / SIEM event sink (OBS-010, T59.3, ADR-292).
+         * @description Administrators only (agents are refused).
+         */
+        delete: operations["delete_telemetry_sink"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/telemetry/sinks/{name}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send one synthetic test event to an external log / SIEM sink (OBS-010, T59.3, ADR-292).
+         * @description Runs from this node with a 5-second timeout and returns delivery status and latency. Allowed
+         *     even under `GitOps` authority (`ADR-048`). Administrators only (agents are refused).
+         */
+        post: operations["test_telemetry_sink"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6098,6 +6168,44 @@ export interface components {
             /** Format: int32 */
             ttlSeconds: number;
         };
+        /**
+         * @description REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — one name a cached answer points to with a
+         *     CNAME record, and what the server does with it.
+         */
+        ExplainChainHop: {
+            /**
+             * @description The list that decides, or the quick rule (`quick rule: ...`).
+             * @example ads
+             */
+            list?: string | null;
+            /**
+             * @description The name that has the CNAME record.
+             * @example wl.spotify.com
+             */
+            name: string;
+            /**
+             * @description A short remark: the listed name that matched (and its line, for a blocked name), why
+             *     the name wasn't checked, or that earlier names are left out.
+             */
+            note?: string | null;
+            /**
+             * @description `blocked` (this name replaces the answer with the block answer), `allowed` (a quick rule
+             *     or an allow rule decides for it), `resolved` (no rule applies) or `not_checked` (an
+             *     earlier name already blocked the answer, or blocking is paused).
+             * @example blocked
+             */
+            outcome: string;
+            /**
+             * @description What kind of rule decides: `domain`, `modifier`, `regex` or `quick`.
+             * @example domain
+             */
+            rule?: string | null;
+            /**
+             * @description The name it points to.
+             * @example thirdparty.bnc.lt
+             */
+            target: string;
+        };
         ExplainClient: {
             /** @description The configured device it was recognized as. */
             device?: string | null;
@@ -6197,6 +6305,21 @@ export interface components {
         /** @description Why a name is or isn't blocked for a client, and where it would go (FLT-013). */
         Explanation: {
             block?: components["schemas"]["ExplainBlock"] | null;
+            /**
+             * @description REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — the names this name's cached answer
+             *     points to (its CNAME records, in answer order), each decided as the server decides a CNAME
+             *     target: quick rules first, then the lists. The first blocked name replaces the answer
+             *     and later ones are not checked. Read from this node's cache, so it is empty (see
+             *     `chainNote`) when the answer isn't cached here. `outcome` stays about the queried name; a
+             *     blocked name leads `summary`. The answer filter (`answers`) isn't part of it.
+             */
+            chain?: components["schemas"]["ExplainChainHop"][];
+            /**
+             * @description REQ: FLT-007, FLT-013 (ADR-291) — why `chain` is empty (or cut short): no cached answer on
+             *     this node, one that is no longer fresh, a name hidden by the query-log privacy level, an outcome that
+             *     isn't an upstream answer, or no CNAME in the answer.
+             */
+            chainNote?: string | null;
             client: components["schemas"]["ExplainClient"];
             filter?: components["schemas"]["ExplainFilter"] | null;
             name: string;
@@ -10077,6 +10200,17 @@ export interface components {
              */
             undetermined: number;
         };
+        /** @description REQ: OBS-010 (T59.3, ADR-292) — result of `POST /api/v1/telemetry/sinks/{name}/test`. */
+        SinkTest: {
+            /** @description Why it wasn't delivered (credentials scrubbed). */
+            error?: string | null;
+            /**
+             * Format: int64
+             * @description Round-trip delivery time in milliseconds.
+             */
+            latencyMs: number;
+            ok: boolean;
+        };
         /**
          * @description REQ: FLT-005 (ADR-220) — the groups a device gets at one site: the one a node of that site
          *     announces (`[cluster] site` as it was when the node created or joined the cluster).
@@ -10361,6 +10495,37 @@ export interface components {
              * @example 0.1.0
              */
             version: string;
+        };
+        /**
+         * @description REQ: OBS-010 (T59.3, ADR-292) — live delivery health of one external event sink on one node.
+         *     Contains zero credentials or secret URLs.
+         */
+        SystemSinkRow: {
+            /** Format: int64 */
+            droppedTotal: number;
+            enabled: boolean;
+            /** Format: int64 */
+            errorsTotal: number;
+            format: string;
+            lastError?: string | null;
+            /** Format: int64 */
+            lastOkUnix?: number | null;
+            name: string;
+            node?: string | null;
+            /** Format: int64 */
+            sentTotal: number;
+            /** Format: int64 */
+            spillBytes: number;
+            streams: string[];
+            type: string;
+        };
+        /**
+         * @description REQ: OBS-010 (T59.3, ADR-292) — response of `GET /api/v1/system/sinks` (federated across
+         *     cluster nodes).
+         */
+        SystemSinksView: {
+            items: components["schemas"]["SystemSinkRow"][];
+            missingNodes?: string[];
         };
         /** @description Sent as an SSE `dropped` event when matching queries weren't delivered. */
         TailDropped: {
@@ -20214,6 +20379,26 @@ export interface operations {
             };
         };
     };
+    system_sinks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Per-sink delivery health across the node or cluster. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SystemSinksView"];
+                };
+            };
+        };
+    };
     make: {
         parameters: {
             query?: {
@@ -20315,6 +20500,208 @@ export interface operations {
             };
             /** @description Needs the admin role. */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    put_telemetry_sink: {
+        parameters: {
+            query?: {
+                /** @description Validate and report the change without applying it. */
+                dryRun?: boolean;
+                /**
+                 * @description REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,
+                 *     `7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the
+                 *     change would have done to those queries (`simulation`). `auto`: only when
+                 *     `[simulate] plans_by_default` is on.
+                 */
+                simulate?: string;
+                /**
+                 * @description REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).
+                 *     Default now.
+                 */
+                simulateUntil?: string;
+            };
+            header?: never;
+            path: {
+                /** @description The sink name. */
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description Applied live without restarting (or, with dryRun, what would change). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigChange"];
+                };
+            };
+            /** @description Requires administrator role. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Managed by GitOps (`gitops_managed`), or `Idempotency-Key` conflict. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The configuration changed since the If-Match version. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid sink configuration or host-file path supplied via API. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes running at once. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_telemetry_sink: {
+        parameters: {
+            query?: {
+                /** @description Validate and report the change without applying it. */
+                dryRun?: boolean;
+                /**
+                 * @description REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,
+                 *     `7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the
+                 *     change would have done to those queries (`simulation`). `auto`: only when
+                 *     `[simulate] plans_by_default` is on.
+                 */
+                simulate?: string;
+                /**
+                 * @description REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).
+                 *     Default now.
+                 */
+                simulateUntil?: string;
+            };
+            header?: never;
+            path: {
+                /** @description The sink name. */
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed live without restarting. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigChange"];
+                };
+            };
+            /** @description Requires administrator role. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No sink by that name. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Managed by GitOps (`gitops_managed`), or `Idempotency-Key` conflict. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes running at once. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    test_telemetry_sink: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The sink name. */
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Delivered, or why not. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SinkTest"];
+                };
+            };
+            /** @description Requires administrator role. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No sink by that name. */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

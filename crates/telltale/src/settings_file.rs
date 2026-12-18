@@ -161,7 +161,8 @@ pub(crate) const fn coverage(kind: ManagedKind) -> Coverage {
         | ManagedKind::OutboundProxy
         | ManagedKind::Access
         | ManagedKind::Agents
-        | ManagedKind::Updates => Coverage::Never,
+        | ManagedKind::Updates
+        | ManagedKind::TelemetrySink => Coverage::Never,
     }
 }
 

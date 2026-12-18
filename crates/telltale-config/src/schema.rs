@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::types::{ByteSize, Cidr, ListenAddr, SafeString};
+use crate::types::{ByteSize, Cidr, ListenAddr, PemString, SafeString};
 
 /// Current config schema version. Bump with a migration when the schema changes incompatibly.
 pub const CONFIG_VERSION: u32 = 1;
@@ -2839,10 +2839,24 @@ impl Default for TelemetryConfig {
 pub struct SinkConfig {
     /// Unique name (logs and metrics).
     pub name: SafeString,
-    /// `file` (JSON lines, rotated), `syslog` (RFC 5424), or `webhook` (batched HTTP POST).
+    /// `file` (JSON lines, rotated), `stdout` (JSON lines to stdout), `syslog` (RFC 5424),
+    /// or `webhook` (batched HTTP POST).
     #[serde(rename = "type")]
     pub kind: SinkKind,
-    /// `file`: the file to append to.
+    /// REQ: OBS-010 (T59.2, ADR-292) — toggle a sink off without losing its configuration.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    /// REQ: CLU-006, OBS-010 (T59.2, ADR-292) — keep this sink on this node only in a cluster.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub node_only: bool,
+    /// REQ: OBS-010 (T59.2, ADR-292) — event streams shipped by this sink (`queries`, `audit`,
+    /// `anomalies`, `annotations`). Defaults to `["queries"]`.
+    #[serde(
+        default = "default_sink_streams",
+        skip_serializing_if = "is_default_sink_streams"
+    )]
+    pub streams: Vec<SinkStream>,
+    /// `file`: the file to append to (config-file only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<SafeString>,
     /// `file`: rotate when the file reaches this size (to `<path>.1`, ...).
@@ -2851,29 +2865,84 @@ pub struct SinkConfig {
     /// `file`: rotated files kept.
     #[serde(default = "default_sink_keep")]
     pub keep: u32,
-    /// `syslog`: `udp://host:514`, `tcp://host:514`, or (T9.11) `tls://host:6514` (RFC 5425).
+    /// `syslog`: `udp://host:514`, `tcp://host:514`, `tls://host:6514` (RFC 5425), or
+    /// `unix:///dev/log` (config-file only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<SafeString>,
-    /// `syslog` over `tls://`: a PEM file of CAs trusted besides the public roots (a private
-    /// collector's CA).
+    /// `syslog` over `tls://` or `webhook` over `https://`: a PEM file of CAs trusted besides
+    /// the public roots (config-file only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_ca: Option<SafeString>,
+    /// REQ: OBS-010 (T59.2, ADR-292) — inline PEM CA certificate(s) trusted besides the public
+    /// roots (`tls://` syslog or `https://` webhook; writable from API/UI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_ca_pem: Option<PemString>,
+    /// REQ: OBS-010 (T59.6, ADR-292) — mTLS client certificate chain PEM file (`tls://` syslog
+    /// or `https://` webhook; auto-reloaded on disk rotation; `ADR-179` secret-folder guard via API/UI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert_file: Option<SafeString>,
+    /// REQ: OBS-010 (T59.6, ADR-292) — mTLS client private key PEM file paired with `tls_cert_file`
+    /// (`ADR-179` secret-folder guard via API/UI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_key_file: Option<SafeString>,
+    /// REQ: OBS-010 (T59.6, ADR-292) — inline PEM mTLS client certificate chain (replicates across cluster).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert_pem: Option<PemString>,
+    /// REQ: OBS-010 (T59.6, ADR-292) — inline PEM mTLS client private key paired with `tls_cert_pem`
+    /// (redacted as `(hidden)` in API, diff, audit, `keepInGit`, and support bundles).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_key_pem: Option<PemString>,
+    /// REQ: OBS-010 (T59.6, ADR-292) — optional TLS SNI / server certificate hostname override
+    /// (e.g., when connecting by IP/VIP to a collector whose certificate SAN is a DNS name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_server_name: Option<SafeString>,
     /// `syslog`: the facility number (16 = local0).
     #[serde(default = "default_sink_facility")]
     pub facility: u8,
-    /// `webhook`: where batches are posted (newline-delimited JSON, or a JSON array with
-    /// `format = "json_array"`).
+    /// `webhook`: where batches are posted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<SafeString>,
-    /// `webhook`: `json_lines` (Loki-style collectors, Vector, Fluent Bit) or `json_array`.
+    /// Payload format:
+    /// - `webhook`: `json_lines`, `json_array`, `otlp_logs`, `splunk_hec`, `loki`, `elastic_bulk`
+    /// - `syslog`: `json_lines` / `json` (default) or `cef`
+    /// - `file` / `stdout`: `json_lines`
     #[serde(default)]
     pub format: SinkFormat,
+    /// REQ: OBS-010 (T59.2, ADR-292) — `webhook`: inline authorization token (redacted in API,
+    /// diff, audit, and support bundles).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<SafeString>,
     /// `webhook`: a file holding a token sent as `Authorization: <token_scheme> <token>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_file: Option<SafeString>,
     /// `webhook`: the scheme for the token (`Bearer`; Splunk HEC uses `Splunk`).
     #[serde(default = "default_token_scheme")]
     pub token_scheme: SafeString,
+    /// REQ: OBS-010 (T59.2, ADR-292) — `webhook`: extra HTTP headers (`DD-API-KEY`,
+    /// `X-Scope-OrgID`, etc.; values redacted as secrets).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<SafeString, SafeString>,
+    /// REQ: OBS-010 (T59.2, ADR-292) — `webhook`: a file of `Name: Value` HTTP headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers_file: Option<SafeString>,
+    /// REQ: OBS-010 (T59.2, ADR-292) — `webhook`: HTTP payload compression (`none`, `gzip`, `zstd`).
+    #[serde(default, skip_serializing_if = "SinkCompression::is_none")]
+    pub compression: SinkCompression,
+    /// REQ: OBS-010 (T59.2, ADR-292) — `webhook`: route through `[outbound] proxy`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub use_proxy: bool,
+    /// REQ: OBS-010 (T59.2, ADR-292) — `splunk_hec` / `elastic_bulk`: target index name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<SafeString>,
+    /// REQ: OBS-010 (T59.2, ADR-292) — `splunk_hec`: event `source` field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SafeString>,
+    /// REQ: OBS-010 (T59.2, ADR-292) — `splunk_hec`: event `sourcetype` field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sourcetype: Option<SafeString>,
+    /// REQ: OBS-010 (T59.2, ADR-292) — `loki`: extra static stream labels (at most 8).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<SafeString, SafeString>,
     /// `webhook`: events per batch, and the most seconds an event waits for one.
     #[serde(default = "default_sink_batch")]
     pub batch: u32,
@@ -2889,6 +2958,22 @@ pub struct SinkConfig {
     /// Only these statuses (`blocked`, `cached`, ...); empty means all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub statuses: Vec<SafeString>,
+    /// REQ: OBS-010 (T59.2, ADR-292) — query filter: only these RCODEs (`NXDOMAIN`, `SERVFAIL`,
+    /// ...); empty means all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rcodes: Vec<SafeString>,
+    /// REQ: OBS-010 (T59.2, ADR-292) — query filter: only these client group names; empty means all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<SafeString>,
+    /// REQ: OBS-010 (T59.2, ADR-292) — query filter: minimum total latency in milliseconds (`0` = all).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub min_latency_ms: u32,
+    /// REQ: OBS-010 (T59.2, ADR-292) — query filter: ship 1 in N matching queries (`1` = all).
+    #[serde(
+        default = "default_sink_sample_every",
+        skip_serializing_if = "is_one_u32"
+    )]
+    pub sample_every: u32,
 }
 
 /// An event sink's kind.
@@ -2896,11 +2981,12 @@ pub struct SinkConfig {
 #[serde(rename_all = "snake_case")]
 pub enum SinkKind {
     File,
+    Stdout,
     Syslog,
     Webhook,
 }
 
-/// A webhook sink's body format.
+/// A sink's payload format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SinkFormat {
@@ -2910,6 +2996,101 @@ pub enum SinkFormat {
     /// REQ: OBS-006 (T7.17) — OpenTelemetry logs (OTLP/HTTP JSON): point `url` at
     /// `<collector>/v1/logs`.
     OtlpLogs,
+    /// REQ: OBS-010 (T59.2, ADR-292) — Splunk HTTP Event Collector (`/services/collector/event`).
+    SplunkHec,
+    /// REQ: OBS-010 (T59.2, ADR-292) — Grafana Loki Push API (`/loki/api/v1/push`).
+    Loki,
+    /// REQ: OBS-010 (T59.2, ADR-292) — Elasticsearch / `OpenSearch` NDJSON `_bulk`.
+    ElasticBulk,
+    /// REQ: OBS-010 (T59.2, ADR-292) — Syslog RFC 5424 JSON payload (explicit alias for default).
+    Json,
+    /// REQ: OBS-010 (T59.2, ADR-292) — Syslog RFC 5424 Common Event Format (CEF).
+    Cef,
+}
+
+/// REQ: OBS-010 (T59.2, ADR-292) — event streams selectable per sink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SinkStream {
+    Queries,
+    Audit,
+    Anomalies,
+    Annotations,
+}
+
+impl SinkStream {
+    /// Canonical lowercase label used in JSON payloads and Prometheus labels.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Queries => "queries",
+            Self::Audit => "audit",
+            Self::Anomalies => "anomalies",
+            Self::Annotations => "annotations",
+        }
+    }
+
+    /// Fixed index in `[AtomicU64; 4]` per-stream counters.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Queries => 0,
+            Self::Audit => 1,
+            Self::Anomalies => 2,
+            Self::Annotations => 3,
+        }
+    }
+
+    /// All defined streams in canonical order.
+    pub const ALL: [Self; 4] = [
+        Self::Queries,
+        Self::Audit,
+        Self::Anomalies,
+        Self::Annotations,
+    ];
+}
+
+/// REQ: OBS-010 (T59.2, ADR-292) — webhook HTTP payload compression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SinkCompression {
+    #[default]
+    None,
+    Gzip,
+    Zstd,
+}
+
+impl SinkCompression {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde `skip_serializing_if` passes `&T`
+    const fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
+fn default_sink_streams() -> Vec<SinkStream> {
+    vec![SinkStream::Queries]
+}
+fn is_default_sink_streams(v: &[SinkStream]) -> bool {
+    v == [SinkStream::Queries]
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_true(v: &bool) -> bool {
+    *v
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_one_u32(v: &u32) -> bool {
+    *v == 1
+}
+const fn default_sink_sample_every() -> u32 {
+    1
 }
 
 const fn default_sink_max_bytes() -> ByteSize {

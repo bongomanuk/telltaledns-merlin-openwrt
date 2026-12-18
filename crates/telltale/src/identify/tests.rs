@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::time::Instant;
 
 use serde::Serialize;
@@ -60,46 +59,7 @@ fn obs_025_oui_resolves_known_prefixes() {
     println!("oui.bin: {vendors} vendors, {mam} MA-M, {mal} MA-L, {bytes} bytes");
 }
 
-// REQ: OBS-025 — AC (5): the builder is reproducible (same CSV, same bytes) and its output
-// reads back.
-#[test]
-fn obs_025_oui_builder_is_reproducible() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let script = root.join("presets/build-oui.py");
-    let (ma_l, ma_m) = (
-        root.join("presets/testdata/oui-sample.csv"),
-        root.join("presets/testdata/mam-sample.csv"),
-    );
-    let tmp = tempfile::tempdir().unwrap();
-    let run = |out: &Path| {
-        std::process::Command::new("python3")
-            .arg("-I")
-            .arg(&script)
-            .arg(&ma_l)
-            .arg(&ma_m)
-            .arg("-o")
-            .arg(out)
-            .output()
-    };
-    let (a, b) = (tmp.path().join("a.bin"), tmp.path().join("b.bin"));
-    let Ok(first) = run(&a) else {
-        eprintln!("no python3: builder check skipped");
-        return;
-    };
-    assert!(first.status.success(), "{first:?}");
-    assert!(run(&b).unwrap().status.success());
-    let (x, y) = (std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
-    assert_eq!(x, y, "same CSV, same bytes");
-    // Readable: the vendors come out normalized and sorted.
-    let leaked: &'static [u8] = Box::leak(x.into_boxed_slice());
-    assert_eq!(&leaked[..8], b"TTOUI1\0\0");
-    let text = String::from_utf8_lossy(leaked);
-    assert!(
-        text.contains("Apple") && !text.contains("Apple, Inc."),
-        "{text}"
-    );
-    assert!(text.contains("Roku") && !text.contains("Not a prefix"));
-}
+// The builder test (`obs_025_oui_builder_is_reproducible`) is in `oui/tests.rs`, next to the reader.
 
 // REQ: OBS-025 — the shipped catalog: at least 40 signatures, unique, each with a kind.
 #[test]

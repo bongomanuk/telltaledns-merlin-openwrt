@@ -8,9 +8,11 @@
     /** `secret`: typed, never shown back (T8.2, ADR-181: a router's key or password). */
     type: 'text' | 'number' | 'select' | 'multi' | 'lines' | 'bool' | 'secret';
     options?: string[];
-    /** `multi` only: the options from the draft's other values, read again as they change (UPS-013: a backup is
-     *  offered only if it is not a member of the draft). Values already chosen stay listed. */
+    /** `select`/`multi`: the options from the draft's other values, read again as they change (UPS-013: a backup is
+     *  offered only if it is not a member of the draft; ADR-292: sink formats depend on the sink type). */
     optionsFor?: (values: Record<string, unknown>) => string[];
+    /** Show this field only when the draft matches (ADR-292: sink type-specific options). Hidden fields are omitted on save. */
+    showIf?: (values: Record<string, unknown>) => boolean;
     /** `multi` only: an empty list is left out of the body, as for every other kind of field (UPS-013: `backup`). */
     omitEmpty?: boolean;
     /** `multi` only: when set, offers an explicit "use default / all" toggle so `null` (omitted) and `[]` (explicit empty) are distinct. */
@@ -43,7 +45,7 @@
 
   /** REQ: API-002 — a starter preset offered in the Add drawer (e.g. suggested blocklists). */
   /** The kinds of configuration entry that only an administrator reads (REQ: API-002). */
-  export const ADMIN_READ_KINDS: ReadonlySet<string> = new Set(['access', 'agents', 'updates', 'probe', 'drill', 'clients_settings']);
+  export const ADMIN_READ_KINDS: ReadonlySet<string> = new Set(['access', 'agents', 'updates', 'probe', 'drill', 'clients_settings', 'telemetry_sink']);
 
   export type PresetOption = {
     name: string;
@@ -93,21 +95,24 @@
     omit = [],
     notice = null,
     entryNotice,
+    entryReadOnly,
     extraTab,
     presets,
+    presetLabel,
+    presetCustomLabel,
     onopen,
     nameLabel,
     namePlaceholder,
     nameHelp,
   }: {
-    kind: 'upstream' | 'upstream_group' | 'list' | 'group' | 'alert_destination' | 'alert_rule' | 'alerts_settings' | 'schedule' | 'ratelimit' | 'exclusions' | 'simulate' | 'reverse_dns' | 'rollout' | 'router' | 'listen_interfaces' | 'outbound_proxy' | 'kubernetes_map' | 'dnssec' | 'special' | 'slo' | 'upstream_check' | 'local' | 'identify' | 'zone' | 'access' | 'agents' | 'updates' | 'probe' | 'drill' | 'clients_settings' | 'filter_settings' | 'kubernetes_settings';
+    kind: 'upstream' | 'upstream_group' | 'list' | 'group' | 'alert_destination' | 'alert_rule' | 'alerts_settings' | 'schedule' | 'ratelimit' | 'exclusions' | 'simulate' | 'reverse_dns' | 'rollout' | 'router' | 'listen_interfaces' | 'outbound_proxy' | 'kubernetes_map' | 'dnssec' | 'special' | 'slo' | 'upstream_check' | 'local' | 'identify' | 'zone' | 'access' | 'agents' | 'updates' | 'probe' | 'drill' | 'clients_settings' | 'filter_settings' | 'kubernetes_settings' | 'telemetry_sink';
     path: EntryPath;
     title: string;
     noun: string;
     fields: Field[];
     summary: (def: Record<string, unknown>) => string;
-    /** More of an entry's row, under its summary (UPS-013: a group's backups). */
-    detail?: Snippet<[Record<string, unknown>]>;
+    /** More of an entry's row, under its summary (UPS-013: a group's backups; ADR-292: sink delivery health). */
+    detail?: Snippet<[Record<string, unknown>, string]>;
     onchanged?: () => void;
     help?: string;
     /** A button on each row (T9.6: "Send test"); `run` returns what to show. */
@@ -132,10 +137,15 @@
     notice?: string | null;
     /** A warning at the top of the form for the entry being edited, from its row (DNS-018: a zone the config file loads from a file). */
     entryNotice?: (e: S['ConfigEntry']) => string | null;
+    /** When non-null for a row, disables Edit/Remove on that row (keeping rowAction enabled) and shows the note under its badge (ADR-292: file-only host-path sinks). */
+    entryReadOnly?: (e: S['ConfigEntry']) => string | null;
     /** An optional second tab inside this card (e.g. Suggested lists on the Lists page). */
     extraTab?: { id: string; label: string; count?: number | null; onselect?: () => void; content: Snippet };
     /** Starter presets offered as a quick-pick selector when adding a new entry. */
     presets?: PresetOption[];
+    /** Optional custom labels for the preset dropdown (defaults to the blocklist copy). */
+    presetLabel?: string;
+    presetCustomLabel?: string;
     /** Called when the Add drawer opens so callers can ensure presets are loaded. */
     onopen?: () => void;
     /** Optional custom label/placeholder/help for the entry's identifier field (e.g. kubernetes_map pattern). */
@@ -183,7 +193,7 @@
   // The controls wait for the source to be read (`known`), so a Git-managed cluster never draws a button that then goes away.
   const writable = $derived(roleWritable && gitops.writable);
   const advanced = $derived(currentMode() === 'advanced');
-  const shown = $derived(fields.filter((f) => advanced || !f.advanced));
+  const shown = $derived(fields.filter((f) => (advanced || !f.advanced) && (!f.showIf || !editing || f.showIf(editing.values))));
   const pickedPreset = $derived(presets?.find((p) => p.name === selectedPreset) ?? null);
 
   function selectTab(id: string) {
@@ -303,7 +313,8 @@
     formError = null;
     formOut = null;
     editing.name = p.name;
-    editing.values = { ...initialValues(), url: p.url, ...(p.values ?? {}) };
+    editing.values = { ...initialValues(), ...(p.url ? { url: p.url } : {}), ...(p.values ?? {}) };
+    texts = Object.fromEntries(fields.filter((f) => f.toText).map((f) => [f.key, f.toText!(editing!.values[f.key])]));
   }
 
   // The body: the fields shown, with empty ones left out (the defaults apply); other fields of
@@ -312,13 +323,21 @@
     const v = { ...editing!.values };
     delete v.name;
     for (const k of omit) delete v[k];
-    for (const f of fields) if (f.fromText) v[f.key] = f.fromText(texts[f.key] ?? '');
+    for (const f of fields) {
+      if (f.fromText && (!f.showIf || f.showIf(v))) v[f.key] = f.fromText(texts[f.key] ?? '');
+    }
     const isEmpty = (f: Field, x: unknown) =>
       x === '' || x === null || x === undefined || (Array.isArray(x) && x.length === 0 && (f.type !== 'multi' || f.omitEmpty));
     const stored = (editing!.entry?.definition ?? {}) as Record<string, unknown>;
     for (const f of fields) {
+      // A hidden type-specific field is omitted so switching types never sends stale fields.
+      const hiddenField = f.showIf && !f.showIf(v);
       // A default-on setting that the entry never had and that is still on is not written (the entry stays as the server has it).
-      const x = f.defaultTrue && !editing!.isNew && v[f.key] === true && !hasKey(stored, f.key) ? undefined : v[f.key];
+      const x = hiddenField
+        ? undefined
+        : f.defaultTrue && !editing!.isNew && v[f.key] === true && !hasKey(stored, f.key)
+          ? undefined
+          : v[f.key];
       if (f.key.includes('.')) {
         const [parent, child] = f.key.split('.', 2);
         delete v[f.key];
@@ -440,16 +459,17 @@
               {#each entries as e (e.name)}
                 {@const [label, cls] = badgeOf(e.source)}
                 {@const st = status?.(e)}
-                {@const says = unusedOf(e.source)}
+                {@const ro = entryReadOnly?.(e) ?? ''}
+                {@const says = unusedOf(e.source) || ro}
                 <tr data-testid="entry-row">
                   <td><strong translate="no">{e.name}</strong><span class="badge {cls}">{label}</span>{#if st}<span class="badge {st.cls}" data-testid="entry-status">{st.text}</span>{/if}{#if says}<p class="entry-note small muted" data-testid="entry-note">{says}</p>{/if}</td>
-                  <td class="small muted">{e.definition ? summary(e.definition as Record<string, unknown>) : t('left out of the configuration')}{#if detail && e.definition}{@render detail(e.definition as Record<string, unknown>)}{/if}</td>
+                  <td class="small muted">{e.definition ? summary(e.definition as Record<string, unknown>) : t('left out of the configuration')}{#if detail && e.definition}{@render detail(e.definition as Record<string, unknown>, e.name)}{/if}</td>
                   {#if writable || (roleWritable && rowAction)}
                     <td class="actions">
                       {#if roleWritable && rowAction && e.source !== 'hidden'}
                         <button class="link small" onclick={() => runAction(e.name)}>{rowAction.label}</button>
                       {/if}
-                      {#if writable}
+                      {#if writable && !ro}
                         {#if e.source !== 'hidden'}<button class="link small" onclick={() => open(e)}>{t('Edit')}</button>{/if}
                         {#if e.source === 'override' || e.source === 'hidden'}
                           <button class="link small" disabled={busy} onclick={() => remove(e)}>{t('Revert to the file')}</button>
@@ -496,14 +516,14 @@
         {/if}
         {#if editing.isNew && presets && presets.length > 0}
           <label>
-            {t('Start from a suggested list')}
+            {presetLabel ?? t('Start from a suggested list')}
             <select
-              aria-label={t('Start from a suggested list')}
+              aria-label={presetLabel ?? t('Start from a suggested list')}
               data-testid="preset-select"
               value={selectedPreset}
               onchange={(ev) => pickPreset((ev.currentTarget as HTMLSelectElement).value)}
             >
-              <option value="">{t('Custom list (enter details below)')}</option>
+              <option value="">{presetCustomLabel ?? t('Custom list (enter details below)')}</option>
               {#each presets as p (p.name)}
                 <option value={p.name} disabled={p.configured}>
                   {p.title}{p.configured ? ` (${t('already configured')})` : ''}
@@ -527,7 +547,7 @@
             {#if f.type === 'select'}
               <select bind:value={editing.values[f.key]} aria-label={label}>
                 <option value={undefined}>{t('(default)')}</option>
-                {#each f.options ?? [] as o (o)}<option value={o} translate="no">{f.optionLabels?.[o] ?? o}</option>{/each}
+                {#each f.optionsFor?.(editing.values) ?? f.options ?? [] as o (o)}<option value={o} translate="no">{f.optionLabels?.[o] ?? o}</option>{/each}
               </select>
             {:else if f.type === 'multi'}
               <!-- Values chosen earlier that aren't offered now (a node gone) stay visible. -->

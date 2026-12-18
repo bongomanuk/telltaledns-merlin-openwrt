@@ -242,7 +242,7 @@ pub(crate) fn merge_by_mac(devices: &mut [Device]) {
 /// The device's inputs for scoring.
 pub(crate) fn inputs(d: &Device) -> Inputs {
     Inputs {
-        vendor: d.mac.and_then(oui::lookup).map(str::to_owned),
+        vendor: d.mac.and_then(oui::lookup),
         // A private (locally administered) address has no registry prefix to show.
         mac_prefix: d.mac.filter(|m| m[0] & 0x02 == 0).map(oui::prefix_text),
         names: d.names.clone(),

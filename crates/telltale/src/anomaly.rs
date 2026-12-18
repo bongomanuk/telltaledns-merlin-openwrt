@@ -5,8 +5,20 @@
 //! a failure to load or save only costs history, never answers.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
+
+type AnomalyHook = Arc<dyn Fn(&Finding) + Send + Sync>;
+
+struct AnomalyHookSlot(OnceLock<AnomalyHook>);
+
+impl std::fmt::Debug for AnomalyHookSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("AnomalyHookSlot")
+            .field(&self.0.get().is_some())
+            .finish()
+    }
+}
 
 use telltale_config::{AnomalyKind, AnomalySensitivity, Cidr, Config};
 use telltale_telemetry::anomaly::{
@@ -24,6 +36,8 @@ const SAVE_EVERY: Duration = Duration::from_secs(3600);
 pub(crate) struct Anomalies {
     engine: Mutex<Engine>,
     path: PathBuf,
+    /// REQ: OBS-010 (T59.2, ADR-292) — non-blocking event sink fan-out hook for new findings.
+    hook: AnomalyHookSlot,
 }
 
 fn settings(cfg: &Config) -> Settings {
@@ -137,7 +151,14 @@ impl Anomalies {
         Some(Arc::new(Self {
             engine: Mutex::new(engine),
             path,
+            hook: AnomalyHookSlot(OnceLock::new()),
         }))
+    }
+
+    /// REQ: OBS-010 (T59.2, ADR-292) — installs a non-blocking observer notified when a new
+    /// anomaly finding is emitted (external SIEM sinks).
+    pub(crate) fn set_hook(&self, hook: AnomalyHook) {
+        let _ = self.hook.0.set(hook);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Engine> {
@@ -240,10 +261,34 @@ pub(crate) struct AnomalySink {
 impl Sink for AnomalySink {
     fn record(&mut self, r: &Record) {
         if let Record::Query(e, name) = r {
+            let mut eng = self.shared.lock();
+            let before_len = eng.findings().len();
+            let before_tail = eng
+                .findings()
+                .last()
+                .map(|f| (f.window_start_s, f.client, f.kind));
             // REQ: OBS-031 — microseconds: the rhythm counts gaps in milliseconds.
-            self.shared
-                .lock()
-                .observe_query(e.ts_us, e.client_ip, name.as_wire(), e.rcode);
+            eng.observe_query(e.ts_us, e.client_ip, name.as_wire(), e.rcode);
+            let hook = self.shared.hook.0.get();
+            if let Some(hook) = hook {
+                let findings = eng.findings();
+                let new_tail = findings
+                    .last()
+                    .map(|f| (f.window_start_s, f.client, f.kind));
+                if findings.len() > before_len {
+                    let added: Vec<Finding> = findings[before_len..].to_vec();
+                    drop(eng);
+                    for f in &added {
+                        hook(f);
+                    }
+                } else if !findings.is_empty()
+                    && new_tail != before_tail
+                    && let Some(last) = findings.last().cloned()
+                {
+                    drop(eng);
+                    hook(&last);
+                }
+            }
         }
     }
 

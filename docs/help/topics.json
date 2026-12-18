@@ -100,7 +100,7 @@
       "summary": "Shows the exact path a question would take for one device: which group it's in, every rule that matches with its list and line, and where the answer comes from.",
       "when": "Something is blocked that shouldn't be, or the other way round.",
       "example": "Explain ads.example.com for 192.168.1.20: blocked by hagezi-pro line 7102, because the device is in the kids group.",
-      "caution": "It explains how the query would be handled now; lists may have changed since a logged query.",
+      "caution": "It explains how the query would be handled now; lists may have changed since a logged query. It also lists the names the answer points to (CNAME), from the answer this server still has cached.",
       "diagram": "blocked",
       "docs": "why-was-it-blocked-explain"
     },
@@ -901,6 +901,17 @@
       "example": "A Pi that lost its Wi-Fi shows as not heard from by the node in the cluster; the same Pi plugged back in shows Answering again within a minute.",
       "caution": "Not heard from is not down: the node may be answering DNS for your devices right now.",
       "docs": "monitoring#service-health-page"
+    },
+    {
+      "id": "sinks",
+      "title": "External log shipping & SIEM",
+      "term": "External log sinks",
+      "summary": "Ships DNS queries, audit, anomalies, and annotations asynchronously to Splunk HEC, Loki, Elasticsearch/OpenSearch, OTLP/HTTP, Syslog (JSON/CEF), webhooks, stdout, or files.",
+      "when": "For centralized SIEM retention or alerting alongside the built-in query log.",
+      "example": "Splunk HEC with gzip; if down, events drop or spill to a capped disk queue without slowing DNS.",
+      "caution": "Network sinks and stdout reload live; host paths (file, unix://, tls_ca) stay in the config file. Privacy level 3 suppresses queries.",
+      "docs": "monitoring#event-sinks",
+      "general": true
     }
   ]
 }

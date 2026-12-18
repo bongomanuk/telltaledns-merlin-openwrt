@@ -73,17 +73,25 @@ fn setup() -> (Arc<Pipeline>, HashMap<String, Vec<u8>>) {
 
 /// The same, with `extra` appended to `CONFIG`.
 fn setup_with(extra: &str) -> (Arc<Pipeline>, HashMap<String, Vec<u8>>) {
+    let (p, sources, _) = setup_cached(&format!("{CONFIG}{extra}"));
+    (p, sources)
+}
+
+/// A pipeline over the configuration `text`, with every list compiled, the list sources, and the
+/// pipeline's cache (REQ: FLT-007, ADR-291: the tests put answers in it).
+fn setup_cached(text: &str) -> (Arc<Pipeline>, HashMap<String, Vec<u8>>, Arc<Cache>) {
     let cfg = telltale_config::Loader::new()
-        .toml_str("t.toml", format!("{CONFIG}{extra}"))
+        .toml_str("t.toml", text)
         .env(Vec::<(String, String)>::new())
         .load()
         .unwrap()
         .config;
     let (local, report) = LocalData::from_config(&cfg);
     assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let cache = Arc::new(Cache::new(CachePolicy::default()));
     let p = Pipeline::new(
         Settings::default(),
-        Arc::new(Cache::new(CachePolicy::default())),
+        Arc::clone(&cache),
         Arc::new(Router::from_config(&cfg).unwrap()),
         Policy::from_config(&cfg, local),
     );
@@ -112,7 +120,7 @@ fn setup_with(extra: &str) -> (Arc<Pipeline>, HashMap<String, Vec<u8>>) {
     let snap = Arc::new(Snapshot::open(&out).unwrap());
     let m = Matcher::with_lookup(Some(snap), Lookup::Indexed).unwrap();
     p.set_filter(Some(Arc::new(m)));
-    (p, sources)
+    (p, sources, cache)
 }
 
 fn ask(p: &Pipeline, sources: &HashMap<String, Vec<u8>>, name: &str, client: &str) -> Explanation {
@@ -130,9 +138,14 @@ fn ask(p: &Pipeline, sources: &HashMap<String, Vec<u8>>, name: &str, client: &st
 /// What the real pipeline does with the same query: answered now (with the response), or
 /// deferred to an upstream.
 fn served(p: &Arc<Pipeline>, name: &str, client: &str) -> Option<Vec<u8>> {
+    served_type(p, name, rtype::A, client)
+}
+
+/// [`served`] for the type `qtype`.
+fn served_type(p: &Arc<Pipeline>, name: &str, qtype: u16, client: &str) -> Option<Vec<u8>> {
     let n = NameBuf::from_presentation(name).unwrap();
     let mut q = [0u8; 512];
-    let len = build_query(&mut q, 7, &n, rtype::A, 1, true, Some(EdnsOut::new(1232))).unwrap();
+    let len = build_query(&mut q, 7, &n, qtype, 1, true, Some(EdnsOut::new(1232))).unwrap();
     let meta = RequestMeta {
         peer: format!("{client}:1000").parse().unwrap(),
         local: None,
@@ -826,4 +839,805 @@ fn flt_013_a_given_mac_is_reported_as_given() {
     assert_eq!(e.client.mac_from, Some("given"));
     assert_eq!(e.client.mac.as_deref(), Some("aa:bb:cc:dd:ee:01"));
     assert_eq!(e.client.device.as_deref(), Some("tablet"));
+}
+
+// ---- REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — the names a cached answer points to ----
+
+/// The address every cached chain here ends in: a blocked answer doesn't carry it.
+const CHAIN_IP: [u8; 4] = [203, 0, 113, 9];
+
+/// Puts `name` (type `qtype`) in `cache` as an upstream answered it: through the CNAME records
+/// `via` (the name points to the first, each to the next), ending in an address for the last.
+fn cache_chain(p: &Pipeline, cache: &Cache, name: &str, qtype: u16, via: &[&str]) {
+    let mut owner = name;
+    let pairs: Vec<(&str, &str)> = via
+        .iter()
+        .map(|t| {
+            let pair = (owner, *t);
+            owner = t;
+            pair
+        })
+        .collect();
+    cache_pairs(p, cache, name, qtype, &pairs, owner);
+}
+
+/// The answer to `name` (type `qtype`) put in `cache`: the CNAME records `pairs` (owner, target) in
+/// that order, wherever their owners are, then an address for `last`.
+fn cache_pairs(
+    p: &Pipeline,
+    cache: &Cache,
+    name: &str,
+    qtype: u16,
+    pairs: &[(&str, &str)],
+    last: &str,
+) {
+    let qn = NameBuf::from_presentation(name).unwrap();
+    let mut qb = [0u8; 512];
+    let qlen = build_query(&mut qb, 7, &qn, qtype, 1, true, Some(EdnsOut::new(1232))).unwrap();
+    let q = parse_query(&qb[..qlen]).unwrap();
+    let mut out = [0u8; 8192];
+    let mut b = telltale_proto::ResponseBuilder::new(&q, &mut out, rcode::NOERROR).unwrap();
+    for (owner, target) in pairs {
+        let owner = NameBuf::from_presentation(owner).unwrap();
+        let target = NameBuf::from_presentation(target).unwrap();
+        b.answer_rdata(Some(&owner), rtype::CNAME, 300, target.as_wire())
+            .unwrap();
+    }
+    let address: Vec<u8> = if qtype == rtype::AAAA {
+        let mut v = vec![0u8; 12];
+        v.extend_from_slice(&CHAIN_IP);
+        v
+    } else {
+        CHAIN_IP.to_vec()
+    };
+    let last = NameBuf::from_presentation(last).unwrap();
+    b.answer_rdata(Some(&last), qtype, 300, &address).unwrap();
+    let len = b.finish(None).unwrap();
+    let view = p
+        .current()
+        .router
+        .select(&Question::from_query(&q), &["default"])
+        .unwrap()
+        .view;
+    let key = telltale_cache::CacheKey::new(&q, p.name_hash(qn.as_wire()).unwrap(), view);
+    cache
+        .insert(&key, &q, &out[..len], std::time::Instant::now())
+        .unwrap();
+}
+
+/// What the API reads: the cached wire answer of `name` and `qtype`, as the node's cache has it.
+fn cached_wire(cache: &Cache, name: &str, qtype: u16) -> CachedAnswer {
+    let n = NameBuf::from_presentation(name).unwrap();
+    cache
+        .inspect_with_wire(&n, std::time::Instant::now())
+        .into_iter()
+        .find(|(e, _)| e.qtype == qtype)
+        .map_or_else(
+            || CachedAnswer::Unavailable("not cached".into()),
+            |(_, wire)| CachedAnswer::Wire(wire),
+        )
+}
+
+/// Explains `name` (type `qtype`) for `client`, reading the names its cached answer points to from
+/// `cache`.
+fn ask_chain(
+    p: &Pipeline,
+    sources: &HashMap<String, Vec<u8>>,
+    cache: &Cache,
+    name: &str,
+    qtype: u16,
+    client: &str,
+) -> Explanation {
+    let req = Request {
+        name,
+        qtype,
+        client: client.parse().unwrap(),
+        mac: None,
+        client_id: None,
+        site: None,
+    };
+    explain_pipeline(p, &req, |n| sources.get(n).cloned(), &|_| {
+        cached_wire(cache, name, qtype)
+    })
+    .unwrap()
+}
+
+/// `CONFIG` with a rule that only AAAA queries match, in the list only the kids group uses.
+fn chain_config(extra: &str) -> String {
+    let with_typed = CONFIG.replace(
+        "rules = [\"||social.example^\"]",
+        "rules = [\"||social.example^\", \"||typed.example^$dnstype=AAAA\"]",
+    );
+    assert_ne!(with_typed, CONFIG);
+    format!("{with_typed}{extra}")
+}
+
+/// The name asked, no list or rule names it.
+const ASKED: &str = "app.example.org";
+/// A name the list `ads` blocks, one the list `ok` allows, and one no list has.
+const LISTED: &str = "x.tracker.example.net";
+const ALLOWED: &str = "ok.tracker.example.net";
+const PLAIN: &str = "cdn.example.net";
+
+/// One case of `flt_007_explain_chain_agrees_with_cname_block`.
+struct Case {
+    label: &'static str,
+    /// Appended to the configuration: quick rules.
+    extra: &'static str,
+    /// The group to pause, if any.
+    pause: Option<&'static str>,
+    client: &'static str,
+    qtype: u16,
+    via: &'static [&'static str],
+    /// The CNAME target that blocks the answer, as an index into `via`; `None`: none does.
+    blocked: Option<usize>,
+}
+
+const CASES: &[Case] = &[
+    Case {
+        label: "a list blocks the target",
+        extra: "",
+        pause: None,
+        client: "10.0.0.9",
+        qtype: rtype::A,
+        via: &[LISTED],
+        blocked: Some(0),
+    },
+    Case {
+        label: "a list allows the target",
+        extra: "",
+        pause: None,
+        client: "10.0.0.9",
+        qtype: rtype::A,
+        via: &[ALLOWED],
+        blocked: None,
+    },
+    Case {
+        label: "no rule names the target",
+        extra: "",
+        pause: None,
+        client: "10.0.0.9",
+        qtype: rtype::A,
+        via: &[PLAIN],
+        blocked: None,
+    },
+    Case {
+        label: "a quick allow on the target beats the list that blocks it",
+        extra: "[[rule]]\nid = \"qa\"\naction = \"allow\"\ndomain = \"x.tracker.example.net\"\n",
+        pause: None,
+        client: "10.0.0.9",
+        qtype: rtype::A,
+        via: &[LISTED],
+        blocked: None,
+    },
+    Case {
+        label: "a quick block on the target",
+        extra: "[[rule]]\nid = \"qb\"\naction = \"block\"\ndomain = \"cdn.example.net\"\n",
+        pause: None,
+        client: "10.0.0.9",
+        qtype: rtype::A,
+        via: &[PLAIN],
+        blocked: Some(0),
+    },
+    Case {
+        label: "a quick block beats the list that allows the target",
+        extra: "[[rule]]\nid = \"qb\"\naction = \"block\"\ndomain = \"ok.tracker.example.net\"\n",
+        pause: None,
+        client: "10.0.0.9",
+        qtype: rtype::A,
+        via: &[ALLOWED],
+        blocked: Some(0),
+    },
+    Case {
+        label: "a quick allow on the asked name does not cover its target",
+        extra: "[[rule]]\nid = \"qa\"\naction = \"allow\"\ndomain = \"app.example.org\"\n",
+        pause: None,
+        client: "10.0.0.9",
+        qtype: rtype::A,
+        via: &[LISTED],
+        blocked: Some(0),
+    },
+    Case {
+        label: "an expired quick allow does not apply",
+        extra: "[[rule]]\nid = \"qa\"\naction = \"allow\"\ndomain = \"x.tracker.example.net\"\nexpires = \"2020-01-01T00:00:00Z\"\n",
+        pause: None,
+        client: "10.0.0.9",
+        qtype: rtype::A,
+        via: &[LISTED],
+        blocked: Some(0),
+    },
+    Case {
+        label: "an expired quick block does not apply",
+        extra: "[[rule]]\nid = \"qb\"\naction = \"block\"\ndomain = \"cdn.example.net\"\nexpires = \"2020-01-01T00:00:00Z\"\n",
+        pause: None,
+        client: "10.0.0.9",
+        qtype: rtype::A,
+        via: &[PLAIN],
+        blocked: None,
+    },
+    Case {
+        label: "a paused group: no list decides",
+        extra: "",
+        pause: Some("default"),
+        client: "10.0.0.9",
+        qtype: rtype::A,
+        via: &[LISTED],
+        blocked: None,
+    },
+    Case {
+        label: "a paused group: a quick block does not apply",
+        extra: "[[rule]]\nid = \"qb\"\naction = \"block\"\ndomain = \"cdn.example.net\"\n",
+        pause: Some("default"),
+        client: "10.0.0.9",
+        qtype: rtype::A,
+        via: &[PLAIN],
+        blocked: None,
+    },
+    Case {
+        label: "a paused group: a quick allow still applies",
+        extra: "[[rule]]\nid = \"qa\"\naction = \"allow\"\ndomain = \"x.tracker.example.net\"\n",
+        pause: Some("default"),
+        client: "10.0.0.9",
+        qtype: rtype::A,
+        via: &[LISTED],
+        blocked: None,
+    },
+    Case {
+        label: "a rule for AAAA blocks an AAAA answer",
+        extra: "",
+        pause: None,
+        client: "10.0.0.5",
+        qtype: rtype::AAAA,
+        via: &["typed.example"],
+        blocked: Some(0),
+    },
+    Case {
+        label: "a rule for AAAA leaves an A answer",
+        extra: "",
+        pause: None,
+        client: "10.0.0.5",
+        qtype: rtype::A,
+        via: &["typed.example"],
+        blocked: None,
+    },
+    Case {
+        label: "a list only the kids group uses: the kids",
+        extra: "",
+        pause: None,
+        client: "10.0.0.5",
+        qtype: rtype::A,
+        via: &["social.example"],
+        blocked: Some(0),
+    },
+    Case {
+        label: "a list only the kids group uses: another group",
+        extra: "",
+        pause: None,
+        client: "10.0.0.9",
+        qtype: rtype::A,
+        via: &["social.example"],
+        blocked: None,
+    },
+    Case {
+        label: "the first block wins, the names after it are not decided",
+        extra: "",
+        pause: None,
+        client: "10.0.0.9",
+        qtype: rtype::A,
+        via: &[PLAIN, LISTED, "y.tracker.example.net"],
+        blocked: Some(1),
+    },
+    Case {
+        label: "an allowed name before a blocked one",
+        extra: "",
+        pause: None,
+        client: "10.0.0.9",
+        qtype: rtype::A,
+        via: &[ALLOWED, LISTED],
+        blocked: Some(1),
+    },
+];
+
+// REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — the names Explain says an answer points to
+// are decided as the pipeline decides them: one crafted answer goes to the pipeline's own CNAME
+// inspection (a cache hit, which runs `cname_block`) and to the explanation's chain, and both reach
+// the same verdict, for the cases that decide it: lists, a quick allow or block on the target, one
+// that has ended, a paused group, a rule for one type, a list only some groups use, and the order
+// quick rules, lists, and answer order.
+#[test]
+fn flt_007_explain_chain_agrees_with_cname_block() {
+    for case in CASES {
+        let (p, sources, cache) = setup_cached(&chain_config(case.extra));
+        if let Some(group) = case.pause {
+            p.pause.pause_group(group, unix_now() + 600);
+        }
+        cache_chain(&p, &cache, ASKED, case.qtype, case.via);
+        let label = case.label;
+        // The pipeline: a cache hit, answered at once; the address is gone when it blocks.
+        let answer = served_type(&p, ASKED, case.qtype, case.client)
+            .unwrap_or_else(|| panic!("{label}: the pipeline didn't serve the cached answer"));
+        let pipeline_blocks = !contains(&answer, &CHAIN_IP);
+        // The explanation.
+        let e = ask_chain(&p, &sources, &cache, ASKED, case.qtype, case.client);
+        let blocking: Vec<usize> = e
+            .chain
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.outcome == HopOutcome::Blocked)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            e.chain.len(),
+            case.via.len(),
+            "{label}: one hop per CNAME: {:?}",
+            e.chain
+        );
+        assert_eq!(
+            pipeline_blocks,
+            !blocking.is_empty(),
+            "{label}: the pipeline and the chain disagree: {:?} / {}",
+            e.chain,
+            e.summary
+        );
+        assert_eq!(
+            blocking.first().copied(),
+            case.blocked,
+            "{label}: the blocking hop: {:?}",
+            e.chain
+        );
+        assert!(blocking.len() <= 1, "{label}: one block at most");
+        // The names in answer order, each from the one before.
+        let mut owner = ASKED;
+        for (hop, via) in e.chain.iter().zip(case.via) {
+            assert_eq!(
+                (hop.name.as_str(), hop.target.as_str()),
+                (owner, *via),
+                "{label}"
+            );
+            owner = via;
+        }
+        // The names after the block are not decided.
+        if let Some(b) = case.blocked {
+            assert!(
+                e.chain[b + 1..]
+                    .iter()
+                    .all(|h| h.outcome == HopOutcome::NotChecked),
+                "{label}: {:?}",
+                e.chain
+            );
+        }
+    }
+}
+
+// REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — the issue's case: the asked name is allowed
+// by a quick rule, the name its cached answer points to is blocked by a list. `outcome` stays about
+// the asked name; the summary leads with the blocked name; the hop names the list, the kind of
+// rule and the line.
+#[test]
+fn flt_007_explain_follows_cached_cname_chain() {
+    let (p, sources, cache) = setup_cached(&chain_config(
+        "[[rule]]\nid = \"qa\"\naction = \"allow\"\ndomain = \"app.example.org\"\n",
+    ));
+    cache_chain(&p, &cache, ASKED, rtype::A, &[LISTED]);
+    let e = ask_chain(&p, &sources, &cache, ASKED, rtype::A, "10.0.0.9");
+    assert_eq!(e.outcome, Outcome::Allowed, "{}", e.summary);
+    assert!(
+        e.summary.starts_with(
+            "the name is allowed, but the name it points to, x.tracker.example.net, is blocked by list ads"
+        ),
+        "{}",
+        e.summary
+    );
+    assert!(e.chain_note.is_none(), "{:?}", e.chain_note);
+    let hop = &e.chain[0];
+    assert_eq!(hop.name, ASKED);
+    assert_eq!(hop.target, LISTED);
+    assert_eq!(hop.outcome, HopOutcome::Blocked);
+    assert_eq!(hop.list.as_deref(), Some("ads"));
+    assert_eq!(hop.rule, Some("domain"));
+    let note = hop.note.as_deref().unwrap_or("");
+    assert!(
+        note.contains("tracker.example.net") && note.contains("||tracker.example.net^"),
+        "the listed name and its line: {note}"
+    );
+    // The answer the pipeline gives agrees.
+    let answer = served(&p, ASKED, "10.0.0.9").expect("a cache hit");
+    assert!(contains(&answer, b"CNAME target blocked by list ads"));
+    // For the API: `outcome` is as before, the chain is an additional field.
+    let v = serde_json::to_value(&e).unwrap();
+    assert_eq!(v["outcome"], "allowed");
+    assert_eq!(v["chain"][0]["outcome"], "blocked");
+    assert_eq!(v["chain"][0]["rule"], "domain");
+    assert!(v.get("view").is_none(), "the view is not part of the text");
+    // A name no rule blocks, asked from the same client, has the hop and no block.
+    let cdn = "www.example.org";
+    cache_chain(&p, &cache, cdn, rtype::A, &[PLAIN]);
+    let e = ask_chain(&p, &sources, &cache, cdn, rtype::A, "10.0.0.9");
+    assert_eq!(e.chain.len(), 1);
+    assert_eq!(e.chain[0].outcome, HopOutcome::Resolved);
+    assert_eq!(e.summary, "no rule applies; resolved normally");
+}
+
+// REQ: FLT-007, FLT-013 (ADR-291) — a blocking quick rule is a hop with the quick rule as its list
+// and `quick` as its kind; a quick allow and a list allow are `allowed`; a paused group is
+// `not_checked` with the reason.
+#[test]
+fn flt_007_explain_chain_names_the_deciding_rule() {
+    let rules = "[[rule]]\nid = \"qb\"\naction = \"block\"\ndomain = \"cdn.example.net\"\nnote = \"cdn\"\n\
+                 [[rule]]\nid = \"qa\"\naction = \"allow\"\ndomain = \"x.tracker.example.net\"\n";
+    let (p, sources, cache) = setup_cached(&chain_config(rules));
+    cache_chain(&p, &cache, ASKED, rtype::A, &[LISTED, ALLOWED, PLAIN]);
+    let e = ask_chain(&p, &sources, &cache, ASKED, rtype::A, "10.0.0.9");
+    let got: Vec<(HopOutcome, Option<&str>, Option<&str>)> = e
+        .chain
+        .iter()
+        .map(|h| (h.outcome, h.list.as_deref(), h.rule))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (
+                HopOutcome::Allowed,
+                Some("quick rule: x.tracker.example.net"),
+                Some("quick")
+            ),
+            (HopOutcome::Allowed, Some("ok"), Some("domain")),
+            (HopOutcome::Blocked, Some("quick rule: cdn"), Some("quick")),
+        ]
+    );
+    assert!(
+        e.summary.contains("blocked by a quick rule (cdn)"),
+        "{}",
+        e.summary
+    );
+    // Paused: nothing is decided by a list, and the hops say why.
+    p.pause.pause_group("default", unix_now() + 600);
+    cache_chain(&p, &cache, "www.example.org", rtype::A, &[ALLOWED, LISTED]);
+    let e = ask_chain(
+        &p,
+        &sources,
+        &cache,
+        "www.example.org",
+        rtype::A,
+        "10.0.0.9",
+    );
+    // The pipeline stops at the first name a paused group would send to a list: no later name
+    // is looked at, a quick allow on it included.
+    assert_eq!(
+        e.chain.iter().map(|h| h.outcome).collect::<Vec<_>>(),
+        vec![HopOutcome::NotChecked, HopOutcome::NotChecked]
+    );
+    assert!(
+        e.chain[0].note.as_deref().unwrap_or("").contains("paused"),
+        "{:?}",
+        e.chain[0]
+    );
+}
+
+// REQ: FLT-007, FLT-013 (ADR-291) — a name with no cached answer, an offline explanation, and an
+// answer with no CNAME say why there is no chain; so do the outcomes that read no answer.
+#[test]
+fn flt_007_explain_chain_says_why_it_is_empty() {
+    let (p, sources, cache) = setup_cached(&chain_config(""));
+    // No answer cached for the name.
+    let e = ask_chain(&p, &sources, &cache, ASKED, rtype::A, "10.0.0.9");
+    assert!(e.chain.is_empty());
+    assert_eq!(e.chain_note.as_deref(), Some("not cached"));
+    // The offline explanation (no cache to read, as the command line runs it) is what it was:
+    // no `chain_note`, and its notes do not point to a `chain` it cannot have.
+    let e = ask(&p, &sources, ASKED, "10.0.0.9");
+    assert!(e.chain.is_empty());
+    assert!(e.chain_note.is_none(), "{:?}", e.chain_note);
+    assert!(
+        e.notes.iter().all(|n| !n.contains("`chain`")),
+        "{:?}",
+        e.notes
+    );
+    assert!(
+        e.notes.iter().any(|n| n.contains("CNAME targets")),
+        "{:?}",
+        e.notes
+    );
+    // A cached answer with no CNAME.
+    cache_chain(&p, &cache, ASKED, rtype::A, &[]);
+    let e = ask_chain(&p, &sources, &cache, ASKED, rtype::A, "10.0.0.9");
+    assert!(e.chain.is_empty());
+    assert!(
+        e.chain_note.as_deref().unwrap_or("").contains("no CNAME"),
+        "{:?}",
+        e.chain_note
+    );
+    // The asked name is blocked itself, or is refused: no answer is read.
+    cache_chain(&p, &cache, "ads.example.com", rtype::A, &[PLAIN]);
+    let e = ask_chain(
+        &p,
+        &sources,
+        &cache,
+        "ads.example.com",
+        rtype::A,
+        "10.0.0.9",
+    );
+    assert_eq!(e.outcome, Outcome::Blocked);
+    assert!(e.chain.is_empty());
+    assert!(
+        e.chain_note.as_deref().unwrap_or("").contains("blocked"),
+        "{:?}",
+        e.chain_note
+    );
+    let e = ask_chain(&p, &sources, &cache, ASKED, rtype::A, "192.0.2.1");
+    assert_eq!(e.outcome, Outcome::Refused);
+    assert!(e.chain_note.is_some());
+    // The JSON has the note and no empty chain.
+    let v = serde_json::to_value(&e).unwrap();
+    assert!(
+        v.get("chain").is_none() && v["chain_note"].is_string(),
+        "{v}"
+    );
+}
+
+// REQ: FLT-007, FLT-013 (ADR-291) — an answer with many CNAMEs lists the first eight names and
+// always the blocking one, even past the cut, and says that names were left out.
+#[test]
+fn flt_007_explain_chain_cap_keeps_the_blocking_hop() {
+    let names: Vec<String> = (1..=12).map(|i| format!("n{i}.example.net")).collect();
+    let via: Vec<&str> = names.iter().map(String::as_str).collect();
+    // The eleventh name is blocked (a quick rule): past the cut.
+    let late = "[[rule]]\nid = \"qb\"\naction = \"block\"\ndomain = \"n11.example.net\"\n";
+    let (p, sources, cache) = setup_cached(&chain_config(late));
+    cache_chain(&p, &cache, ASKED, rtype::A, &via);
+    let e = ask_chain(&p, &sources, &cache, ASKED, rtype::A, "10.0.0.9");
+    assert_eq!(e.chain.len(), 9, "{:?}", e.chain);
+    assert_eq!(e.chain[8].target, "n11.example.net");
+    assert_eq!(e.chain[8].outcome, HopOutcome::Blocked);
+    assert!(
+        e.chain[7]
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("2 more names before the blocked one"),
+        "{:?}",
+        e.chain[7]
+    );
+    assert!(
+        e.chain[..8]
+            .iter()
+            .all(|h| h.outcome == HopOutcome::Resolved)
+    );
+    assert!(e.summary.contains("n11.example.net"), "{}", e.summary);
+    // Both cuts are said, as the early one below is: how many names, and how many are listed.
+    let said = e.chain_note.as_deref().unwrap_or("");
+    assert!(
+        said.contains("12 names") && said.contains("9 are listed"),
+        "{said}"
+    );
+    // The same answer, blocked early: the first eight are listed, with the note.
+    let early = "[[rule]]\nid = \"qb\"\naction = \"block\"\ndomain = \"n3.example.net\"\n";
+    let (p, sources, cache) = setup_cached(&chain_config(early));
+    cache_chain(&p, &cache, ASKED, rtype::A, &via);
+    let e = ask_chain(&p, &sources, &cache, ASKED, rtype::A, "10.0.0.9");
+    assert_eq!(e.chain.len(), 8);
+    assert_eq!(e.chain[2].outcome, HopOutcome::Blocked);
+    assert!(
+        e.chain[3..]
+            .iter()
+            .all(|h| h.outcome == HopOutcome::NotChecked)
+    );
+    assert!(
+        e.chain_note.as_deref().unwrap_or("").contains("12 names"),
+        "{:?}",
+        e.chain_note
+    );
+    // And without a block: the cut is only said.
+    let (p, sources, cache) = setup_cached(&chain_config(""));
+    cache_chain(&p, &cache, ASKED, rtype::A, &via);
+    let e = ask_chain(&p, &sources, &cache, ASKED, rtype::A, "10.0.0.9");
+    assert_eq!(e.chain.len(), 8);
+    assert!(e.chain_note.is_some());
+}
+
+// REQ: FLT-007 (ADR-291) — `cname_block` reads every CNAME record of the answer section, wherever
+// its owner is; so does the walk. A CNAME for a name that is not on the asked name's path still
+// blocks the answer in the pipeline, and is listed (and decided) in the chain.
+#[test]
+fn flt_007_explain_chain_reads_a_cname_off_the_names_path() {
+    let (p, sources, cache) = setup_cached(&chain_config(""));
+    let off_path = "elsewhere.example.net";
+    cache_pairs(
+        &p,
+        &cache,
+        ASKED,
+        rtype::A,
+        &[(ASKED, PLAIN), (off_path, LISTED)],
+        PLAIN,
+    );
+    let answer = served_type(&p, ASKED, rtype::A, "10.0.0.9").unwrap();
+    assert!(!contains(&answer, &CHAIN_IP), "the pipeline blocks it");
+    let e = ask_chain(&p, &sources, &cache, ASKED, rtype::A, "10.0.0.9");
+    assert_eq!(e.chain.len(), 2, "{:?}", e.chain);
+    assert_eq!(
+        (e.chain[1].name.as_str(), e.chain[1].target.as_str()),
+        (off_path, LISTED)
+    );
+    assert_eq!(e.chain[1].outcome, HopOutcome::Blocked);
+    assert!(e.summary.contains(LISTED), "{}", e.summary);
+}
+
+// REQ: FLT-007 (ADR-291) — a CNAME to its own name and two names pointing at each other are
+// listed once each: the walk reads the records, it never follows them.
+#[test]
+fn flt_007_explain_chain_lists_a_self_cname_and_a_loop() {
+    let (p, sources, cache) = setup_cached(&chain_config(""));
+    cache_pairs(&p, &cache, ASKED, rtype::A, &[(ASKED, ASKED)], ASKED);
+    let e = ask_chain(&p, &sources, &cache, ASKED, rtype::A, "10.0.0.9");
+    assert_eq!(e.chain.len(), 1, "{:?}", e.chain);
+    assert_eq!(e.chain[0].name, e.chain[0].target);
+    assert_eq!(e.chain[0].outcome, HopOutcome::Resolved);
+
+    let (p, sources, cache) = setup_cached(&chain_config(""));
+    cache_pairs(
+        &p,
+        &cache,
+        ASKED,
+        rtype::A,
+        &[(ASKED, PLAIN), (PLAIN, ASKED)],
+        ASKED,
+    );
+    let e = ask_chain(&p, &sources, &cache, ASKED, rtype::A, "10.0.0.9");
+    assert_eq!(e.chain.len(), 2, "{:?}", e.chain);
+    assert!(e.chain.iter().all(|h| h.outcome == HopOutcome::Resolved));
+}
+
+/// A resource record of class IN, TTL 300, as bytes: `owner` is already encoded (a name or a pointer).
+fn raw_record(owner: &[u8], qtype: u16, rdata: &[u8]) -> Vec<u8> {
+    let mut v = owner.to_vec();
+    v.extend_from_slice(&qtype.to_be_bytes());
+    v.extend_from_slice(&[0, 1, 0, 0, 1, 0x2c]);
+    v.extend_from_slice(&u16::try_from(rdata.len()).unwrap().to_be_bytes());
+    v.extend_from_slice(rdata);
+    v
+}
+
+/// A response for `app.example.org A` claiming `answers` records, then `body` (its records, which
+/// start at offset 33; `app.example.org` is at 12 and `example.org` at 16).
+fn raw_wire(answers: u16, body: &[u8]) -> Vec<u8> {
+    let mut v = vec![0, 7, 0x81, 0x80, 0, 1];
+    v.extend_from_slice(&answers.to_be_bytes());
+    v.extend_from_slice(&[0, 0, 0, 0]);
+    v.extend_from_slice(b"\x03app\x07example\x03org\x00");
+    v.extend_from_slice(&[0, 1, 0, 1]);
+    v.extend_from_slice(body);
+    v
+}
+
+/// Explains `ASKED` with the answer `wire` as the cached one.
+fn ask_wire(p: &Pipeline, sources: &HashMap<String, Vec<u8>>, wire: &[u8]) -> Explanation {
+    let req = Request {
+        name: ASKED,
+        qtype: rtype::A,
+        client: "10.0.0.9".parse().unwrap(),
+        mac: None,
+        client_id: None,
+        site: None,
+    };
+    explain_pipeline(p, &req, |n| sources.get(n).cloned(), &|_| {
+        CachedAnswer::Wire(wire.to_vec())
+    })
+    .unwrap()
+}
+
+// REQ: FLT-007 (ADR-291) — names in compressed form (the owner a pointer to the question, a
+// target that ends in a pointer, an owner that points into an earlier record) are read as the
+// pipeline reads them.
+#[test]
+fn flt_007_explain_chain_reads_compressed_names() {
+    let block = "[[rule]]\nid = \"qe\"\naction = \"block\"\ndomain = \"edge.example.org\"\n";
+    let (p, sources, _cache) = setup_cached(&chain_config(block));
+    // Record 1 at 33: app.example.org -> cdn.<example.org>, its rdata at 45.
+    let first = raw_record(&[0xC0, 0x0C], rtype::CNAME, b"\x03cdn\xC0\x10");
+    assert_eq!(33 + first.len() - 6, 45);
+    // Record 2: <cdn.example.org> (a pointer to the rdata above) -> edge.<example.org>.
+    let second = raw_record(&[0xC0, 0x2D], rtype::CNAME, b"\x04edge\xC0\x10");
+    let wire = raw_wire(2, &[first, second].concat());
+    let e = ask_wire(&p, &sources, &wire);
+    assert_eq!(e.chain.len(), 2, "{:?}", e.chain);
+    assert_eq!(
+        (e.chain[0].name.as_str(), e.chain[0].target.as_str()),
+        (ASKED, "cdn.example.org")
+    );
+    assert_eq!(
+        (e.chain[1].name.as_str(), e.chain[1].target.as_str()),
+        ("cdn.example.org", "edge.example.org")
+    );
+    assert_eq!(e.chain[1].outcome, HopOutcome::Blocked, "{:?}", e.chain);
+}
+
+// REQ: FLT-007 (ADR-291) — a cached answer that is cut short, or whose names are broken, never
+// panics or hangs: a short one can't be read (and says so, apart from "no CNAME"), a cut one lists
+// the names before the cut and says it was cut, a name that points to itself is left out.
+#[test]
+fn flt_007_explain_chain_survives_a_malformed_answer() {
+    let (p, sources, _cache) = setup_cached(&chain_config(""));
+    // Shorter than a header: not an answer.
+    for wire in [&[][..], &[1, 2, 3][..]] {
+        let e = ask_wire(&p, &sources, wire);
+        assert!(e.chain.is_empty(), "{:?}", e.chain);
+        let note = e.chain_note.as_deref().unwrap_or("");
+        assert!(note.contains("can't be read"), "{note}");
+    }
+    // A header that counts records the message doesn't have, after a question that is cut.
+    let header_only = raw_wire(3, &[]);
+    let e = ask_wire(&p, &sources, &header_only[..20]);
+    assert!(e.chain.is_empty());
+    assert!(
+        e.chain_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("can't be read")
+    );
+    // One whole record, then half of a second.
+    let first = raw_record(&[0xC0, 0x0C], rtype::CNAME, b"\x03cdn\xC0\x10");
+    let second = raw_record(&[0xC0, 0x0C], rtype::CNAME, b"\x04edge\xC0\x10");
+    let wire = raw_wire(2, &[first.clone(), second[..7].to_vec()].concat());
+    let e = ask_wire(&p, &sources, &wire);
+    assert_eq!(e.chain.len(), 1, "{:?}", e.chain);
+    assert!(
+        e.chain_note.as_deref().unwrap_or("").contains("cut short"),
+        "{:?}",
+        e.chain_note
+    );
+    // A target that is a pointer to itself (offset 45): not a name; the record is left out.
+    let looped = raw_record(&[0xC0, 0x0C], rtype::CNAME, &[0xC0, 0x2D]);
+    let e = ask_wire(&p, &sources, &raw_wire(1, &looped));
+    assert!(e.chain.is_empty(), "{:?}", e.chain);
+    assert!(
+        e.chain_note.as_deref().unwrap_or("").contains("no CNAME"),
+        "{:?}",
+        e.chain_note
+    );
+}
+
+// REQ: FLT-007 (ADR-291) — more CNAME records than the pipeline-sized cap are decided up to the
+// cap and the note says so; the first eight are listed.
+#[test]
+fn flt_007_explain_chain_stops_at_the_record_cap() {
+    let names: Vec<String> = (1..=70).map(|i| format!("n{i}.example.net")).collect();
+    let via: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (p, sources, cache) = setup_cached(&chain_config(""));
+    cache_chain(&p, &cache, ASKED, rtype::A, &via);
+    let e = ask_chain(&p, &sources, &cache, ASKED, rtype::A, "10.0.0.9");
+    assert_eq!(e.chain.len(), 8, "{:?}", e.chain);
+    let note = e.chain_note.as_deref().unwrap_or("");
+    assert!(note.contains("64 names"), "{note}");
+    assert!(note.contains("more than 64 CNAME records"), "{note}");
+}
+
+// REQ: FLT-007, FLT-013 (ADR-291) — the explanation asks for the cached answer of the route that
+// would answer the client (its view), not of any route: a name routed to another upstream group
+// has another view than one that is not.
+#[test]
+fn flt_007_explain_asks_for_the_answer_of_the_clients_route() {
+    let routed = "[[route]]\nmatch_suffix = [\"lan.example.org\"]\nupstream_group = \"lan\"\n";
+    let (p, sources, _cache) = setup_cached(&chain_config(routed));
+    let seen = std::cell::Cell::new(None);
+    let ask = |name: &str| {
+        seen.set(None);
+        let req = Request {
+            name,
+            qtype: rtype::A,
+            client: "10.0.0.9".parse().unwrap(),
+            mac: None,
+            client_id: None,
+            site: None,
+        };
+        explain_pipeline(&p, &req, |n| sources.get(n).cloned(), &|view| {
+            seen.set(Some(view));
+            CachedAnswer::Unavailable("not here".into())
+        })
+        .unwrap();
+        seen.get()
+    };
+    let default = ask(ASKED);
+    let lan = ask("app.lan.example.org");
+    assert_eq!(default, Some(Some(0)));
+    assert!(matches!(lan, Some(Some(v)) if v != 0), "{lan:?}");
 }

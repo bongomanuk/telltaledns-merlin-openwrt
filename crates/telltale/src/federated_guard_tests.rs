@@ -110,6 +110,8 @@ const FEDERATED_OWN_PARTS: &[(&str, &str, usize)] = &[
     ("shadow_lists", "shadow_lists", 1),
     ("slo_parts", "slo_parts", 1),
     ("support_package", "support_package", 1),
+    // REQ: OBS-010 (T59.3, ADR-292) — live per-sink delivery health across every node.
+    ("system_sinks", "system_sinks", 1),
     ("timeseries", "timeseries", 1),
     ("top", "top", 1),
     ("top_clients_rolling", "top_clients_rolling", 1),
@@ -187,7 +189,7 @@ const ALLOWED: &[Allowed] = &[
         file: "telltale/src/api_backend.rs",
         in_fn: "*",
         method: "*",
-        count: 16,
+        count: 17,
         why: "this is the node's own backend: its methods read this node's data and each other, \
               and never ask a peer. The federating backend is `federated.rs`. Any new call in the \
               file changes the count, and has to be looked at",
@@ -201,10 +203,18 @@ const ALLOWED: &[Allowed] = &[
               `Names::of`: the devices recognized by client ID, ADR-218)",
     },
     Allowed {
+        file: "telltale/src/sinks.rs",
+        in_fn: "resolve_query_row",
+        method: "clients",
+        count: 1,
+        why: "not a backend: `c.clients()` is `telltale_policy::Clients` (resolving `ev.client_ref` \
+              on the low-priority sink router thread, ADR-292)",
+    },
+    Allowed {
         file: "telltale/src/federated.rs",
         in_fn: "answer",
         method: "*",
-        count: 33,
+        count: 34,
         why: "`answer` runs a peer's read on this node's own backend (`b` is the local \
               `ApiBackend`): one call for each kind of read. A new kind of read adds a call, and \
               has to be looked at. (`Read::Identity` calls `identity_for_peer`, which asks the \

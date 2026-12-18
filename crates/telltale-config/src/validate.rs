@@ -863,11 +863,18 @@ fn sinks(cfg: &Config, r: &mut Report<'_>) {
         "servfail",
         "dropped",
     ];
+    const RCODES: &[&str] = &[
+        "NOERROR", "FORMERR", "SERVFAIL", "NXDOMAIN", "NOTIMP", "REFUSED", "YXDOMAIN", "YXRRSET",
+        "NXRRSET", "NOTAUTH", "NOTZONE", "BADVERS",
+    ];
     let mut names = HashSet::new();
     for (i, s) in cfg.telemetry.sink.iter().enumerate() {
         let p = format!("telemetry.sink[{i}]");
         if s.name.is_empty() || !names.insert(s.name.as_str()) {
             r.err(format!("{p}.name"), "must be unique and not empty");
+        }
+        if s.streams.is_empty() {
+            r.err(format!("{p}.streams"), "must select at least one stream");
         }
         match s.kind {
             SinkKind::File => {
@@ -877,72 +884,294 @@ fn sinks(cfg: &Config, r: &mut Report<'_>) {
                 if s.max_bytes.bytes() < 1024 * 1024 {
                     r.err(format!("{p}.max_bytes"), "at least 1 MiB");
                 }
+                if s.format != crate::SinkFormat::JsonLines {
+                    r.err(format!("{p}.format"), "file sinks only support json_lines");
+                }
             }
-            SinkKind::Syslog => {
-                let a = s.address.as_ref().map_or("", |x| x.as_str());
-                let ok = a
-                    .strip_prefix("udp://")
-                    .or_else(|| a.strip_prefix("tcp://"))
-                    .or_else(|| a.strip_prefix("tls://"))
-                    .is_some_and(|hp| {
-                        hp.rsplit_once(':')
-                            .is_some_and(|(h, port)| !h.is_empty() && port.parse::<u16>().is_ok())
-                    });
-                if !ok {
+            SinkKind::Stdout => {
+                if s.format != crate::SinkFormat::JsonLines {
                     r.err(
-                        format!("{p}.address"),
-                        "use udp://host:port, tcp://host:port, or tls://host:port",
+                        format!("{p}.format"),
+                        "stdout sinks only support json_lines",
                     );
                 }
-                // REQ: OBS-010 (T9.11)
-                if s.tls_ca.is_some() && !a.starts_with("tls://") {
-                    r.err(format!("{p}.tls_ca"), "only for tls:// syslog addresses");
+                if s.path.is_some() {
+                    r.err(format!("{p}.path"), "only for file sinks");
                 }
-                if s.facility > 23 {
-                    r.err(format!("{p}.facility"), "a syslog facility from 0 to 23");
+                if s.address.is_some() {
+                    r.err(format!("{p}.address"), "only for syslog sinks");
                 }
-            }
-            SinkKind::Webhook => {
-                let u = s.url.as_ref().map_or("", |x| x.as_str());
-                if !(u.starts_with("https://") || u.starts_with("http://")) {
-                    r.err(
-                        format!("{p}.url"),
-                        "a webhook sink needs an http:// or https:// `url`",
-                    );
-                }
-                if s.batch == 0 || s.batch > 10_000 {
-                    r.err(format!("{p}.batch"), "from 1 to 10000");
-                }
-                if s.flush_secs == 0 {
-                    r.err(format!("{p}.flush_secs"), "at least 1");
-                }
-                // REQ: OBS-010 (T9.11)
-                if s.spill_max_bytes.is_some_and(|b| b.bytes() < 1024 * 1024) {
-                    r.err(format!("{p}.spill_max_bytes"), "at least 1 MiB");
+                if s.url.is_some() {
+                    r.err(format!("{p}.url"), "only for webhook sinks");
                 }
             }
+            SinkKind::Syslog => validate_syslog_sink(s, &p, r),
+            SinkKind::Webhook => validate_webhook_sink(s, &p, r),
         }
-        if s.spill_max_bytes.is_some() && s.kind != SinkKind::Webhook {
-            r.err(format!("{p}.spill_max_bytes"), "only for webhook sinks");
-        }
-        if s.format == crate::SinkFormat::OtlpLogs && s.kind != SinkKind::Webhook {
-            r.err(format!("{p}.format"), "otlp_logs is for webhook sinks");
-        }
-        if s.max_buffer < 100 {
-            r.err(format!("{p}.max_buffer"), "at least 100");
-        }
-        for (j, st) in s.statuses.iter().enumerate() {
-            if !STATUSES.contains(&st.as_str()) {
+        validate_sink_common(s, &p, STATUSES, RCODES, r);
+    }
+}
+
+fn validate_syslog_sink(s: &crate::schema::SinkConfig, p: &str, r: &mut Report<'_>) {
+    let a = s.address.as_ref().map_or("", |x| x.as_str());
+    let ok_net = a
+        .strip_prefix("udp://")
+        .or_else(|| a.strip_prefix("tcp://"))
+        .or_else(|| a.strip_prefix("tls://"))
+        .is_some_and(|hp| {
+            hp.rsplit_once(':')
+                .is_some_and(|(h, port)| !h.is_empty() && port.parse::<u16>().is_ok())
+        });
+    let ok_unix = a
+        .strip_prefix("unix://")
+        .is_some_and(|path| path.starts_with('/') && path.len() > 1);
+    if !ok_net && !ok_unix {
+        r.err(
+            format!("{p}.address"),
+            "use udp://host:port, tcp://host:port, tls://host:port, or unix:///path",
+        );
+    }
+    // REQ: OBS-010 (T9.11, T59.2, T59.6)
+    if sink_has_tls(s) && !a.starts_with("tls://") {
+        r.err(
+            format!("{p}.tls_ca"),
+            "TLS options are only for tls:// syslog or https:// webhook sinks",
+        );
+    }
+    if s.facility > 23 {
+        r.err(format!("{p}.facility"), "a syslog facility from 0 to 23");
+    }
+    if !matches!(
+        s.format,
+        crate::SinkFormat::JsonLines | crate::SinkFormat::Json | crate::SinkFormat::Cef
+    ) {
+        r.err(
+            format!("{p}.format"),
+            "syslog sinks support json, json_lines, or cef",
+        );
+    }
+}
+
+fn sink_has_tls(s: &crate::schema::SinkConfig) -> bool {
+    s.tls_ca.is_some()
+        || s.tls_ca_pem.is_some()
+        || s.tls_cert_file.is_some()
+        || s.tls_key_file.is_some()
+        || s.tls_cert_pem.is_some()
+        || s.tls_key_pem.is_some()
+        || s.tls_server_name.is_some()
+}
+
+fn validate_sink_tls(s: &crate::schema::SinkConfig, p: &str, r: &mut Report<'_>) {
+    const MAX_INLINE_PEM: usize = 64 * 1024;
+    if s.tls_ca.is_some() && s.tls_ca_pem.is_some() {
+        r.err(
+            format!("{p}.tls_ca_pem"),
+            "set either `tls_ca` or `tls_ca_pem`, not both",
+        );
+    }
+    if s.tls_cert_file.is_some() != s.tls_key_file.is_some() {
+        r.err(
+            format!("{p}.tls_cert_file"),
+            "set both `tls_cert_file` and `tls_key_file` together for mTLS",
+        );
+    }
+    if s.tls_cert_pem.is_some() != s.tls_key_pem.is_some() {
+        r.err(
+            format!("{p}.tls_cert_pem"),
+            "set both `tls_cert_pem` and `tls_key_pem` together for mTLS",
+        );
+    }
+    if (s.tls_cert_file.is_some() || s.tls_key_file.is_some())
+        && (s.tls_cert_pem.is_some() || s.tls_key_pem.is_some())
+    {
+        r.err(
+            format!("{p}.tls_cert_pem"),
+            "set either file-based (`tls_cert_file`/`tls_key_file`) or inline (`tls_cert_pem`/`tls_key_pem`) mTLS, not both",
+        );
+    }
+    for (field, val) in [
+        ("tls_ca_pem", s.tls_ca_pem.as_ref()),
+        ("tls_cert_pem", s.tls_cert_pem.as_ref()),
+        ("tls_key_pem", s.tls_key_pem.as_ref()),
+    ] {
+        if let Some(pem) = val {
+            let text = pem.as_str();
+            if text.len() > MAX_INLINE_PEM
+                || !text.contains("-----BEGIN ")
+                || !text.contains("-----END ")
+            {
                 r.err(
-                    format!("{p}.statuses[{j}]"),
-                    format!(
-                        "unknown status `{}` (one of {})",
-                        st.as_str(),
-                        STATUSES.join(", ")
-                    ),
+                    format!("{p}.{field}"),
+                    "must be PEM-encoded text (<= 64 KiB) with BEGIN/END markers",
                 );
             }
         }
+    }
+    if let Some(sni) = s.tls_server_name.as_ref() {
+        let name = sni.as_str();
+        if name.is_empty()
+            || name.len() > 253
+            || name
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            r.err(
+                format!("{p}.tls_server_name"),
+                "must be a non-empty hostname or IP address without spaces",
+            );
+        }
+    }
+}
+
+fn validate_sink_common(
+    s: &crate::schema::SinkConfig,
+    p: &str,
+    statuses: &[&str],
+    rcodes: &[&str],
+    r: &mut Report<'_>,
+) {
+    if s.kind != crate::SinkKind::Webhook {
+        if s.spill_max_bytes.is_some() {
+            r.err(format!("{p}.spill_max_bytes"), "only for webhook sinks");
+        }
+        if s.compression != crate::SinkCompression::None {
+            r.err(format!("{p}.compression"), "only for webhook sinks");
+        }
+        if s.token.is_some() || s.token_file.is_some() {
+            r.err(format!("{p}.token"), "only for webhook sinks");
+        }
+        if !s.headers.is_empty() || s.headers_file.is_some() {
+            r.err(format!("{p}.headers"), "only for webhook sinks");
+        }
+        if s.use_proxy {
+            r.err(format!("{p}.use_proxy"), "only for webhook sinks");
+        }
+    }
+    validate_sink_tls(s, p, r);
+    if !matches!(s.kind, crate::SinkKind::Syslog | crate::SinkKind::Webhook) && sink_has_tls(s) {
+        r.err(
+            format!("{p}.tls_ca"),
+            "TLS options are only for tls:// syslog or https:// webhook sinks",
+        );
+    }
+    if s.max_buffer < 100 || s.max_buffer > 1_000_000 {
+        r.err(format!("{p}.max_buffer"), "from 100 to 1000000");
+    }
+    if s.sample_every == 0 {
+        r.err(format!("{p}.sample_every"), "at least 1");
+    }
+    for (j, st) in s.statuses.iter().enumerate() {
+        if !statuses.contains(&st.as_str()) {
+            r.err(
+                format!("{p}.statuses[{j}]"),
+                format!(
+                    "unknown status `{}` (one of {})",
+                    st.as_str(),
+                    statuses.join(", ")
+                ),
+            );
+        }
+    }
+    for (j, rc) in s.rcodes.iter().enumerate() {
+        let upper = rc.as_str().to_ascii_uppercase();
+        let valid = rcodes.contains(&upper.as_str()) || upper.parse::<u8>().is_ok_and(|n| n <= 16);
+        if !valid {
+            r.err(
+                format!("{p}.rcodes[{j}]"),
+                format!(
+                    "unknown RCODE `{}` (use NOERROR, NXDOMAIN, SERVFAIL, REFUSED, ...)",
+                    rc.as_str()
+                ),
+            );
+        }
+    }
+}
+
+fn validate_webhook_sink(s: &crate::schema::SinkConfig, p: &str, r: &mut Report<'_>) {
+    const RESERVED_LOKI_LABELS: &[&str] = &["service_name", "node", "stream"];
+    let u = s.url.as_ref().map_or("", |x| x.as_str());
+    if !(u.starts_with("https://") || u.starts_with("http://")) {
+        r.err(
+            format!("{p}.url"),
+            "a webhook sink needs an http:// or https:// `url`",
+        );
+    }
+    if sink_has_tls(s) && !u.starts_with("https://") {
+        r.err(
+            format!("{p}.tls_ca"),
+            "TLS options are only for https:// webhook URLs",
+        );
+    }
+    if s.use_proxy
+        && (s.tls_cert_file.is_some() || s.tls_cert_pem.is_some() || s.tls_server_name.is_some())
+    {
+        r.err(
+            format!("{p}.use_proxy"),
+            "mTLS client certificates and `tls_server_name` cannot be combined with `use_proxy = true`",
+        );
+    }
+    if s.token.is_some() && s.token_file.is_some() {
+        r.err(
+            format!("{p}.token"),
+            "set either `token` or `token_file`, not both",
+        );
+    }
+    if !s.headers.is_empty() && s.headers_file.is_some() {
+        r.err(
+            format!("{p}.headers"),
+            "set either `headers` or `headers_file`, not both",
+        );
+    }
+    for k in s.headers.keys() {
+        if k.is_empty()
+            || k.as_bytes()
+                .iter()
+                .any(|b| !b.is_ascii_graphic() || *b == b':')
+        {
+            r.err(
+                format!("{p}.headers"),
+                format!("invalid HTTP header name `{}`", k.as_str()),
+            );
+        }
+    }
+    if s.labels.len() > 8 {
+        r.err(format!("{p}.labels"), "at most 8 static Loki labels");
+    }
+    for k in s.labels.keys() {
+        let ks = k.as_str();
+        let valid = ks
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            && ks.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !valid {
+            r.err(
+                format!("{p}.labels"),
+                format!("invalid Loki label name `{ks}`"),
+            );
+        } else if RESERVED_LOKI_LABELS.contains(&ks) {
+            r.err(
+                format!("{p}.labels"),
+                format!("reserved Loki label `{ks}` cannot be overridden"),
+            );
+        }
+    }
+    if matches!(s.format, crate::SinkFormat::Json | crate::SinkFormat::Cef) {
+        r.err(
+            format!("{p}.format"),
+            "webhook sinks support json_lines, json_array, otlp_logs, splunk_hec, loki, or elastic_bulk",
+        );
+    }
+    if s.batch == 0 || s.batch > 10_000 {
+        r.err(format!("{p}.batch"), "from 1 to 10000");
+    }
+    if s.flush_secs == 0 || s.flush_secs > 300 {
+        r.err(format!("{p}.flush_secs"), "from 1 to 300");
+    }
+    // REQ: OBS-010 (T9.11)
+    if s.spill_max_bytes.is_some_and(|b| b.bytes() < 1024 * 1024) {
+        r.err(format!("{p}.spill_max_bytes"), "at least 1 MiB");
     }
 }
 

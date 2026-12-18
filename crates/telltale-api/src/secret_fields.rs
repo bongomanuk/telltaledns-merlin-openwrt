@@ -30,12 +30,13 @@ use crate::problem::Problem;
 pub const HIDDEN: &str = url_secrets::HIDDEN;
 
 /// The definitions whose credentials are not shown back, as [`hide_credentials`] names them.
-pub const CREDENTIAL_KINDS: [&str; 5] = [
+pub const CREDENTIAL_KINDS: [&str; 6] = [
     "upstream",
     "list",
     "forward",
     "alert_destination",
     "updates",
+    "telemetry_sink",
 ];
 
 /// The fields of an upstream that tune it and change nothing about where a stored header, argument
@@ -118,6 +119,18 @@ pub const ALERT_DESTINATION_CARRIERS: [&str; count_placed(Placement::Carrier)] =
 pub const ALERT_DESTINATION_ROUTING: [&str; count_placed(Placement::Routing)] =
     names_placed(Placement::Routing);
 
+/// REQ: API-002, OBS-010 (T59.3, ADR-292) — placements of `SinkConfig` (kind `telemetry_sink`),
+/// read directly from `telltale_config::sink_fields`.
+pub const TELEMETRY_SINK_TUNING: [&str;
+    telltale_config::sink_fields::count_placed(Placement::Tuning)] =
+    telltale_config::sink_fields::names_placed(Placement::Tuning);
+pub const TELEMETRY_SINK_CARRIERS: [&str;
+    telltale_config::sink_fields::count_placed(Placement::Carrier)] =
+    telltale_config::sink_fields::names_placed(Placement::Carrier);
+pub const TELEMETRY_SINK_ROUTING: [&str;
+    telltale_config::sink_fields::count_placed(Placement::Routing)] =
+    telltale_config::sink_fields::names_placed(Placement::Routing);
+
 /// The fields of `Upstream` (kind `upstream`), `FilterList` (kind `list`) or `AlertDestination`
 /// (kind `alert_destination`) in `properties` that this table has not placed in one of its three
 /// lists, and the names in a list that the definition no longer has (each as `- name`): a test hands
@@ -132,6 +145,11 @@ pub fn unplaced_fields(kind: &str, properties: &[&str]) -> Vec<String> {
             &ALERT_DESTINATION_TUNING,
             &ALERT_DESTINATION_CARRIERS,
             &ALERT_DESTINATION_ROUTING,
+        ],
+        "telemetry_sink" => [
+            &TELEMETRY_SINK_TUNING,
+            &TELEMETRY_SINK_CARRIERS,
+            &TELEMETRY_SINK_ROUTING,
         ],
         _ => return properties.iter().map(|p| (*p).to_owned()).collect(),
     };
@@ -230,6 +248,21 @@ pub fn hide_credentials(kind: &str, def: &mut Value) {
                 hide_url_field(o, kind, f);
             }
         }
+        "telemetry_sink" => {
+            hide_url_field(o, kind, "url");
+            for f in ["token", "tls_key_pem"] {
+                if let Some(v) = o.get_mut(f)
+                    && !v.is_null()
+                {
+                    *v = HIDDEN.into();
+                }
+            }
+            if let Some(Value::Object(headers)) = o.get_mut("headers") {
+                for v in headers.values_mut() {
+                    *v = HIDDEN.into();
+                }
+            }
+        }
         "forward" => {
             if let Some(Value::Array(servers)) = o.get_mut("servers") {
                 for s in servers {
@@ -296,6 +329,21 @@ pub fn hide_diff(ops: &mut [Value]) {
                 }
                 Some(_) => continue,
             },
+            Some("telemetry") => match parts.get(1).map(String::as_str) {
+                None => {
+                    if let Some(Value::Array(entries)) = value.get_mut("sink") {
+                        for e in entries.iter_mut() {
+                            hide_credentials("telemetry_sink", e);
+                        }
+                    }
+                    continue;
+                }
+                Some("sink") => {
+                    parts.remove(0);
+                    "telemetry_sink"
+                }
+                Some(_) => continue,
+            },
             _ => continue,
         };
         match parts.as_slice() {
@@ -320,16 +368,20 @@ fn hide_member(kind: &str, path: &[String], value: &mut Value) {
     };
     let deeper = path.len() > 1;
     match (kind, field) {
-        ("upstream", "url" | "proxy" | "relay") | ("list" | "alert_destination", "url") => {
+        ("upstream", "url" | "proxy" | "relay")
+        | ("list" | "alert_destination" | "telemetry_sink", "url") => {
             if let Value::String(s) = value {
                 *s = url_secrets::hide_url(s, shape_of(kind, field));
             }
         }
-        ("upstream", "headers" | "args") if deeper => *value = HIDDEN.into(),
-        ("upstream", "headers" | "args") => {
+        ("telemetry_sink", "token") if !value.is_null() => *value = HIDDEN.into(),
+        ("upstream", "headers" | "args") | ("telemetry_sink", "headers") if deeper => {
+            *value = HIDDEN.into();
+        }
+        ("upstream", "headers" | "args") | ("telemetry_sink", "headers") => {
             // The whole map or list: wrap it as a definition to reuse the one rule.
             let mut wrapped = serde_json::json!({ field: value.take() });
-            hide_credentials("upstream", &mut wrapped);
+            hide_credentials(kind, &mut wrapped);
             *value = wrapped[field].take();
         }
         _ => {}
@@ -345,7 +397,7 @@ pub fn hide_audit(action: &str, target: &str, detail: &mut Value) -> String {
     if let Some((kind, verb)) = action.split_once('.') {
         if CREDENTIAL_KINDS.contains(&kind) && matches!(verb, "put" | "delete") {
             hide_change(Some(kind), detail);
-        } else if (kind, verb) == ("alert", "test") {
+        } else if matches!((kind, verb), ("alert" | "telemetry_sink", "test")) {
             if let Some(Value::String(error)) = detail.get_mut("error") {
                 *error = hide_urls_in_text(error);
             }
@@ -378,6 +430,7 @@ pub fn kind_of_path(path: &str) -> Option<&'static str> {
         ("/api/v1/lists/", "list"),
         ("/api/v1/forwards/", "forward"),
         ("/api/v1/alerts/destinations/", "alert_destination"),
+        ("/api/v1/telemetry/sinks/", "telemetry_sink"),
     ]
     .into_iter()
     .find(|(prefix, _)| path.starts_with(prefix))
@@ -834,6 +887,12 @@ const ALERT_DESTINATION_POLICY: Policy = Policy {
     addresses: &[("url", Shape::Web)],
 };
 
+const TELEMETRY_SINK_POLICY: Policy = Policy {
+    tuning: &TELEMETRY_SINK_TUNING,
+    carriers: &["token", "headers", "tls_key_pem"],
+    addresses: &[("url", Shape::Web)],
+};
+
 /// Whether two values of an address field go to the same place (both absent, or both addresses for
 /// the same scheme, host, port and path).
 fn same_destination(a: Option<&Value>, b: Option<&Value>, shape: Shape) -> bool {
@@ -1057,6 +1116,7 @@ pub fn has_marker(kind: &str, def: &Value) -> bool {
     match kind {
         "upstream" => first_marker(o).is_some(),
         "list" | "alert_destination" => web(o.get("url")),
+        "telemetry_sink" => first_sink_marker(o).is_some(),
         "forward" => o
             .get("servers")
             .and_then(Value::as_array)
@@ -1135,6 +1195,88 @@ fn restore_upstream(
             *v = seen
                 .copy_of(kept)
                 .map_err(|()| cant_save(&format!("args[{i}]")))?;
+        }
+    }
+    Ok(())
+}
+
+/// First hidden marker in a `telemetry_sink` definition (`url`, `token`, `tls_key_pem`, or `headers.*`).
+fn first_sink_marker(o: &Map<String, Value>) -> Option<String> {
+    if o.get("url")
+        .and_then(Value::as_str)
+        .is_some_and(|t| url_has_marker(t, Shape::Web))
+    {
+        return Some("url".to_owned());
+    }
+    for f in ["token", "tls_key_pem"] {
+        if o.get(f).and_then(Value::as_str) == Some(HIDDEN) {
+            return Some(f.to_owned());
+        }
+    }
+    if let Some(Value::Object(headers)) = o.get("headers") {
+        for (name, v) in headers {
+            if v.as_str() == Some(HIDDEN) {
+                return Some(format!("headers.{name}"));
+            }
+        }
+    }
+    None
+}
+
+/// REQ: API-002, OBS-010 (T59.3, ADR-261, ADR-292) — restores hidden `url`, `token`, and
+/// `headers.*` values on a `telemetry_sink` edit only while every routing field is unchanged.
+fn restore_telemetry_sink(
+    written: &mut Map<String, Value>,
+    stored: Option<&Value>,
+    seen: &mut Restored,
+) -> Result<(), String> {
+    let Some(place) = first_sink_marker(written) else {
+        return Ok(());
+    };
+    let Some(old) = stored.and_then(Value::as_object) else {
+        return Err(cant_save(&place));
+    };
+    if let Some(moved) = moved_field(written, old, &TELEMETRY_SINK_POLICY) {
+        return Err(cant_save_moved(&place, &moved));
+    }
+    if let Some(Value::String(t)) = written.get("url")
+        && url_secrets::split(t.trim(), Shape::Web)
+            .is_some_and(|p| !plain_authority(&p, Shape::Web))
+    {
+        return Err(cant_save("url"));
+    }
+    let stored_headers = StoredHeaders::new(old.get("headers").and_then(Value::as_object));
+    if let Some(Value::Object(headers)) = written.get("headers") {
+        let names_fixed = headers.values().any(|v| v.as_str() == Some(HIDDEN));
+        if let Some(moved) = moved_header(headers, &stored_headers, names_fixed) {
+            return Err(cant_save_moved(&place, &moved));
+        }
+        if let Some(name) = repeated_header(headers, &stored_headers) {
+            return Err(cant_save(&format!("headers.{name}")));
+        }
+    }
+    restore_url_field(written, Some(old), "url", Shape::Web, seen)?;
+    for f in ["token", "tls_key_pem"] {
+        if let Some(val) = written.get_mut(f)
+            && val.as_str() == Some(HIDDEN)
+        {
+            let Some(kept) = old.get(f).filter(|v| !v.is_null()) else {
+                return Err(cant_save(f));
+            };
+            *val = seen.copy_of(kept).map_err(|()| cant_save(f))?;
+        }
+    }
+    if let Some(Value::Object(headers)) = written.get_mut("headers") {
+        for (name, v) in headers.iter_mut() {
+            if v.as_str() != Some(HIDDEN) {
+                continue;
+            }
+            let Some((_, kept)) = stored_headers.get(name) else {
+                return Err(cant_save(&format!("headers.{name}")));
+            };
+            *v = seen
+                .copy_of(kept)
+                .map_err(|()| cant_save(&format!("headers.{name}")))?;
         }
     }
     Ok(())
@@ -1341,6 +1483,7 @@ fn restore_within(
         "upstream" => restore_upstream(o, stored, &mut seen)?,
         "list" => restore_url_only(o, stored, &LIST_POLICY, &mut seen)?,
         "alert_destination" => restore_url_only(o, stored, &ALERT_DESTINATION_POLICY, &mut seen)?,
+        "telemetry_sink" => restore_telemetry_sink(o, stored, &mut seen)?,
         "forward" => restore_forward(o, stored, &mut seen)?,
         _ => {}
     }
@@ -3206,5 +3349,75 @@ mod tests {
         ] {
             assert_eq!(json_len(&v), v.to_string().len(), "{v}");
         }
+    }
+
+    /// REQ: API-002, OBS-010 (T59.3, ADR-292) — `telemetry_sink` hides `url`, `token`, and
+    /// `headers` values, restores them when only tuning fields change, and refuses to replay
+    /// stored secrets if any routing field (e.g. `url` host, `type`, `format`) moves.
+    #[test]
+    fn api_002_a_telemetry_sink_is_hidden_diffed_audited_and_restored() {
+        let stored = json!({
+            "name": "siem",
+            "type": "webhook",
+            "format": "splunk_hec",
+            "url": "https://user:pw@siem.internal:8088/services/collector?key=abc",
+            "token": "hec-secret",
+            "token_scheme": "Splunk",
+            "headers": { "X-Api-Key": "hdr-secret" },
+            "batch": 500
+        });
+        let mut read = stored.clone();
+        hide_credentials("telemetry_sink", &mut read);
+        assert_eq!(read["token"], HIDDEN);
+        assert_eq!(read["headers"]["X-Api-Key"], HIDDEN);
+        assert!(!read["url"].as_str().unwrap().contains("pw"));
+        assert!(!read["url"].as_str().unwrap().contains("abc"));
+
+        // Editing a tuning field (`batch`) beside hidden secrets restores them cleanly.
+        let mut tuned = read.clone();
+        tuned["batch"] = json!(1000);
+        restore_hidden("telemetry_sink", &mut tuned, Some(&stored)).unwrap();
+        assert_eq!(tuned["token"], "hec-secret");
+        assert_eq!(tuned["headers"]["X-Api-Key"], "hdr-secret");
+        assert_eq!(tuned["url"], stored["url"]);
+
+        // Moving the target host while keeping `token: "(hidden)"` is refused (no exfiltration).
+        let mut hijacked = read.clone();
+        hijacked["url"] = json!("https://attacker.example/steal");
+        assert!(restore_hidden("telemetry_sink", &mut hijacked, Some(&stored)).is_err());
+
+        // Inline mTLS private key (`tls_key_pem`) is redacted, restored when tuning changes,
+        // and refused if `tls_cert_pem` or `tls_server_name` moves.
+        let stored_mtls = json!({
+            "name": "mtls-siem",
+            "type": "syslog",
+            "address": "tls://10.0.0.5:6514",
+            "tls_server_name": "siem.internal",
+            "tls_cert_pem": "-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----",
+            "tls_key_pem": "-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----",
+            "batch": 200
+        });
+        let mut read_mtls = stored_mtls.clone();
+        hide_credentials("telemetry_sink", &mut read_mtls);
+        assert_eq!(read_mtls["tls_key_pem"], HIDDEN);
+        assert_eq!(read_mtls["tls_cert_pem"], stored_mtls["tls_cert_pem"]);
+        let mut tuned_mtls = read_mtls.clone();
+        tuned_mtls["batch"] = json!(500);
+        restore_hidden("telemetry_sink", &mut tuned_mtls, Some(&stored_mtls)).unwrap();
+        assert_eq!(tuned_mtls["tls_key_pem"], stored_mtls["tls_key_pem"]);
+        let mut moved_sni = read_mtls.clone();
+        moved_sni["tls_server_name"] = json!("evil.example");
+        assert!(restore_hidden("telemetry_sink", &mut moved_sni, Some(&stored_mtls)).is_err());
+
+        // JSON Patch diff on `/telemetry/sink/...` hides secrets.
+        let mut ops =
+            vec![json!({ "op": "replace", "path": "/telemetry/sink/0", "value": stored })];
+        hide_diff(&mut ops);
+        assert_eq!(ops[0]["value"]["token"], HIDDEN);
+        assert_eq!(ops[0]["value"]["headers"]["X-Api-Key"], HIDDEN);
+        assert_eq!(
+            kind_of_path("/api/v1/telemetry/sinks/siem"),
+            Some("telemetry_sink")
+        );
     }
 }

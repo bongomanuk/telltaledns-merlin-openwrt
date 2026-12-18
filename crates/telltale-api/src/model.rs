@@ -884,7 +884,50 @@ pub struct Explanation {
     /// refused, or not cached).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub records: Vec<AnswerRecord>,
+    /// REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — the names this name's cached answer
+    /// points to (its CNAME records, in answer order), each decided as the server decides a CNAME
+    /// target: quick rules first, then the lists. The first blocked name replaces the answer
+    /// and later ones are not checked. Read from this node's cache, so it is empty (see
+    /// `chainNote`) when the answer isn't cached here. `outcome` stays about the queried name; a
+    /// blocked name leads `summary`. The answer filter (`answers`) isn't part of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain: Vec<ExplainChainHop>,
+    /// REQ: FLT-007, FLT-013 (ADR-291) — why `chain` is empty (or cut short): no cached answer on
+    /// this node, one that is no longer fresh, a name hidden by the query-log privacy level, an outcome that
+    /// isn't an upstream answer, or no CNAME in the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_note: Option<String>,
     pub notes: Vec<String>,
+}
+
+/// REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — one name a cached answer points to with a
+/// CNAME record, and what the server does with it.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainChainHop {
+    /// The name that has the CNAME record.
+    #[schema(example = "wl.spotify.com")]
+    pub name: String,
+    /// The name it points to.
+    #[schema(example = "thirdparty.bnc.lt")]
+    pub target: String,
+    /// `blocked` (this name replaces the answer with the block answer), `allowed` (a quick rule
+    /// or an allow rule decides for it), `resolved` (no rule applies) or `not_checked` (an
+    /// earlier name already blocked the answer, or blocking is paused).
+    #[schema(example = "blocked")]
+    pub outcome: String,
+    /// The list that decides, or the quick rule (`quick rule: ...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = "ads")]
+    pub list: Option<String>,
+    /// What kind of rule decides: `domain`, `modifier`, `regex` or `quick`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = "domain")]
+    pub rule: Option<String>,
+    /// A short remark: the listed name that matched (and its line, for a blocked name), why
+    /// the name wasn't checked, or that earlier names are left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -1688,6 +1731,51 @@ pub struct AlertTest {
     /// told only that it wasn't delivered (ADR-255).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// REQ: OBS-010 (T59.3, ADR-292) — result of `POST /api/v1/telemetry/sinks/{name}/test`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SinkTest {
+    pub ok: bool,
+    /// Round-trip delivery time in milliseconds.
+    pub latency_ms: u64,
+    /// Why it wasn't delivered (credentials scrubbed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// REQ: OBS-010 (T59.3, ADR-292) — live delivery health of one external event sink on one node.
+/// Contains zero credentials or secret URLs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemSinkRow {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub format: String,
+    pub streams: Vec<String>,
+    pub enabled: bool,
+    pub sent_total: u64,
+    pub dropped_total: u64,
+    pub errors_total: u64,
+    pub spill_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ok_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+}
+
+/// REQ: OBS-010 (T59.3, ADR-292) — response of `GET /api/v1/system/sinks` (federated across
+/// cluster nodes).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemSinksView {
+    pub items: Vec<SystemSinkRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_nodes: Vec<String>,
 }
 
 /// REQ: API-002 (T9.12) — a pre-save check of a draft upstream or list.

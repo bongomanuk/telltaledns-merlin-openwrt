@@ -230,6 +230,7 @@ pub(crate) fn resource(node: &str) -> Value {
 
 /// REQ: OBS-006 — query events (the API's query-row JSON, one per line) as OTLP log records:
 /// a one-line body, and the fields as attributes (`dns.question.name`, `client.address`, ...).
+/// Used when replaying JSON-lines batches from disk spill.
 pub(crate) fn logs_body(lines: &[String], resource: &Value) -> String {
     let records: Vec<Value> = lines
         .iter()

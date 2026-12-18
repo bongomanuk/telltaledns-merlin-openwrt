@@ -50,7 +50,7 @@ pub mod update_api;
 pub mod vqlog;
 
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use axum::Router;
 use axum::extract::{Query, State};
@@ -271,6 +271,25 @@ pub trait Backend: Send + Sync + 'static {
     ) -> BoxFuture<Result<model::AlertTest, Problem>> {
         let _ = (name, by_admin);
         Box::pin(async { Err(Problem::unavailable("alerts aren't available on this node")) })
+    }
+    /// REQ: OBS-010 (T59.3, ADR-292) — sends one synthetic test event to external sink `name`
+    /// from this node.
+    fn telemetry_sink_test(
+        &self,
+        name: &str,
+        by_admin: bool,
+    ) -> BoxFuture<Result<model::SinkTest, Problem>> {
+        let _ = (name, by_admin);
+        Box::pin(async {
+            Err(Problem::unavailable(
+                "external event sinks aren't available on this node",
+            ))
+        })
+    }
+    /// REQ: OBS-010 (T59.3, ADR-292) — live per-sink delivery health across the node or cluster
+    /// (contains no credentials or secret URLs).
+    fn system_sinks(&self) -> model::SystemSinksView {
+        model::SystemSinksView::default()
     }
     /// REQ: API-002 (T9.12) — a draft upstream (the `PUT /upstreams/{name}` body) asked a
     /// probe from this node, before it's saved.
@@ -1301,12 +1320,15 @@ pub enum ManagedKind {
     /// namespaces, default group, and group label (`enabled` and `[[kubernetes.map]]` preserved).
     /// Admins only.
     KubernetesSettings,
+    /// REQ: API-002, OBS-010 (T59.3, ADR-292) — `[[telemetry.sink]]` (`/telemetry/sinks/{name}`):
+    /// external log & SIEM shipping sink (host-path sinks stay config-file only). Admins only.
+    TelemetrySink,
 }
 
 impl ManagedKind {
     /// REQ: API-002, FLT-004 (ADR-261) — the name [`secret_fields`] knows this kind of entry by, if
     /// its definition can hold a credential that is not shown back: an upstream, a list, a forward,
-    /// an alert destination.
+    /// an alert destination, an update mirror, or an external telemetry sink.
     #[must_use]
     pub fn credential_kind(self) -> Option<&'static str> {
         match self {
@@ -1316,6 +1338,8 @@ impl ManagedKind {
             Self::AlertDestination => Some("alert_destination"),
             // REQ: OPS-004, API-002 (ADR-284) — a release index mirror's address.
             Self::Updates => Some("updates"),
+            // REQ: OBS-010, API-002 (T59.3, ADR-292) — sink `url`, `token`, and `headers`.
+            Self::TelemetrySink => Some("telemetry_sink"),
             _ => None,
         }
     }
@@ -1492,6 +1516,7 @@ fn rest_router(backend: Shared, auth: Arc<auth::Auth>) -> Router {
         .route("/api/v1/system/health", get(system_health))
         .route("/api/v1/system/probes", get(system_probes))
         .route("/api/v1/system/interfaces", get(system_interfaces))
+        .route("/api/v1/system/sinks", get(system_sinks))
         .route("/api/v1/cluster", get(cluster))
         .route("/api/v1/cluster/compare", get(compare::cluster_compare))
         .route("/api/v1/stats/summary", get(stats_summary))
@@ -1796,13 +1821,15 @@ async fn fallback(
         config_api::put_drill_settings, config_api::delete_drill_settings,
         config_api::put_clients_settings, config_api::delete_clients_settings,
         config_api::put_filter_settings, config_api::delete_filter_settings,
-        config_api::put_kubernetes_settings, config_api::delete_kubernetes_settings
+        config_api::put_kubernetes_settings, config_api::delete_kubernetes_settings,
+        config_api::put_telemetry_sink, config_api::delete_telemetry_sink, config_api::test_telemetry_sink,
+        system_sinks
     ),
     components(schemas(
-        Problem, problem::Code, model::NodeUpdate, model::NodeUpdateRequest, model::NodeUpdatePending, model::NodeUpdateRun, model::NodeUpdateHeld, SystemInfo, MaskedClients, ClusterInfo, ClusterPeer, ClusterView, ClusterNode, ClusterEvent, ClusterCheck, ClusterConflict, ClusterFailover, ClusterSource, HostReport, HostInfo, HostPoint, model::RuleInput, model::RuleInfo, model::CacheNodeStats, model::AnswerRecord, model::CacheEntry, model::CacheLookup, model::CacheFlushRequest, model::CacheFlushNode, model::CacheFlushResult, model::CacheSettings, model::CacheWarmStart, model::CachePoint, model::CacheSizing, model::CacheSizingStep, model::CacheMakeup, model::CacheTopEntry, model::CacheNodeEntries, model::BlockingRequest, model::BlockingNode, model::PauseInfo, model::ConfigEntry, plans::Plan, model::ServiceInfo, model::UpstreamPresets, model::UpstreamPresetSet, model::UpstreamPresetProvider, model::UpstreamPresetProtocol, model::UpstreamPresetEntry, PromoteRequest, model::PromotePlan, Summary, TimeBucket, TopItem, model::ClientStatusCounts, LatencyRow, QueryPage, QueryRow,
+        Problem, problem::Code, model::NodeUpdate, model::NodeUpdateRequest, model::NodeUpdatePending, model::NodeUpdateRun, model::NodeUpdateHeld, SystemInfo, MaskedClients, ClusterInfo, ClusterPeer, ClusterView, ClusterNode, ClusterEvent, ClusterCheck, ClusterConflict, ClusterFailover, ClusterSource, HostReport, HostInfo, HostPoint, model::RuleInput, model::RuleInfo, model::CacheNodeStats, model::AnswerRecord, model::ExplainChainHop, model::CacheEntry, model::CacheLookup, model::CacheFlushRequest, model::CacheFlushNode, model::CacheFlushResult, model::CacheSettings, model::CacheWarmStart, model::CachePoint, model::CacheSizing, model::CacheSizingStep, model::CacheMakeup, model::CacheTopEntry, model::CacheNodeEntries, model::BlockingRequest, model::BlockingNode, model::PauseInfo, model::ConfigEntry, plans::Plan, model::ServiceInfo, model::UpstreamPresets, model::UpstreamPresetSet, model::UpstreamPresetProvider, model::UpstreamPresetProtocol, model::UpstreamPresetEntry, PromoteRequest, model::PromotePlan, Summary, TimeBucket, TopItem, model::ClientStatusCounts, LatencyRow, QueryPage, QueryRow,
         TailDropped,
         ScanStats, Explanation, ExplainClient, ExplainBlock, ExplainFilter, ExplainRule,
-        ExplainLine, ExplainRoute, ListPreset, ListInfo, GroupInfo, ClientInfo, ClientInput, ClientChange, LocalName, RecordInput, RecordsInput, ForwardInfo, ForwardInput, ConfigChange, model::SettingsImport, model::SettingsImportEntry, model::SettingsDiff, model::SettingsDiffEntry, model::SettingsDiffNotCompared, model::SettingsDiffLeftOut, AnomalyFinding, model::AnomalyAckInfo, model::AnomalyAckRequest, model::AnomalyAckResult, model::Annotation, model::AnnotationPage, model::NoteRequest, model::Health, model::HealthReason, health_overview::OverviewAnswer, health_overview::HealthOverview, health_overview::HealthSummary, health_overview::SummaryEvent, health_overview::SummaryText, health_overview::Coded, health_overview::CodedParam, health_overview::OverviewStatus, health_overview::OverviewIncident, health_overview::OverviewSignals, health_overview::ResolutionSignal, health_overview::LatencySignal, health_overview::NodesSignal, health_overview::UpstreamsSignal, health_overview::ClientsSignal, health_overview::OverviewSeries, health_overview::CauseSeries, health_overview::NodeRow, health_overview::NodeRun, health_overview::UpstreamRow, health_overview::OverviewEvent, health_overview::OverviewCheck, health_overview::MissingNode, model::NodeMaintenance, model::MaintenanceRequest, model::MaintenanceResult, model::DrillAll, model::DrillTargets, model::DrillRequest, model::DrillMode, model::DrillCheck, model::DrillTargetDevice, model::DrillStart, model::ActiveDrill, model::DrillDevice, model::DrillNodeCount, model::DrillSummary, model::DrillReport, model::DrillPage, model::AffinityNode, model::AffinityRow, model::AffinityPage, model::FailoverTestRequest, model::FailoverTestCheck, model::FailoverTestStart, model::FailoverTestProbe, model::ActiveFailoverTest, model::FailoverTestUpstream, model::FailoverTestResult, model::FailoverTestState, model::GuardReadings, model::ClusterPin, model::ClusterRollout, model::RolloutFailure, model::RolloutNode, model::RolloutStatus, model::ClusterVersion, model::ClusterVersions, model::PinRequest, model::RolloutAction, model::NodeRemoval, model::SupportPackageRequest, model::DeviceIdentity, model::IdentityEvidence, model::WorkloadEvidence, model::ExplainWorkload, model::WorkloadInfo, model::WorkloadPod, model::WorkloadPage, model::KubernetesStatus, model::MatchedDomain, model::IdentityRunnerUp, model::Simulation, model::SimulatedClass, model::SimulatedName, model::SimulatedDevice, model::SimulatedGroup, model::SimulateRequest, model::SloStatus, attribution::SloAttribution, attribution::AttributionBudget, attribution::AttributionPoint, attribution::AttributionRow, attribution::AttributionCoverage, heatmap::Heatmap, flow::QueryFlow, flow::FlowNode, flow::FlowLink, compare::NodeCompare, compare::NodeNumbers, compare::NodeSeries, compare::NodeFinding, rhythm_api::ClientRhythm, rhythm_api::RhythmDomain, timeline::DeviceTimeline, timeline::TimelineLane, timeline::TimelineEvent, latency_heatmap::LatencyHeatmap, latency_heatmap::LatencyExemplar, latency_heatmap::LatencyExemplars, model::SloObjective, model::SloBurn, model::ProbeResult, model::NetworkInterface, model::UpstreamChecks, model::UpstreamQuality, model::EdeCount, model::UpstreamDisagreement, model::ShadowListStats, model::NameCount, model::OverblockSuspect, NewDomain, VqlogResult, VqlogCost, ZoneInfo, model::RewriteInfo, model::AlertsStatus, model::FiringAlert, model::AlertDelivery, model::AlertTest, model::CheckResult, model::ListNowResult, ListShare, DhcpLease, model::DhcpLeasePush, model::DhcpLeaseIn, model::DhcpLeasePushed, UpstreamInfo, Step, TopKind,
+        ExplainLine, ExplainRoute, ListPreset, ListInfo, GroupInfo, ClientInfo, ClientInput, ClientChange, LocalName, RecordInput, RecordsInput, ForwardInfo, ForwardInput, ConfigChange, model::SettingsImport, model::SettingsImportEntry, model::SettingsDiff, model::SettingsDiffEntry, model::SettingsDiffNotCompared, model::SettingsDiffLeftOut, AnomalyFinding, model::AnomalyAckInfo, model::AnomalyAckRequest, model::AnomalyAckResult, model::Annotation, model::AnnotationPage, model::NoteRequest, model::Health, model::HealthReason, health_overview::OverviewAnswer, health_overview::HealthOverview, health_overview::HealthSummary, health_overview::SummaryEvent, health_overview::SummaryText, health_overview::Coded, health_overview::CodedParam, health_overview::OverviewStatus, health_overview::OverviewIncident, health_overview::OverviewSignals, health_overview::ResolutionSignal, health_overview::LatencySignal, health_overview::NodesSignal, health_overview::UpstreamsSignal, health_overview::ClientsSignal, health_overview::OverviewSeries, health_overview::CauseSeries, health_overview::NodeRow, health_overview::NodeRun, health_overview::UpstreamRow, health_overview::OverviewEvent, health_overview::OverviewCheck, health_overview::MissingNode, model::NodeMaintenance, model::MaintenanceRequest, model::MaintenanceResult, model::DrillAll, model::DrillTargets, model::DrillRequest, model::DrillMode, model::DrillCheck, model::DrillTargetDevice, model::DrillStart, model::ActiveDrill, model::DrillDevice, model::DrillNodeCount, model::DrillSummary, model::DrillReport, model::DrillPage, model::AffinityNode, model::AffinityRow, model::AffinityPage, model::FailoverTestRequest, model::FailoverTestCheck, model::FailoverTestStart, model::FailoverTestProbe, model::ActiveFailoverTest, model::FailoverTestUpstream, model::FailoverTestResult, model::FailoverTestState, model::GuardReadings, model::ClusterPin, model::ClusterRollout, model::RolloutFailure, model::RolloutNode, model::RolloutStatus, model::ClusterVersion, model::ClusterVersions, model::PinRequest, model::RolloutAction, model::NodeRemoval, model::SupportPackageRequest, model::DeviceIdentity, model::IdentityEvidence, model::WorkloadEvidence, model::ExplainWorkload, model::WorkloadInfo, model::WorkloadPod, model::WorkloadPage, model::KubernetesStatus, model::MatchedDomain, model::IdentityRunnerUp, model::Simulation, model::SimulatedClass, model::SimulatedName, model::SimulatedDevice, model::SimulatedGroup, model::SimulateRequest, model::SloStatus, attribution::SloAttribution, attribution::AttributionBudget, attribution::AttributionPoint, attribution::AttributionRow, attribution::AttributionCoverage, heatmap::Heatmap, flow::QueryFlow, flow::FlowNode, flow::FlowLink, compare::NodeCompare, compare::NodeNumbers, compare::NodeSeries, compare::NodeFinding, rhythm_api::ClientRhythm, rhythm_api::RhythmDomain, timeline::DeviceTimeline, timeline::TimelineLane, timeline::TimelineEvent, latency_heatmap::LatencyHeatmap, latency_heatmap::LatencyExemplar, latency_heatmap::LatencyExemplars, model::SloObjective, model::SloBurn, model::ProbeResult, model::NetworkInterface, model::UpstreamChecks, model::UpstreamQuality, model::EdeCount, model::UpstreamDisagreement, model::ShadowListStats, model::NameCount, model::OverblockSuspect, NewDomain, VqlogResult, VqlogCost, ZoneInfo, model::RewriteInfo, model::AlertsStatus, model::FiringAlert, model::AlertDelivery, model::AlertTest, model::SinkTest, model::SystemSinkRow, model::SystemSinksView, model::CheckResult, model::ListNowResult, ListShare, DhcpLease, model::DhcpLeasePush, model::DhcpLeaseIn, model::DhcpLeasePushed, UpstreamInfo, Step, TopKind,
         Hour, model::TopHour, LatencyBy, NameMatch, auth::Role, auth::Scope, auth::routes::Me,
         auth::routes::AuthStatus, auth::routes::SetupRequest, auth::routes::LoginRequest,
         auth::routes::LoginResponse, auth::routes::PasswordChange, auth::routes::TotpSetup,
@@ -1859,13 +1886,98 @@ impl utoipa::Modify for Security {
     }
 }
 
+/// The committed `docs/api/openapi.json`, zstd-compressed by `build.rs` (ADR-290): a one-megabyte,
+/// very repetitive text that is about 7 % of its size here. The frame records the content size and
+/// a checksum.
+static OPENAPI_ZST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/openapi.json.zst"));
+
+/// The largest document the decoder accepts (the file is about 1 MB). A frame that claims more is
+/// refused before anything is allocated.
+const OPENAPI_MAX_BYTES: usize = 4 << 20;
+
+/// The decoded document: the bytes of `docs/api/openapi.json` without trailing whitespace.
+pub(crate) struct OpenapiDoc(Vec<u8>);
+
+impl AsRef<[u8]> for OpenapiDoc {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// A response body that keeps one shared copy of the document alive until the last response drops.
+struct SharedDoc(Arc<OpenapiDoc>);
+
+impl AsRef<[u8]> for SharedDoc {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_ref().as_ref()
+    }
+}
+
+/// Decodes the compressed document: refuses a frame with no content size, a size over
+/// [`OPENAPI_MAX_BYTES`], a failed decompression or checksum, a length other than the recorded
+/// one, and text that is not UTF-8. Every failure is logged once and answered with `None`.
+fn decode_openapi(frame: &[u8]) -> Option<OpenapiDoc> {
+    let fail = |why: &str| {
+        tracing::error!("the embedded OpenAPI document cannot be decoded: {why}");
+        None
+    };
+    let size = match zstd::zstd_safe::get_frame_content_size(frame) {
+        Ok(Some(n)) => n,
+        Ok(None) => return fail("the frame records no content size"),
+        Err(_) => return fail("the frame header is not readable"),
+    };
+    let Some(size) = usize::try_from(size)
+        .ok()
+        .filter(|n| *n <= OPENAPI_MAX_BYTES)
+    else {
+        return fail("the recorded size is over the limit");
+    };
+    let mut bytes = match zstd::bulk::decompress(frame, size) {
+        Ok(b) => b,
+        Err(e) => return fail(&format!("decompression failed: {e}")),
+    };
+    if bytes.len() != size {
+        return fail("the length differs from the recorded size");
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return fail("the text is not UTF-8");
+    };
+    let kept = text.trim_end().len();
+    bytes.truncate(kept);
+    Some(OpenapiDoc(bytes))
+}
+
+/// The one live copy of the document, if a response still holds it. A weak reference: the
+/// decoded text (about 1 MB) is freed as soon as the last response using it is dropped, so
+/// nothing stays resident between requests (the idle budget is spec/00 §NFR-001).
+static OPENAPI_COPY: Mutex<Weak<OpenapiDoc>> = Mutex::new(Weak::new());
+
 /// The document as pretty JSON, what `GET /api/v1/openapi.json` serves. REQ: API-001, NFR-001
-/// (ADR-168) — it is the committed `docs/api/openapi.json`, compiled in, and not built from
-/// [`ApiDoc`] while running: building it linked utoipa's whole document builder (about 0.6 MiB
-/// of the compressed image) and made a 677 KB document on every request. The test
-/// `api_001_committed_openapi_matches_the_code` keeps the file equal to what the code generates.
-pub fn openapi_document() -> &'static str {
-    include_str!("../../../docs/api/openapi.json").trim_end()
+/// (ADR-168, ADR-290) — it is the committed `docs/api/openapi.json`, compiled in compressed and
+/// decoded when asked for, and not built from [`ApiDoc`] while running: building it linked
+/// utoipa's whole document builder (about 0.6 MiB of the compressed image) and made a 677 KB
+/// document on every request. The test `api_001_committed_openapi_matches_the_code` keeps the
+/// file equal to what the code generates.
+///
+/// Requests that overlap share one decoded copy: the lock is held across the decode, so a burst
+/// decodes once. Blocking; call it from a blocking task. `None` when the embedded frame is
+/// unusable (logged).
+pub(crate) fn openapi_document() -> Option<Arc<OpenapiDoc>> {
+    shared_openapi(&OPENAPI_COPY, || decode_openapi(OPENAPI_ZST))
+}
+
+/// [`openapi_document`] over any slot and decoder (tests).
+fn shared_openapi(
+    slot: &Mutex<Weak<OpenapiDoc>>,
+    decode: impl FnOnce() -> Option<OpenapiDoc>,
+) -> Option<Arc<OpenapiDoc>> {
+    let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(live) = slot.upgrade() {
+        return Some(live);
+    }
+    let fresh = Arc::new(decode()?);
+    *slot = Arc::downgrade(&fresh);
+    Some(fresh)
 }
 
 /// What the code generates (tests only: the drift check, and `UPDATE_OPENAPI=1`).
@@ -1875,11 +1987,19 @@ pub(crate) fn generated_openapi_document() -> String {
 }
 
 async fn openapi_json() -> Response {
-    (
-        [(axum::http::header::CONTENT_TYPE, "application/json")],
-        openapi_document(),
-    )
-        .into_response()
+    openapi_response(openapi_document).await
+}
+
+/// [`openapi_json`] over any loader (tests).
+async fn openapi_response(load: fn() -> Option<Arc<OpenapiDoc>>) -> Response {
+    match tokio::task::spawn_blocking(load).await {
+        Ok(Some(doc)) => (
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            axum::body::Bytes::from_owner(SharedDoc(doc)),
+        )
+            .into_response(),
+        _ => Problem::internal("the OpenAPI document is not available").into_response(),
+    }
 }
 
 fn not_found(uri: &axum::http::Uri) -> Problem {
@@ -2016,6 +2136,19 @@ async fn system_interfaces(
         missing_nodes: Vec::new(),
         items,
     }))
+}
+
+/// Live delivery health of external log & SIEM event sinks (OBS-010, T59.3, ADR-292).
+///
+/// Reports per-sink counts (`sentTotal`, `droppedTotal`, `errorsTotal`, `spillBytes`), last
+/// successful delivery time, and last error across the node or cluster. Never includes
+/// credentials or secret URLs.
+#[utoipa::path(get, path = "/api/v1/system/sinks", tag = "system",
+    responses((status = 200, body = model::SystemSinksView, description = "Per-sink delivery health across the node or cluster.")))]
+async fn system_sinks(State(b): State<Shared>) -> Result<Json<model::SystemSinksView>, Problem> {
+    let bk = Arc::clone(&b);
+    let view = blocking(move || Ok(bk.system_sinks())).await?;
+    Ok(Json(view))
 }
 
 /// What the shadow lists would have blocked.
@@ -3179,13 +3312,14 @@ async fn config_entries(
 /// administrator reads: who may use the resolver and the API (`access`, `clients_settings`), the
 /// agent guardrails (`agents`), the update mirror (`updates`), the probe targets (`probe`), and the
 /// failover drill (`drill`). Each is also written by an administrator alone.
-pub const ADMIN_ONLY_ENTRY_KINDS: [&str; 6] = [
+pub const ADMIN_ONLY_ENTRY_KINDS: [&str; 7] = [
     "access",
     "agents",
     "updates",
     "probe",
     "drill",
     "clients_settings",
+    "telemetry_sink",
 ];
 
 /// REQ: API-002, OPS-005, AGT-004 (ADR-261, ADR-284, ADR-287) — the definition of one entry as
@@ -3275,10 +3409,14 @@ pub(crate) fn mask_admin_only_diff(ops: &mut [serde_json::Value]) {
             .and_then(serde_json::Value::as_str)
             .and_then(|p| p.trim_start_matches('/').split('/').next())
             .unwrap_or("");
-        // The kind `clients_settings` is the `[clients]` section; the others are named as their section.
-        let held = ADMIN_ONLY_ENTRY_KINDS
-            .iter()
-            .any(|k| k.strip_suffix("_settings").unwrap_or(*k) == section);
+        // The kind `clients_settings` is the `[clients]` section, `telemetry_sink` is `/telemetry`.
+        let held = ADMIN_ONLY_ENTRY_KINDS.iter().any(|k| {
+            let sec = k
+                .strip_suffix("_settings")
+                .or_else(|| k.strip_suffix("_sink"))
+                .unwrap_or(*k);
+            sec == section
+        });
         if held && let Some(value) = op.get_mut("value") {
             *value = "(hidden)".into();
         }

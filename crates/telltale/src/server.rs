@@ -1490,7 +1490,13 @@ fn restart_only_changes(old: &Config, new: &Config) -> Vec<&'static str> {
     if old.cache != new.cache {
         v.push("[cache]");
     }
-    if old.telemetry != new.telemetry {
+    // REQ: OBS-010 (T59.1, ADR-292) — `[[telemetry.sink]]` hot-reloads via `SinkManager::reconcile`,
+    // while the rest of `[telemetry]` (qlog, dnstap, otlp) still takes effect after a restart.
+    let mut old_telemetry = old.telemetry.clone();
+    let mut new_telemetry = new.telemetry.clone();
+    old_telemetry.sink.clear();
+    new_telemetry.sink.clear();
+    if old_telemetry != new_telemetry {
         v.push("[telemetry]");
     }
     // REQ: OPS-011 — the log files are opened once, at start.
@@ -1688,6 +1694,11 @@ async fn start_http(
         auth.agents()
             .set_require_approval(cfg.agents.require_approval);
         let _ = sources.auth.set(Arc::clone(&auth));
+        // REQ: OBS-010 (T59.2, ADR-292) — ship persisted audit log entries to subscribed sinks.
+        if let Some(s) = &sources.sinks {
+            let sinks = Arc::clone(s);
+            auth.set_audit_hook(Arc::new(move |entry| sinks.emit_audit(entry)));
+        }
         // REQ: FLT-005 (ADR-067) — expired quick rules are removed and audit-logged.
         crate::api_backend::spawn_rule_sweep(Arc::clone(sources), Arc::clone(&auth), stop.clone());
         let app = http::api_router(Arc::clone(sources), auth);
@@ -1781,8 +1792,22 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
     let anomaly_sink = anomalies
         .as_ref()
         .map(|a| Box::new(a.sink()) as Box<dyn telltale_telemetry::ring::Sink>);
-    // REQ: OBS-010 (T7.13) — event sinks (file, syslog, webhook) on the same pass.
-    let events = crate::sinks::start(&cfg, &pipeline, &tokio::runtime::Handle::current());
+    // REQ: OBS-010 (T7.13, T59.1, T59.2, ADR-292) — off-aggregator event sinks,
+    // hot-reloadable via `SinkManager::reconcile`, plus non-blocking stream hooks.
+    let sinks = Arc::new(crate::sinks::SinkManager::new(
+        &cfg,
+        &pipeline,
+        tokio::runtime::Handle::current(),
+    ));
+    {
+        let s = Arc::clone(&sinks);
+        annotations.set_hook(Arc::new(move |ann| s.emit_annotation(ann)));
+    }
+    if let Some(a) = &anomalies {
+        let s = Arc::clone(&sinks);
+        a.set_hook(Arc::new(move |finding| s.emit_anomaly(finding)));
+    }
+    let events = Some(sinks.aggregator_sink());
     // REQ: OBS-018 (T11.5) — shadow lists and over-blocking suspects, on the same pass.
     let shadow = Arc::new(crate::shadow::Shadow::new(
         cfg.telemetry.qlog.privacy_level,
@@ -1991,6 +2016,7 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
         shadow,
         traces,
         client_history: Arc::clone(&client_history),
+        sinks: Some(Arc::clone(&sinks)),
     });
     // REQ: UPS-011, CLU-003, OBS-015 (ADR-251, ADR-280) — the running configuration with what its
     // load says besides it; nothing reads `Sources` before this line.
@@ -2492,6 +2518,10 @@ async fn reload(
     }
     if let Some(a) = &sources.anomalies {
         a.reconfigure(&new);
+    }
+    // REQ: OBS-010 (T59.1, ADR-292) — reconcile external event sinks live without a restart.
+    if let Some(s) = &sources.sinks {
+        s.reconcile(&new);
     }
     // REQ: AGT-009 — the agent kill switch follows the (cluster-shared) configuration.
     if let Some(a) = sources.auth.get() {
