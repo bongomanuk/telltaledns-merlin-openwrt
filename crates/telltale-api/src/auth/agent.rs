@@ -46,7 +46,7 @@ pub const SCOPES: &[(&str, &str, ScopeGroup)] = &[
     ),
     (
         "config:read",
-        "lists, groups, devices and how they are recognized (addresses, MACs, client IDs), upstreams, local names and zones, forwarded domains, quick rules, alerts and their destinations, the services catalogue, and the settings export and comparison with the config files (which also need the operator role and no group restriction)",
+        "lists, groups, devices and how they are recognized (addresses, MACs, client IDs), upstreams, local names and zones, forwarded domains, quick rules, alerts and their destinations, the services catalogue, and the settings export and comparison with the config files and the delivery status of the log-shipping sinks (which also need the operator role and no group restriction)",
         G::Read,
     ),
     (
@@ -266,7 +266,6 @@ pub fn required(method: &Method, path: &str) -> Need {
             | "/api/v1/system/health"
             | "/api/v1/system/probes"
             | "/api/v1/system/interfaces"
-            | "/api/v1/system/sinks"
             | "/api/v1/cluster"
             | "/api/v1/explain"
             | "/api/v1/cache/stats"
@@ -307,7 +306,10 @@ pub fn required(method: &Method, path: &str) -> Need {
             | "/api/v1/settings/export"
             // REQ: OPS-005, API-014 (ADR-287) — what the stored settings change relative to the
             // config files: the same reading and the same operator-role route, field names only.
-            | "/api/v1/settings/diff" => {
+            | "/api/v1/settings/diff"
+            // REQ: OBS-010, API-002 (ADR-292) — the log-shipping sinks' delivery status: the same
+            // reading and the same operator-role route.
+            | "/api/v1/system/sinks" => {
                 return Need::Scope("config:read");
             }
             // REQ: OBS-034 — a device's names bin by bin reads like its query log.
@@ -869,6 +871,22 @@ mod tests {
             !group_aware(&Method::GET, "/api/v1/settings/diff"),
             "an API token restricted to a group can't compare every device"
         );
+    }
+
+    /// REQ: OBS-010, AGT-004 (ADR-292) — the log-shipping delivery status is read with
+    /// `config:read` by GET only (its route also needs the operator role), and an API token
+    /// restricted to a group is refused.
+    #[test]
+    fn obs_010_the_sink_status_needs_config_read_and_a_get() {
+        use Need::{Forbidden, Scope};
+        assert_eq!(
+            required(&Method::GET, "/api/v1/system/sinks"),
+            Scope("config:read")
+        );
+        for m in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
+            assert_eq!(required(&m, "/api/v1/system/sinks"), Forbidden, "{m}");
+        }
+        assert!(!group_aware(&Method::GET, "/api/v1/system/sinks"));
     }
 
     /// REQ: T8.2, API-010, AGT-004 (ADR-248) — the lease push has a scope of its own, `dhcp:push`:

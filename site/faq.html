@@ -132,7 +132,7 @@ members = ["recursive"]</code></pre>
 
     <dt id="q-zones">Can it serve my own names and zones?</dt>
     <dd>
-      <p>Yes, at two levels. <b>Local records</b> answer single names (A, AAAA, CNAME, PTR, TXT, MX, SRV, with wildcards), and PTR records for your A and AAAA records are made for you. <b>Local zones</b> make TelltaleDNS the authority for a whole domain, from an RFC 1035 zone file or written inline, and a zone can be limited to some groups for split-horizon DNS. Manage local records and inline zones in the web UI (<b>Names on my network</b>) or the API, or import a zone export with <code>telltale import zone</code>; zone files (<code>zone.file</code>) are set in the configuration file.</p>
+      <p>Yes, at two levels. <b>Local records</b> answer single names (A, AAAA, CNAME, PTR, TXT, MX, SRV, with wildcards), PTR records for your A and AAAA records are made for you, and a CNAME to a name outside your list is looked up for the device. <b>Local zones</b> make TelltaleDNS the authority for a whole domain, from an RFC 1035 zone file or written inline, and a zone can be limited to some groups for split-horizon DNS. Manage local records and inline zones in the web UI (<b>Names on my network</b>) or the API, or import a zone export with <code>telltale import zone</code>; zone files (<code>zone.file</code>) are set in the configuration file.</p>
       <p>It is built for home and office zones, not as a public authoritative server: there are no zone transfers or secondary zones. Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#local-records">local records and zones</a>, and <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#different-answers-per-network-split-horizon">different answers per network</a>.</p>
     </dd>
 
@@ -258,7 +258,7 @@ upstream_group = "lan"</code></pre>
     <dt id="q-support">How do I report a problem without sharing my network?</dt>
     <dd>
       <p>Make a <b>support package</b>: one file with your build, your settings without secrets, health, upstream state, a metrics snapshot, and the node's recent log. By default every address and name in it is replaced by a pseudonym (<code>device-1</code>, <code>10.4.7.9</code>) that is the same all through the file, a subnet stays a subnet, and nothing you searched for is included. It's made on your machine and nothing is uploaded: you read it, then attach it to your issue.</p>
-      <p>In the web UI it's <b>Settings → System → Support package</b>. From a shell it's <code>telltale support-package</code>, or <code>telltale support-package --offline</code> when the node won't start. The page lists every file and what was replaced before you make it. <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#support-package">Details</a>.</p>
+      <p>In the web UI it's <b>Settings → Backup &amp; restore → Support package</b>. From a shell it's <code>telltale support-package</code>, or <code>telltale support-package --offline</code> when the node won't start. The page lists every file and what was replaced before you make it. <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#support-package">Details</a>.</p>
     </dd>
 
     <dt id="q-hang">What if the service says it's running but nothing answers?</dt>

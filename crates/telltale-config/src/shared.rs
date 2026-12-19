@@ -146,7 +146,9 @@ pub fn shared_part(cfg: &Config) -> Value {
 }
 
 /// Shared sections a replica's own configuration sets, which the primary's replace
-/// (CLU-006): they're ignored, and the node says so. Node-only records don't count.
+/// (CLU-006): they're ignored, and the node says so. Node-only records don't count. The event
+/// sinks are not listed here: they are replaced only when the primary sends a sink list, and
+/// [`dropped_local_sinks`] says which ones.
 pub fn ignored_on_replica(own: &Config) -> Vec<String> {
     let (Value::Object(mine), Value::Object(defaults)) =
         (shared_part(own), shared_part(&Config::default()))
@@ -154,8 +156,30 @@ pub fn ignored_on_replica(own: &Config) -> Vec<String> {
         return Vec::new();
     };
     mine.iter()
-        .filter(|(k, v)| defaults.get(*k) != Some(v))
+        .filter(|(k, v)| k.as_str() != "telemetry" && defaults.get(*k) != Some(v))
         .map(|(k, _)| k.clone())
+        .collect()
+}
+
+/// REQ: OBS-010, CLU-006 (ADR-292) — the names of this node's own `[[telemetry.sink]]` entries
+/// (not `node_only`) that [`with_shared`] drops because the primary sent a sink list of its own
+/// that has no sink of that name. A primary that sent no list drops none.
+#[must_use]
+pub fn dropped_local_sinks(local: &Config, shared: &Value) -> Vec<String> {
+    let Some(Value::Array(list)) = shared.get("telemetry").and_then(|t| t.get("sink")) else {
+        return Vec::new();
+    };
+    local
+        .telemetry
+        .sink
+        .iter()
+        .filter(|s| {
+            !s.node_only
+                && !list
+                    .iter()
+                    .any(|v| v.get("name").and_then(Value::as_str) == Some(s.name.as_str()))
+        })
+        .map(|s| s.name.to_string())
         .collect()
 }
 
@@ -209,16 +233,17 @@ pub fn with_shared(local: &Config, shared: &Value) -> Result<Config, Vec<ConfigE
     }
     // REQ: OBS-010, CLU-003, CLU-006, CLU-010 (T59.3, ADR-292) — the primary's shared
     // `[[telemetry.sink]]` entries plus this node's own `node_only = true` sinks (node-only wins
-    // on duplicate name); the rest of `[telemetry]` stays this node's.
-    if let Some(Value::Object(t)) = merged.get_mut("telemetry") {
+    // on duplicate name); the rest of `[telemetry]` stays this node's. When the primary sent no
+    // sink list at all (an older primary, or one with no shared sink), this node's own sinks stay
+    // as its file defines them: nothing replaces them.
+    if let Some(Value::Object(t)) = merged.get_mut("telemetry")
+        && let Some(Value::Array(list)) = shared.get("telemetry").and_then(|st| st.get("sink"))
+    {
         let mut own_sinks: Vec<Value> = match t.get("sink") {
-            Some(Value::Array(list)) => list.iter().filter(|v| node_only(v)).cloned().collect(),
+            Some(Value::Array(own)) => own.iter().filter(|v| node_only(v)).cloned().collect(),
             _ => Vec::new(),
         };
-        let mut combined: Vec<Value> = match shared.get("telemetry").and_then(|st| st.get("sink")) {
-            Some(Value::Array(list)) => list.clone(),
-            _ => Vec::new(),
-        };
+        let mut combined: Vec<Value> = list.clone();
         if !own_sinks.is_empty() {
             combined.retain(|v| !own_sinks.iter().any(|o| o.get("name") == v.get("name")));
             combined.append(&mut own_sinks);
@@ -1569,6 +1594,68 @@ args = [\"--zone\", \"lab\"]
         ));
         let (_, _, none) = received_and_run(&load(""), &plain);
         assert!(none.is_empty());
+    }
+
+    // REQ: OBS-010, CLU-006 (ADR-292) — a replica's own file-defined sink stays when the primary
+    // sent no sink list (an older primary, or none shared); when the primary does send one, it
+    // replaces the replica's non-`node_only` sinks, and `dropped_local_sinks` names them.
+    #[test]
+    fn clu_010_a_replicas_own_sinks_stay_unless_the_primary_sends_a_list() {
+        let own = load(
+            r#"
+[telemetry.qlog]
+retention_days = 3
+
+[[telemetry.sink]]
+name = "local-file"
+type = "stdout"
+
+[[telemetry.sink]]
+name = "pinned"
+type = "stdout"
+node_only = true
+"#,
+        );
+        // An older primary: no "telemetry" section at all.
+        let older = shared_part(&load(""));
+        assert!(older.get("telemetry").is_none());
+        let kept = with_shared(&own, &older).unwrap();
+        let names: Vec<&str> = kept
+            .telemetry
+            .sink
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(names, ["local-file", "pinned"]);
+        assert_eq!(kept.telemetry.qlog.retention_days, 3);
+        assert_eq!(dropped_local_sinks(&own, &older), Vec::<String>::new());
+
+        // A primary with shared sinks replaces the replica's non-node-only ones.
+        let primary = load(
+            r#"
+[[telemetry.sink]]
+name = "siem"
+type = "stdout"
+"#,
+        );
+        let shared = shared_part(&primary);
+        let replaced = with_shared(&own, &shared).unwrap();
+        let names: Vec<&str> = replaced
+            .telemetry
+            .sink
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(names, ["siem", "pinned"]);
+        assert_eq!(dropped_local_sinks(&own, &shared), ["local-file"]);
+        // The replica's sink does not count as dropped when the primary has one of that name.
+        let same = load("[[telemetry.sink]]\nname = \"local-file\"\ntype = \"stdout\"\n");
+        assert_eq!(
+            dropped_local_sinks(&own, &shared_part(&same)),
+            Vec::<String>::new()
+        );
+        // The generic "ignored on a replica" list leaves the sinks to their own message.
+        assert!(!ignored_on_replica(&own).contains(&"telemetry".to_owned()));
     }
 
     // REQ: OBS-010, CLU-003, CLU-006, CLU-010 (T59.3, ADR-292) — non-`node_only` telemetry sinks

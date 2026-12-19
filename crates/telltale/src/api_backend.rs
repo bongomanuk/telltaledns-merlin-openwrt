@@ -1638,7 +1638,7 @@ impl ApiBackend {
     ) -> crate::explain::CachedAnswer {
         use crate::explain::CachedAnswer;
         if privacy >= 1 {
-            return CachedAnswer::Unavailable(format!(
+            return CachedAnswer::Hidden(format!(
                 "query-log privacy level {privacy} hides names, so the names an answer points to are not shown"
             ));
         }
@@ -4148,18 +4148,34 @@ impl Backend for ApiBackend {
             // folders unless this node's own config file defines the identical sink.
             let defined_in_file = own_file.telemetry.sink.iter().any(|o| o == &s);
             if !defined_in_file {
-                for (field, p) in s.credential_files() {
-                    if !crate::secret_path::allowed(p.as_str(), &data_dir) {
-                        return Ok(telltale_api::model::SinkTest {
-                            ok: false,
-                            latency_ms: 0,
-                            error: Some(format!("`{field}`: use {}", crate::secret_path::places())),
-                        });
-                    }
+                // `secret_path::allowed` looks at the filesystem: it runs on a blocking thread.
+                let sink = s.clone();
+                let dir = data_dir.clone();
+                let refused = tokio::task::spawn_blocking(move || {
+                    sink.credential_files()
+                        .into_iter()
+                        .find(|(_, p)| !crate::secret_path::allowed(p.as_str(), &dir))
+                        .map(|(field, _)| field.to_owned())
+                })
+                .await
+                .map_err(|e| Problem::internal(format!("request worker failed: {e}")))?;
+                if let Some(field) = refused {
+                    return Ok(telltale_api::model::SinkTest {
+                        ok: false,
+                        latency_ms: 0,
+                        error: Some(format!("`{field}`: use {}", crate::secret_path::places())),
+                    });
                 }
             }
             let started = std::time::Instant::now();
             let res = crate::sinks::send_test_event(&s, proxy.as_deref(), &node).await;
+            if res.as_ref().err().map(String::as_str) == Some(crate::sinks::TEST_BUSY) {
+                return Err(Problem::new(
+                    telltale_api::problem::Code::Conflict,
+                    "a test of this sink is already running",
+                )
+                .hint("Wait for it to finish (it gives up after 22 seconds), then try again."));
+            }
             let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let res = res.map_err(|e| match &s.tls_ca {
                 Some(ca) if !by_admin && e.contains(ca.as_str()) => {

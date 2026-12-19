@@ -3822,3 +3822,49 @@ fn api_002_the_scheme_reason_quotes_a_text_only_when_it_is_a_scheme() {
         );
     }
 }
+
+/// REQ: DNS-018 (ADR-293) — a route for a domain that a zone covers is warned about: zones answer
+/// first, so a name the zone does not hold never reaches the route. A route outside the zone, or
+/// for groups the zone does not serve, is not.
+#[test]
+fn dns_018_a_route_under_a_zone_is_warned_about() {
+    let base = "[[upstream]]\nname = \"u\"\nurl = \"udp://127.0.0.1:9\"\n[[upstream_group]]\nname = \"vpn\"\nmembers = [\"u\"]\n[[upstream_group]]\nname = \"default\"\nmembers = [\"u\"]\n[[group]]\nname = \"office\"\n[[group]]\nname = \"lab\"\n";
+    let zone = "[[zone]]\nname = \"example.com\"\ngroups = [\"office\"]\n[[zone.record]]\nname = \"www.example.com\"\ntype = \"A\"\nvalue = \"10.0.0.1\"\n";
+    let warns = |route: &str| {
+        load_str(&format!("{base}{zone}{route}"))
+            .unwrap()
+            .warnings
+            .into_iter()
+            .filter(|w| w.contains("zones answer first"))
+            .count()
+    };
+    assert_eq!(
+        warns("[[route]]\nmatch_suffix = [\"ad.example.com\"]\nupstream_group = \"vpn\"\n"),
+        1
+    );
+    assert_eq!(
+        warns("[[route]]\nmatch_suffix = [\"example.com\"]\nupstream_group = \"vpn\"\n"),
+        1
+    );
+    assert_eq!(
+        warns("[[route]]\nmatch_suffix = [\"example.org\"]\nupstream_group = \"vpn\"\n"),
+        0
+    );
+    assert_eq!(
+        warns("[[route]]\nmatch_suffix = [\"badexample.com\"]\nupstream_group = \"vpn\"\n"),
+        0
+    );
+    assert_eq!(
+        warns(
+            "[[route]]\nmatch_suffix = [\"ad.example.com\"]\nmatch_group = [\"lab\"]\nupstream_group = \"vpn\"\n"
+        ),
+        0,
+        "a group the zone does not serve"
+    );
+    assert_eq!(
+        warns(
+            "[[route]]\nmatch_suffix = [\"ad.example.com\"]\nmatch_group = [\"office\"]\nupstream_group = \"vpn\"\n"
+        ),
+        1
+    );
+}

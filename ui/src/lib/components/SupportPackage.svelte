@@ -112,7 +112,7 @@
 
 <section class="card" data-testid="support-package">
   <h2>{t('Support package')}<HelpButton id="support-package" /></h2>
-  <p>
+  <p class="lead">
     {t('One file to attach to a bug report: build and platform facts, your settings (without secrets), cluster and health, upstreams, list names and counts, a metrics snapshot, and this node\'s recent log. Nothing is uploaded.')}
   </p>
   <fieldset class="levels">
@@ -228,6 +228,9 @@
 </section>
 
 <style>
+  .lead {
+    overflow-wrap: anywhere;
+  }
   .levels {
     border: 1px solid var(--border);
     border-radius: 8px;

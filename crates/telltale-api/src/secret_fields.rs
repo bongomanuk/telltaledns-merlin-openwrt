@@ -199,6 +199,171 @@ pub fn hide_urls_in_text(text: &str) -> String {
     url_secrets::hide_urls_in_text(text)
 }
 
+/// REQ: OBS-010, API-005 (ADR-292) — `text`, an error a log-shipping sink recorded, without where
+/// it was going: addresses go as [`hide_urls_in_text`] has them and then whole (a scheme, host,
+/// port, and path), and so do `host:port` words, IP addresses, the value of a `key=value` word
+/// that names a place, file paths (absolute, relative, or with spaces in a folder name), and the
+/// quoted names of a certificate error (`not valid for name "x"`). What is left says what went
+/// wrong (`Connection refused`, `tls_cert_file: cannot read the file`, `HTTP 503`).
+#[must_use]
+pub fn hide_places_in_text(text: &str) -> String {
+    let text = hide_quoted_names(&hide_urls_in_text(text));
+    let words: Vec<&str> = text.split(' ').collect();
+    let mut out: Vec<String> = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while i < words.len() {
+        let word = words[i];
+        let (lead, core, trail) = split_word(word);
+        // A path that starts like one and has spaces in a folder name runs to the first word
+        // that looks like a file (it has an extension), at most six words on.
+        if starts_a_path(core)
+            && let Some(end) = (i..words.len().min(i + 6)).find(|&k| k > i && ends_a_path(words[k]))
+        {
+            let (_, _, last_trail) = split_word(words[end]);
+            out.push(format!("{lead}{HIDDEN}{last_trail}"));
+            i = end + 1;
+            continue;
+        }
+        if !core.is_empty() && is_place(core) {
+            out.push(format!("{lead}{HIDDEN}{trail}"));
+        } else if let Some((key, value)) = core.split_once('=')
+            && !key.is_empty()
+            && !value.is_empty()
+            && (is_place(value) || value.contains(['.', '/', '\\', ':', '@']))
+        {
+            out.push(format!("{lead}{key}={HIDDEN}{trail}"));
+        } else {
+            out.push(word.to_owned());
+        }
+        i += 1;
+    }
+    out.join(" ")
+}
+
+/// `word` as (leading punctuation, the word itself, trailing punctuation).
+fn split_word(word: &str) -> (&str, &str, &str) {
+    let is_edge = |c: char| matches!(c, ':' | ',' | ';' | '(' | '`' | '"' | '\'');
+    let start = word.len() - word.trim_start_matches(is_edge).len();
+    let mut core = &word[start..];
+    let before_trim = core.len();
+    core = core.trim_end_matches([':', ',', ';', '`', '"', '\'']);
+    // A closing bracket that has no opening one in the word belongs to the sentence.
+    while core.ends_with(')') && core.matches(')').count() > core.matches('(').count() {
+        core = core.trim_end_matches(')');
+        core = core.trim_end_matches([':', ',', ';', '`', '"', '\'']);
+    }
+    let end = start + core.len();
+    let _ = before_trim;
+    (&word[..start], core, &word[end..])
+}
+
+/// A bare file name of the kinds a sink reads or writes (`x.key`, `siem.crt`, `queue.spill`).
+fn has_file_extension(word: &str) -> bool {
+    const EXT: [&str; 12] = [
+        "pem", "key", "crt", "cer", "p12", "pfx", "jks", "toml", "jsonl", "json", "spill", "txt",
+    ];
+    word.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty() && EXT.iter().any(|e| ext.eq_ignore_ascii_case(e))
+    })
+}
+
+fn starts_a_path(word: &str) -> bool {
+    word.starts_with('/')
+        || word.starts_with("./")
+        || word.starts_with("../")
+        || word.starts_with("~/")
+}
+
+/// A word that ends a path: it has a file extension (`x.key`, `ca.pem:`).
+fn ends_a_path(word: &str) -> bool {
+    let (_, core, _) = split_word(word);
+    core.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && (1..=5).contains(&ext.len())
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+/// The quoted names in a certificate error: `not valid for name "x"`, `DnsName("x")`, the list of
+/// names a certificate presented. Every quoted piece of such a text goes.
+fn hide_quoted_names(text: &str) -> String {
+    const MARKS: [&str; 4] = [
+        "valid for name",
+        "NotValidForName",
+        "DnsName(",
+        "IpAddress(",
+    ];
+    if !MARKS.iter().any(|m| text.contains(m)) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '"' {
+            out.push(c);
+            continue;
+        }
+        // Skip to the closing quote, passing `\"` over.
+        let mut prev_backslash = false;
+        for d in chars.by_ref() {
+            if d == '"' && !prev_backslash {
+                break;
+            }
+            prev_backslash = d == '\\' && !prev_backslash;
+        }
+        out.push('"');
+        out.push_str(HIDDEN);
+        out.push('"');
+    }
+    out
+}
+
+/// Whether one word of an error text is an address, a `host:port`, an IP address, or a file path.
+fn is_place(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    // A relative path (`certs/x.key`, `..\\x`) or a bare file name of a credential or log file.
+    // (A word of only lower-case letters, hyphens and slashes, like `link-local/metadata`, is
+    // prose.)
+    let prose = word
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b == b'-' || b == b'/');
+    if (!word.starts_with("HTTP/") && !prose && word.contains('/') && word.len() > 2)
+        || (word.contains('\\') && word.len() > 2)
+        || has_file_extension(word)
+    {
+        return true;
+    }
+    if word.contains("://")
+        || word.starts_with('/')
+        || word.starts_with("./")
+        || word.starts_with("~/")
+        || word.starts_with("\\\\")
+        || (bytes.len() > 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'))
+    {
+        return true;
+    }
+    if word
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok()
+    {
+        return true;
+    }
+    // `host:port`, `1.2.3.4:514`, `[::1]:514`.
+    word.rsplit_once(':').is_some_and(|(host, port)| {
+        !host.is_empty()
+            && (1..=5).contains(&port.len())
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && host
+                .trim_matches(['[', ']'])
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+    })
+}
+
 fn hide_url_field(o: &mut Map<String, Value>, kind: &str, field: &str) {
     if let Some(Value::String(s)) = o.get_mut(field) {
         *s = url_secrets::hide_url(s, shape_of(kind, field));
@@ -374,7 +539,9 @@ fn hide_member(kind: &str, path: &[String], value: &mut Value) {
                 *s = url_secrets::hide_url(s, shape_of(kind, field));
             }
         }
-        ("telemetry_sink", "token") if !value.is_null() => *value = HIDDEN.into(),
+        // `token` and the inline key: the Carrier/Secret scalars of `SINK_FIELDS` (a test checks
+        // that this list covers each one).
+        ("telemetry_sink", "token" | "tls_key_pem") if !value.is_null() => *value = HIDDEN.into(),
         ("upstream", "headers" | "args") | ("telemetry_sink", "headers") if deeper => {
             *value = HIDDEN.into();
         }
@@ -911,6 +1078,19 @@ fn present<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a Value> {
     m.get(k).filter(|v| !v.is_null())
 }
 
+/// Two values of a field are the same: equal, or PEM text that reads the same (the web UI sends a
+/// certificate back as it was read, and a stored one ends with a line break).
+fn same_value(now: Option<&Value>, then: Option<&Value>) -> bool {
+    match (now, then) {
+        (Some(Value::String(a)), Some(Value::String(b)))
+            if a.contains("-----BEGIN ") && b.contains("-----BEGIN ") =>
+        {
+            telltale_config::normalize_pem_text(a) == telltale_config::normalize_pem_text(b)
+        }
+        _ => now == then,
+    }
+}
+
 /// The first field (in `written` or only in `stored`) that is not what is stored and that decides
 /// where a value is sent or what the server is trusted with: every field but the tuning ones and
 /// the credential carriers, and an address by where it goes. A field this table has never heard of
@@ -929,7 +1109,7 @@ fn moved_field(
         let (now, then) = (present(written, k), present(stored, k));
         let same = match policy.addresses.iter().find(|(f, _)| *f == k) {
             Some((_, shape)) => same_destination(now, then, *shape),
-            None => now == then,
+            None => same_value(now, then),
         };
         if !same {
             return Some(k.to_owned());
@@ -3381,10 +3561,11 @@ mod tests {
         assert_eq!(tuned["headers"]["X-Api-Key"], "hdr-secret");
         assert_eq!(tuned["url"], stored["url"]);
 
-        // Moving the target host while keeping `token: "(hidden)"` is refused (no exfiltration).
-        let mut hijacked = read.clone();
-        hijacked["url"] = json!("https://attacker.example/steal");
-        assert!(restore_hidden("telemetry_sink", &mut hijacked, Some(&stored)).is_err());
+        // Moving the target host while keeping `token: "(hidden)"` is refused: a hidden value
+        // goes back only to the address it was stored for.
+        let mut moved_url = read.clone();
+        moved_url["url"] = json!("https://collector.example/path");
+        assert!(restore_hidden("telemetry_sink", &mut moved_url, Some(&stored)).is_err());
 
         // Inline mTLS private key (`tls_key_pem`) is redacted, restored when tuning changes,
         // and refused if `tls_cert_pem` or `tls_server_name` moves.
@@ -3406,8 +3587,28 @@ mod tests {
         restore_hidden("telemetry_sink", &mut tuned_mtls, Some(&stored_mtls)).unwrap();
         assert_eq!(tuned_mtls["tls_key_pem"], stored_mtls["tls_key_pem"]);
         let mut moved_sni = read_mtls.clone();
-        moved_sni["tls_server_name"] = json!("evil.example");
+        moved_sni["tls_server_name"] = json!("other.example");
         assert!(restore_hidden("telemetry_sink", &mut moved_sni, Some(&stored_mtls)).is_err());
+
+        // A certificate written back without the line break it is stored with (the web UI sends
+        // it as it was read; the stored text ends with one) is the stored certificate.
+        let stored_nl = json!({
+            "name": "mtls-siem", "type": "syslog", "address": "tls://10.0.0.5:6514",
+            "tls_cert_pem": "-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----\n",
+            "tls_key_pem": "-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n"
+        });
+        let mut read_nl = stored_nl.clone();
+        hide_credentials("telemetry_sink", &mut read_nl);
+        read_nl["tls_cert_pem"] =
+            json!("-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----");
+        restore_hidden("telemetry_sink", &mut read_nl, Some(&stored_nl)).unwrap();
+        assert_eq!(read_nl["tls_key_pem"], stored_nl["tls_key_pem"]);
+        // A different certificate is still a moved field.
+        let mut other_cert = stored_nl.clone();
+        hide_credentials("telemetry_sink", &mut other_cert);
+        other_cert["tls_cert_pem"] =
+            json!("-----BEGIN CERTIFICATE-----\nOTHER\n-----END CERTIFICATE-----");
+        assert!(restore_hidden("telemetry_sink", &mut other_cert, Some(&stored_nl)).is_err());
 
         // JSON Patch diff on `/telemetry/sink/...` hides secrets.
         let mut ops =
@@ -3419,5 +3620,120 @@ mod tests {
             kind_of_path("/api/v1/telemetry/sinks/siem"),
             Some("telemetry_sink")
         );
+    }
+
+    /// REQ: OBS-010, API-005 (ADR-292) — a sink's recorded error leaves without addresses, host
+    /// names with a port, IP addresses, or file paths, and keeps what went wrong.
+    #[test]
+    fn api_005_a_sink_error_text_is_shown_without_places() {
+        for (input, want) in [
+            (
+                "connect 127.0.0.1:25516: Connection refused (os error 111)",
+                "connect (hidden): Connection refused (os error 111)",
+            ),
+            (
+                "connect [::1]:25516: Connection refused (os error 111)",
+                "connect (hidden): Connection refused (os error 111)",
+            ),
+            (
+                "resolve collector.internal:514: failed to lookup address information",
+                "resolve (hidden): failed to lookup address information",
+            ),
+            (
+                "collector.internal:514 resolved to refused link-local/metadata/unspecified address 169.254.169.254",
+                "(hidden) resolved to refused link-local/metadata/unspecified address (hidden)",
+            ),
+            (
+                "/var/lib/telltale/secrets/token: Permission denied (os error 13)",
+                "(hidden): Permission denied (os error 13)",
+            ),
+            (
+                "POST https://u:pw@siem.internal:8088/services/collector?tok=xyz failed",
+                "POST (hidden) failed",
+            ),
+            (
+                "tls_cert_file: cannot read the file",
+                "tls_cert_file: cannot read the file",
+            ),
+            (
+                "HTTP 503 Service Unavailable",
+                "HTTP 503 Service Unavailable",
+            ),
+            ("timed out", "timed out"),
+            // Relative paths, bare file names, and a folder name with spaces.
+            (
+                "cannot read certs/x.key: Permission denied",
+                "cannot read (hidden): Permission denied",
+            ),
+            (
+                "cannot read siem-client.pem (os error 2)",
+                "cannot read (hidden) (os error 2)",
+            ),
+            (
+                "cannot open /var/lib/my certs/x.key: denied",
+                "cannot open (hidden): denied",
+            ),
+            // `key=value` words that name a place.
+            (
+                "refused host=siem.internal port=6514 retries=3",
+                "refused host=(hidden) port=6514 retries=3",
+            ),
+            ("addr=10.1.2.3:514 failed", "addr=(hidden) failed"),
+            // What a certificate error quotes.
+            (
+                "invalid peer certificate: certificate not valid for name \"siem.internal\"; certificate is only valid for DnsName(\"other.example\")",
+                "invalid peer certificate: certificate not valid for name \"(hidden)\"; certificate is only valid for DnsName(\"(hidden)\")",
+            ),
+            // Text in other scripts passes whole, and a path with them goes.
+            (
+                "读取 /var/日本/鍵.pem: 失败 ✓ ünï",
+                "读取 (hidden): 失败 ✓ ünï",
+            ),
+            ("失败 ünï.example ✓", "失败 ünï.example ✓"),
+            (
+                "link-local/metadata/unspecified",
+                "link-local/metadata/unspecified",
+            ),
+        ] {
+            let got = hide_places_in_text(input);
+            assert_eq!(got, want, "{input}");
+        }
+    }
+
+    /// REQ: API-005, OBS-010 (ADR-292) — a single-field JSON Patch operation on a sink's secret
+    /// field (`token`, the inline key `tls_key_pem`, one header) shows `(hidden)` in a diff, like
+    /// the whole entry does; every secret carrier of `SINK_FIELDS` is covered.
+    #[test]
+    fn api_005_a_single_field_op_on_a_sink_secret_is_hidden_in_a_diff() {
+        use telltale_config::sink_fields::{Placement, SINK_FIELDS, Support};
+        let secret_fields: Vec<&str> = SINK_FIELDS
+            .iter()
+            .filter(|f| f.placement == Placement::Carrier && f.support == Support::Secret)
+            .map(|f| f.name)
+            .collect();
+        assert!(secret_fields.contains(&"tls_key_pem"), "{secret_fields:?}");
+        for field in secret_fields.iter().filter(|f| **f != "headers") {
+            for op in ["replace", "add"] {
+                let mut ops = vec![json!({
+                    "op": op,
+                    "path": format!("/telemetry/sink/2/{field}"),
+                    "value": "-----BEGIN PRIVATE KEY-----\nKEYTEXTMARKER\n-----END PRIVATE KEY-----"
+                })];
+                hide_diff(&mut ops);
+                assert_eq!(ops[0]["value"], HIDDEN, "{op} {field}");
+            }
+        }
+        // A header, one at a time.
+        let mut ops = vec![json!({
+            "op": "add", "path": "/telemetry/sink/2/headers/X-Api-Key", "value": "KEYTEXTMARKER"
+        })];
+        hide_diff(&mut ops);
+        assert_eq!(ops[0]["value"], HIDDEN);
+        // Fields that are not secrets are left as they are.
+        let mut ops = vec![json!({
+            "op": "replace", "path": "/telemetry/sink/2/tls_server_name", "value": "siem.internal"
+        })];
+        hide_diff(&mut ops);
+        assert_eq!(ops[0]["value"], "siem.internal");
     }
 }

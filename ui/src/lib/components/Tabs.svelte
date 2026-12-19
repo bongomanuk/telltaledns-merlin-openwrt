@@ -67,34 +67,6 @@
 </div>
 
 <style>
-  .tabs {
-    justify-self: start;
-    max-width: 100%;
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
-  }
-  .tabs button {
-    white-space: nowrap;
-  }
-  .tabs button[aria-selected='true'] {
-    background: var(--accent);
-    color: var(--accent-text);
-  }
-  .count {
-    display: inline-block;
-    margin-left: 6px;
-    padding: 0 6px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-    background: var(--surface);
-    color: var(--muted);
-  }
-  [aria-selected='true'] .count {
-    background: rgb(255 255 255 / 25%);
-    color: inherit;
-  }
   .count.alert,
   [aria-selected='true'] .count.alert {
     background: var(--warn);

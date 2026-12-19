@@ -849,18 +849,51 @@ impl Decider {
             // What nothing placed is the group its site gives it, in this table's group numbers.
             ident = t.pin(ident);
         }
-        let special = match crate::explain::answered_early(
+        let mut target_buf = [0u8; 512];
+        let (q, special, chased) = match crate::explain::answered_early(
             &self.policy,
             &q,
             row.ip,
             row.forwarded && self.policy.forwarded_only(row.ip),
             clients.group_names(ident),
         ) {
-            Ok(s) => s,
+            Ok(s) => (q, s, false),
+            // REQ: DNS-010, DNS-018, OBS-024 (ADR-293) — a local CNAME to a name that is not local
+            // data goes on as a query for that name: the pipeline's own decision
+            // (`local_chase_target`), then what a direct query for it meets.
+            Err((crate::explain::Outcome::Local, _)) => {
+                use crate::pipeline::chase::{Chased, local_chase_target};
+                match local_chase_target(
+                    &self.policy,
+                    &self.router,
+                    &q,
+                    clients.group_names(ident),
+                    clients.primary_group(ident),
+                ) {
+                    Chased::Resolve { target, special } => {
+                        let tq = build_query(
+                            &mut target_buf,
+                            0,
+                            &target,
+                            row.qtype,
+                            class::IN,
+                            true,
+                            None,
+                        )
+                        .ok()
+                        .and_then(|n| parse_query(target_buf.get(..n)?).ok());
+                        match tq {
+                            Some(tq) => (tq, special, true),
+                            None => return answered("local data"),
+                        }
+                    }
+                    Chased::TooLong => return answered("local data: CNAME chain too long"),
+                    Chased::No | Chased::Local => return answered("local data"),
+                }
+            }
             Err((outcome, _)) => {
                 return answered(match outcome {
                     crate::explain::Outcome::Refused => "refused",
-                    crate::explain::Outcome::Local => "local data",
                     _ => "special answer",
                 });
             }
@@ -885,6 +918,7 @@ impl Decider {
                 group,
                 Some(Arc::from(format!("quick rule: {desc}"))),
                 special,
+                chased,
             );
         }
         let (sched, filters) = &self.states[state];
@@ -900,7 +934,7 @@ impl Decider {
         };
         // A list's `$dnsrewrite` decides before blocking (the pipeline's own function; a
         // replay never sees a pause).
-        for f in filters {
+        for f in filters.iter().filter(|_| !chased) {
             if let Some((_, list)) = f.list_rewrite(
                 &q,
                 |_| ident,
@@ -936,11 +970,12 @@ impl Decider {
             Decision::Allow(a) => Some(list_name(a.list)),
             Decision::None => None,
         };
-        self.after_filter(&q, ident, group, allowed_by, special)
+        self.after_filter(&q, ident, group, allowed_by, special, chased)
     }
 
     /// After the filter let it through: AAAA filtering, the group's rewrites and safe search,
-    /// then where it's forwarded.
+    /// then where it's forwarded. `chased`: `q` is the target of a local CNAME (ADR-293): the
+    /// name that was asked is local data, and none of those apply to its target.
     fn after_filter(
         &self,
         q: &telltale_proto::Query<'_>,
@@ -948,21 +983,24 @@ impl Decider {
         group: &telltale_policy::Group,
         allowed_by: Option<Arc<str>>,
         special: Option<Special>,
+        chased: bool,
     ) -> Verdict {
-        if q.qtype == rtype::AAAA && group.filter_aaaa {
-            return Verdict::Answered(Arc::from("no IPv6 addresses (filter_aaaa)"));
-        }
-        match group.rewrite_for(&q.qname) {
-            Some(RewriteTarget::Addr(ip)) => {
-                return Verdict::Answered(Arc::from(format!("rewritten to {ip}")));
+        if !chased {
+            if q.qtype == rtype::AAAA && group.filter_aaaa {
+                return Verdict::Answered(Arc::from("no IPv6 addresses (filter_aaaa)"));
             }
-            Some(RewriteTarget::Name(t)) => {
-                return Verdict::Answered(Arc::from(format!("rewritten to {}", t.display())));
+            match group.rewrite_for(&q.qname) {
+                Some(RewriteTarget::Addr(ip)) => {
+                    return Verdict::Answered(Arc::from(format!("rewritten to {ip}")));
+                }
+                Some(RewriteTarget::Name(t)) => {
+                    return Verdict::Answered(Arc::from(format!("rewritten to {}", t.display())));
+                }
+                None => {}
             }
-            None => {}
-        }
-        if let Some(t) = Pipeline::safe_search_target(q, group) {
-            return Verdict::Answered(Arc::from(format!("safe search: {}", t.display())));
+            if let Some(t) = Pipeline::safe_search_target(q, group) {
+                return Verdict::Answered(Arc::from(format!("safe search: {}", t.display())));
+            }
         }
         let names = self.policy.clients.group_names(ident);
         let selection = self.router.select(&Question::from_query(q), names);

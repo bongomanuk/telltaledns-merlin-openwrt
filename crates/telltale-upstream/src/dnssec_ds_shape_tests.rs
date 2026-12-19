@@ -11,17 +11,42 @@ fn zone(s: &str) -> Name {
     Name::from_ascii(s).unwrap()
 }
 
-/// Every `telltale_upstream` event of this thread at or above `level`: its level and text (the
-/// message, then the fields).
-#[derive(Clone)]
-struct Lines {
-    seen: Arc<std::sync::Mutex<Vec<String>>>,
-    max: tracing::Level,
+/// Where the events of this thread go while `said_at` runs: the level it listens at, and the lines
+/// (each an event's message, then its fields).
+type Sink = (tracing::Level, Arc<std::sync::Mutex<Vec<String>>>);
+
+thread_local! {
+    static SINK: std::cell::RefCell<Option<Sink>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The one subscriber of the test process, set once. Tracing keeps a single cached answer per call
+/// site for the whole process, and a call site first reached by a thread that has no subscriber
+/// while another test's scoped one is the only one live is cached as "never": the line is then lost
+/// to whichever test asks next. A single process-wide subscriber that answers per event from the
+/// calling thread's `SINK` gives every thread the same view of every call site.
+struct Lines;
+
+fn install() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(Lines);
+    });
 }
 
 impl tracing::Subscriber for Lines {
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
     fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
-        meta.target().starts_with("telltale_upstream") && *meta.level() <= self.max
+        meta.target().starts_with("telltale_upstream")
+            && SINK.with(|s| {
+                s.borrow()
+                    .as_ref()
+                    .is_some_and(|(max, _)| *meta.level() <= *max)
+            })
     }
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
         tracing::span::Id::from_u64(1)
@@ -42,9 +67,13 @@ impl tracing::Subscriber for Lines {
         }
         let mut text = Text(String::new());
         event.record(&mut text);
-        if let Ok(mut v) = self.seen.lock() {
-            v.push(text.0);
-        }
+        SINK.with(|s| {
+            if let Some((_, seen)) = s.borrow().as_ref()
+                && let Ok(mut v) = seen.lock()
+            {
+                v.push(text.0);
+            }
+        });
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
@@ -52,12 +81,20 @@ impl tracing::Subscriber for Lines {
 
 /// What `body` logged on this thread at `max` and above.
 fn said_at<T>(max: tracing::Level, body: impl FnOnce() -> T) -> (T, Vec<String>) {
-    let lines = Lines {
-        seen: Arc::default(),
-        max,
-    };
-    let out = tracing::subscriber::with_default(lines.clone(), body);
-    let seen = lines.seen.lock().map(|v| v.clone()).unwrap_or_default();
+    /// Empties the thread's sink however `body` ends.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SINK.with(|s| *s.borrow_mut() = None);
+        }
+    }
+    install();
+    let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    SINK.with(|s| *s.borrow_mut() = Some((max, seen.clone())));
+    let reset = Reset;
+    let out = body();
+    drop(reset);
+    let seen = seen.lock().map(|v| v.clone()).unwrap_or_default();
     (out, seen)
 }
 

@@ -350,7 +350,7 @@
       "summary": "Names TelltaleDNS answers itself, like nas.home.arpa → 192.168.1.10, so you type a name instead of an address.",
       "when": "You run a NAS, printer, or server at home and want a name for it.",
       "example": "nas.home.arpa → 192.168.1.10, and a wildcard *.dev.home.arpa → 192.168.1.20.",
-      "caution": "Use home.arpa (made for this) or a domain you own, not an invented .local or .lan name that might clash.",
+      "caution": "Use home.arpa (made for this) or a domain you own, not an invented .local or .lan name that might clash. A name that points to a name outside your list is looked up for the device.",
       "diagram": "local",
       "docs": "local-records"
     },
@@ -909,7 +909,7 @@
       "summary": "Ships DNS queries, audit, anomalies, and annotations asynchronously to Splunk HEC, Loki, Elasticsearch/OpenSearch, OTLP/HTTP, Syslog (JSON/CEF), webhooks, stdout, or files.",
       "when": "For centralized SIEM retention or alerting alongside the built-in query log.",
       "example": "Splunk HEC with gzip; if down, events drop or spill to a capped disk queue without slowing DNS.",
-      "caution": "Network sinks and stdout reload live; host paths (file, unix://, tls_ca) stay in the config file. Privacy level 3 suppresses queries.",
+      "caution": "Network sinks and stdout reload live; host paths (file, unix://, tls_ca) stay in the config file. Privacy level 3 suppresses queries. HTTPS and TLS syslog sinks can present a client certificate (mTLS) and reload it when its files change.",
       "docs": "monitoring#event-sinks",
       "general": true
     }

@@ -16,7 +16,7 @@ Detailed behavior lives in the referenced spec section. If this table and a sect
 | DNS-007 | P0 | Serve-stale (RFC 8767), with configurable max stale age and client-response timeout. |
 | DNS-008 | P1 | Prefetch: hot entries refresh asynchronously when remaining TTL < 10% (configurable). |
 | DNS-009 | P1 | Cache persistence: an optional dump on shutdown and load on startup. |
-| DNS-010 | P0 | Local records: A, AAAA, CNAME, PTR (auto-generated from A/AAAA), TXT, SRV, MX; wildcard local records; hosts-file import. |
+| DNS-010 | P0 | Local records: A, AAAA, CNAME, PTR (auto-generated from A/AAAA), TXT, SRV, MX; wildcard local records; hosts-file import. A CNAME whose target is not local data is resolved, and the target's records follow it (ADR-293). |
 | DNS-011 | P0 | DNSSEC validation (RFC 4033–4035) for forwarded and recursive answers. Bogus → SERVFAIL with EDE 6. Configurable negative trust anchors. |
 | DNS-012 | P1 | Full recursive resolution from root hints, with QNAME minimization (RFC 9156) and aggressive NSEC caching (RFC 8198). |
 | DNS-013 | P0 | Extended DNS Errors (RFC 8914) on blocked, stale, and failed answers. |

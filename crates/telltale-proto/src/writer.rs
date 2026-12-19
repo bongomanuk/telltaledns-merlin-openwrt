@@ -139,6 +139,22 @@ impl<'b> ResponseBuilder<'b> {
         Ok(self)
     }
 
+    /// REQ: DNS-010 (ADR-293) — adds `n` answer records that are already in wire form: each owned
+    /// by a full name or by a pointer to the question name (offset 12), its data written out in
+    /// full (no other compression).
+    pub fn answer_wire(&mut self, rrs: &[u8], n: u16) -> Result<&mut Self, BufferTooSmall> {
+        self.w.bytes(rrs)?;
+        self.counts[0] = self.counts[0].checked_add(n).ok_or(BufferTooSmall)?;
+        Ok(self)
+    }
+
+    /// REQ: DNS-010 (ADR-293) — [`Self::answer_wire`] for authority records, owned by full names.
+    pub fn authority_wire(&mut self, rrs: &[u8], n: u16) -> Result<&mut Self, BufferTooSmall> {
+        self.w.bytes(rrs)?;
+        self.counts[1] = self.counts[1].checked_add(n).ok_or(BufferTooSmall)?;
+        Ok(self)
+    }
+
     /// REQ: DNS-018 (T9.18) — an authority record with pre-encoded `rdata`, owned by `owner`
     /// (a zone's SOA at its apex in a negative answer).
     pub fn authority_rdata(

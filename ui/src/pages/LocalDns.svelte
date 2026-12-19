@@ -407,6 +407,7 @@
     fields={zoneFields}
     omit={['file']}
     entryNotice={zoneNotice}
+    nameHelp={t('Names under this domain that you do not list here get “no such name”, also where a forwarded domain serves them: zones answer first. To forward a subdomain, list local names for the parent instead of making it a zone.')}
     summary={(d) => `${Array.isArray(d.record) ? t('{n} records', { n: d.record.length }) : d.file ? String(d.file) : t('{n} records', { n: 0 })}${Array.isArray(d.groups) && d.groups.length ? ` · ${(d.groups as string[]).join(', ')}` : ''}`}
     onchanged={load}
   />
@@ -467,6 +468,11 @@
         {/each}
         {#if !ed.wizard}
           <div><button type="button" onclick={addRecord}>{words.addRecord}</button></div>
+        {/if}
+        <!-- REQ: DNS-010 (ADR-293) — a CNAME to a name that is not one of the local names is looked up for the device. -->
+        {#if ed.records.some((r) => r.type === 'CNAME')}
+          {@const alias = ed.records.find((r) => r.type === 'CNAME')?.value.trim() || '…'}
+          <p class="muted small">{t('If {value} is not one of your names, TelltaleDNS looks it up for the device, through your forwarded domains if one matches.', { value: alias })}</p>
         {/if}
         {#if fullName && ed.records[0]?.value.trim()}
           <ChangePreview highlight="local" device={t('Any device')} name={fullName} {sentence} />

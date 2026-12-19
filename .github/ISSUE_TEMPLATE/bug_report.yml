@@ -28,7 +28,7 @@ body:
     attributes:
       label: Support package
       description: |
-        Settings → System → Support package, or `telltale support-package` on the machine
+        Settings → Backup & restore → Support package, or `telltale support-package` on the machine
         (`--offline` if the node won't start). The default level (`strict`) replaces addresses and
         names and keeps only warnings and errors from the log. Look it over, then drag the
         `.tar.gz` here. Log lines are redacted by pattern, which is best effort. Don't attach the

@@ -423,7 +423,13 @@ match = ["192.0.2.71"]
 test('api_012 pseudo locale leaves no literal text: settings', async ({ page }) => {
   const sent = await watch(page);
   await signIn(page);
-  await open(page, '/settings?tab=system', '[data-testid="support-package"]');
+  // M61 — the System tab holds the rows; the support package is on Backup & restore, the log shipping card on Audit & logs.
+  await open(page, '/settings?tab=system', '[data-testid="probes"]');
+  await expect(page.getByTestId('editor-probe')).toBeVisible();
+  expect(await leftovers(page), 'the System tab and its rows').toEqual([]);
+  await open(page, '/settings?tab=audit', '[data-testid="editor-telemetry_sink"]');
+  expect(await leftovers(page), 'the Audit & logs tab with the log shipping card').toEqual([]);
+  await open(page, '/settings?tab=backup', '[data-testid="support-package"]');
   await page.getByTestId('support-preview').click();
   await expect(page.getByTestId('support-manifest')).toBeVisible();
   expect(await leftovers(page), 'the support package preview').toEqual([]);
@@ -2292,7 +2298,8 @@ test('api_012 pseudo locale leaves no literal text: settings, the audit log and 
   await page.locator('.card-head select').selectOption('auth.');
   items = [];
   await page.locator('.card-head select').selectOption('user.');
-  await expect(page.locator('p.empty')).toBeVisible();
+  // The audit card's own empty line (the log shipping card below it has one too).
+  await expect(page.locator('.card-head ~ p.empty')).toBeVisible();
   expect(await leftovers(page), 'no entries').toEqual([]);
   // Staged rollouts: a cluster that is off, then a cluster of nodes, sites and pods, with the editor.
   const nd = (o: Record<string, unknown>) => ({ ...node({}), ...o });
@@ -2372,13 +2379,13 @@ test('api_012 pseudo locale leaves no literal text: settings, the system tab wit
   await expect(page.locator('[data-testid="changes-list"] table')).toBeVisible();
   expect(await leftovers(page), 'system: restarts after a crash, every probe result and certificate, the changes, an update available').toEqual([]);
   await page.getByTestId('check-updates').click();
-  await expect(page.getByTestId('updates').locator('.badge.warn')).toHaveCount(0);
+  await expect(page.getByTestId('updates').locator('.badge.warn:not(.erow *)')).toHaveCount(0);
   expect(await leftovers(page), 'up to date, checked now').toEqual([]);
   check = coded(502, 'unavailable', 'the release index did not answer');
   state = info({ update: upd({ state: 'unknown', error: 'the release index could not be reached', latest: null }) });
   await reopen(page, '[data-testid="updates"]');
   await page.getByTestId('check-updates').click();
-  await expect(page.getByTestId('updates').locator('[role="alert"]')).toBeVisible();
+  await expect(page.getByTestId('updates').locator('[role="alert"]:not(.erow *)')).toBeVisible();
   expect(await leftovers(page), 'not known yet, a check that fails').toEqual([]);
   for (const [name, update, rest] of [
     ['newer than the published build', upd({ state: 'newer', latest: '0.8.9' }), {}],

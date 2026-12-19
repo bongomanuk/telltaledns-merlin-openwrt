@@ -3622,7 +3622,8 @@ export interface paths {
          * Live delivery health of external log & SIEM event sinks (OBS-010, T59.3, ADR-292).
          * @description Reports per-sink counts (`sentTotal`, `droppedTotal`, `errorsTotal`, `spillBytes`), last
          *     successful delivery time, and last error across the node or cluster. Never includes
-         *     credentials or secret URLs.
+         *     credentials, secret URLs, addresses, or file paths (`lastError` is shown without them).
+         *     Operators and administrators; an agent token needs `config:read` and an operator-level role.
          */
         get: operations["system_sinks"];
         put?: never;
@@ -3736,8 +3737,11 @@ export interface paths {
          * Add or change an external log / SIEM event sink (OBS-010, T59.3, ADR-292).
          * @description The body has the same fields as `[[telemetry.sink]]` in `telltale.toml` (the name comes from
          *     the path). Host filesystem paths (`type = "file"`, `path`, `unix://` syslog, `tls_ca` file
-         *     path) can only be set in the configuration file (422); use inline `token`, `headers`, and
-         *     `tls_ca_pem` from the API or web UI. Administrators only (agents are refused).
+         *     path) can only be set in the configuration file (422); use inline `token`, `headers`,
+         *     `tls_ca_pem`, and, for mutual TLS, `tls_cert_pem` with `tls_key_pem` (the key reads back as
+         *     `(hidden)`) and `tls_server_name` from the API or web UI. `token_file`, `headers_file`,
+         *     `tls_cert_file`, and `tls_key_file` are accepted only for paths in the folders a node allows
+         *     for secrets. Administrators only (agents are refused).
          */
         put: operations["put_telemetry_sink"];
         post?: never;
@@ -3762,8 +3766,10 @@ export interface paths {
         put?: never;
         /**
          * Send one synthetic test event to an external log / SIEM sink (OBS-010, T59.3, ADR-292).
-         * @description Runs from this node with a 5-second timeout and returns delivery status and latency. Allowed
-         *     even under `GitOps` authority (`ADR-048`). Administrators only (agents are refused).
+         * @description Runs from this node, gives up after 22 seconds in all (a webhook request has 5 of its own),
+         *     and returns delivery status and latency. One test runs at a time for a sink (`409` while one
+         *     is still running). Allowed even under `GitOps` authority (`ADR-048`). Administrators only
+         *     (agents are refused).
          */
         post: operations["test_telemetry_sink"];
         delete?: never;
@@ -20397,6 +20403,15 @@ export interface operations {
                     "application/json": components["schemas"]["SystemSinksView"];
                 };
             };
+            /** @description Requires the operator role. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     make: {
@@ -20702,6 +20717,15 @@ export interface operations {
             };
             /** @description No sink by that name. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A test of this sink is still running. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -11,8 +11,48 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use telltale_config::Config;
 use telltale_proto::{EdnsOut, NameBuf, Query, ResponseBuilder, rcode, rtype};
 
-/// Max CNAME hops followed inside local data.
-const MAX_CHASE: usize = 8;
+/// Max CNAME hops followed inside local data, and in all local sources together when a chain
+/// leaves one (REQ: DNS-010, ADR-293).
+pub const MAX_CHASE: usize = 8;
+
+/// REQ: DNS-010 (ADR-293) — how a local answer ended: the bytes in the buffer, and whether it is
+/// all that local data has to say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    /// The complete answer.
+    Done(usize),
+    /// A CNAME chain that ends at a name this data does not hold, for a type that follows a CNAME
+    /// ([`chases`]). The bytes are the chain alone, as an answer that stops there; the caller
+    /// decides whether the target is local data of another source or is resolved.
+    External(usize),
+}
+
+impl Hit {
+    /// The length of the answer in the buffer.
+    #[must_use]
+    pub fn len(self) -> usize {
+        match self {
+            Self::Done(n) | Self::External(n) => n,
+        }
+    }
+
+    /// Never empty: an answer has at least a header.
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        false
+    }
+}
+
+/// REQ: DNS-010 (ADR-293) — whether a query of `qtype` follows a CNAME at its name to the target.
+/// A CNAME query answers with the CNAME itself; the DNSSEC types DS, RRSIG, NSEC and NSEC3 are
+/// about the name that holds them (RFC 4035 §2.4).
+#[must_use]
+pub fn chases(qtype: u16) -> bool {
+    !matches!(
+        qtype,
+        rtype::CNAME | rtype::DS | rtype::RRSIG | rtype::NSEC | rtype::NSEC3
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Rr {
@@ -309,17 +349,30 @@ impl LocalData {
 
     /// Answers `q` from local data, or returns `None` if the name isn't local.
     /// AA=1; CNAMEs are followed within local data; NODATA when the name exists without the
-    /// requested type.
+    /// requested type. A chain that leaves this data ends as the bare chain
+    /// ([`Self::answer_chase`] says so).
     pub fn answer(
         &self,
         q: &Query<'_>,
         out: &mut [u8],
         edns: Option<EdnsOut<'_>>,
     ) -> Option<usize> {
+        self.answer_chase(q, out, edns).map(Hit::len)
+    }
+
+    /// REQ: DNS-010, DNS-018 (ADR-293) — [`Self::answer`], saying whether the chain ended at a name
+    /// outside this data. The bytes are the same either way.
+    pub fn answer_chase(
+        &self,
+        q: &Query<'_>,
+        out: &mut [u8],
+        edns: Option<EdnsOut<'_>>,
+    ) -> Option<Hit> {
         let rrs = self.lookup(&q.qname)?;
         let mut b = ResponseBuilder::new(q, out, rcode::NOERROR).ok()?;
         b.authoritative(true);
         let mut wrote = false;
+        let mut external = false;
         let mut current: &[Rr] = rrs;
         let mut owner: Option<NameBuf> = None;
         for _ in 0..=MAX_CHASE {
@@ -330,12 +383,13 @@ impl LocalData {
                         .ok()?;
                     wrote = true;
                     let target = c.target?;
-                    match self.lookup(&target) {
-                        Some(next) => {
-                            owner = Some(target);
-                            current = next;
-                        }
-                        None => break, // target is elsewhere: the client resolves it
+                    if let Some(next) = self.lookup(&target) {
+                        owner = Some(target);
+                        current = next;
+                    } else {
+                        // The target is not in this data: the caller resolves it (ADR-293).
+                        external = true;
+                        break;
                     }
                 }
                 _ => {
@@ -353,7 +407,12 @@ impl LocalData {
             let ttl = rrs.iter().map(|r| r.ttl).min().unwrap_or(300);
             b.authority_soa(ttl).ok()?;
         }
-        b.finish(edns).ok()
+        let n = b.finish(edns).ok()?;
+        Some(if external && chases(q.qtype) {
+            Hit::External(n)
+        } else {
+            Hit::Done(n)
+        })
     }
 }
 
@@ -425,17 +484,213 @@ mod tests {
     }
 
     #[test]
-    fn dns_010_cname_chased_locally_or_left_to_client() {
+    fn dns_010_cname_chased_locally_or_reported_external() {
         let d = data();
         let (_, ans, _) = ask(&d, "files.home.arpa", rtype::A).unwrap();
         assert_eq!(
             ans.iter().map(|a| a.0).collect::<Vec<_>>(),
             vec![rtype::CNAME, rtype::A]
         );
+        // A target that is not in this data: the answer is the CNAME alone, and says so.
         let (_, ans, _) = ask(&d, "ext.home.arpa", rtype::A).unwrap();
         assert_eq!(
             ans.iter().map(|a| a.0).collect::<Vec<_>>(),
             vec![rtype::CNAME]
+        );
+        assert!(matches!(
+            hit(&d, "ext.home.arpa", rtype::A),
+            Some(Hit::External(_))
+        ));
+    }
+
+    /// The answer of `name`/`qtype` and how it ended.
+    fn hit(d: &LocalData, name: &str, qtype: u16) -> Option<Hit> {
+        raw(d, name, qtype).map(|(_, h)| h)
+    }
+
+    /// The bytes of the answer of `name`/`qtype` (query ID 1, RD, no EDNS), and how it ended.
+    fn raw(d: &LocalData, name: &str, qtype: u16) -> Option<(Vec<u8>, Hit)> {
+        let mut qb = [0u8; 512];
+        let n = NameBuf::from_presentation(name).unwrap();
+        let len = build_query(&mut qb, 1, &n, qtype, 1, true, None).unwrap();
+        let q = telltale_proto::parse_query(&qb[..len]).unwrap();
+        let mut out = [0u8; 1500];
+        let h = d.answer_chase(&q, &mut out, None)?;
+        // `answer` is `answer_chase` without the tag: the same bytes.
+        let mut again = [0u8; 1500];
+        assert_eq!(d.answer(&q, &mut again, None), Some(h.len()));
+        assert_eq!(out[..h.len()], again[..h.len()]);
+        Some((out[..h.len()].to_vec(), h))
+    }
+
+    /// REQ: DNS-010 (ADR-293) — `answer_chase` says `External` exactly when a chain ends at a
+    /// name outside the data and the type follows a CNAME; every other answer is `Done`.
+    #[test]
+    fn dns_010_cname_to_a_name_elsewhere_is_external() {
+        let d = data();
+        for qtype in [
+            rtype::A,
+            rtype::AAAA,
+            rtype::TXT,
+            rtype::MX,
+            rtype::HTTPS,
+            rtype::SVCB,
+            rtype::SRV,
+            rtype::PTR,
+            rtype::NS,
+            rtype::SOA,
+        ] {
+            assert!(
+                matches!(hit(&d, "ext.home.arpa", qtype), Some(Hit::External(_))),
+                "type {qtype} follows the CNAME"
+            );
+            assert!(chases(qtype));
+        }
+        // A CNAME query is answered with the CNAME itself; the DNSSEC types are about the
+        // owner of the CNAME (RFC 4035 §2.4): the same bytes, complete.
+        for qtype in [
+            rtype::CNAME,
+            rtype::DS,
+            rtype::RRSIG,
+            rtype::NSEC,
+            rtype::NSEC3,
+        ] {
+            assert!(!chases(qtype));
+            assert!(
+                matches!(hit(&d, "ext.home.arpa", qtype), Some(Hit::Done(_))),
+                "type {qtype} keeps the local answer"
+            );
+        }
+        // A chain that stays in the data is complete, and so is one that is not there at all.
+        assert!(matches!(
+            hit(&d, "files.home.arpa", rtype::A),
+            Some(Hit::Done(_))
+        ));
+        assert!(matches!(
+            hit(&d, "files.home.arpa", rtype::TXT),
+            Some(Hit::Done(_))
+        ));
+        assert_eq!(hit(&d, "unknown.home.arpa", rtype::A), None);
+        // The bytes of the external answer are the bare chain: one CNAME, authoritative, no SOA.
+        let (bytes, h) = raw(&d, "ext.home.arpa", rtype::A).unwrap();
+        assert!(matches!(h, Hit::External(n) if n == bytes.len()));
+        assert_eq!(bytes[2..4], [0x85, 0x80]);
+        assert_eq!(bytes[6..12], [0, 1, 0, 0, 0, 0]);
+    }
+
+    /// One resource record in wire form.
+    fn rr(owner: &[u8], rt: u16, ttl: u32, rdata: &[u8]) -> Vec<u8> {
+        let mut v = owner.to_vec();
+        v.extend_from_slice(&rt.to_be_bytes());
+        v.extend_from_slice(&1u16.to_be_bytes());
+        v.extend_from_slice(&ttl.to_be_bytes());
+        v.extend_from_slice(&u16::try_from(rdata.len()).unwrap().to_be_bytes());
+        v.extend_from_slice(rdata);
+        v
+    }
+
+    /// A response to the query `name`/`qtype` (ID 1, RD): AA, RA, NOERROR, built here.
+    fn message(name: &str, qtype: u16, an: &[Vec<u8>], ns: &[Vec<u8>]) -> Vec<u8> {
+        let n = NameBuf::from_presentation(name).unwrap();
+        let mut v = vec![0, 1, 0x85, 0x80, 0, 1];
+        v.extend_from_slice(&u16::try_from(an.len()).unwrap().to_be_bytes());
+        v.extend_from_slice(&u16::try_from(ns.len()).unwrap().to_be_bytes());
+        v.extend_from_slice(&[0, 0]);
+        v.extend_from_slice(n.as_wire());
+        v.extend_from_slice(&qtype.to_be_bytes());
+        v.extend_from_slice(&[0, 1]);
+        for r in an.iter().chain(ns) {
+            v.extend_from_slice(r);
+        }
+        v
+    }
+
+    /// REQ: DNS-010, NFR-001 (ADR-293) — the bytes of every local answer that does not leave its
+    /// data are what they were: an exact message for each kind of answer.
+    #[test]
+    fn dns_010_answer_bytes_unchanged_without_an_external_target() {
+        let d = data();
+        let ptr: &[u8] = &[0xC0, 0x0C];
+        let name = |s: &str| NameBuf::from_presentation(s).unwrap().as_wire().to_vec();
+        let check = |qname: &str, qtype: u16, an: &[Vec<u8>], ns: &[Vec<u8>]| {
+            let (bytes, h) = raw(&d, qname, qtype).unwrap();
+            assert!(matches!(h, Hit::Done(_)), "{qname}/{qtype}");
+            assert_eq!(bytes, message(qname, qtype, an, ns), "{qname}/{qtype}");
+        };
+        check(
+            "nas.home.arpa",
+            rtype::A,
+            &[rr(ptr, rtype::A, 300, &[192, 168, 1, 10])],
+            &[],
+        );
+        let v6 = "fd00::10".parse::<std::net::Ipv6Addr>().unwrap().octets();
+        check(
+            "nas.home.arpa",
+            rtype::AAAA,
+            &[rr(ptr, rtype::AAAA, 300, &v6)],
+            &[],
+        );
+        // No data: the synthetic SOA, owned by the name, with the smallest TTL of its records.
+        let mut soa = vec![0, 0];
+        for v in [1u32, 3600, 600, 86_400, 300] {
+            soa.extend_from_slice(&v.to_be_bytes());
+        }
+        check(
+            "nas.home.arpa",
+            rtype::TXT,
+            &[],
+            &[rr(ptr, rtype::SOA, 300, &soa)],
+        );
+        check(
+            "app.dev.home.arpa",
+            rtype::A,
+            &[rr(ptr, rtype::A, 30, &[192, 168, 1, 20])],
+            &[],
+        );
+        check(
+            "10.1.168.192.in-addr.arpa",
+            rtype::PTR,
+            &[rr(ptr, rtype::PTR, 300, &name("nas.home.arpa"))],
+            &[],
+        );
+        let mut txt = vec![11];
+        txt.extend_from_slice(b"v=spf1 -all");
+        check(
+            "home.arpa",
+            rtype::TXT,
+            &[rr(ptr, rtype::TXT, 300, &txt)],
+            &[],
+        );
+        let mut mx = 10u16.to_be_bytes().to_vec();
+        mx.extend_from_slice(&name("mail.home.arpa"));
+        check("home.arpa", rtype::MX, &[rr(ptr, rtype::MX, 300, &mx)], &[]);
+        let mut srv = Vec::new();
+        for v in [0u16, 5, 5060] {
+            srv.extend_from_slice(&v.to_be_bytes());
+        }
+        srv.extend_from_slice(&name("pbx.home.arpa"));
+        check(
+            "_sip._udp.home.arpa",
+            rtype::SRV,
+            &[rr(ptr, rtype::SRV, 300, &srv)],
+            &[],
+        );
+        // Two hops inside the data: the CNAME, then the target's records, owned by the target.
+        check(
+            "files.home.arpa",
+            rtype::A,
+            &[
+                rr(ptr, rtype::CNAME, 60, &name("nas.home.arpa")),
+                rr(&name("nas.home.arpa"), rtype::A, 300, &[192, 168, 1, 10]),
+            ],
+            &[],
+        );
+        // A CNAME query: the CNAME itself.
+        check(
+            "ext.home.arpa",
+            rtype::CNAME,
+            &[rr(ptr, rtype::CNAME, 60, &name("example.com"))],
+            &[],
         );
     }
 

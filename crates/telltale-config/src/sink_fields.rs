@@ -141,7 +141,9 @@ const FIELDS: [SinkField; 39] = [
     SinkField {
         name: "tls_cert_pem",
         placement: Routing,
-        support: Plain,
+        // Scan, as `telltale-support`'s `classify.rs` has it: a certificate names hosts (its
+        // SANs) and a server name is a host, so a support package scans both.
+        support: Scan,
         list: false,
         file: None,
     },
@@ -155,7 +157,9 @@ const FIELDS: [SinkField; 39] = [
     SinkField {
         name: "tls_server_name",
         placement: Routing,
-        support: Plain,
+        // Scan, as `telltale-support`'s `classify.rs` has it: a certificate names hosts (its
+        // SANs) and a server name is a host, so a support package scans both.
+        support: Scan,
         list: false,
         file: None,
     },

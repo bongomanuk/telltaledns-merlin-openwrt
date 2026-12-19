@@ -229,7 +229,7 @@ test("api_005 an agent's plan: a warning the server repeats", async ({ page }) =
 test('api_005 a support package: a note the server repeats', async ({ page }) => {
   await page.route('**/api/v1/system/support-package?**', (r) => r.fulfill({ json: { created: new Date(NOW * 1000).toISOString(), level: 'strict', files: [], redactions: {}, notes: twice('A note the server gave twice.') } }));
   await signIn(page);
-  await page.goto('/#/settings?tab=system');
+  await page.goto('/#/settings?tab=backup');
   await page.getByTestId('support-preview').click();
   await expect(page.getByTestId('support-manifest').getByText('A note the server gave twice.', { exact: true })).toHaveCount(2);
 });
@@ -541,7 +541,7 @@ test('api_005 ops_011 a cluster support package: two nodes that show one name', 
   ];
   await page.route('**/api/v1/system/support-package?**', (r) => r.fulfill({ json: { created: new Date(NOW * 1000).toISOString(), level: 'strict', redactions: {}, notes: [], nodes } }));
   await signIn(page);
-  await page.goto('/#/settings?tab=system');
+  await page.goto('/#/settings?tab=backup');
   await page.getByTestId('support-preview').click();
   const rows = page.getByTestId('support-node');
   await expect(rows.locator('td:first-child')).toHaveText(['home', 'home']);

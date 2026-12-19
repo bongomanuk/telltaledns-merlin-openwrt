@@ -33,6 +33,11 @@ use telltale_telemetry::{Hub, Metrics, Proto, QueryEvent, Rule, RuleKind, Status
 use telltale_upstream::{Question, Router};
 use tokio::sync::Semaphore;
 
+/// REQ: DNS-010, DNS-018, FLT-014 (ADR-293, GitHub issue #231) — a local CNAME to a name that is
+/// not local data: the chain, and what its target resolves to.
+#[path = "pipeline_chase.rs"]
+pub(crate) mod chase;
+
 /// REQ: DNS-019, UPS-007 (ADR-187) — the labels of `resolver.arpa`.
 const RESOLVER_ARPA_LABELS: usize = 2;
 
@@ -93,6 +98,40 @@ impl Default for Settings {
             ring_bytes: 4096 * 128,
         }
     }
+}
+
+/// What a name pointed to by a CNAME meets ([`Pipeline::target_block`]).
+enum TargetBlock<'a> {
+    /// Nothing blocks it.
+    Pass,
+    /// Blocking is paused for the client's group: no list decides.
+    Paused,
+    /// Blocked by this rule, for this reason, as this group's block answer.
+    Block(Rule, &'a str, &'a Group),
+}
+
+/// A cache miss that is to be resolved: what `defer` needs besides the request.
+#[derive(Debug)]
+struct Miss {
+    key: CacheKey,
+    view: u16,
+    stale_ok: bool,
+    dns64: Option<Dns64>,
+}
+
+/// What [`Pipeline::resolve_stage`] decided: an answer now, or a miss to resolve. The miss is
+/// boxed, so that a cache hit (the common case) returns a value no larger than a [`Response`].
+enum Staged {
+    Now(Response),
+    Later(Box<Miss>),
+}
+
+/// A deferred answer, settled: the answer (none: dropped), the outcome with its status and rule,
+/// and the time spent waiting.
+struct Settled {
+    answer: Option<Vec<u8>>,
+    oc: Outcome,
+    t_upstream: Duration,
 }
 
 /// Per-query policy inputs (`spec/03` §3 steps 2–5).
@@ -1249,9 +1288,16 @@ impl Pipeline {
             Ok(special) => special,
             Err(early) => return early,
         };
-        if let Some(len) = self.local_answer(&q, &st.policy, ident, out) {
-            oc.status = Status::Local;
-            return Response::Ready(self.finish(&q, out, len, meta.transport));
+        match self.local_answer(&q, &st.policy, ident, out) {
+            Some(Hit::Done(len)) => {
+                oc.status = Status::Local;
+                return Response::Ready(self.finish(&q, out, len, meta.transport));
+            }
+            // REQ: DNS-010, DNS-018 (ADR-293) — a CNAME to a name that is not local data.
+            Some(Hit::External(len)) => {
+                return self.local_chase(req, &q, len, ident, who, meta, out, start, oc);
+            }
+            None => {}
         }
         // REQ: FLT-005 (T6.12, ADR-067) — quick rules decide before any list.
         match self.quick_decision(&st.policy, q.qname.as_wire(), ident, who) {
@@ -1328,59 +1374,14 @@ impl Pipeline {
         policy: &Policy,
         ident: Identity,
         out: &mut [u8],
-    ) -> Option<usize> {
-        if let Some(len) =
-            policy
-                .local
-                .answer(q, out, response_edns(q, self.settings.edns_payload, None))
-        {
-            return Some(len);
-        }
-        if policy.zones.is_empty() {
-            return None;
-        }
-        self.zone_answer(q, policy.clients.group_names(ident), out)
-    }
-
-    /// REQ: DNS-018 (T7.22) — the answer from the most specific zone this client sees: its
-    /// records, no data for the apex and empty non-terminals, else NXDOMAIN (authoritative,
-    /// with an SOA).
-    fn zone_answer(&self, q: &Query<'_>, groups: &[Box<str>], out: &mut [u8]) -> Option<usize> {
-        let st = self.state.load();
-        let z = st.policy.zones.iter().find(|z| {
-            q.qname.is_subdomain_of(&z.apex)
-                && (z.groups.is_empty() || z.groups.iter().any(|g| groups.contains(g)))
-        })?;
-        let edns = response_edns(q, self.settings.edns_payload, None);
-        // REQ: DNS-018 (T9.18) — the apex's SOA and NS.
-        if q.qname == z.apex && matches!(q.qtype, rtype::SOA | rtype::NS) {
-            let mut b = ResponseBuilder::new(q, out, rcode::NOERROR).ok()?;
-            b.authoritative(true);
-            if q.qtype == rtype::SOA {
-                b.answer_rdata(None, rtype::SOA, z.ttl, &z.soa).ok()?;
-            } else {
-                for ns in &z.ns {
-                    b.answer_rdata(None, rtype::NS, z.ttl, ns.as_wire()).ok()?;
-                }
-            }
-            return b.finish(edns).ok();
-        }
-        if let Some(len) = z.data.answer(q, out, edns) {
-            return Some(len);
-        }
-        let exists = q.qname == z.apex || z.data.has_below(&q.qname);
-        let rc = if exists {
-            rcode::NOERROR
+    ) -> Option<Hit> {
+        // The client's groups matter only to a zone, so a node without zones looks nothing up.
+        let groups: &[Box<str>] = if policy.zones.is_empty() {
+            &[]
         } else {
-            rcode::NXDOMAIN
+            policy.clients.group_names(ident)
         };
-        let mut b = ResponseBuilder::new(q, out, rc).ok()?;
-        // The zone's own SOA, owned by the apex (RFC 2308), with the negative TTL.
-        b.authoritative(true)
-            .authority_rdata(&z.apex, rtype::SOA, z.negative_ttl, &z.soa)
-            .ok()?;
-        b.finish(response_edns(q, self.settings.edns_payload, None))
-            .ok()
+        chase::local_hit(policy, self.settings.edns_payload, q, groups, out)
     }
 
     /// REQ: DNS-016 (T7.21) — the client's group NAT64 prefix and (T9.10) exclusions, when
@@ -1450,8 +1451,8 @@ impl Pipeline {
                 net: None,
             };
             let mut out = vec![0u8; MAX_RESPONSE];
-            if let Some(len) = self.local_answer(&q, &st.policy, ident, &mut out) {
-                return ptr_of(&out[..len]);
+            if let Some(hit) = self.local_answer(&q, &st.policy, ident, &mut out) {
+                return ptr_of(&out[..hit.len()]);
             }
             let groups = st.policy.clients.group_names(ident).to_vec();
             let private =
@@ -1613,6 +1614,7 @@ impl Pipeline {
         len: usize,
         start: Instant,
         oc: Outcome,
+        quiet: bool,
     ) -> Response {
         let a_req = Self::a_query(req);
         if let Some(Internal::Hit(a)) = a_req
@@ -1644,22 +1646,24 @@ impl Pipeline {
                 original.truncate(n);
                 original
             };
-            this.metrics.record(
-                proto(transport),
-                oc.status,
-                Some(response_rcode(&bytes)),
-                oc.qtype,
-                start.elapsed(),
-            );
-            this.emit(
-                peer,
-                transport,
-                &req,
-                Some(&bytes),
-                &oc,
-                start,
-                waited.elapsed(),
-            );
+            if !quiet {
+                this.metrics.record(
+                    proto(transport),
+                    oc.status,
+                    Some(response_rcode(&bytes)),
+                    oc.qtype,
+                    start.elapsed(),
+                );
+                this.emit(
+                    peer,
+                    transport,
+                    &req,
+                    Some(&bytes),
+                    &oc,
+                    start,
+                    waited.elapsed(),
+                );
+            }
             Some(bytes)
         }))
     }
@@ -1832,27 +1836,53 @@ impl Pipeline {
         // a name in `resolver.arpa` (DNS-019, ADR-187).
         let special = telltale_policy::classify(&tq, &self.state.load().policy.special)
             .filter(|s| matches!(s, Special::PrivatePtr | Special::LocallyServed));
-        match self.resolve_or_defer(&treq, &tq, special, groups, who, meta, out, start, oc) {
-            Response::Ready(n) => {
+        // REQ: OBS-001 (ADR-293) — the row, the count and the answer are the client's query's: the
+        // name that was asked, once, with the target's resolution (a miss said the target's name).
+        match self.resolve_stage(&treq, &tq, special, groups, who, meta, out, start, oc, true) {
+            Staged::Now(Response::Ready(n)) => {
                 let resp = out[..n].to_vec();
                 match self.safe_search_answer(&orig, &target, &resp, out) {
                     Some(len) => Response::Ready(self.finish(q, out, len, transport)),
                     None => self.simple(q, out, rcode::SERVFAIL, None, meta),
                 }
             }
-            Response::Deferred(f) => {
+            Staged::Now(Response::Deferred(f)) => {
                 let this = Arc::clone(self);
+                let (peer, oc) = (meta.peer.ip(), *oc);
                 Response::Deferred(Box::pin(async move {
-                    let resp = f.await?;
-                    let mut o = vec![0u8; MAX_RESPONSE];
-                    let len = this.safe_search_answer(&orig, &target, &resp, &mut o)?;
-                    let oq = parse_query(&orig).ok()?;
-                    let len = this.finish(&oq, &mut o, len, transport);
-                    o.truncate(len);
-                    Some(o)
+                    let resp = f.await;
+                    let wrap = chase::Wrap::Name(target);
+                    this.settle(
+                        &orig,
+                        peer,
+                        transport,
+                        start,
+                        &wrap,
+                        resp,
+                        oc,
+                        start.elapsed(),
+                    )
                 }))
             }
-            r @ (Response::Drop | Response::Close) => r,
+            Staged::Now(r) => r,
+            Staged::Later(miss) => {
+                let this = Arc::clone(self);
+                let (peer, oc) = (meta.peer.ip(), *oc);
+                Response::Deferred(Box::pin(async move {
+                    let settled = this.deferred_answer(&treq, *miss, transport, who, oc).await;
+                    let wrap = chase::Wrap::Name(target);
+                    this.settle(
+                        &orig,
+                        peer,
+                        transport,
+                        start,
+                        &wrap,
+                        settled.answer,
+                        settled.oc,
+                        settled.t_upstream,
+                    )
+                }))
+            }
         }
     }
 
@@ -1871,10 +1901,13 @@ impl Pipeline {
         if rc == rcode::NOERROR {
             b.answer_rdata(None, rtype::CNAME, 300, target.as_wire())
                 .ok()?;
+            // REQ: DNS-010, FLT-014 (ADR-293) — correct names in copied records: a name in the data
+            // of the target's record is written out in full, not as a pointer into its message.
+            let mut tmp = [0u8; chase::RDATA_BYTES];
             for r in records(resp).ok()?.flatten() {
                 if r.section == Section::Answer && r.rtype == oq.qtype {
-                    b.answer_rdata(Some(target), r.rtype, r.ttl, r.rdata(resp))
-                        .ok()?;
+                    let (_, data) = chase::copied(resp, &r, target, &mut tmp)?;
+                    b.answer_rdata(Some(target), r.rtype, r.ttl, data).ok()?;
                 }
             }
         }
@@ -1990,6 +2023,31 @@ impl Pipeline {
         start: Instant,
         oc: &mut Outcome,
     ) -> Response {
+        match self.resolve_stage(req, q, special, groups, who, meta, out, start, oc, false) {
+            Staged::Now(r) => r,
+            Staged::Later(m) => self.defer(
+                req, meta, m.key, m.view, m.stale_ok, start, *oc, who, m.dns64,
+            ),
+        }
+    }
+
+    /// [`Self::resolve_or_defer`] up to the deferral: an answer now (a cache hit, a local
+    /// refusal), or the miss that is to be resolved. `quiet`: a DNS64 lookup that completes later
+    /// records and logs nothing (the caller's query does, once: ADR-293).
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn resolve_stage(
+        self: &Arc<Self>,
+        req: &[u8],
+        q: &Query<'_>,
+        special: Option<Special>,
+        groups: &[Box<str>],
+        who: Who,
+        meta: &RequestMeta,
+        out: &mut [u8],
+        start: Instant,
+        oc: &mut Outcome,
+        quiet: bool,
+    ) -> Staged {
         let st = self.state.load();
         let q = *q;
         let question = Question::from_query(&q);
@@ -1998,7 +2056,7 @@ impl Pipeline {
         // REQ: DNS-019, DNS-017 (ADR-014, ADR-199) — private reverse lookups stay local unless
         // an explicit `[[route]]` forwards them (RFC 6303); a group's own upstreams don't.
         if special == Some(Special::PrivatePtr) && private_ptr_answered_here(selection.as_ref()) {
-            return self.simple(&q, out, rcode::NXDOMAIN, None, meta);
+            return Staged::Now(self.simple(&q, out, rcode::NXDOMAIN, None, meta));
         }
         // REQ: DNS-019, UPS-007 (ADR-187) — RFC 9462 §6.4: `resolver.arpa` is a locally served
         // zone: NOERROR with no records (no AD; never cached, validated or forwarded), unless a
@@ -2006,7 +2064,7 @@ impl Pipeline {
         if special == Some(Special::LocallyServed)
             && resolver_arpa_answered_here(selection.map(|s| s.suffix_labels))
         {
-            return self.simple(&q, out, rcode::NOERROR, None, meta);
+            return Staged::Now(self.simple(&q, out, rcode::NOERROR, None, meta));
         }
         let Some(sel) = selection else {
             // No upstream group applies (none configured): we can't resolve this.
@@ -2019,7 +2077,7 @@ impl Pipeline {
             let len = ResponseBuilder::new(&q, out, rcode::REFUSED)
                 .ok()
                 .and_then(|b| b.finish(edns).ok());
-            return ready(len.map(|l| self.finish(&q, out, l, meta.transport)));
+            return Staged::Now(ready(len.map(|l| self.finish(&q, out, l, meta.transport))));
         };
         let mut key = self.key(&q, sel.view);
         // REQ: DNS-015 (T9.9) — a group passing clients' subnets on caches per subnet.
@@ -2059,15 +2117,22 @@ impl Pipeline {
                 {
                     // REQ: DNS-016 (T9.10) — real AAAA records left after the exclusions.
                     out[..n.len()].copy_from_slice(&n);
-                    return Response::Ready(self.finish(&q, out, n.len(), meta.transport));
+                    return Staged::Now(Response::Ready(self.finish(
+                        &q,
+                        out,
+                        n.len(),
+                        meta.transport,
+                    )));
                 }
                 if let Some(d) = dns64
                     && oc.status == Status::Cached
                     && needs_dns64(&out[..len], &d.exclude)
                 {
-                    return self.dns64_after_cache(req, &q, d, meta, out, len, start, *oc);
+                    return Staged::Now(
+                        self.dns64_after_cache(req, &q, d, meta, out, len, start, *oc, quiet),
+                    );
                 }
-                Response::Ready(self.finish(&q, out, len, meta.transport))
+                Staged::Now(Response::Ready(self.finish(&q, out, len, meta.transport)))
             }
             // REQ: DNS-007 (ADR-119) — with a zero wait, an expired entry is answered here, like a
             // hit (TTL `stale_answer_ttl`, EDE 3), and refreshed in the background the way a
@@ -2083,7 +2148,12 @@ impl Pipeline {
                 );
                 let stale = Client::from_query(&q, edns);
                 let Some(len) = self.cache.get_stale(&key, &q.qname, &stale, start, out) else {
-                    return self.defer(req, meta, key, sel.view, true, start, *oc, who, None);
+                    return Staged::Later(Box::new(Miss {
+                        key,
+                        view: sel.view,
+                        stale_ok: true,
+                        dns64: None,
+                    }));
                 };
                 // Overloaded (no permit for the refresh): still answered, as `stale`.
                 oc.status = if self.prefetch(req, key, sel.view) {
@@ -2099,10 +2169,20 @@ impl Pipeline {
                     }
                     None => len,
                 };
-                Response::Ready(self.finish(&q, out, len, meta.transport))
+                Staged::Now(Response::Ready(self.finish(&q, out, len, meta.transport)))
             }
-            Lookup::Expired => self.defer(req, meta, key, sel.view, true, start, *oc, who, dns64),
-            Lookup::Miss => self.defer(req, meta, key, sel.view, false, start, *oc, who, dns64),
+            Lookup::Expired => Staged::Later(Box::new(Miss {
+                key,
+                view: sel.view,
+                stale_ok: true,
+                dns64,
+            })),
+            Lookup::Miss => Staged::Later(Box::new(Miss {
+                key,
+                view: sel.view,
+                stale_ok: false,
+                dns64,
+            })),
         }
     }
 
@@ -2307,7 +2387,7 @@ impl Pipeline {
     ) -> Option<(usize, Rule)> {
         let st = self.state.load();
         let guard = self.filter.load();
-        let f = guard.as_ref();
+        let f = guard.as_deref();
         let answers_on = st.policy.clients.any_answers();
         if f.is_none() && st.policy.quick.is_empty() && !answers_on {
             return None;
@@ -2350,33 +2430,54 @@ impl Pipeline {
             if telltale_proto::read_name(&out[..len], r.rdata_off, &mut target).is_err() {
                 continue;
             }
-            // REQ: FLT-005 (ADR-067) — quick rules decide CNAME targets too, before the lists.
-            if !st.policy.quick.is_empty() {
-                let ident = who.identify(&st.policy.clients, &self.neighbors, &self.workloads);
-                if let Some(m) = self.quick_decision(&st.policy, target.as_wire(), ident, who) {
-                    if m.allow {
-                        continue;
-                    }
-                    let group = st.policy.clients.primary_group(ident);
-                    let len = self.block_answer(q, out, group, "quick rule")?;
-                    return Some((len, quick_rule(&st.policy, m)));
+            match self.target_block(&st, f, who, target.as_wire(), q.qtype) {
+                TargetBlock::Pass => {}
+                TargetBlock::Paused => return None, // paused: nothing to inspect
+                TargetBlock::Block(rule, reason, group) => {
+                    let len = self.block_answer(q, out, group, reason)?;
+                    return Some((len, rule));
                 }
-            }
-            let Some(f) = f else { continue };
-            match self.decide_for(f, who, target.as_wire(), q.qtype) {
-                None => return None, // paused: nothing to inspect
-                Some((ident, Decision::Block(a))) => {
-                    let reason = f
-                        .cname_reasons
-                        .get(usize::from(a.list))
-                        .map_or("blocked", String::as_str);
-                    let len = self.block_answer(q, out, f.clients.primary_group(ident), reason)?;
-                    return Some((len, cname_rule(a.list)));
-                }
-                Some(_) => {}
             }
         }
         None
+    }
+
+    /// REQ: FLT-007, FLT-005 (ADR-067) — what a name that an answer points to (a CNAME target)
+    /// meets for this client, asked as `qtype`: a quick rule first, then the lists. One decision
+    /// for the CNAME targets of an answer and, with ADR-293, for the target of a local CNAME.
+    fn target_block<'a>(
+        &self,
+        st: &'a Dynamic,
+        f: Option<&'a FilterState>,
+        who: Who,
+        target: &[u8],
+        qtype: u16,
+    ) -> TargetBlock<'a> {
+        // REQ: FLT-005 (ADR-067) — quick rules decide CNAME targets too, before the lists.
+        if !st.policy.quick.is_empty() {
+            let ident = who.identify(&st.policy.clients, &self.neighbors, &self.workloads);
+            if let Some(m) = self.quick_decision(&st.policy, target, ident, who) {
+                if m.allow {
+                    return TargetBlock::Pass;
+                }
+                let group = st.policy.clients.primary_group(ident);
+                return TargetBlock::Block(quick_rule(&st.policy, m), "quick rule", group);
+            }
+        }
+        let Some(f) = f else {
+            return TargetBlock::Pass;
+        };
+        match self.decide_for(f, who, target, qtype) {
+            None => TargetBlock::Paused,
+            Some((ident, Decision::Block(a))) => {
+                let reason = f
+                    .cname_reasons
+                    .get(usize::from(a.list))
+                    .map_or("blocked", String::as_str);
+                TargetBlock::Block(cname_rule(a.list), reason, f.clients.primary_group(ident))
+            }
+            Some(_) => TargetBlock::Pass,
+        }
     }
 
     /// Blocking is paused for this group (FLT-009): no answer is refused either.
@@ -2476,7 +2577,7 @@ impl Pipeline {
         view: u16,
         stale_ok: bool,
         start: Instant,
-        mut oc: Outcome,
+        oc: Outcome,
         who: Who,
         dns64: Option<Dns64>,
     ) -> Response {
@@ -2487,47 +2588,91 @@ impl Pipeline {
         // query log and the per-client statistics name the device, not the router.
         let peer = who.client;
         Response::Deferred(Box::pin(async move {
-            let waited = Instant::now();
-            let mut answer = Arc::clone(&this)
-                .resolve_for_client(req.clone(), key, view, stale_ok, transport, waited)
-                .await
-                .map(|(bytes, status, upstream, t_dnssec_us)| {
-                    // REQ: OBS-001 (review 04-07) — the upstream that answered.
-                    oc.upstream = upstream;
-                    // REQ: OBS-001 (ADR-202) — the time the validation of this miss took.
-                    oc.t_dnssec_us = t_dnssec_us;
-                    this.deferred_cname_block(&req, who, transport, bytes, status)
-                });
-            // REQ: DNS-016 (T7.21) — no AAAA: made from the name's A records.
-            if let Some(d) = &dns64
-                && let Some((bytes, _, None)) = &mut answer
-            {
-                if needs_dns64(bytes, &d.exclude) {
-                    if let Some(synth) = this.dns64_synthesize(&req, d, transport).await {
-                        *bytes = synth;
-                    }
-                } else if let Some(filtered) = this.dns64_filter(&req, bytes, &d.exclude) {
-                    // REQ: DNS-016 (T9.10) — excluded AAAA records dropped.
-                    *bytes = filtered;
-                }
-            }
-            let t_upstream = waited.elapsed();
-            let (status, rcode) = match &answer {
-                Some((bytes, status, rule)) => {
-                    if let Some(rule) = rule {
-                        oc.rule = Some(*rule);
-                    }
-                    (*status, Some(response_rcode(bytes)))
-                }
-                None => (Status::Dropped, None),
+            let miss = Miss {
+                key,
+                view,
+                stale_ok,
+                dns64,
             };
-            oc.status = status;
-            this.metrics
-                .record(proto(transport), status, rcode, oc.qtype, start.elapsed());
-            let resp = answer.as_ref().map(|(bytes, _, _)| bytes.as_slice());
-            this.emit(peer, transport, &req, resp, &oc, start, t_upstream);
-            answer.map(|(bytes, _, _)| bytes)
+            let settled = this.deferred_answer(&req, miss, transport, who, oc).await;
+            let rcode = settled.answer.as_deref().map(response_rcode);
+            this.metrics.record(
+                proto(transport),
+                settled.oc.status,
+                rcode,
+                settled.oc.qtype,
+                start.elapsed(),
+            );
+            this.emit(
+                peer,
+                transport,
+                &req,
+                settled.answer.as_deref(),
+                &settled.oc,
+                start,
+                settled.t_upstream,
+            );
+            settled.answer
         }))
+    }
+
+    /// The answer to a miss, with the outcome as it stands, and without the metrics and the query
+    /// event: the caller records those once, for the answer it sends (ADR-293).
+    async fn deferred_answer(
+        self: &Arc<Self>,
+        req: &[u8],
+        miss: Miss,
+        transport: Transport,
+        who: Who,
+        mut oc: Outcome,
+    ) -> Settled {
+        let Miss {
+            key,
+            view,
+            stale_ok,
+            dns64,
+        } = miss;
+        let this = self;
+        let waited = Instant::now();
+        let mut answer = Arc::clone(this)
+            .resolve_for_client(req.to_vec(), key, view, stale_ok, transport, waited)
+            .await
+            .map(|(bytes, status, upstream, t_dnssec_us)| {
+                // REQ: OBS-001 (review 04-07) — the upstream that answered.
+                oc.upstream = upstream;
+                // REQ: OBS-001 (ADR-202) — the time the validation of this miss took.
+                oc.t_dnssec_us = t_dnssec_us;
+                this.deferred_cname_block(req, who, transport, bytes, status)
+            });
+        // REQ: DNS-016 (T7.21) — no AAAA: made from the name's A records.
+        if let Some(d) = &dns64
+            && let Some((bytes, _, None)) = &mut answer
+        {
+            if needs_dns64(bytes, &d.exclude) {
+                if let Some(synth) = this.dns64_synthesize(req, d, transport).await {
+                    *bytes = synth;
+                }
+            } else if let Some(filtered) = this.dns64_filter(req, bytes, &d.exclude) {
+                // REQ: DNS-016 (T9.10) — excluded AAAA records dropped.
+                *bytes = filtered;
+            }
+        }
+        let t_upstream = waited.elapsed();
+        let status = match &answer {
+            Some((_, status, rule)) => {
+                if let Some(rule) = rule {
+                    oc.rule = Some(*rule);
+                }
+                *status
+            }
+            None => Status::Dropped,
+        };
+        oc.status = status;
+        Settled {
+            answer: answer.map(|(bytes, _, _)| bytes),
+            oc,
+            t_upstream,
+        }
     }
 
     /// The deferred stage: resolve upstream (shared via singleflight), then build the client's
@@ -7658,3 +7803,7 @@ value = "192.168.5.100"
         );
     }
 }
+
+#[cfg(test)]
+#[path = "pipeline_chase_tests.rs"]
+mod chase_tests;

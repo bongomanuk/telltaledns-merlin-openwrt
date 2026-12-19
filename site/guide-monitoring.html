@@ -233,17 +233,23 @@ bot_token_file = "/run/secrets/telegram-bot-token"</code></pre>
 
 <section id="export">
   <h2>Send events and traces elsewhere</h2>
-  <p class="muted"><code>[[telemetry.sink]]</code> network and <code>stdout</code> sinks reload live with no restart (configure them in <b>Settings → System → External log shipping &amp; SIEM</b>, via the API, or in config files); OTLP metrics/traces and dnstap are read at startup. Event sinks and traces follow the query log's privacy level (names hashed at 1, no client addresses at 2, query sink events suppressed at 3).</p>
+  <p class="muted"><code>[[telemetry.sink]]</code> network and <code>stdout</code> sinks reload live with no restart (configure them in <b>Settings → Audit &amp; logs → External log shipping &amp; SIEM</b>, via the API, or in config files); OTLP metrics/traces and dnstap are read at startup. Event sinks and traces follow the query log's privacy level (names hashed at 1, no client addresses at 2, query sink events suppressed at 3).</p>
   <div class="table-wrap"><table class="std wrap">
     <thead><tr><th>You want</th><th>Use</th><th>Goes to</th></tr></thead>
     <tbody>
       <tr><td>Metrics pushed instead of (or as well as) scraped</td><td><code>[telemetry.otlp] endpoint</code></td><td>An OTLP/HTTP collector, at <code>&lt;endpoint&gt;/v1/metrics</code></td></tr>
       <tr><td>Sampled and slow queries as traces</td><td><code>traces_sample_every</code>, <code>traces_slow_ms</code> under <code>[telemetry.otlp]</code></td><td>Tempo, Jaeger, and the like, at <code>&lt;endpoint&gt;/v1/traces</code></td></tr>
-      <tr><td>Queries, audit, anomalies, or annotations in a SIEM</td><td><code>[[telemetry.sink]]</code> (UI presets in <b>Settings → System</b>, or TOML)</td><td>Splunk HEC, Grafana Loki, Elasticsearch / OpenSearch, OTLP/HTTP logs, Syslog (RFC 5424 JSON or CEF over TLS/TCP/UDP), webhooks, container <code>stdout</code>, or rotated files</td></tr>
+      <tr><td>Queries, audit, anomalies, or annotations in a SIEM</td><td><code>[[telemetry.sink]]</code> (UI presets in <b>Settings → Audit &amp; logs</b>, or TOML)</td><td>Splunk HEC, Grafana Loki, Elasticsearch / OpenSearch, OTLP/HTTP logs, Syslog (RFC 5424 JSON or CEF over TLS/TCP/UDP), webhooks, container <code>stdout</code>, or rotated files</td></tr>
       <tr><td>The DNS messages themselves</td><td><code>[telemetry.dnstap]</code></td><td>A dnstap reader on a Unix socket or TCP</td></tr>
     </tbody>
   </table></div>
-<pre><code>[[telemetry.sink]]
+<pre><code>[telemetry.otlp]
+endpoint = "http://otel-collector:4318"   # OTLP/HTTP
+interval_secs = 60
+traces_sample_every = 1000                # 1 query in 1,000 (0: none, the default)
+traces_slow_ms = 250                      # and every query that took at least 250 ms (0: none)
+
+[[telemetry.sink]]
 name = "splunk"
 type = "webhook"
 url = "https://splunk.local:8088/services/collector/event"

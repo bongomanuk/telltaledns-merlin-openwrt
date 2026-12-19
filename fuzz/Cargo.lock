@@ -2043,7 +2043,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-cache"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "parking_lot 0.13.0",
  "telltale-proto",
@@ -2052,7 +2052,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-cluster"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "aws-lc-rs",
  "blake3",
@@ -2079,7 +2079,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-config"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "jiff",
  "schemars",
@@ -2093,7 +2093,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-filter"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -2143,7 +2143,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-net"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "bytes",
  "h3",
@@ -2166,7 +2166,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-proto"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "thiserror",
  "xxhash-rust",
@@ -2174,7 +2174,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-recursor"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "parking_lot 0.13.0",
  "rand",
@@ -2186,7 +2186,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-store"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "blake3",
  "memchr",
@@ -2201,7 +2201,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-support"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "blake3",
  "miniz_oxide",
@@ -2214,7 +2214,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-telemetry"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "blake3",
  "hdrhistogram",
@@ -2224,7 +2224,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-upstream"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",

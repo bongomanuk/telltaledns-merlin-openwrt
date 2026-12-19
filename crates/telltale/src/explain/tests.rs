@@ -1641,3 +1641,203 @@ fn flt_007_explain_asks_for_the_answer_of_the_clients_route() {
     assert_eq!(default, Some(Some(0)));
     assert!(matches!(lan, Some(Some(v)) if v != 0), "{lan:?}");
 }
+
+/// REQ: DNS-010, FLT-013, FLT-007 (ADR-293) — a local CNAME to a name that is not local data: the
+/// explanation says what the pipeline does with the target (blocked by the group, or resolved by
+/// a route), and the name asked stays local data. A chain that stays in local data is as before.
+#[test]
+fn dns_010_explain_agrees_with_the_pipeline_on_a_chased_cname() {
+    let extra = r#"
+[[record]]
+name = "web.home.arpa"
+type = "CNAME"
+value = "www.example.org"
+[[record]]
+name = "blk.home.arpa"
+type = "CNAME"
+value = "ads.example.com"
+[[record]]
+name = "soc.home.arpa"
+type = "CNAME"
+value = "social.example"
+[[record]]
+name = "loc.home.arpa"
+type = "CNAME"
+value = "nas.home.arpa"
+"#;
+    let (p, sources) = setup_with(extra);
+    // The default group: the ads list. The kids (10.0.0.5): the ads and social lists.
+    for (name, client, blocked_by) in [
+        ("web.home.arpa", "10.0.0.9", None),
+        ("web.home.arpa", "10.0.0.5", None),
+        ("blk.home.arpa", "10.0.0.9", Some("ads")),
+        ("blk.home.arpa", "10.0.0.5", Some("ads")),
+        ("soc.home.arpa", "10.0.0.9", None),
+        ("soc.home.arpa", "10.0.0.5", Some("strict")),
+    ] {
+        let e = ask(&p, &sources, name, client);
+        let answer = served(&p, name, client);
+        let label = format!("{name} from {client}: {}", e.summary);
+        assert_eq!(
+            e.outcome,
+            Outcome::Local,
+            "the name asked is local data: {label}"
+        );
+        assert!(e.summary.contains("not local data"), "{label}");
+        if let Some(list) = blocked_by {
+            let a = answer.unwrap_or_else(|| panic!("{label}: the pipeline forwarded"));
+            assert!(
+                contains(&a, format!("blocked by list {list}").as_bytes()),
+                "{label}"
+            );
+            assert!(
+                e.summary.contains(&format!("blocked by list {list}")),
+                "{label}"
+            );
+            assert!(e.route.is_none(), "{label}");
+        } else {
+            assert!(
+                answer.is_none(),
+                "{label}: the pipeline answered without forwarding"
+            );
+            assert!(e.summary.contains("resolved like any name"), "{label}");
+            assert_eq!(
+                e.route.as_ref().map(|r| &*r.group),
+                Some("default"),
+                "{label}"
+            );
+        }
+    }
+    let e = ask(&p, &sources, "loc.home.arpa", "10.0.0.9");
+    assert_eq!(e.outcome, Outcome::Local);
+    assert!(!e.summary.contains("not local data"), "{}", e.summary);
+    assert!(served(&p, "loc.home.arpa", "10.0.0.9").is_some());
+}
+
+/// REQ: DNS-010, FLT-010, FLT-013, FLT-005 (ADR-293) — the explanation of a chased target takes the
+/// decisions the pipeline takes, in its order: a quick rule decides before a block-everything
+/// schedule and the lists, the schedule before the lists, and a paused group's lists do not apply.
+#[test]
+fn dns_010_explain_agrees_with_the_pipeline_on_quick_rules_schedules_and_pause() {
+    let extra = r#"
+[[group]]
+name = "night"
+networks = ["10.0.3.0/24"]
+schedules = ["always"]
+[[schedule]]
+name = "always"
+action = "block_all"
+tz = "UTC"
+window = [{ days = ["daily"], start = "00:00", end = "23:59" }]
+[[rule]]
+id = "qa"
+action = "allow"
+domain = "ads.example.com"
+[[rule]]
+id = "qb"
+action = "block"
+domain = "www.example.org"
+[[record]]
+name = "allow.home.arpa"
+type = "CNAME"
+value = "ads.example.com"
+[[record]]
+name = "block.home.arpa"
+type = "CNAME"
+value = "www.example.org"
+[[record]]
+name = "plain.home.arpa"
+type = "CNAME"
+value = "plain.example.org"
+[[record]]
+name = "listed.home.arpa"
+type = "CNAME"
+value = "tracker.example.net"
+"#;
+    let (p, sources) = setup_with(extra);
+    let cfg = telltale_config::Loader::new()
+        .toml_str("t.toml", format!("{CONFIG}{extra}"))
+        .env(Vec::<(String, String)>::new())
+        .load()
+        .unwrap()
+        .config;
+    let compiled = telltale_config::schedule::compile(&cfg);
+    let clients = telltale_policy::ClientTable::from_config(&cfg);
+    p.schedules
+        .store(Arc::new(crate::pipeline::ScheduleNow::compute(
+            &cfg,
+            &compiled,
+            clients.groups(),
+            1_791_237_600, // Monday 2026-10-05 22:00 UTC: inside the window
+        )));
+    // (name, client, what the target meets: None is nothing, so it is resolved)
+    let check = |p: &Arc<Pipeline>, cases: &[(&str, &str, Option<&str>)]| {
+        for (name, client, blocked_by) in cases {
+            let e = ask(p, &sources, name, client);
+            let answer = served(p, name, client);
+            let label = format!("{name} from {client}: {}", e.summary);
+            assert_eq!(e.outcome, Outcome::Local, "{label}");
+            if let Some(by) = blocked_by {
+                assert!(answer.is_some(), "{label}: the pipeline forwarded");
+                assert!(e.summary.contains(by), "{label}");
+            } else {
+                assert!(answer.is_none(), "{label}: the pipeline answered");
+                assert!(e.summary.contains("resolved like any name"), "{label}");
+            }
+        }
+    };
+    check(
+        &p,
+        &[
+            // A quick allow beats the list, and beats the schedule.
+            ("allow.home.arpa", "10.0.0.9", None),
+            ("allow.home.arpa", "10.0.3.5", None),
+            // A quick block, and a schedule that blocks every target of its group.
+            (
+                "block.home.arpa",
+                "10.0.0.9",
+                Some("blocked by a quick rule"),
+            ),
+            (
+                "plain.home.arpa",
+                "10.0.3.5",
+                Some("blocked by schedule always"),
+            ),
+            ("plain.home.arpa", "10.0.0.9", None),
+            ("listed.home.arpa", "10.0.0.9", Some("blocked by list ads")),
+        ],
+    );
+    // Paused: the group's lists do not apply to the target.
+    p.pause.pause_group("default", unix_now() + 600);
+    check(&p, &[("listed.home.arpa", "10.0.0.9", None)]);
+}
+
+/// REQ: DNS-010, FLT-013 (ADR-293) — a chain of local CNAMEs longer than the chase follows, that
+/// leaves local data at its end, is SERVFAIL in the pipeline, and the explanation says so.
+#[test]
+fn dns_010_explain_says_a_too_long_chain_is_servfail() {
+    let mut extra = String::new();
+    for i in 0..9 {
+        let to = if i == 8 {
+            "far.example.org".to_owned()
+        } else {
+            format!("h{}.home.arpa", i + 1)
+        };
+        std::fmt::Write::write_fmt(
+            &mut extra,
+            format_args!(
+                "[[record]]\nname = \"h{i}.home.arpa\"\ntype = \"CNAME\"\nvalue = \"{to}\"\n"
+            ),
+        )
+        .unwrap();
+    }
+    let (p, sources) = setup_with(&extra);
+    let e = ask(&p, &sources, "h0.home.arpa", "10.0.0.9");
+    assert_eq!(e.outcome, Outcome::Local, "{}", e.summary);
+    assert!(e.summary.contains("longer than 8"), "{}", e.summary);
+    let answer = served(&p, "h0.home.arpa", "10.0.0.9").expect("answered at once");
+    assert_eq!(
+        telltale_proto::summarize(&answer).unwrap().rcode,
+        rcode::SERVFAIL
+    );
+}

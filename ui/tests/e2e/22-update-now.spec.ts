@@ -7,6 +7,7 @@
 //  - the dry run on open, its problem shown with the hint, the confirmation, the request without a password;
 //  - the follow-up: requested, installing, a read that fails while the node restarts, updated (the page reloads); a rollback; a version that
 //    differs after `updated`; a silent node; a page opened while a request waits or a run is under way.
+//  - the "What's new" link on an up-to-date card: for a stable build with notes only (OPS-004).
 // Expects the admin that 1-ui.spec.ts leaves.
 import { expect, test, type Page, type Route } from '@playwright/test';
 import { failOnPageErrors } from './page-errors';
@@ -416,4 +417,41 @@ test('ops_014 after five minutes without an answer the page says the node may be
   c.node = { ...c.node, pending: undefined, last: run('rolled_back', { error: 'the new build did not answer ready' }) };
   await page.clock.fastForward('00:04');
   await expect(status(page)).toContainText('put the previous build back', { timeout: 10_000 });
+});
+
+test('ops_004 an up-to-date stable build links to the notes of the running version; an edge or dev build, or a check without notes, shows no link', async ({ page }) => {
+  const NOTES = 'https://github.com/paimonsoror/telltaledns/releases/tag/v0.12.0';
+  let channel = 'stable';
+  let notesUrl: string | null = NOTES;
+  await page.route('**/api/v1/system/info', async (r) => {
+    const res = await r.fetch();
+    const j = await res.json();
+    return r.fulfill({
+      response: res,
+      json: {
+        ...j,
+        version: RUNNING,
+        build: { ...j.build, install: 'native', channel, version: RUNNING },
+        cluster: null,
+        update: { checkedUnixSeconds: Math.floor(Date.now() / 1000) - 600, error: null, how: '', latest: RUNNING, latestCommit: 'abc1234', latestDate: '2026-12-15', notesUrl, state: 'up_to_date' },
+      },
+    });
+  });
+  await signIn(page);
+  await open(page);
+  const card = page.getByTestId('updates');
+  await expect(card.getByText('Up to date')).toBeVisible();
+  const link = card.getByRole('link', { name: "What's new" });
+  await expect(link).toBeVisible();
+  await expect(link).toHaveAttribute('href', NOTES);
+  await expect(link).toHaveAttribute('target', '_blank');
+  await expect(link).toHaveAttribute('rel', 'noreferrer');
+
+  for (const [ch, url] of [['edge', NOTES], ['dev', NOTES], ['stable', null]] as const) {
+    channel = ch;
+    notesUrl = url;
+    await page.reload();
+    await expect(card.getByText('Up to date')).toBeVisible();
+    await expect(card.getByRole('link', { name: "What's new" })).toHaveCount(0);
+  }
 });

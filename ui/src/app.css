@@ -430,6 +430,37 @@ form.stack {
   font-weight: 600;
   box-shadow: 0 1px 3px rgb(16 24 40 / 12%);
 }
+/* REQ: API-005 (ADR-294) — a tab strip (the page tabs, and the tabs inside a card): it wraps onto rows when the tabs don't fit,
+   a label is never broken, and it scrolls sideways only if one label is wider than the strip. */
+.tabs {
+  justify-self: start;
+  max-width: 100%;
+  overflow-x: auto;
+  flex-wrap: wrap;
+  row-gap: 2px;
+  border-radius: 18px;
+}
+.tabs button {
+  white-space: nowrap;
+}
+.tabs button[aria-selected='true'] {
+  background: var(--accent);
+  color: var(--accent-text);
+}
+.tabs .count {
+  display: inline-block;
+  margin-inline-start: 6px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--surface);
+  color: var(--muted);
+}
+.tabs [aria-selected='true'] .count {
+  background: rgb(255 255 255 / 25%);
+  color: inherit;
+}
 
 /* A labeled select shaped like .seg: the label on the track, the value like a pressed segment
    (the dashboard header's view filters). */

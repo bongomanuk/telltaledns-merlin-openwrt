@@ -8130,6 +8130,8 @@ struct RemoveBackend {
     zones: Mutex<Vec<crate::model::ZoneInfo>>,
     /// `[access]` as the configuration files make it (what a revert goes back to), when known.
     file_access: Mutex<Option<telltale_config::AccessConfig>>,
+    /// The rows `GET /api/v1/system/sinks` lists.
+    sinks: Mutex<Vec<crate::model::SystemSinkRow>>,
 }
 
 impl RemoveBackend {
@@ -8145,6 +8147,7 @@ impl RemoveBackend {
             simulated: Mutex::new(Vec::new()),
             zones: Mutex::new(Vec::new()),
             file_access: Mutex::new(None),
+            sinks: Mutex::new(Vec::new()),
         }
     }
 
@@ -8175,6 +8178,12 @@ impl Backend for RemoveBackend {
     }
     fn config_version(&self) -> u64 {
         5
+    }
+    fn system_sinks(&self) -> crate::model::SystemSinksView {
+        crate::model::SystemSinksView {
+            items: self.sinks.lock().unwrap().clone(),
+            missing_nodes: Vec::new(),
+        }
     }
     fn zones(&self) -> Vec<crate::model::ZoneInfo> {
         self.zones.lock().unwrap().clone()
@@ -9761,11 +9770,65 @@ async fn flt_013_explain_chain_is_an_additive_field() {
     );
 }
 
+/// REQ: OBS-010, API-005, AGT-004 (ADR-292) — `GET /api/v1/system/sinks` needs the operator role (a
+/// viewer is refused), and an agent token needs `config:read` with a role of operator or more; an
+/// error text in the answer names no address, URL, or file path.
+#[tokio::test]
+async fn obs_010_the_sink_status_needs_the_operator_role_and_shows_no_places() {
+    let backend = Arc::new(RemoveBackend::new());
+    backend.sinks.lock().unwrap().push(crate::model::SystemSinkRow {
+        name: "splunk".into(),
+        kind: "webhook".into(),
+        last_error: Some(
+            "connect 10.1.2.3:6514 failed; tls_ca /run/secrets/ca.pem: bad (https://u:pw@siem.internal/x?tok=abc)"
+                .into(),
+        ),
+        ..Default::default()
+    });
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let op_tok = bearer_for(&app, "op", auth::Role::Operator, "write");
+    let viewer_tok = bearer_for(&app, "vw", auth::Role::Viewer, "read");
+    let agent_tok = agent_token(&app, "ag", &["analytics:read", "config:read"]).await;
+    let agent_op = agent_token(&app, "ag-op", &["config:read", "config:write:rules"]).await;
+    let analytics_op = agent_token(&app, "an-op", &["analytics:read", "config:write:rules"]).await;
+    // Not a viewer, not an agent with a viewer's role or without `config:read`; an operator and an
+    // agent with both are let in, and none of them sees the places the error names.
+    let sys = |tok: &str| {
+        Request::get("/api/v1/system/sinks")
+            .header("authorization", format!("Bearer {tok}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(send(&app, sys(&viewer_tok)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send(&app, sys(&agent_tok)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        send(&app, sys(&analytics_op)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    for tok in [&op_tok, &agent_op] {
+        let (s, _, v) = send(&app, sys(tok)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let e = v["items"][0]["lastError"].as_str().unwrap();
+        for place in [
+            "10.1.2.3",
+            "6514",
+            "/run/secrets",
+            "siem.internal",
+            "pw",
+            "abc",
+        ] {
+            assert!(!e.contains(place), "{place}: {e}");
+        }
+        assert!(e.contains("failed"), "{e}");
+    }
+    let (s, _, v) = get(&app, "/api/v1/system/sinks").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+}
+
 /// REQ: OBS-010, API-002, OPS-005 (T59.3, ADR-292) — `/api/v1/telemetry/sinks/{name}` (PUT/DELETE)
 /// and `/test` (POST) are admin-only (never operators, viewers, or agents); `GET /config/entries`
-/// hides `telemetry_sink` from non-admins and redacts secrets for admins; `GET /system/sinks` is
-/// readable by signed-in users and agents with `analytics:read`; under `GitOps` authority, writes
-/// return 409 `gitops_managed` while `/test` remains allowed.
+/// hides `telemetry_sink` from non-admins and redacts secrets for admins; under `GitOps` authority,
+/// writes return 409 `gitops_managed` while `/test` remains allowed.
 #[tokio::test]
 async fn obs_010_telemetry_sink_routes_enforce_admin_redaction_and_gitops() {
     let backend = Arc::new(RemoveBackend::new());
@@ -9806,19 +9869,13 @@ async fn obs_010_telemetry_sink_routes_enforce_admin_redaction_and_gitops() {
         .unwrap();
     assert_eq!(send(&app, test_op).await.0, StatusCode::FORBIDDEN);
 
-    // Agent cannot write or test telemetry sinks, but CAN read /api/v1/system/sinks with analytics:read.
+    // Agent cannot write or test telemetry sinks.
     let put_ag = Request::put("/api/v1/telemetry/sinks/splunk")
         .header("authorization", format!("Bearer {agent_tok}"))
         .header("content-type", "application/json")
         .body(Body::from(r#"{"type":"stdout"}"#))
         .unwrap();
     assert_eq!(send(&app, put_ag).await.0, StatusCode::FORBIDDEN);
-
-    let sys_ag = Request::get("/api/v1/system/sinks")
-        .header("authorization", format!("Bearer {agent_tok}"))
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(send(&app, sys_ag).await.0, StatusCode::OK);
 
     // Non-admin does not see `telemetry_sink` in /api/v1/config/entries.
     let entries_op = Request::get("/api/v1/config/entries?kind=telemetry_sink")

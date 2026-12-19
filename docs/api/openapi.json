@@ -6,7 +6,7 @@
     "license": {
       "name": "Apache-2.0 OR MIT"
     },
-    "version": "0.13.0"
+    "version": "0.14.0"
   },
   "paths": {
     "/api/v1/access/default": {
@@ -12280,7 +12280,7 @@
           "system"
         ],
         "summary": "Live delivery health of external log & SIEM event sinks (OBS-010, T59.3, ADR-292).",
-        "description": "Reports per-sink counts (`sentTotal`, `droppedTotal`, `errorsTotal`, `spillBytes`), last\nsuccessful delivery time, and last error across the node or cluster. Never includes\ncredentials or secret URLs.",
+        "description": "Reports per-sink counts (`sentTotal`, `droppedTotal`, `errorsTotal`, `spillBytes`), last\nsuccessful delivery time, and last error across the node or cluster. Never includes\ncredentials, secret URLs, addresses, or file paths (`lastError` is shown without them).\nOperators and administrators; an agent token needs `config:read` and an operator-level role.",
         "operationId": "system_sinks",
         "responses": {
           "200": {
@@ -12289,6 +12289,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/SystemSinksView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires the operator role.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -12446,7 +12456,7 @@
           "config"
         ],
         "summary": "Add or change an external log / SIEM event sink (OBS-010, T59.3, ADR-292).",
-        "description": "The body has the same fields as `[[telemetry.sink]]` in `telltale.toml` (the name comes from\nthe path). Host filesystem paths (`type = \"file\"`, `path`, `unix://` syslog, `tls_ca` file\npath) can only be set in the configuration file (422); use inline `token`, `headers`, and\n`tls_ca_pem` from the API or web UI. Administrators only (agents are refused).",
+        "description": "The body has the same fields as `[[telemetry.sink]]` in `telltale.toml` (the name comes from\nthe path). Host filesystem paths (`type = \"file\"`, `path`, `unix://` syslog, `tls_ca` file\npath) can only be set in the configuration file (422); use inline `token`, `headers`,\n`tls_ca_pem`, and, for mutual TLS, `tls_cert_pem` with `tls_key_pem` (the key reads back as\n`(hidden)`) and `tls_server_name` from the API or web UI. `token_file`, `headers_file`,\n`tls_cert_file`, and `tls_key_file` are accepted only for paths in the folders a node allows\nfor secrets. Administrators only (agents are refused).",
         "operationId": "put_telemetry_sink",
         "parameters": [
           {
@@ -12664,7 +12674,7 @@
           "config"
         ],
         "summary": "Send one synthetic test event to an external log / SIEM sink (OBS-010, T59.3, ADR-292).",
-        "description": "Runs from this node with a 5-second timeout and returns delivery status and latency. Allowed\neven under `GitOps` authority (`ADR-048`). Administrators only (agents are refused).",
+        "description": "Runs from this node, gives up after 22 seconds in all (a webhook request has 5 of its own),\nand returns delivery status and latency. One test runs at a time for a sink (`409` while one\nis still running). Allowed even under `GitOps` authority (`ADR-048`). Administrators only\n(agents are refused).",
         "operationId": "test_telemetry_sink",
         "parameters": [
           {
@@ -12700,6 +12710,16 @@
           },
           "404": {
             "description": "No sink by that name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A test of this sink is still running.",
             "content": {
               "application/json": {
                 "schema": {

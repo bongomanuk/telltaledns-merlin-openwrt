@@ -1105,8 +1105,11 @@ pub(crate) async fn test_alert_destination(
 ///
 /// The body has the same fields as `[[telemetry.sink]]` in `telltale.toml` (the name comes from
 /// the path). Host filesystem paths (`type = "file"`, `path`, `unix://` syslog, `tls_ca` file
-/// path) can only be set in the configuration file (422); use inline `token`, `headers`, and
-/// `tls_ca_pem` from the API or web UI. Administrators only (agents are refused).
+/// path) can only be set in the configuration file (422); use inline `token`, `headers`,
+/// `tls_ca_pem`, and, for mutual TLS, `tls_cert_pem` with `tls_key_pem` (the key reads back as
+/// `(hidden)`) and `tls_server_name` from the API or web UI. `token_file`, `headers_file`,
+/// `tls_cert_file`, and `tls_key_file` are accepted only for paths in the folders a node allows
+/// for secrets. Administrators only (agents are refused).
 #[utoipa::path(put, path = "/api/v1/telemetry/sinks/{name}", tag = "config",
     params(("name" = String, Path, description = "The sink name."), DryRun),
     request_body = Object,
@@ -1179,14 +1182,17 @@ pub(crate) async fn delete_telemetry_sink(
 
 /// Send one synthetic test event to an external log / SIEM sink (OBS-010, T59.3, ADR-292).
 ///
-/// Runs from this node with a 5-second timeout and returns delivery status and latency. Allowed
-/// even under `GitOps` authority (`ADR-048`). Administrators only (agents are refused).
+/// Runs from this node, gives up after 22 seconds in all (a webhook request has 5 of its own),
+/// and returns delivery status and latency. One test runs at a time for a sink (`409` while one
+/// is still running). Allowed even under `GitOps` authority (`ADR-048`). Administrators only
+/// (agents are refused).
 #[utoipa::path(post, path = "/api/v1/telemetry/sinks/{name}/test", tag = "config",
     params(("name" = String, Path, description = "The sink name.")),
     responses(
         (status = 200, body = crate::model::SinkTest, description = "Delivered, or why not."),
         (status = 403, body = Problem, description = "Requires administrator role."),
         (status = 404, body = Problem, description = "No sink by that name."),
+        (status = 409, body = Problem, description = "A test of this sink is still running."),
     ))]
 pub(crate) async fn test_telemetry_sink(
     State((backend, auth)): State<Ctx>,

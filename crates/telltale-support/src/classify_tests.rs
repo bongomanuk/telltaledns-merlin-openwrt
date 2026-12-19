@@ -259,3 +259,32 @@ fn ops_011_support_package_classifies_the_new_listener_fields() {
         "{kept}"
     );
 }
+
+// REQ: OPS-011, OBS-010 (ADR-156, ADR-292) — the support table and `SINK_FIELDS` say the same of
+// each field of a telemetry sink (`tls_cert_pem` and `tls_server_name` are scanned: a certificate
+// names hosts and a server name is one). `Free` (omitted at `strict`) is the one stricter class a
+// table row may use for a field `SINK_FIELDS` calls `Scan`.
+#[test]
+fn ops_011_the_sink_rows_agree_with_sink_fields() {
+    use telltale_config::sink_fields::{SINK_FIELDS, Support as S};
+    let mut off = Vec::new();
+    for f in SINK_FIELDS {
+        let want = match f.support {
+            S::Word => continue,
+            S::Plain => Plain,
+            S::Scan => Scan,
+            S::Url => Url,
+            S::Secret => Secret,
+        };
+        let path = format!(
+            "telemetry.sink[].{}{}",
+            f.name,
+            if f.list { "[]" } else { "" }
+        );
+        let got = class_of(&path);
+        if got != Some(want) && !(want == Scan && got == Some(Free)) {
+            off.push((path, want, got));
+        }
+    }
+    assert!(off.is_empty(), "the table and SINK_FIELDS differ: {off:#?}");
+}

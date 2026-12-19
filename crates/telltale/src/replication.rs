@@ -429,12 +429,43 @@ fn merged(file: &Config, m: &ClusterManifest) -> Result<Config, String> {
     let store = BlobStore::open(data_dir(file)).map_err(|e| e.to_string())?;
     let shared: serde_json::Value = serde_json::from_slice(&store.read(&m.config)?)
         .map_err(|e| format!("shared configuration: {e}"))?;
-    telltale_config::shared::with_shared(file, &shared).map_err(|errs| {
+    let out = telltale_config::shared::with_shared(file, &shared).map_err(|errs| {
         errs.iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("; ")
-    })
+    })?;
+    // REQ: OBS-010, CLU-006 (ADR-292) — this node's own event sinks that the primary's sink list
+    // replaced: said once per set.
+    warn_sinks_dropped_once(
+        data_dir(file),
+        &telltale_config::shared::dropped_local_sinks(file, &shared),
+    );
+    Ok(out)
+}
+
+/// REQ: OBS-010, CLU-006 (ADR-292) — says, once per set of names, which of this node's own
+/// `[[telemetry.sink]]` entries the primary's sink list replaced (they aren't `node_only`, so
+/// they are the cluster's to define). An empty set says nothing, but is remembered.
+fn warn_sinks_dropped_once(dir: &Path, dropped: &[String]) {
+    static LAST: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, Vec<String>>>> =
+        std::sync::LazyLock::new(std::sync::Mutex::default);
+    {
+        let mut last = LAST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.get(dir).is_some_and(|l| l == dropped) {
+            return;
+        }
+        last.insert(dir.to_path_buf(), dropped.to_vec());
+    }
+    if dropped.is_empty() {
+        return;
+    }
+    warn!(
+        sinks = ?dropped,
+        "this node's configuration file defines event sinks that the cluster's primary replaces with its own list, so they aren't used here; set `node_only = true` on a sink to keep it on this node"
+    );
 }
 
 /// REQ: UPS-011, CLU-003 (ADR-251) — the bytes a primary publishes as the shared configuration

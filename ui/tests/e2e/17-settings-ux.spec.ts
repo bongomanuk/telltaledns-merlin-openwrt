@@ -758,16 +758,28 @@ test('api_005 each caption of Query handling sits inside its card, and the gap b
   await signIn(page);
   await page.goto('/#/settings?tab=queries');
   for (const [kind, phrase] of CAPTIONS) await expect(page.getByTestId(`editor-${kind}`).getByText(phrase)).toBeVisible();
+  // REQ: API-005 (ADR-294) — the cards after the Cache card sit in pairs: one wrapper, whose gaps are the page gap.
   const gaps = await page.locator('#tabpanel').evaluate((panel) => {
     const gap = parseFloat(getComputedStyle(panel).rowGap);
-    const cards = [...panel.children].filter((e) => e.matches('section.card'));
-    const between = cards.slice(1).map((c, i) => Math.round(c.getBoundingClientRect().top - cards[i].getBoundingClientRect().bottom));
-    return { gap, between, children: [...panel.children].map((e) => e.localName) };
+    const pairs = panel.querySelector(':scope > .pairs')!;
+    const style = getComputedStyle(pairs);
+    const cache = panel.querySelector(':scope > section.card')!;
+    return {
+      gap,
+      pairRow: parseFloat(style.rowGap),
+      pairColumn: parseFloat(style.columnGap),
+      cacheToPairs: Math.round(pairs.getBoundingClientRect().top - cache.getBoundingClientRect().bottom),
+      children: [...panel.children].map((e) => e.localName + (e.classList.contains('pairs') ? '.pairs' : '')),
+      inPairs: [...pairs.children].map((e) => (e.matches('section.card') ? 'card' : e.localName)),
+    };
   });
-  expect(gaps.between.length).toBeGreaterThanOrEqual(4);
-  for (const g of gaps.between) expect(Math.abs(g - gaps.gap), `the cards ${JSON.stringify(gaps)}`).toBeLessThanOrEqual(1);
-  // Nothing stands between the cards but the page gap: the tab holds cards only.
-  expect(gaps.children.filter((n) => n !== 'section')).toEqual([]);
+  expect(gaps.pairRow, `the rows of the pairs ${JSON.stringify(gaps)}`).toBe(gaps.gap);
+  expect(gaps.pairColumn, `the columns of the pairs ${JSON.stringify(gaps)}`).toBe(gaps.gap);
+  expect(Math.abs(gaps.cacheToPairs - gaps.gap), `the Cache card and the pairs ${JSON.stringify(gaps)}`).toBeLessThanOrEqual(1);
+  // Nothing stands between the cards but the page gap: the tab holds the Cache card and the one wrapper, and the wrapper holds cards only.
+  expect(gaps.children.filter((n) => n !== 'section' && n !== 'div.pairs')).toEqual([]);
+  expect(gaps.inPairs.length).toBeGreaterThanOrEqual(8);
+  expect(gaps.inPairs.filter((n) => n !== 'card')).toEqual([]);
 });
 
 test('api_005 the help buttons in the captions of Kept out of the log and Device names still open their topics', async ({ page }) => {

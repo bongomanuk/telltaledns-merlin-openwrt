@@ -314,6 +314,7 @@ device_classes = ["camera", "doorbell", "plug", "bulb", "hub", "thermostat", "va
         <li>Manage inline authoritative zones under <b>Manage zones</b> (with optional per-group split horizon), and set <code>default_ttl</code> and <code>auto_ptr</code> under <b>Local DNS defaults</b>.</li>
         <li>To send a domain to your router or another server, use <b>Send a domain to another server</b>.</li>
       </ol>
+      <p>A CNAME to a name that isn't one of your local names (for example a domain you forward to your router) is looked up for the device, and the answer carries the addresses of the name it points to. A name under a zone that the zone doesn't list gets &ldquo;no such name&rdquo;, also where a forwarded domain serves it: zones answer first.</p>
       <p>Each change is previewed in a sentence and a diagram before it's saved, and every name has a <b>Test</b> link to Explain. Entries from config files can be overridden or hidden except file-backed paths (<code>zone.file</code> and <code>[local] hosts_files</code> stay in the config file).</p>
     </div>
     <div class="panel" id="local-file"><h3>Config file</h3>
@@ -392,7 +393,7 @@ action = "refused"      # or "drop"
 exempt = ["127.0.0.0/8", "::1/128"]</code></pre>
   <ul>
     <li>A router or proxy that forwards for a whole network looks like one address and is refused above about 17 queries a second: add it to <code>exempt</code>, or raise <code>queries</code>.</li>
-    <li>Change client discovery and trust settings (<code>[clients]</code>) as an admin under <b>Clients → Discovered → Client discovery &amp; trust</b> (<code>PUT /api/v1/clients-settings/default</code>), allowed networks (<code>[access]</code>) under <b>Settings → System → Allowed networks</b> (<code>PUT /api/v1/access/default</code>; any change that would leave out your own address is refused with 422), and the rate limit under <b>Settings → Query handling → Rate limit</b> (<code>PUT /api/v1/ratelimit/default</code>). A rate-limit change replaces the whole section, so keep <code>127.0.0.0/8</code> and <code>::1/128</code> in the exempt list. <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#who-can-query-and-how-often">Details</a>.</li>
+    <li>Change client discovery and trust settings (<code>[clients]</code>) as an admin under <b>Clients → Discovered → Client discovery &amp; trust</b> (<code>PUT /api/v1/clients-settings/default</code>), allowed networks (<code>[access]</code>) under <b>Settings → Query handling → Allowed networks</b> (<code>PUT /api/v1/access/default</code>; any change that would leave out your own address is refused with 422), and the rate limit under <b>Settings → Query handling → Rate limit</b> (<code>PUT /api/v1/ratelimit/default</code>). A rate-limit change replaces the whole section, so keep <code>127.0.0.0/8</code> and <code>::1/128</code> in the exempt list. <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#who-can-query-and-how-often">Details</a>.</li>
   </ul>
 </section>
 

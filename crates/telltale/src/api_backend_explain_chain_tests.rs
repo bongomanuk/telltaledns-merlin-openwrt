@@ -18,13 +18,18 @@ const EXPLAIN: &str = "/api/v1/explain?name=app.example.org&client=127.0.0.1";
 fn node(privacy_level: u8) -> Node {
     let mut cfg = telltale_config::Config::default();
     cfg.telemetry.qlog.privacy_level = privacy_level;
+    node_with(&cfg, telltale_policy::LocalData::default())
+}
+
+/// [`node`] with the configuration `cfg` and local data.
+fn node_with(cfg: &telltale_config::Config, local: telltale_policy::LocalData) -> Node {
     let n = Node::new(cfg.clone());
     // Any client may ask (the harness's own policy allows no network).
     n.src.pipeline.reload(
-        std::sync::Arc::new(telltale_upstream::Router::default()),
+        std::sync::Arc::new(telltale_upstream::Router::from_config(cfg).unwrap_or_default()),
         crate::pipeline::Policy {
             allowed: crate::pipeline::Policy::open().allowed,
-            ..crate::pipeline::Policy::from_config(&cfg, telltale_policy::LocalData::default())
+            ..crate::pipeline::Policy::from_config(cfg, local)
         },
     );
     n
@@ -124,6 +129,53 @@ async fn flt_007_explain_api_chain_is_hidden_where_names_are_hashed() {
             let note = v["chainNote"].as_str().unwrap_or("");
             assert!(
                 note.contains(&format!("privacy level {level}")),
+                "level {level}: {v}"
+            );
+        }
+    }
+}
+
+/// REQ: FLT-013, DNS-010 (ADR-293) — a local CNAME to a name that is not local data: Explain says
+/// what the target meets, and at a query-log privacy level that hashes names it does not name the
+/// target in its summary, its notes or its route (the same switch that hides a cached answer's
+/// chain).
+#[tokio::test]
+async fn flt_013_explain_names_a_chased_target_only_where_names_are_shown() {
+    let toml = "[[upstream]]\nname = \"u\"\nurl = \"udp://127.0.0.1:9\"\n\
+                [[upstream_group]]\nname = \"default\"\nmembers = [\"u\"]\n";
+    for (level, shown) in [(0, true), (1, false), (2, false), (3, false)] {
+        let mut cfg = telltale_config::Loader::new()
+            .toml_str("t.toml", toml)
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        cfg.telemetry.qlog.privacy_level = level;
+        let mut local = telltale_policy::LocalData::default();
+        local
+            .add("web.home.arpa", "CNAME", "www.target-example.org", 300)
+            .unwrap();
+        let n = node_with(&cfg, local);
+        let url = "/api/v1/explain?name=web.home.arpa&client=127.0.0.1";
+        let (s, v) = n.send("GET", url, &n.admin, None).await;
+        assert_eq!(s, StatusCode::OK, "level {level}: {v}");
+        assert_eq!(v["outcome"], "local", "level {level}: {v}");
+        let summary = v["summary"].as_str().unwrap_or("");
+        assert!(summary.contains("not local data"), "level {level}: {v}");
+        assert!(
+            summary.contains("resolved like any name"),
+            "level {level}: {v}"
+        );
+        // The explanation's own text: the summary, the notes and the route.
+        let text = format!("{summary} {} {}", v["notes"], v["route"]);
+        assert_eq!(
+            text.contains("target-example.org"),
+            shown,
+            "level {level}: {v}"
+        );
+        if !shown {
+            assert!(
+                summary.contains(&format!("privacy level {level}")),
                 "level {level}: {v}"
             );
         }

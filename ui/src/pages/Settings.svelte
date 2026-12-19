@@ -8,6 +8,7 @@
   import { appLink } from '../lib/routes';
   import ErrorNote from '../lib/components/ErrorNote.svelte';
   import HelpButton from '../lib/components/HelpButton.svelte';
+  import GitopsNotice from '../lib/components/GitopsNotice.svelte';
   import ConfigEditor, { type Field } from '../lib/components/ConfigEditor.svelte';
   import Tabs, { activeTab, type TabItem } from '../lib/components/Tabs.svelte';
   import TabPanel from '../lib/components/TabPanel.svelte';
@@ -1132,6 +1133,10 @@
         {/if}
       {/if}
     </section>
+    {#if can('admin')}
+      <!-- REQ: OBS-010, API-002 (M59, ADR-292, ADR-294) — external log shipping & SIEM sinks; an admin's card, so the check stays beside it. -->
+      <LogShippingSinks />
+    {/if}
   {:else if tab === 'cluster' && can('admin')}
     {#if clusterView && !clusterView.enabled}
       <section class="card"><p class="empty">{t('This node runs on its own: staged rollouts need a cluster (see the Cluster page).')}</p></section>
@@ -1394,8 +1399,10 @@
       <p class="muted">Reading the router…</p>
     {/if}
   {:else if tab === 'system'}
+    <!-- REQ: OPS-005, API-005 (ADR-294) — one Git notice for the rows below (they do not draw their own). -->
+    <GitopsNotice role="admin" />
     <div class="grid-2 sys-grid">
-      <section class="card">
+      <section class="card" data-testid="system-card">
         <div class="card-head">
           <h2>{t('System')}<HelpButton id="system" /></h2>
         </div>
@@ -1414,6 +1421,30 @@
         {:else}
           <p class="empty">{t('Loading…')}</p>
         {/if}
+        <!-- REQ: DNS-001 (ADR-236), API-005 (ADR-294) — node-local DNS listening interfaces (config-as-code + UI), a row of this card. -->
+        <ConfigEditor
+          kind="listen_interfaces"
+          path="listen-interfaces"
+          layout="row"
+          singleton
+          role="admin"
+          title={t('Network interfaces')}
+          noun={t('listening interfaces')}
+          fields={listenInterfaceFields}
+          note={listenInterfaceNote}
+          onchanged={() => {
+            api.info().then((i) => (info = i)).catch(() => {});
+            void loadProbes();
+          }}
+          summary={(d) => {
+            const list = Array.isArray(d.interfaces) ? (d.interfaces as string[]) : [];
+            return list.length ? list.join(', ') : t('All interfaces');
+          }}
+        >
+          {#snippet caption()}
+            {t('Applies to this node\'s wildcard DNS listeners only (never replicated across a cluster). In config files, set interface = "..." on [[listen]].')}
+          {/snippet}
+        </ConfigEditor>
         <p class="muted small card-foot"><T ctx="settings" msg={'API reference: <openapi/> (OpenAPI 3.1).'} {openapi} /></p>
       </section>
       <!-- REQ: OPS-004 (ADR-046) -->
@@ -1437,6 +1468,7 @@
                 {#if info.update.notesUrl}<a href={info.update.notesUrl} target="_blank" rel="noreferrer">{t("What's new")}</a>{/if}
               {:else if info.update.state === 'up_to_date'}
                 <span class="badge ok">{t('Up to date')}</span>
+                {#if info.build.channel === 'stable' && info.update.notesUrl}<a href={info.update.notesUrl} target="_blank" rel="noreferrer">{t("What's new")}</a>{/if}
               {:else if info.update.state === 'newer'}
                 {info.update.latest ? t('Newer than the published {channel} build ({version})', { channel: info.build.channel, version: info.update.latest }) : t('Newer than the published {channel} build', { channel: info.build.channel })}
               {:else if info.update.state === 'off'}
@@ -1450,6 +1482,30 @@
               <ErrorNote error={checkError} />
             </dd>
           </dl>
+        {:else}
+          <p class="empty">{t('Loading…')}</p>
+        {/if}
+        <!-- REQ: OPS-004, FLT-004 (ADR-240), API-005 (ADR-294) — the update checks and the outbound proxy are rows of this card, read apart from /system/info. -->
+        <ConfigEditor kind="updates" path="updates-settings" layout="row" singleton role="admin" title={t('Update checks')} noun={t('update check settings')} help="updates" fields={updatesFields}
+          summary={(d) => d.check === false ? t('off') : d.index_url ? String(d.index_url) : t('daily')}
+          onchanged={() => api.info().then((i) => (info = i)).catch(() => {})} />
+        <ConfigEditor
+          kind="outbound_proxy"
+          path="outbound-proxy"
+          layout="row"
+          singleton
+          role="admin"
+          title={t('Outbound proxy')}
+          noun={t('outbound proxy')}
+          fields={outboundProxyFields}
+          note={outboundProxyNote}
+          summary={(d) => (d.proxy ? String(d.proxy) : t('Direct (no proxy)'))}
+        >
+          {#snippet caption()}
+            {t('Carries update checks and URL blocklist downloads across every node in a cluster, with no restart. DNS queries and telltale self-update keep connecting directly. In config files, set [outbound] proxy = "...".')}
+          {/snippet}
+        </ConfigEditor>
+        {#if info}
           <p class="small card-foot" translate="no">{info.update.how}</p>
           <!-- REQ: OPS-014 (ADR-288) — "Update now" for an administrator of a standalone native node, for the newest build on its channel;
                in a cluster the order (replicas first, the primary last) is `telltale ctl upgrade`'s, so the page only says so. -->
@@ -1462,64 +1518,9 @@
               </p>
             {/if}
           {/if}
-        {:else}
-          <p class="empty">{t('Loading…')}</p>
         {/if}
       </section>
     </div>
-    <!-- REQ: DNS-001 (ADR-236) — node-local DNS listening interfaces (config-as-code + UI). -->
-    <ConfigEditor
-      kind="listen_interfaces"
-      path="listen-interfaces"
-      singleton
-      role="admin"
-      title={t('Network interfaces')}
-      noun={t('listening interfaces')}
-      fields={listenInterfaceFields}
-      note={listenInterfaceNote}
-      onchanged={() => {
-        api.info().then((i) => (info = i)).catch(() => {});
-        void loadProbes();
-      }}
-      summary={(d) => {
-        const list = Array.isArray(d.interfaces) ? (d.interfaces as string[]) : [];
-        return list.length ? list.join(', ') : t('All interfaces');
-      }}
-    />
-    <p class="muted small">
-      {t('Applies to this node\'s wildcard DNS listeners only (never replicated across a cluster). In config files, set interface = "..." on [[listen]].')}
-    </p>
-    <!-- REQ: OPS-004, FLT-004 (ADR-240) — outbound HTTP/SOCKS5 proxy (config-as-code + UI). -->
-    <ConfigEditor
-      kind="outbound_proxy"
-      path="outbound-proxy"
-      singleton
-      role="admin"
-      title={t('Outbound proxy')}
-      noun={t('outbound proxy')}
-      fields={outboundProxyFields}
-      note={outboundProxyNote}
-      summary={(d) => (d.proxy ? String(d.proxy) : t('Direct (no proxy)'))}
-    />
-    <p class="muted small">
-      {t('Carries update checks and URL blocklist downloads across every node in a cluster, with no restart. DNS queries and telltale self-update keep connecting directly. In config files, set [outbound] proxy = "...".')}
-    </p>
-    <!-- REQ: API-002 (ADR-284) — `[access]`, `[updates]`, `[probe]` admin-only cluster-shared settings. -->
-    <ConfigEditor kind="access" path="access" singleton role="admin" title={t('Allowed networks')} noun={t('access control settings')} fields={accessFields}
-      summary={(d) => {
-        const list = Array.isArray(d.allowed_networks) ? (d.allowed_networks as string[]) : [];
-        return list.length ? tn('{n} network', '{n} networks', list.length, { n: list.length }) : t('none');
-      }} />
-    <ConfigEditor kind="updates" path="updates-settings" singleton role="admin" title={t('Update checks')} noun={t('update check settings')} help="updates" fields={updatesFields}
-      summary={(d) => d.check === false ? t('off') : d.index_url ? String(d.index_url) : t('daily')}
-      onchanged={() => api.info().then((i) => (info = i)).catch(() => {})} />
-    <ConfigEditor kind="probe" path="probe-settings" singleton role="admin" title={t('Listener probe settings')} noun={t('probe settings')} help="probes" fields={probeFields}
-      summary={(d) => d.enabled === false ? t('off') : t('every {secs} s · cert warn {days} d', { secs: String(d.interval_secs ?? 30), days: String(d.cert_warn_days ?? 14) })}
-      onchanged={() => void loadProbes()} />
-    {#if can('admin')}
-      <!-- REQ: OBS-010, API-002 (M59, ADR-292) — external log shipping & SIEM sinks. -->
-      <LogShippingSinks />
-    {/if}
     <!-- REQ: OBS-020 (ADR-107) — can clients reach each listener? -->
     <section class="card" data-testid="probes">
       <h2>{t('Listener checks')}<HelpButton id="probes" /></h2>
@@ -1557,6 +1558,10 @@
         </div>
       {/if}
       <p class="muted small"><T ctx="settings" msg={"Every 30 s each node asks each of its listeners a question through the listener's own protocol, the way a device would. With HTTPS on the web UI (<apitls/>), it's checked too: compare its SHA-256 fingerprint with the one your browser shows before trusting a self-signed certificate."} {apitls} /></p>
+      <!-- REQ: API-002 (ADR-284), API-005 (ADR-294) — `[probe]`, a row of this card. -->
+      <ConfigEditor kind="probe" path="probe-settings" layout="row" singleton role="admin" title={t('Listener probe settings')} noun={t('probe settings')} help="probes" fields={probeFields}
+        summary={(d) => d.enabled === false ? t('off') : t('every {secs} s · cert warn {days} d', { secs: String(d.interval_secs ?? 30), days: String(d.cert_warn_days ?? 14) })}
+        onchanged={() => void loadProbes()} />
     </section>
     <section class="card" data-testid="changes-list">
       <h2>{t('Changes')}<HelpButton id="change-markers" /></h2>
@@ -1617,25 +1622,31 @@
       {#if changeList?.missingNodes?.length}<p class="muted small">{t('Not answering: {nodes}.', { nodes: changeList.missingNodes.join(', ') })}</p>{/if}
       <p class="muted small">{t('The last 200 configuration versions, builds, restarts, list refreshes, rollouts, maintenance, pauses, cache flushes, upstreams benched or recovered, and notes, from every node. Each node keeps 90 days.')} {t('Shown {n} at a time by default.', { n: num(CHANGE_SIZES[0]) })}</p>
     </section>
-    {#if can('admin')}
-      <!-- REQ: OPS-011 (ADR-156) — one redacted file for a bug report. -->
-      <SupportPackage />
-    {/if}
   {:else if tab === 'queries'}
+    <!-- REQ: OPS-005, API-005 (ADR-294) — one Git notice for the editors below (they do not draw their own). -->
+    <GitopsNotice />
     <!-- REQ: DNS-006 (T6.15) — the cache has its own page now. -->
     <section class="card">
       <h2>{t('Cache')}</h2>
       <p class="small"><T ctx="settings" msg={"Hit rates, what's cached, settings, lookups, and flushing are on the <cachepage>Cache page</cachepage>."} {cachepage} /></p>
     </section>
+    <!-- REQ: API-005 (ADR-294) — in pairs on a wide screen, one column on a phone. -->
+    <div class="grid-2 pairs">
     <!-- REQ: DNS-014 (review 01 q1) — the per-client rate limit, adjustable here and in the config file. -->
-    <ConfigEditor kind="ratelimit" path="ratelimit" singleton title={t('Rate limit')} noun={t('rate limit')} fields={rateLimitFields}
+    <ConfigEditor kind="ratelimit" path="ratelimit" singleton quiet title={t('Rate limit')} noun={t('rate limit')} fields={rateLimitFields}
       summary={(d) => (d.enabled === false ? t('off') : t('{queries} queries per {secs} s per client, then {action}', { queries: String(d.queries), secs: String(d.window_secs), action: String(d.action) }))}>
       {#snippet caption()}
         {t('One client is one address (IPv6: one /64). A router or proxy that forwards for a whole network looks like one client: add it to "Never limited", or raise the number. A change applies at once and every client\'s count starts over.')}
       {/snippet}
     </ConfigEditor>
+    <!-- REQ: API-002 (ADR-284) — `[access]` admin-only cluster-shared settings, beside the rate limit. -->
+    <ConfigEditor kind="access" path="access" singleton quiet role="admin" title={t('Allowed networks')} noun={t('access control settings')} fields={accessFields}
+      summary={(d) => {
+        const list = Array.isArray(d.allowed_networks) ? (d.allowed_networks as string[]) : [];
+        return list.length ? tn('{n} network', '{n} networks', list.length, { n: list.length }) : t('none');
+      }} />
     <!-- REQ: OBS-022 (T12.1) — names and devices kept out of the query log and analytics. -->
-    <ConfigEditor kind="exclusions" path="exclusions" singleton title={t('Kept out of the log')} noun={t('exclusions')} fields={exclusionFields}
+    <ConfigEditor kind="exclusions" quiet path="exclusions" singleton title={t('Kept out of the log')} noun={t('exclusions')} fields={exclusionFields}
       summary={(d) => {
         const n = (k: string) => (Array.isArray(d[k]) ? (d[k] as unknown[]).length : 0);
         if (n('names') + n('clients') === 0) return t('nothing excluded');
@@ -1648,7 +1659,7 @@
       {/snippet}
     </ConfigEditor>
     <!-- REQ: API-015 (T48.1) — device names from reverse DNS. -->
-    <ConfigEditor kind="reverse_dns" path="reverse-dns" singleton title={t('Device names from reverse DNS')} noun={t('reverse-DNS settings')} fields={reverseDnsFields}
+    <ConfigEditor kind="reverse_dns" quiet path="reverse-dns" singleton title={t('Device names from reverse DNS')} noun={t('reverse-DNS settings')} fields={reverseDnsFields}
       help="reverse-dns"
       summary={(d) => {
         const n = Array.isArray(d.networks) ? (d.networks as unknown[]).length : 0;
@@ -1660,7 +1671,7 @@
       {/snippet}
     </ConfigEditor>
     <!-- REQ: OBS-024 (T13.1) — change simulation's switches and bounds. -->
-    <ConfigEditor kind="simulate" path="simulate-settings" singleton title={t('Change simulation')} noun={t('simulation settings')} fields={simulateFields}
+    <ConfigEditor kind="simulate" quiet path="simulate-settings" singleton title={t('Change simulation')} noun={t('simulation settings')} fields={simulateFields}
       help="simulate"
       summary={(d) =>
         d.enabled === false
@@ -1673,12 +1684,13 @@
       {/snippet}
     </ConfigEditor>
     <!-- REQ: DNS-011, DNS-019, OBS-026, API-002 (ADR-284) — `[dnssec]`, `[special]`, `[slo]`. -->
-    <ConfigEditor kind="dnssec" path="dnssec" singleton role="admin" title={t('DNSSEC validation')} noun={t('DNSSEC settings')} fields={dnssecFields}
+    <ConfigEditor kind="dnssec" path="dnssec" singleton quiet role="admin" title={t('DNSSEC validation')} noun={t('DNSSEC settings')} fields={dnssecFields}
       summary={(d) => (d.mode && d.mode !== 'off' ? String(d.mode) : t('off'))} />
-    <ConfigEditor kind="special" path="special" singleton title={t('Special names')} noun={t('special-name settings')} fields={specialFields}
+    <ConfigEditor kind="special" quiet path="special" singleton title={t('Special names')} noun={t('special-name settings')} fields={specialFields}
       summary={(d) => [d.block_firefox_canary !== false ? t('Firefox canary') : '', d.private_ptr_nxdomain !== false ? t('private PTR') : '', d.localhost !== false ? t('localhost') : '', d.refuse_chaos !== false ? t('CHAOS') : '', d.resolver_arpa !== false ? t('resolver.arpa') : ''].filter(Boolean).join(' · ') || t('all off')} />
-    <ConfigEditor kind="slo" path="slo-settings" singleton title={t('Service level objectives (SLO)')} noun={t('SLO settings')} fields={sloFields}
+    <ConfigEditor kind="slo" quiet path="slo-settings" singleton title={t('Service level objectives (SLO)')} noun={t('SLO settings')} fields={sloFields}
       summary={(d) => d.enabled === false ? t('off') : t('{avail}% availability · {lat}% ≤ {ms} ms ({days} d)', { avail: String(d.availability_target ?? 99.9), lat: String(d.latency_target ?? 99), ms: String(d.latency_ms ?? 250), days: String(d.window_days ?? 30) })} />
+    </div>
   {:else if tab === 'backup' && can('admin')}
     <!-- REQ: API-007 (T6.7) — moved here from the System tab. -->
     <!-- REQ: API-014 (T47.3) — the two apart, and the export and import card below the backup. -->
@@ -1696,6 +1708,8 @@
       </p>
     </section>
     <SettingsTransferStub />
+    <!-- REQ: OPS-011 (ADR-156, ADR-294) — one redacted file for a bug report. -->
+    <SupportPackage />
   {/if}
   </TabPanel>
 </div>
@@ -1823,6 +1837,11 @@
   }
   .foot {
     margin-top: 10px;
+  }
+  /* REQ: API-005 (ADR-294) — Query handling: at most two columns (of at least 380 px), so a pair stays a pair on a wide screen. */
+  .pairs {
+    grid-template-columns: repeat(auto-fit, minmax(max(min(100%, 380px), calc((100% - var(--gap) - 1px) / 2)), 1fr));
+    align-items: start;
   }
   .sys-grid .card {
     display: flex;

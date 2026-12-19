@@ -829,10 +829,10 @@ test('obs_038 a sweep is muted on its own and a storm-only mute is pointed out',
   }
 });
 
-// REQ: OPS-011 (ADR-156) — Settings → System → Support package: a preview of what it would hold, a
+// REQ: OPS-011 (ADR-156) — Settings → Backup & restore → Support package: a preview of what it would hold, a
 // download that is a real gzip, and a pseudonym map that can be fetched once.
 test('ops_011 support package', async () => {
-  await page.goto('/#/settings?tab=system');
+  await page.goto('/#/settings?tab=backup');
   const card = page.getByTestId('support-package');
   await expect(card).toBeVisible();
   await expect(card.getByTestId('level-strict')).toBeChecked();
@@ -865,7 +865,7 @@ test('ops_011 support package', async () => {
 // is switched off with it (the names never leave their nodes), and a node that is on its own says so
 // instead of making a package. (The cluster itself is `deploy/cluster/e2e.sh`.)
 test('ops_011 support package for the whole cluster', async () => {
-  await page.goto('/#/settings?tab=system');
+  await page.goto('/#/settings?tab=backup');
   const card = page.getByTestId('support-package');
   await card.getByTestId('keep-map').check();
   await card.getByTestId('cluster').check();
@@ -935,7 +935,7 @@ test('admins add users; viewers see less', async () => {
   await page.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(page.locator('main table')).toContainText(VIEWER.user);
   // REQ: API-006 — the change is in the audit log, and the chain verifies.
-  await page.getByRole('tab', { name: 'Audit log' }).click();
+  await page.getByRole('tab', { name: 'Audit & logs' }).click();
   await expect(page.locator('table.audit tbody tr').first()).toContainText('user.create');
   await expect(page.locator('table.audit tbody tr').first()).toContainText(VIEWER.user);
   await page.getByRole('button', { name: 'Verify chain' }).click();
@@ -951,7 +951,7 @@ test('admins add users; viewers see less', async () => {
   await expect(page.getByRole('tab', { name: 'Account' })).toHaveAttribute('aria-selected', 'true');
   await expect(page.getByRole('tab', { name: 'API tokens' })).toBeVisible();
   await expect(page.getByRole('tab', { name: 'Users' })).toHaveCount(0);
-  await expect(page.getByRole('tab', { name: 'Audit log' })).toHaveCount(0);
+  await expect(page.getByRole('tab', { name: 'Audit & logs' })).toHaveCount(0);
   expect((await page.request.get('/api/v1/users')).status()).toBe(403);
   await page.getByRole('button', { name: 'Sign out' }).click();
   await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
@@ -1625,6 +1625,20 @@ test('api_011 names on my network: wizards, DNS, and the API', async () => {
   expect((await r.delete('/api/v1/forwards/corp.example', { headers: h })).status()).toBe(200);
   expect((await r.delete('/api/v1/records/nas.home.arpa', { headers: h })).status()).toBe(200);
   expect(await query('nas.home.arpa').catch(() => -1)).not.toBe(0);
+});
+
+// REQ: DNS-010 (ADR-293) — a CNAME in the form says that a target which is not one of the local names is looked up for the
+// device, with the value typed; an address record shows no such line.
+test('dns_010 the add-a-name form says a CNAME to another name is looked up', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto('/#/local-dns');
+  await page.getByRole('button', { name: 'Add a name', exact: true }).click();
+  const hint = page.getByText('is not one of your names, TelltaleDNS looks it up for the device');
+  await expect(hint).toHaveCount(0);
+  await page.locator('select[name="type"]').selectOption('CNAME');
+  await page.locator('input[name="value"]').fill('abc-01.ad.example.com');
+  await expect(hint).toContainText('If abc-01.ad.example.com is not one of your names');
+  await page.keyboard.press('Escape');
 });
 
 // REQ: API-011, FLT-013 (ADR-199, GitHub issue #114) — when a client group's own upstream servers chose the upstream group, the

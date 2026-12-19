@@ -442,7 +442,7 @@ test('api_002 an operator\'s Settings draws no editor for the kinds only an admi
   await page.goto('/');
   await page.goto('/#/settings?tab=system');
   await expect(page.getByTestId('editor-listen_interfaces')).toBeVisible();
-  for (const kind of ['access', 'updates', 'probe']) await expect(page.getByTestId(`editor-${kind}`)).toHaveCount(0);
+  for (const kind of ['updates', 'probe']) await expect(page.getByTestId(`editor-${kind}`)).toHaveCount(0);
   await page.goto('/#/settings?tab=tokens');
   await expect(page.getByRole('heading', { name: 'API tokens' })).toBeVisible();
   await expect(page.getByTestId('editor-agents')).toHaveCount(0);
@@ -451,6 +451,8 @@ test('api_002 an operator\'s Settings draws no editor for the kinds only an admi
   await expect(page.getByTestId('editor-clients_settings')).toHaveCount(0);
   await page.goto('/#/settings?tab=queries');
   await expect(page.getByTestId('editor-ratelimit').getByRole('button', { name: 'Edit', exact: true })).toBeVisible();
+  // M61 — Allowed networks sits beside Rate limit, for an administrator: nothing is drawn or read for an operator.
+  await expect(page.getByTestId('editor-access')).toHaveCount(0);
   await expect(page.getByTestId('editor-dnssec').getByTestId('entry-row')).toHaveCount(1);
   await expect(page.getByTestId('editor-dnssec').getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0);
   // Nothing was asked for the kinds that are left out.

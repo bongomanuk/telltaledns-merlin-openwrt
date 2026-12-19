@@ -1152,3 +1152,70 @@ async fn ups_011_a_simulation_starts_no_plugin_upstream() {
         "a socket directory was made"
     );
 }
+
+// REQ: DNS-010, FLT-007, OBS-024 (ADR-293) — a logged query for a name that is a local CNAME to a
+// name elsewhere is decided on the target, as the pipeline does: a rule or list for the target
+// blocks it, a route for the target changes the route, and a rule for the name asked changes
+// nothing (local data is not filtered).
+#[test]
+fn dns_010_the_simulation_decides_a_chased_cname_on_its_target() {
+    let _s = serial();
+    let rec =
+        "[[record]]\nname = \"app.home.arpa\"\ntype = \"CNAME\"\nvalue = \"tracker.example\"\n";
+    let lab = Lab::new(rec);
+    lab.log("app.home.arpa", 7, 6, t0_s(), false);
+    let tally = |extra: &str| {
+        lab.simulate(lab.candidate(&format!("{rec}{extra}")))
+            .finish(None)
+    };
+    let s = tally("[[list]]\nname = \"new\"\nrules = [\"||tracker.example^\"]\n");
+    assert_eq!(s.newly_blocked.queries, 6);
+    assert_eq!(s.newly_blocked.top_names[0].name, "app.home.arpa");
+    let s = tally("[[route]]\nmatch_suffix = [\"tracker.example\"]\nupstream_group = \"lan\"\n");
+    assert_eq!(s.changed_route.queries, 6);
+    let s = tally("[[list]]\nname = \"new\"\nrules = [\"||app.home.arpa^\"]\n");
+    assert_eq!(s.unchanged, 6, "the name asked is not filtered");
+    let s = tally("");
+    assert_eq!(s.unchanged, 6);
+}
+
+// REQ: DNS-010, FLT-005, OBS-024 (ADR-293) — a quick rule for a chased target blocks it in the
+// simulation, as it does in the pipeline, and a chain too long to follow is decided on nothing: a
+// rule for the name it ends at changes no answer (the pipeline answers SERVFAIL for the chain).
+#[test]
+fn dns_010_the_simulation_applies_a_quick_rule_and_leaves_a_too_long_chain_alone() {
+    let _s = serial();
+    let rec =
+        "[[record]]\nname = \"app.home.arpa\"\ntype = \"CNAME\"\nvalue = \"tracker.example\"\n";
+    let lab = Lab::new(rec);
+    lab.log("app.home.arpa", 7, 6, t0_s(), false);
+    let s = lab
+        .simulate(lab.candidate(&format!(
+            "{rec}[[rule]]\nid = \"qb\"\naction = \"block\"\ndomain = \"tracker.example\"\n"
+        )))
+        .finish(None);
+    assert_eq!(s.newly_blocked.queries, 6);
+    let mut long = String::new();
+    for i in 0..9 {
+        let to = if i == 8 {
+            "far.example".to_owned()
+        } else {
+            format!("h{}.home.arpa", i + 1)
+        };
+        std::fmt::Write::write_fmt(
+            &mut long,
+            format_args!(
+                "[[record]]\nname = \"h{i}.home.arpa\"\ntype = \"CNAME\"\nvalue = \"{to}\"\n"
+            ),
+        )
+        .unwrap();
+    }
+    let lab = Lab::new(&long);
+    lab.log("h0.home.arpa", 7, 6, t0_s(), false);
+    let s = lab
+        .simulate(lab.candidate(&format!(
+            "{long}[[list]]\nname = \"new\"\nrules = [\"||far.example^\"]\n"
+        )))
+        .finish(None);
+    assert_eq!(s.unchanged, 6);
+}

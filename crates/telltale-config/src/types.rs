@@ -112,12 +112,66 @@ impl PemString {
                 u32::from(c)
             ));
         }
-        Ok(Self(s))
+        Ok(Self(normalize_pem_text(&s)))
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// REQ: OBS-010, API-002 (T59.6, ADR-292) — PEM text in the one form it is kept in: text that
+/// holds a `-----BEGIN ` marker has CRLF read as LF, no space or line break before or after it, and
+/// one line break at the end; one that arrived on one line is first reflowed into lines
+/// ([`reflow_one_line_pem`]). Anything else is returned as it was written. The same text is the
+/// same however it was pasted or read back, so a value written back as it was read is the value
+/// stored.
+#[must_use]
+pub fn normalize_pem_text(s: &str) -> String {
+    if let Some(lines) = reflow_one_line_pem(s) {
+        return lines;
+    }
+    if s.contains("-----BEGIN ") && s.contains("-----END ") {
+        return format!("{}\n", s.replace("\r\n", "\n").trim());
+    }
+    s.to_owned()
+}
+
+/// REQ: OBS-010 (T59.6, ADR-292) — PEM text that arrived on one line (a single-line input drops
+/// the line breaks of what is pasted into it) as the usual lines: the `-----BEGIN x-----` and
+/// `-----END x-----` lines with the base64 between them in lines of 64 characters. `None` when
+/// the text already has line breaks, or doesn't hold complete BEGIN/END pairs, so it is kept as
+/// it was written and fails later, where a PEM is parsed.
+fn reflow_one_line_pem(s: &str) -> Option<String> {
+    const BEGIN: &str = "-----BEGIN ";
+    const END: &str = "-----END ";
+    const DASHES: &str = "-----";
+    if s.contains(['\n', '\r']) || !s.contains(BEGIN) {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len() + s.len() / 32);
+    let mut rest = s.trim();
+    while !rest.is_empty() {
+        let after = rest.strip_prefix(BEGIN)?;
+        let (label, after) = after.split_once(DASHES)?;
+        let (body, after) = after.split_once(END)?;
+        let after = after.strip_prefix(label)?.strip_prefix(DASHES)?;
+        let body: Vec<char> = body.chars().filter(|c| !c.is_whitespace()).collect();
+        out.push_str(BEGIN);
+        out.push_str(label);
+        out.push_str(DASHES);
+        out.push('\n');
+        for line in body.chunks(64) {
+            out.extend(line);
+            out.push('\n');
+        }
+        out.push_str(END);
+        out.push_str(label);
+        out.push_str(DASHES);
+        out.push('\n');
+        rest = after.trim_start();
+    }
+    Some(out)
 }
 
 impl Deref for PemString {
@@ -133,9 +187,11 @@ impl AsRef<str> for PemString {
     }
 }
 
+/// REQ: OBS-010, API-005 (ADR-292) — `Debug` prints the length only: a `PemString` can be a
+/// private key, and `SinkConfig` (which derives `Debug`) holds one.
 impl fmt::Debug for PemString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.0, f)
+        write!(f, "PemString({} bytes)", self.0.len())
     }
 }
 
@@ -900,6 +956,79 @@ mod rfc3339_tests {
             ("  2026-10-05T21:30:00Z  ", 1_791_235_800),
         ] {
             assert_eq!(parse_rfc3339(text), Some(want), "{text}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod pem_tests {
+    use super::PemString;
+
+    const BODY: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDKEYTEXTMARKERab\
+                        cdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ=";
+
+    /// REQ: OBS-010 (T59.6, ADR-292) — a PEM pasted into a single-line input arrives on one line,
+    /// with or without spaces where the line breaks were; it is read as the usual lines.
+    #[test]
+    fn obs_010_a_one_line_pem_is_read_as_lines() {
+        let want = {
+            let mut s = String::from("-----BEGIN PRIVATE KEY-----\n");
+            let chars: Vec<char> = BODY.chars().collect();
+            for line in chars.chunks(64) {
+                s.extend(line);
+                s.push('\n');
+            }
+            s.push_str("-----END PRIVATE KEY-----\n");
+            s
+        };
+        for one_line in [
+            format!("-----BEGIN PRIVATE KEY-----{BODY}-----END PRIVATE KEY-----"),
+            format!("-----BEGIN PRIVATE KEY----- {BODY} -----END PRIVATE KEY-----"),
+            format!("  -----BEGIN PRIVATE KEY----- {BODY} -----END PRIVATE KEY-----  "),
+        ] {
+            assert_eq!(PemString::new(one_line).unwrap().as_str(), want);
+        }
+        // Already in lines: kept as written.
+        assert_eq!(PemString::new(want.clone()).unwrap().as_str(), want);
+        // Not a complete pair, or not PEM at all: kept as written.
+        for odd in ["-----BEGIN PRIVATE KEY----- abc", "(hidden)", ""] {
+            assert_eq!(PemString::new(odd).unwrap().as_str(), odd);
+        }
+        // Two blocks on one line stay two blocks.
+        let two = "-----BEGIN CERTIFICATE-----AAAA-----END CERTIFICATE----- -----BEGIN CERTIFICATE-----BBBB-----END CERTIFICATE-----";
+        assert_eq!(
+            PemString::new(two).unwrap().as_str(),
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n"
+        );
+    }
+
+    /// REQ: OBS-010, API-005 (ADR-292) — `Debug` shows a length, never the text.
+    #[test]
+    fn obs_010_pem_string_debug_is_the_length_only() {
+        let p =
+            PemString::new("-----BEGIN PRIVATE KEY-----\nSECRETTEXT\n-----END PRIVATE KEY-----\n")
+                .unwrap();
+        let d = format!("{p:?}");
+        assert!(!d.contains("SECRETTEXT"), "{d}");
+        assert!(d.contains("bytes"), "{d}");
+    }
+
+    /// REQ: OBS-010, API-002 (T59.6, ADR-292) — PEM text has one form: the same text with or
+    /// without a line break at its end, with CRLF, or with spaces around it is the same value, so
+    /// a certificate written back as it was read is the one stored.
+    #[test]
+    fn obs_010_pem_text_is_kept_in_one_form() {
+        let want = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        for text in [
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n\n\n",
+            "\n  -----BEGIN CERTIFICATE-----\r\nAAAA\r\n-----END CERTIFICATE-----\r\n  ",
+        ] {
+            assert_eq!(PemString::new(text).unwrap().as_str(), want, "{text:?}");
+            assert_eq!(super::normalize_pem_text(text), want, "{text:?}");
+            // Once normalised, it stays as it is.
+            assert_eq!(super::normalize_pem_text(want), want);
         }
     }
 }

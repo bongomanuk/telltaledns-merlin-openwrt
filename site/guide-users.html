@@ -292,7 +292,7 @@ tls = { self_signed = true }      # or: tls = { cert = "/etc/telltale/api.crt", 
     <li><b>Sessions</b> end after 7 days, or after a day unused. Signing in to the web UI sets an <code>HttpOnly; SameSite=Strict</code> cookie (<code>Secure</code> over HTTPS).</li>
     <li><b>Lockout:</b> after 5 failed sign-ins for a username or from an address, through the sign-in form or HTTP Basic alike, each further attempt waits 30 s, doubling up to 15 minutes (HTTP 429). A successful sign-in clears the count.</li>
     <li><b>Busy:</b> at most four password checks run at once. Beyond that a sign-in is answered 503 with <code>Retry-After: 1</code>, which doesn't count as a failed sign-in, and DNS keeps answering.</li>
-    <li><b>Audit log:</b> every sign-in, lockout, and change to users, passwords, two-factor sign-in, and tokens is recorded. Admins see it under <b>Settings → Audit log</b>, where <b>Filter</b> narrows the entries loaded so far by actor, address, action, target, reason or details (<b>Older</b> loads more).</li>
+    <li><b>Audit log:</b> every sign-in, lockout, and change to users, passwords, two-factor sign-in, and tokens is recorded. Admins see it under <b>Settings → Audit &amp; logs</b>, where <b>Filter</b> narrows the entries loaded so far by actor, address, action, target, reason or details (<b>Older</b> loads more).</li>
   </ul>
 <pre><code>[auth]
 totp_required_roles = ["admin"]

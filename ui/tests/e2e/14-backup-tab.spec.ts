@@ -47,7 +47,7 @@ test('api_007 an admin finds Backup & restore as the last tab, after Cluster', a
   await page.goto('/#/settings');
   await expect(page.getByRole('tab', { name: BACKUP_TAB })).toBeVisible();
   const names = (await page.getByRole('tablist', { name: 'Settings' }).getByRole('tab').allTextContents()).map((s) => s.trim());
-  expect(names.slice(-2), `the tabs: ${names.join(', ')}`).toEqual(['Cluster', BACKUP_TAB]);
+  expect(names, `the tabs: ${names.join(', ')}`).toEqual(['Account', 'API tokens', 'Users', 'System', 'Audit & logs', 'Query handling', 'Cluster', BACKUP_TAB]);
 });
 
 test('api_007 the Backup & restore tab holds the backup card, and its button downloads a backup', async ({ page }) => {
@@ -72,15 +72,17 @@ test('api_007 the Backup & restore tab holds the backup card, and its button dow
   await expect(page.getByTestId('backup-tab')).toBeVisible();
 });
 
-test('api_007 the System tab no longer holds the backup, and still holds the support package', async ({ page }) => {
+test('api_007 the System tab holds neither the backup nor the support package: Backup & restore holds both', async ({ page }) => {
   await signIn(page);
   await page.goto('/#/settings?tab=system');
-  // Both cards drawn after the update card, where the backup card used to be.
   await expect(page.getByTestId('updates')).toBeVisible();
-  await expect(page.getByTestId('support-package')).toBeVisible();
+  await expect(page.getByTestId('support-package')).toHaveCount(0);
   await expect(page.getByRole('link', { name: 'Download a backup' })).toHaveCount(0);
   await expect(page.locator('a[href="/api/v1/backup"]')).toHaveCount(0);
   await expect(page.getByTestId('backup-tab')).toHaveCount(0);
+  await page.goto('/#/settings?tab=backup');
+  await expect(page.getByTestId('backup-tab')).toBeVisible();
+  await expect(page.getByTestId('support-package')).toBeVisible();
 });
 
 for (const role of ['operator', 'viewer'] as const) {

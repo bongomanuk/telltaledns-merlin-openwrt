@@ -77,8 +77,8 @@ const PAGES: Record<string, string[]> = {
   '/clients?tab=workloads': ['kubernetes_map', 'kubernetes_settings'],
   '/settings?tab=tokens': ['agents'],
   '/settings?tab=cluster': ['rollout', 'drill'],
-  '/settings?tab=system': ['listen_interfaces', 'outbound_proxy', 'access', 'updates', 'probe'],
-  '/settings?tab=queries': ['ratelimit', 'exclusions', 'reverse_dns', 'simulate', 'dnssec', 'special', 'slo'],
+  '/settings?tab=system': ['listen_interfaces', 'outbound_proxy', 'updates', 'probe'],
+  '/settings?tab=queries': ['ratelimit', 'access', 'exclusions', 'reverse_dns', 'simulate', 'dnssec', 'special', 'slo'],
 };
 const KINDS = Object.values(PAGES).flat();
 const nameOf = (kind: string, source: Source) => `${kind.replace(/_/g, '-')}-${source}`;
@@ -143,8 +143,8 @@ test.beforeAll(async ({ browser }) => {
   await context.close();
 });
 
-const row = (page: Page, kind: string, source: Source): Locator =>
-  page.getByTestId(`editor-${kind}`).getByTestId('entry-row').filter({ has: page.locator('strong', { hasText: new RegExp(`^${nameOf(kind, source)}$`) }) });
+// REQ: API-005 (ADR-294) — a row is found by its entry's name (`data-entry`), as the one-line layout prints its title, not the name.
+const row = (page: Page, kind: string, source: Source): Locator => page.getByTestId(`editor-${kind}`).locator(`[data-testid="entry-row"][data-entry="${nameOf(kind, source)}"]`);
 
 /** Opens a page and waits until every editor it hosts shows its rows. */
 async function visit(page: Page, hash: string, query = '') {
@@ -326,7 +326,7 @@ for (const [name, query] of [
     await page.setViewportSize({ width: 360, height: 740 });
     await answer(page);
     await signIn(page);
-    for (const hash of ['/upstreams', '/settings?tab=queries', '/clients?tab=discovered']) {
+    for (const hash of ['/upstreams', '/settings?tab=queries', '/settings?tab=system', '/clients?tab=discovered']) {
       await visit(page, hash, query);
       for (const kind of PAGES[hash]) {
         for (const source of ['override', 'hidden'] as const) {

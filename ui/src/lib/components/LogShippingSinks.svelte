@@ -117,6 +117,8 @@
     : null;
 
   const QAA = ['queries', 'audit', 'anomalies'];
+  const HOOK = 'https://collector.local/ingest';
+  const SIEM = 'tls://siem.local:6514';
   const p = (name: string, title: string, url: string, description: string, values: Rec): PresetOption => ({
     name, title, url, description, configured: false, values,
   });
@@ -127,10 +129,10 @@
     w('loki', L.loki, 'https://loki.local:3100/loki/api/v1/push', L.loki, 'loki', { labels: { service: 'telltaledns' } }),
     w('elastic', L.elastic_bulk, 'https://elastic.local:9200/_bulk', '_bulk', 'elastic_bulk', { token_scheme: 'ApiKey', index: 'telltaledns-logs' }),
     w('otlp-logs', L.otlp_logs, 'https://otel-collector.local:4318/v1/logs', L.otlp_logs, 'otlp_logs', { streams: [...QAA, 'annotations'] }),
-    p('syslog-json', 'Syslog (JSON)', '', 'TLS / TCP / UDP', { type: 'syslog', format: 'json', address: 'tls://siem.local:6514', facility: 16, streams: ['queries', 'audit'] }),
-    p('syslog-cef', 'Syslog (CEF)', '', 'Sentinel / QRadar / Wazuh', { type: 'syslog', format: 'cef', address: 'tls://siem.local:6514', facility: 16, streams: QAA }),
+    p('syslog-json', 'Syslog (JSON)', '', 'TLS / TCP / UDP', { type: 'syslog', format: 'json', address: SIEM, facility: 16, streams: ['queries', 'audit'] }),
+    p('syslog-cef', 'Syslog (CEF)', '', 'Sentinel / QRadar / Wazuh', { type: 'syslog', format: 'cef', address: SIEM, facility: 16, streams: QAA }),
     p('stdout-jsonl', t('Container stdout'), '', 'NDJSON', { type: 'stdout', format: 'json_lines', streams: ['queries', 'audit'] }),
-    w('webhook-jsonl', t('HTTP Webhook'), 'https://collector.local/ingest', L.json_lines, 'json_lines', { streams: ['queries'] }),
+    w('webhook-jsonl', t('HTTP Webhook'), HOOK, L.json_lines, 'json_lines', { streams: ['queries'] }),
   ];
 
   const F = (key: string, label: string, type: Field['type'], extra?: Partial<Field>): Field => ({ key, label, type, ...extra });
@@ -139,18 +141,18 @@
   const adv: Partial<Field> = { advanced: true };
   const netAdv: Partial<Field> = { advanced: true, showIf: isNet };
   const httpAdv: Partial<Field> = { advanced: true, showIf: isHttp };
-  const pemAdv: Partial<Field> = { ...netAdv, toText: (v) => (typeof v === 'string' ? v : ''), fromText: (s) => s.trim() || undefined };
+  const pemAdv: Partial<Field> = { ...netAdv, toText: (v) => (typeof v === 'string' ? v : ''), fromText: (s) => (s.trim() ? s : undefined) };
   const fields: Field[] = [
     F('type', t('Transport'), 'select', { options: ['webhook', 'syslog', 'stdout'], optionLabels: { webhook: t('HTTP / Webhook'), syslog: 'Syslog', stdout: t('Container stdout') }, initial: 'webhook' }),
     F('format', t('Format'), 'select', { optionsFor: (v) => FORMATS[kindOf(v)] ?? FORMATS.webhook, optionLabels: L, initial: 'json_lines' }),
     F('enabled', t('Enabled'), 'bool', { defaultTrue: true, initial: true }),
     F('streams', t('Streams'), 'multi', { options: ['queries', 'audit', 'anomalies', 'annotations'], optionLabels: { queries: t('DNS queries'), audit: t('Audit log'), anomalies: t('Anomalies'), annotations: t('Annotations') }, initial: ['queries'] }),
-    F('url', 'URL', 'text', http),
-    F('address', t('Address'), 'text', sys),
+    F('url', 'URL', 'text', { ...http, placeholder: HOOK }),
+    F('address', t('Address'), 'text', { ...sys, placeholder: SIEM }),
     F('token', t('Auth token'), 'secret', http),
-    F('token_scheme', t('Auth scheme'), 'text', http),
+    F('token_scheme', t('Auth scheme'), 'text', { ...http, placeholder: 'Bearer' }),
     F('compression', t('Compression'), 'select', { options: ['none', 'gzip', 'zstd'], ...http }),
-    F('facility', t('Facility (0–23)'), 'number', sys),
+    F('facility', t('Facility (0–23)'), 'number', { ...sys, placeholder: '16' }),
     F('index', t('Index'), 'text', { showIf: isIdx }),
     F('source', t('Source'), 'text', { showIf: isHec }),
     F('sourcetype', 'Sourcetype', 'text', { showIf: isHec }),
@@ -158,23 +160,23 @@
     F('headers', t('Headers (Name: Value)'), 'lines', { ...http, toText: (v) => fmtMap(v, ': '), fromText: (s) => parseMap(s, ':') }),
     F('tls_ca_pem', t('Private CA (PEM)'), 'lines', pemAdv),
     F('tls_cert_pem', t('Client cert (PEM)'), 'lines', pemAdv),
-    F('tls_key_pem', t('Client key (PEM)'), 'lines', pemAdv),
+    F('tls_key_pem', t('Client key (PEM)'), 'secret', netAdv),
     F('tls_cert_file', t('Client cert file'), 'text', netAdv),
     F('tls_key_file', t('Client key file'), 'text', netAdv),
     F('tls_server_name', t('TLS server name'), 'text', netAdv),
-    F('token_file', t('Token file'), 'text', httpAdv),
+    F('token_file', t('Token file'), 'text', { ...httpAdv, placeholder: '/run/secrets/siem-token' }),
     F('headers_file', t('Headers file'), 'text', httpAdv),
     F('use_proxy', t('Use outbound proxy'), 'bool', httpAdv),
     F('node_only', t('This node only'), 'bool', adv),
-    F('batch', t('Batch size'), 'number', { ...adv, showIf: notOut }),
-    F('flush_secs', t('Flush interval (s)'), 'number', { ...adv, showIf: notOut }),
-    F('max_buffer', t('Queue cap'), 'number', adv),
-    F('spill_max_bytes', t('Disk spill cap (bytes)'), 'number', httpAdv),
-    F('statuses', t('Statuses'), 'multi', { options: ['blocked', 'allowed', 'error', 'cached', 'local', 'forwarded'], omitEmpty: true, ...adv }),
-    F('rcodes', 'Rcodes', 'lines', { ...adv, toText: (v) => (Array.isArray(v) ? v.join('\n') : ''), fromText: (s) => { const l = s.split('\n').map((x) => x.trim().toUpperCase()).filter(Boolean); return l.length ? l : undefined; } }),
+    F('batch', t('Batch size'), 'number', { ...adv, showIf: notOut, placeholder: '500' }),
+    F('flush_secs', t('Flush interval (s)'), 'number', { ...adv, showIf: notOut, placeholder: '2' }),
+    F('max_buffer', t('Queue cap'), 'number', { ...adv, placeholder: '10000' }),
+    F('spill_max_bytes', t('Disk spill cap (bytes)'), 'number', { ...httpAdv, placeholder: '0' }),
+    F('statuses', t('Statuses'), 'multi', { options: ['blocked', 'cached', 'forwarded', 'local', 'special', 'stale', 'refreshed', 'refused', 'rate_limited', 'malformed', 'servfail', 'dropped'], omitEmpty: true, ...adv }),
+    F('rcodes', 'Rcodes', 'lines', { ...adv, placeholder: 'SERVFAIL', toText: (v) => (Array.isArray(v) ? v.join('\n') : ''), fromText: (s) => { const l = s.split('\n').map((x) => x.trim().toUpperCase()).filter(Boolean); return l.length ? l : undefined; } }),
     F('groups', t('Client groups'), 'lines', adv),
     F('min_latency_ms', t('Min latency (ms)'), 'number', adv),
-    F('sample_every', t('Sample 1 in N'), 'number', adv),
+    F('sample_every', t('Sample 1 in N'), 'number', { ...adv, placeholder: '1' }),
   ];
 
   const sendTest = {

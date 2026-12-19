@@ -117,3 +117,91 @@ fn obs_010_sink_credential_files_and_host_paths_are_detected() {
         }
     }
 }
+
+fn load_sink(extra: &str) -> Result<telltale_config::Loaded, Vec<telltale_config::ConfigError>> {
+    telltale_config::Loader::new()
+        .toml_str(
+            "test.toml",
+            format!("[[telemetry.sink]]\nname = \"s\"\n{extra}"),
+        )
+        .env(Vec::<(String, String)>::new())
+        .load()
+}
+
+fn error_paths(extra: &str) -> Vec<String> {
+    load_sink(extra)
+        .err()
+        .unwrap_or_default()
+        .iter()
+        .map(|e| e.path.clone())
+        .collect()
+}
+
+/// REQ: OBS-010 (T59.6, ADR-292) — an error about a TLS option names the option that is set, not
+/// `tls_ca`, whichever of them it is.
+#[test]
+fn obs_010_a_tls_option_error_names_the_field_that_is_set() {
+    let pem = "\"-----BEGIN CERTIFICATE-----\\nAAAA\\n-----END CERTIFICATE-----\\n\"";
+    for (field, value) in [
+        ("tls_ca", "\"/etc/ca.pem\"".to_owned()),
+        ("tls_ca_pem", pem.to_owned()),
+        ("tls_cert_file", "\"/etc/c.pem\"".to_owned()),
+        ("tls_key_file", "\"/etc/k.pem\"".to_owned()),
+        ("tls_cert_pem", pem.to_owned()),
+        ("tls_key_pem", pem.to_owned()),
+        ("tls_server_name", "\"siem.internal\"".to_owned()),
+    ] {
+        // A stdout sink takes none of them; a plain-http webhook takes none either.
+        let on_stdout = error_paths(&format!("type = \"stdout\"\n{field} = {value}\n"));
+        assert!(
+            on_stdout.contains(&format!("telemetry.sink[0].{field}")),
+            "{field}: {on_stdout:?}"
+        );
+        let on_http = error_paths(&format!(
+            "type = \"webhook\"\nurl = \"http://siem.internal/in\"\n{field} = {value}\n"
+        ));
+        assert!(
+            on_http.contains(&format!("telemetry.sink[0].{field}")),
+            "{field}: {on_http:?}"
+        );
+    }
+}
+
+/// REQ: OBS-010 (T59.6, ADR-292) — `tls_server_name` is checked as the TLS client would take it:
+/// a bad name fails at validation, at its own path.
+#[test]
+fn obs_010_a_bad_tls_server_name_fails_validation() {
+    let ok = |name: &str| {
+        load_sink(&format!(
+            "type = \"syslog\"\naddress = \"tls://siem.internal:6514\"\ntls_server_name = \"{name}\"\n"
+        ))
+        .is_ok()
+    };
+    for good in [
+        "siem.internal",
+        "SIEM-1.example.com",
+        "siem.internal.",
+        "10.0.0.5",
+        "::1",
+        "a_b.example",
+    ] {
+        assert!(ok(good), "{good}");
+    }
+    for bad in [
+        "",
+        "-bad.example",
+        "bad-.example",
+        "a..b",
+        "has space.example",
+        "under/slash",
+        "tls://siem.internal",
+        "siem.internal:6514",
+        "[::1]",
+    ] {
+        assert!(!ok(bad), "{bad:?}");
+        let paths = error_paths(&format!(
+            "type = \"syslog\"\naddress = \"tls://siem.internal:6514\"\ntls_server_name = \"{bad}\"\n"
+        ));
+        assert_eq!(paths, ["telemetry.sink[0].tls_server_name"], "{bad:?}");
+    }
+}

@@ -108,6 +108,9 @@ pub(crate) enum CachedAnswer {
     Wire(Vec<u8>),
     /// Why there is none to read (said to the user in `chain_note`).
     Unavailable(String),
+    /// Names are hidden at this query-log privacy level: none is read, and none is shown, here or
+    /// in any other place an explanation names a name that the query log would hash (ADR-293).
+    Hidden(String),
 }
 
 /// Reads the cached answer of the explained name for a routing view (`None`: no route chose one).
@@ -466,17 +469,33 @@ fn explain_steps(
         ));
     }
     let groups = clients.group_names(ident);
+    let group = clients.primary_group(ident);
     let special = match answered_early(policy, &q, req.client, forwarded, groups) {
         Ok(special) => special,
         Err((outcome, summary)) => {
             e.outcome = outcome;
             e.summary = summary;
+            // REQ: DNS-010, DNS-018 (ADR-293) — a local CNAME to a name that is not local data.
+            if outcome == Outcome::Local {
+                let cx = ChainCx {
+                    policy,
+                    filter: st.filter,
+                    clients,
+                    ident,
+                    client: req.client,
+                    client_id: req.client_id,
+                    device: device.as_deref(),
+                    group,
+                    pause: st.pause,
+                    qtype: req.qtype,
+                };
+                explain_chased(&mut e, st, &cx, &q, groups, source, cached);
+            }
             return Ok(e);
         }
     };
 
     // Step 6: the filter.
-    let group = clients.primary_group(ident);
     let mut winner = None;
     match st.filter {
         Some(f) => {
@@ -650,7 +669,7 @@ fn fill_chain(
 ) {
     let wire = match answer {
         CachedAnswer::Wire(w) => w,
-        CachedAnswer::Unavailable(why) => {
+        CachedAnswer::Unavailable(why) | CachedAnswer::Hidden(why) => {
             e.chain_note = Some(why);
             return;
         }
@@ -986,6 +1005,139 @@ fn quick_decision(
     Some((m.allow, desc))
 }
 
+/// REQ: FLT-010 — why a block-everything schedule blocks the client's group right now, unless
+/// blocking is paused: the pipeline's `schedule_block` decision.
+fn schedule_reason<'a>(
+    st: &'a State<'_>,
+    clients: &ClientTable,
+    ident: telltale_policy::Identity,
+    group: &telltale_policy::Group,
+) -> Option<&'a String> {
+    let &g = clients.group_ids(ident).first()?;
+    let (reason, _) = st.schedules.block_all.get(usize::from(g))?.as_ref()?;
+    if st.pause.is_paused(&group.name, unix_now) {
+        return None;
+    }
+    Some(reason)
+}
+
+/// REQ: DNS-010, DNS-018, FLT-010, FLT-013, FLT-005 (ADR-293) — a local answer that ends in a CNAME
+/// to a name that is not local data: what happens to the target, decided by the pipeline's own
+/// function (`local_chase_target`) and, for the target, in the pipeline's order: a quick rule, a
+/// block-everything schedule, the lists, and then the route it is resolved by. The outcome stays
+/// `local` (it is about the name asked, which is never filtered); the summary and `route` tell
+/// the rest.
+fn explain_chased(
+    e: &mut Explanation,
+    st: &State<'_>,
+    cx: &ChainCx<'_>,
+    q: &Query<'_>,
+    groups: &[Box<str>],
+    source: &impl Fn(&str) -> Option<Vec<u8>>,
+    cached: CachedReader<'_>,
+) {
+    use crate::pipeline::chase::{Chased, local_chase_target};
+    let router = &st.dynamic.router;
+    let (target, special) = match local_chase_target(cx.policy, router, q, groups, cx.group) {
+        Chased::No | Chased::Local => return,
+        Chased::TooLong => {
+            e.summary = "answered from local records, but the chain of CNAMEs is longer than 8 names, or passes back and forth between local sources: SERVFAIL".into();
+            return;
+        }
+        Chased::Resolve { target, special } => (target, special),
+    };
+    // REQ: FLT-013 (ADR-293) — the target is a name the query log would hash at a privacy level
+    // that hides names (the switch that hides a cached answer's chain): it is not named, and
+    // neither is a rule that names it, nor the route that matched it.
+    let hidden = match cached(None) {
+        CachedAnswer::Hidden(why) => Some(why),
+        _ => None,
+    };
+    let (t, head) = if let Some(why) = &hidden {
+        (
+            "the target".to_owned(),
+            format!(
+                "answered from local records: a CNAME to a name that is not local data ({why}). The name asked is not filtered; the target meets what a direct query for it would"
+            ),
+        )
+    } else {
+        let t = target.display().to_string();
+        let head = format!(
+            "answered from local records: a CNAME to {t}, which is not local data. The name asked is not filtered; {t} meets what a direct query for it would"
+        );
+        (t, head)
+    };
+    let wire = target.as_wire();
+    let mut blocked: Option<String> = None;
+    let quick = quick_decision(cx.policy, wire, cx.ident, cx.client, cx.clients, cx.pause);
+    match quick {
+        Some((true, desc)) if hidden.is_none() => e
+            .notes
+            .push(format!("{t} is allowed by a quick rule ({desc})")),
+        Some((true, _)) => e.notes.push("the target is allowed by a quick rule".into()),
+        Some((false, desc)) if hidden.is_none() => {
+            blocked = Some(format!("blocked by a quick rule ({desc})"));
+        }
+        Some((false, _)) => blocked = Some("blocked by a quick rule".into()),
+        None => {
+            if let Some(reason) = schedule_reason(st, cx.clients, cx.ident, cx.group) {
+                blocked = Some(reason.clone());
+            } else if let Some(f) = cx.filter
+                && !cx.pause.is_paused(&cx.group.name, unix_now)
+                && let Some(v) = list_verdict(cx, f, wire, &mut Scratch::default(), source)
+                && v.block
+            {
+                blocked = Some(format!("blocked by list {}", v.list));
+            }
+        }
+    }
+    if let Some(by) = blocked {
+        e.summary = format!(
+            "{head}: {by} for group {}, so the answer is {} and {t} is not resolved",
+            cx.group.name,
+            block_answer_text(cx.group.block.mode)
+        );
+        return;
+    }
+    // Where it is resolved: a route, as for any name.
+    let mut buf = [0u8; 512];
+    let tq = build_query(&mut buf, 0, &target, q.qtype, class::IN, true, None)
+        .ok()
+        .and_then(|n| parse_query(buf.get(..n)?).ok());
+    let selection = tq
+        .as_ref()
+        .and_then(|tq| router.select(&Question::from_query(tq), groups));
+    match selection {
+        // REQ: DNS-019 (ADR-014, ADR-199) — a private reverse name, and `resolver.arpa`, stay local.
+        Some(sel)
+            if (special == Some(Special::PrivatePtr)
+                && crate::pipeline::private_ptr_answered_here(Some(&sel)))
+                || (special == Some(Special::LocallyServed)
+                    && crate::pipeline::resolver_arpa_answered_here(Some(sel.suffix_labels))) =>
+        {
+            e.summary = format!(
+                "{head}: not blocked, but it is a name that is answered here without forwarding (RFC 6303, RFC 9462)"
+            );
+        }
+        Some(sel) => {
+            e.summary = format!(
+                "{head}: not blocked, so it is resolved like any name (upstream group {}) and its records follow the CNAME",
+                sel.group.name
+            );
+            if hidden.is_none() {
+                e.route = Some(RouteInfo {
+                    group: sel.group.name.clone(),
+                    routed: sel.routed,
+                    source: route_source(&sel),
+                });
+            }
+        }
+        None => {
+            e.summary = format!("{head}: no upstream group serves it, so the CNAME alone answers");
+        }
+    }
+}
+
 /// REQ: FLT-010 — a block-everything schedule that's on for the client's group decides
 /// before the lists (the pipeline's `schedule_block`), unless blocking is paused. True if
 /// the query is blocked by it.
@@ -996,15 +1148,9 @@ fn schedule_block(
     ident: telltale_policy::Identity,
     group: &telltale_policy::Group,
 ) -> bool {
-    let Some(&g) = clients.group_ids(ident).first() else {
+    let Some(reason) = schedule_reason(st, clients, ident, group) else {
         return false;
     };
-    let Some(Some((reason, _))) = st.schedules.block_all.get(usize::from(g)) else {
-        return false;
-    };
-    if st.pause.is_paused(&group.name, unix_now) {
-        return false;
-    }
     e.outcome = Outcome::Blocked;
     e.summary = format!(
         "{reason} for group {}: answered {}",
@@ -1162,7 +1308,7 @@ pub(crate) fn answered_early(
                 return Err((Outcome::Local, "answered from local records".into()));
             }
             // REQ: DNS-018 — an authoritative zone this client's groups see answers before
-            // any filtering (the pipeline's `zone_answer`).
+            // any filtering (the pipeline's `zone_hit`).
             if let Some(z) = policy.zones.iter().find(|z| {
                 q.qname.is_subdomain_of(&z.apex)
                     && (z.groups.is_empty() || z.groups.iter().any(|g| groups.contains(g)))

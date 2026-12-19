@@ -172,36 +172,27 @@ const fn group_bit(group: u16) -> u64 {
     }
 }
 
+/// The client groups in the order of the live client table, so a group's position is the number a
+/// query event carries in `ev.group`: the configured `[[group]]` entries in file order, then a
+/// synthetic `default` last unless one is configured (`ClientTable::for_site`).
+fn group_names_in_table_order(cfg: &Config) -> Vec<&str> {
+    let mut names: Vec<&str> = cfg.group.iter().map(|g| g.name.as_str()).collect();
+    if !names.contains(&"default") {
+        names.push("default");
+    }
+    names
+}
+
 /// Resolves configured group names into a `u64` group-index bitmask (empty = all groups).
 fn build_group_mask(groups: &[telltale_config::SafeString], cfg: &Config) -> u64 {
     if groups.is_empty() {
         return u64::MAX;
     }
     let mut mask = 0u64;
-    // Group index 0 is always "default"; configured `[[group]]` entries follow in order (or
-    // override "default" if named "default"). Match against the live policy's group list order.
-    let mut idx = 0u16;
-    let has_default = cfg
-        .group
-        .iter()
-        .any(|g| g.name.as_str().eq_ignore_ascii_case("default"));
-    if !has_default {
-        if groups
-            .iter()
-            .any(|w| w.as_str().eq_ignore_ascii_case("default"))
-        {
-            mask |= group_bit(0);
+    for (idx, name) in group_names_in_table_order(cfg).into_iter().enumerate() {
+        if groups.iter().any(|w| w.as_str().eq_ignore_ascii_case(name)) {
+            mask |= group_bit(u16::try_from(idx).unwrap_or(u16::MAX));
         }
-        idx = 1;
-    }
-    for g in &cfg.group {
-        if groups
-            .iter()
-            .any(|w| w.as_str().eq_ignore_ascii_case(g.name.as_str()))
-        {
-            mask |= group_bit(idx);
-        }
-        idx = idx.saturating_add(1);
     }
     mask
 }
@@ -237,6 +228,9 @@ impl QueryFilterState {
 
 /// Shared atomic counters and live health state for one sink.
 struct SinkMetrics {
+    /// The host names and addresses this sink is configured with: the errors it records never
+    /// carry them ([`scrub_hosts`]).
+    hidden: Arc<Vec<String>>,
     dropped: Arc<AtomicU64>,
     /// Per-stream sent counts indexed by [`SinkStream::index`] (`queries`, `audit`, `anomalies`, `annotations`).
     sent: Arc<[AtomicU64; 4]>,
@@ -249,6 +243,7 @@ struct SinkMetrics {
 impl SinkMetrics {
     fn new() -> Self {
         Self {
+            hidden: Arc::new(Vec::new()),
             dropped: Arc::new(AtomicU64::new(0)),
             sent: Arc::new([
                 AtomicU64::new(0),
@@ -278,13 +273,88 @@ impl SinkMetrics {
     fn record_error(&self, msg: &str) {
         self.errors.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut e) = self.last_error.lock() {
-            *e = Some(msg.to_owned());
+            *e = Some(scrub_hosts(msg, &self.hidden));
         }
     }
 
     fn sent_total(&self) -> u64 {
         self.sent.iter().map(|c| c.load(Ordering::Relaxed)).sum()
     }
+}
+
+/// What a sink's errors say in place of a host name or address it is configured with.
+const HIDDEN_HOST: &str = "(hidden)";
+
+/// REQ: OBS-010, API-005 (ADR-292) — the host names, server names, and addresses a sink is
+/// configured with (`address`, the `url` host, `tls_server_name`), for [`scrub_hosts`].
+fn sink_hosts(c: &SinkConfig) -> Vec<String> {
+    fn host_of(authority: &str) -> Option<String> {
+        let a = authority.rsplit('@').next().unwrap_or(authority);
+        let a = a.split(['/', '?', '#']).next().unwrap_or(a);
+        let h = match a.strip_prefix('[') {
+            Some(rest) => rest.split(']').next().unwrap_or(rest),
+            None => a.rsplit_once(':').map_or(a, |(h, p)| {
+                if p.bytes().all(|b| b.is_ascii_digit()) {
+                    h
+                } else {
+                    a
+                }
+            }),
+        };
+        (!h.is_empty()).then(|| h.to_owned())
+    }
+    let mut out = Vec::new();
+    for raw in [c.address.as_deref(), c.url.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some((scheme, rest)) = raw.split_once("://")
+            && scheme != "unix"
+            && let Some(h) = host_of(rest)
+        {
+            out.push(h);
+        }
+    }
+    if let Some(n) = c.tls_server_name.as_deref().filter(|n| !n.is_empty()) {
+        out.push(n.trim_end_matches('.').to_owned());
+    }
+    out.sort_by_key(|h| std::cmp::Reverse(h.len()));
+    out.dedup();
+    out
+}
+
+/// REQ: OBS-010, API-005 (ADR-292) — `text` without any of `hosts` (ASCII case aside), each
+/// replaced by `(hidden)`: an error from a resolver or a TLS library can quote the name it was
+/// given. Works on text of any script: a match is always whole characters.
+fn scrub_hosts(text: &str, hosts: &[String]) -> String {
+    let hosts: Vec<&[u8]> = hosts
+        .iter()
+        .filter(|h| !h.is_empty())
+        .map(String::as_bytes)
+        .collect();
+    if hosts.is_empty() {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        if let Some(len) = hosts
+            .iter()
+            .find(|h| bytes.len() - i >= h.len() && bytes[i..i + h.len()].eq_ignore_ascii_case(h))
+            .map(|h| h.len())
+            && text.is_char_boundary(i + len)
+        {
+            out.push_str(HIDDEN_HOST);
+            i += len;
+            continue;
+        }
+        // One whole character.
+        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&text[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
 }
 
 fn now_unix_secs() -> u64 {
@@ -830,12 +900,80 @@ impl SinkManager {
     }
 }
 
-/// Sends one synthetic test event synchronously to `c` (bounded timeout; used by
-/// `POST /api/v1/telemetry/sinks/{name}/test`).
+/// Hard limit on one `/test` send, whatever the blocking steps (name lookup, connect, TLS
+/// handshake, file I/O) do: longer than the longest bounded path, short enough for an API call.
+const TEST_EVENT_TIMEOUT: Duration = Duration::from_secs(22);
+
+/// Sends one synthetic test event to `c` (used by `POST /api/v1/telemetry/sinks/{name}/test`).
+///
+/// REQ: NFR-001, OBS-010 (ADR-292) — every step that can block (name lookup, connect, TLS
+/// handshake, certificate/key/file reads and writes) runs on a blocking thread, never on a
+/// runtime worker, and the whole send has a hard timeout.
 pub(crate) async fn send_test_event(
     c: &SinkConfig,
     proxy: Option<&str>,
     host: &str,
+) -> Result<(), String> {
+    // One test per sink at a time: a send that is still running (after the answer gave up on it,
+    // a name lookup can run on) keeps the next one out until its thread ends.
+    let Some(guard) = TestGuard::take(c.name.as_str()) else {
+        return Err(TEST_BUSY.to_owned());
+    };
+    let hidden = sink_hosts(c);
+    let c = c.clone();
+    let proxy = proxy.map(str::to_owned);
+    let host = host.to_owned();
+    let rt = tokio::runtime::Handle::current();
+    let job = tokio::task::spawn_blocking(move || {
+        let res = send_test_event_blocking(&c, proxy.as_deref(), &host, &rt);
+        drop(guard);
+        res
+    });
+    let res = match tokio::time::timeout(TEST_EVENT_TIMEOUT, job).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err("the test send stopped unexpectedly".to_owned()),
+        Err(_) => Err("timed out".to_owned()),
+    };
+    // The text of an error never names the host the sink is configured with.
+    res.map_err(|e| scrub_hosts(&e, &hidden))
+}
+
+/// What `send_test_event` answers while a test of the same sink is still running.
+pub(crate) const TEST_BUSY: &str = "a test of this sink is already running";
+
+/// The sinks with a test running (by name); a [`TestGuard`] holds one place and gives it back
+/// when dropped, wherever the blocking job ends.
+static TESTS_RUNNING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+struct TestGuard(String);
+
+impl TestGuard {
+    fn take(name: &str) -> Option<Self> {
+        let mut running = TESTS_RUNNING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if running.iter().any(|n| n == name) {
+            return None;
+        }
+        running.push(name.to_owned());
+        Some(Self(name.to_owned()))
+    }
+}
+
+impl Drop for TestGuard {
+    fn drop(&mut self) {
+        let mut running = TESTS_RUNNING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        running.retain(|n| n != &self.0);
+    }
+}
+
+fn send_test_event_blocking(
+    c: &SinkConfig,
+    proxy: Option<&str>,
+    host: &str,
+    rt: &tokio::runtime::Handle,
 ) -> Result<(), String> {
     let now_us = now_unix_secs().saturating_mul(1_000_000);
     let ev = Arc::new(SinkEvent::Test(TestSinkEvent {
@@ -874,12 +1012,14 @@ pub(crate) async fn send_test_event(
             let resource = (c.format == SinkFormat::OtlpLogs).then(|| crate::otlp::resource(host));
             let raw = encode_webhook_batch(c, std::slice::from_ref(&ev), host, resource.as_ref());
             let (body, enc) = compress_payload(c.compression, raw.into_bytes())?;
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                client.post(webhook_content_type(c.format), Bytes::from(body), enc),
-            )
-            .await
-            .map_err(|_| "timed out".to_owned())?
+            rt.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    client.post(webhook_content_type(c.format), Bytes::from(body), enc),
+                )
+                .await
+                .map_err(|_| "timed out".to_owned())?
+            })
         }
     }
 }
@@ -1010,7 +1150,9 @@ fn spawn_worker(
 ) -> Option<RunningSink> {
     let cap = usize::try_from(s.max_buffer.max(1)).unwrap_or(10_000);
     let (tx, rx) = sync_channel::<Arc<SinkEvent>>(cap);
-    let metrics = Arc::new(SinkMetrics::new());
+    let mut sink_metrics = SinkMetrics::new();
+    sink_metrics.hidden = Arc::new(sink_hosts(s));
+    let metrics = Arc::new(sink_metrics);
     let sample_counter = Arc::new(AtomicU64::new(0));
     let shutdown = Arc::new(AtomicBool::new(false));
 
@@ -1036,7 +1178,7 @@ fn spawn_worker(
                 SinkKind::Webhook => {
                     webhook_writer(
                         &c,
-                        worker_proxy,
+                        worker_proxy.as_deref(),
                         &rx,
                         &worker_metrics,
                         &worker_shutdown,
@@ -1462,15 +1604,18 @@ pub(crate) fn syslog_message(
 const MAX_PEM_FILE_BYTES: usize = 64 * 1024;
 
 /// Reads a bounded regular PEM file (`<= 64 KiB`) without blocking on FIFOs or special devices.
-fn read_pem_file(path: &str) -> Result<Vec<u8>, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
+///
+/// REQ: OBS-010, API-005 (ADR-292) — the messages name the failing `field` only: the file path and
+/// the OS error text never go into an error (the error reaches logs, health, `/test` and audit).
+fn read_pem_file(path: &str, field: &str) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(|_| format!("{field}: cannot read the file"))?;
     if !meta.is_file() {
-        return Err(format!("{path}: not a regular file"));
+        return Err(format!("{field}: not a regular file"));
     }
     if meta.len() > MAX_PEM_FILE_BYTES as u64 {
-        return Err(format!("{path}: exceeds {MAX_PEM_FILE_BYTES} bytes"));
+        return Err(format!("{field}: file exceeds {MAX_PEM_FILE_BYTES} bytes"));
     }
-    std::fs::read(path).map_err(|e| format!("{path}: {e}"))
+    std::fs::read(path).map_err(|_| format!("{field}: cannot read the file"))
 }
 
 /// Parses optional PEM certificates from either a file (`tls_ca`) or inline PEM (`tls_ca_pem`).
@@ -1481,23 +1626,35 @@ fn load_extra_roots(
     use rustls::pki_types::pem::PemObject as _;
     let mut certs = Vec::new();
     if let Some(f) = tls_ca {
-        let raw = read_pem_file(f)?;
+        let raw = read_pem_file(f, "tls_ca")?;
         let mut slice = raw.as_slice();
         for cert in rustls::pki_types::CertificateDer::pem_reader_iter(&mut slice) {
-            certs.push(cert.map_err(|e| format!("{f}: {e}"))?);
+            certs.push(cert.map_err(|_| "tls_ca: not a valid PEM certificate".to_owned())?);
         }
     }
     if let Some(pem) = tls_ca_pem {
         let mut slice = pem.as_bytes();
         for cert in rustls::pki_types::CertificateDer::pem_reader_iter(&mut slice) {
-            certs.push(cert.map_err(|e| format!("tls_ca_pem: {e}"))?);
+            certs.push(cert.map_err(|_| "tls_ca_pem: not a valid PEM certificate".to_owned())?);
         }
     }
     Ok(certs)
 }
 
+/// Whether any client-identity field (certificate or key, file or inline) is set.
+fn has_client_identity_field(c: &SinkConfig) -> bool {
+    c.tls_cert_file.is_some()
+        || c.tls_key_file.is_some()
+        || c.tls_cert_pem.is_some()
+        || c.tls_key_pem.is_some()
+}
+
 /// REQ: OBS-010 (T59.6, ADR-292) — parses optional mTLS client certificate chain and private key
 /// from either files (`tls_cert_file` / `tls_key_file`) or inline PEM (`tls_cert_pem` / `tls_key_pem`).
+///
+/// A half-set pair is an error, never "no client identity": the sink must not quietly connect
+/// without the credentials that were asked for. Error texts are fixed strings: the text of the
+/// underlying PEM / TLS error can contain pieces of the key, so it is never included.
 fn load_client_identity(
     c: &SinkConfig,
 ) -> Result<
@@ -1508,29 +1665,50 @@ fn load_client_identity(
     String,
 > {
     use rustls::pki_types::pem::PemObject as _;
-    let (cert_bytes, key_bytes, label) =
+    // REQ: OBS-010 (ADR-292) — files and inline text for the pair are one or the other, whether
+    // each is complete or not (the validator says so too; a sink that did not go through it is refused here).
+    if (c.tls_cert_file.is_some() || c.tls_key_file.is_some())
+        && (c.tls_cert_pem.is_some() || c.tls_key_pem.is_some())
+    {
+        return Err(
+            "mTLS: give the client certificate and key as files or as inline text, not both"
+                .to_owned(),
+        );
+    }
+    let (cert_bytes, key_bytes, cert_field, key_field) =
         if let (Some(cf), Some(kf)) = (c.tls_cert_file.as_deref(), c.tls_key_file.as_deref()) {
-            (read_pem_file(cf)?, read_pem_file(kf)?, "tls_cert_file")
+            (
+                read_pem_file(cf, "tls_cert_file")?,
+                read_pem_file(kf, "tls_key_file")?,
+                "tls_cert_file",
+                "tls_key_file",
+            )
         } else if let (Some(cp), Some(kp)) = (c.tls_cert_pem.as_deref(), c.tls_key_pem.as_deref()) {
             (
                 cp.as_bytes().to_vec(),
                 kp.as_bytes().to_vec(),
                 "tls_cert_pem",
+                "tls_key_pem",
             )
+        } else if has_client_identity_field(c) {
+            return Err(
+                "mTLS needs both a client certificate and its key (tls_cert_* with tls_key_*)"
+                    .to_owned(),
+            );
         } else {
             return Ok(None);
         };
     let mut cert_slice = cert_bytes.as_slice();
     let mut certs = Vec::new();
     for cert in rustls::pki_types::CertificateDer::pem_reader_iter(&mut cert_slice) {
-        certs.push(cert.map_err(|e| format!("{label}: {e}"))?);
+        certs.push(cert.map_err(|_| format!("{cert_field}: not a valid PEM certificate"))?);
     }
     if certs.is_empty() {
-        return Err(format!("{label}: no PEM certificate found"));
+        return Err(format!("{cert_field}: no PEM certificate found"));
     }
     let mut key_slice = key_bytes.as_slice();
     let key = rustls::pki_types::PrivateKeyDer::from_pem_reader(&mut key_slice)
-        .map_err(|e| format!("mTLS private key: {e}"))?;
+        .map_err(|_| format!("{key_field}: not a valid PEM private key"))?;
     Ok(Some((certs, key)))
 }
 
@@ -1541,7 +1719,9 @@ fn build_tls_config(c: &SinkConfig) -> Result<Arc<rustls::ClientConfig>, String>
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     for cert in load_extra_roots(c.tls_ca.as_deref(), c.tls_ca_pem.as_deref())? {
-        roots.add(cert).map_err(|e| format!("tls_ca: {e}"))?;
+        roots
+            .add(cert)
+            .map_err(|_| "tls_ca: not a usable CA certificate".to_owned())?;
     }
     let builder =
         rustls::ClientConfig::builder_with_provider(telltale_net::tls::process_provider())
@@ -1549,9 +1729,9 @@ fn build_tls_config(c: &SinkConfig) -> Result<Arc<rustls::ClientConfig>, String>
             .map_err(|e| e.to_string())?
             .with_root_certificates(roots);
     let cfg = if let Some((certs, key)) = load_client_identity(c)? {
-        builder
-            .with_client_auth_cert(certs, key)
-            .map_err(|e| format!("mTLS client cert/key: {e}"))?
+        builder.with_client_auth_cert(certs, key).map_err(|_| {
+            "mTLS: the client certificate and key are unusable or do not match".to_owned()
+        })?
     } else {
         builder.with_no_client_auth()
     };
@@ -1579,20 +1759,35 @@ struct TlsClientCache {
     sink: SinkConfig,
     cfg: Arc<rustls::ClientConfig>,
     last_check: Instant,
+    /// When the certificate/key files were last re-read because of a TLS error.
+    last_forced: Option<Instant>,
     stamps: Option<(Option<FileStamp>, Option<FileStamp>)>,
+}
+
+/// Shortest time between two certificate/key re-reads that a TLS error asks for: a collector
+/// that keeps rejecting the connection must not turn into a file read (and a log line) per event.
+const MIN_FORCED_RELOAD: Duration = Duration::from_secs(10);
+
+/// Whether an I/O error from a rustls stream is a TLS error (handshake, alert, certificate) as
+/// opposed to a refused/reset/timed-out connection.
+fn is_tls_io_error(e: &std::io::Error) -> bool {
+    matches!(e.get_ref(), Some(inner) if inner.is::<rustls::Error>())
 }
 
 impl TlsClientCache {
     fn new(sink: &SinkConfig) -> Result<Self, String> {
-        let cfg = build_tls_config(sink)?;
+        // The stamps are taken before the files are read: a rotation in between then shows at
+        // the next check instead of being taken for what was read.
         let stamps = match (sink.tls_cert_file.as_deref(), sink.tls_key_file.as_deref()) {
             (Some(cf), Some(kf)) => Some((file_stamp(cf), file_stamp(kf))),
             _ => None,
         };
+        let cfg = build_tls_config(sink)?;
         Ok(Self {
             sink: sink.clone(),
             cfg,
             last_check: Instant::now(),
+            last_forced: None,
             stamps,
         })
     }
@@ -1601,8 +1796,8 @@ impl TlsClientCache {
         &self.cfg
     }
 
-    /// Checks for on-disk mTLS cert/key rotation once every `SECRET_CACHE_TTL` (or immediately
-    /// when `force` is true, e.g. after a TLS error). Returns `true` when reloaded.
+    /// Checks for on-disk mTLS cert/key rotation once every `SECRET_CACHE_TTL` (or after a TLS
+    /// error, see [`Self::reload_after_tls_error`]). Returns `true` when reloaded.
     fn refresh_if_rotated(&mut self, force: bool) -> bool {
         let (Some(cf), Some(kf)) = (
             self.sink.tls_cert_file.as_deref(),
@@ -1630,6 +1825,21 @@ impl TlsClientCache {
             }
         }
     }
+
+    /// REQ: OBS-010 (T59.6, ADR-292) — re-reads the certificate/key files after a TLS error (a
+    /// collector that just started to require the rotated certificate), at most once per
+    /// [`MIN_FORCED_RELOAD`]; refusals, resets and DNS errors never call this. Returns `true`
+    /// when the identity was reloaded.
+    fn reload_after_tls_error(&mut self) -> bool {
+        if self
+            .last_forced
+            .is_some_and(|t| t.elapsed() < MIN_FORCED_RELOAD)
+        {
+            return false;
+        }
+        self.last_forced = Some(Instant::now());
+        self.refresh_if_rotated(true)
+    }
 }
 
 fn tls_server_name(
@@ -1638,7 +1848,7 @@ fn tls_server_name(
 ) -> Result<rustls::pki_types::ServerName<'static>, String> {
     let raw = override_name.unwrap_or(fallback_host);
     rustls::pki_types::ServerName::try_from(raw.to_owned())
-        .map_err(|_| format!("invalid TLS server name {raw}"))
+        .map_err(|_| "the TLS server name is not valid".to_owned())
 }
 
 /// REQ: OBS-010 (T9.11, T59.2, T59.6) — TLS client for `tls://` syslog collectors.
@@ -1646,42 +1856,94 @@ fn syslog_tls(c: &SinkConfig) -> Result<Arc<rustls::ClientConfig>, String> {
     build_tls_config(c)
 }
 
-/// REQ: OBS-010, API-002 (T59.1, ADR-292) — resolves a syslog `host:port` target and refuses
-/// link-local, cloud-metadata, and unspecified addresses (SSRF guard) while allowing loopback and
-/// private LAN collectors.
-pub(crate) fn resolve_syslog_addr(target: &str) -> Result<SocketAddr, String> {
-    let addrs: Vec<SocketAddr> = target
-        .to_socket_addrs()
-        .map_err(|e| format!("resolve {target}: {e}"))?
-        .collect();
+/// Total time one connection attempt may spend across all addresses a collector name resolves to
+/// (three per-address timeouts: enough for a dual-stack name whose first address is dead).
+const SYSLOG_CONNECT_BUDGET: Duration = Duration::from_secs(15);
+
+/// REQ: OBS-010, API-002 (T59.1, ADR-292) — the destination-address check for a resolved
+/// collector: the whole target is refused when any address is link-local, cloud-metadata, or
+/// unspecified, while loopback and private LAN collectors are allowed.
+fn check_destinations(addrs: &[SocketAddr]) -> Result<(), String> {
     if addrs.is_empty() {
-        return Err(format!("resolve {target}: no addresses"));
+        return Err("the collector's name resolved to no address".to_owned());
     }
     if let Some(bad) = addrs
         .iter()
         .find(|a| telltale_filter::fetch::is_link_local_or_metadata(a.ip()))
     {
         return Err(format!(
-            "{target} resolved to refused link-local/metadata/unspecified address {}",
+            "the collector resolved to a refused link-local/metadata/unspecified address {}",
             bad.ip()
         ));
     }
-    Ok(addrs[0])
+    Ok(())
 }
 
-/// A stream to a TCP or TLS syslog collector with bounded connect/write timeouts and SSRF check.
+/// REQ: OBS-010, API-002 (T59.1, ADR-292) — resolves a syslog `host:port` target to every
+/// address it names, after the destination-address check.
+pub(crate) fn resolve_syslog_addrs(target: &str) -> Result<Vec<SocketAddr>, String> {
+    let addrs: Vec<SocketAddr> = target
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve the collector's name: {e}"))?
+        .collect();
+    check_destinations(&addrs)?;
+    Ok(addrs)
+}
+
+/// REQ: OBS-010 (T59.1) — connects to the first address that answers, in resolver order (a
+/// dual-stack name whose first address has no listener still connects over the second). Each
+/// attempt is bounded by `SYSLOG_TIMEOUT` and the whole walk by `SYSLOG_CONNECT_BUDGET`; the
+/// error is the last attempt's.
+fn connect_any(addrs: &[SocketAddr]) -> Result<TcpStream, String> {
+    let deadline = Instant::now() + SYSLOG_CONNECT_BUDGET;
+    let mut last = "no address to connect to".to_owned();
+    for addr in addrs {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(addr, SYSLOG_TIMEOUT.min(left)) {
+            Ok(t) => return Ok(t),
+            Err(e) => last = format!("connect {addr}: {e}"),
+        }
+    }
+    Err(last)
+}
+
+/// Syslog collector stream: plain TCP or TLS over TCP.
+enum SyslogStream {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Write for SyslogStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Tls(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Tls(s) => s.flush(),
+        }
+    }
+}
+
+/// A stream to a TCP or TLS syslog collector with bounded connect/write timeouts and the
+/// destination-address check. With TLS the handshake runs on the first write.
 fn syslog_connect(
     target: &str,
     tls: Option<&Arc<rustls::ClientConfig>>,
     sni_override: Option<&str>,
-) -> Result<Box<dyn Write + Send>, String> {
-    let addr = resolve_syslog_addr(target)?;
-    let t = TcpStream::connect_timeout(&addr, SYSLOG_TIMEOUT)
-        .map_err(|e| format!("connect {addr}: {e}"))?;
+) -> Result<SyslogStream, String> {
+    let addrs = resolve_syslog_addrs(target)?;
+    let t = connect_any(&addrs)?;
     let _ = t.set_write_timeout(Some(SYSLOG_TIMEOUT));
     let _ = t.set_read_timeout(Some(SYSLOG_TIMEOUT));
     let Some(cfg) = tls else {
-        return Ok(Box::new(t));
+        return Ok(SyslogStream::Plain(t));
     };
     let host = target
         .rsplit_once(':')
@@ -1689,7 +1951,30 @@ fn syslog_connect(
         .trim_matches(|ch| ch == '[' || ch == ']');
     let name = tls_server_name(sni_override, host)?;
     let conn = rustls::ClientConnection::new(Arc::clone(cfg), name).map_err(|e| e.to_string())?;
-    Ok(Box::new(rustls::StreamOwned::new(conn, t)))
+    Ok(SyslogStream::Tls(Box::new(rustls::StreamOwned::new(
+        conn, t,
+    ))))
+}
+
+/// How long the `/test` send waits after the write for a TLS alert from the collector (a TLS 1.3
+/// server that rejects the client certificate reports it after the client has finished).
+const TEST_ALERT_WAIT: Duration = Duration::from_millis(250);
+
+/// After the test write on a TLS stream: a short bounded read that turns a TLS alert into an
+/// error. Silence, a close, or data are all fine: only a TLS-level refusal counts.
+fn check_tls_alert(s: &mut SyslogStream, wait: Duration) -> Result<(), String> {
+    use std::io::Read as _;
+    let SyslogStream::Tls(st) = s else {
+        return Ok(());
+    };
+    let _ = st.sock.set_read_timeout(Some(wait));
+    let mut byte = [0u8; 1];
+    match st.read(&mut byte) {
+        Err(e) if is_tls_io_error(&e) => {
+            Err(format!("TLS: the collector refused the connection ({e})"))
+        }
+        _ => Ok(()),
+    }
 }
 
 #[cfg(unix)]
@@ -1712,35 +1997,49 @@ fn send_unix_syslog(_path: &str, _msg: &str) -> Result<(), String> {
     Err("unix:// syslog sockets are only supported on Unix".to_owned())
 }
 
-/// Sends one syslog message synchronously (for test-event delivery).
+/// Sends one syslog message synchronously (for test-event delivery). Blocking: callers run it on
+/// a blocking thread (see [`send_test_event`]).
 fn send_one_syslog_message(c: &SinkConfig, addr: &str, msg: &str) -> Result<(), String> {
+    send_one_syslog_message_wait(c, addr, msg, TEST_ALERT_WAIT)
+}
+
+/// [`send_one_syslog_message`] with the time to wait for a TLS alert after the write.
+fn send_one_syslog_message_wait(
+    c: &SinkConfig,
+    addr: &str,
+    msg: &str,
+    alert_wait: Duration,
+) -> Result<(), String> {
     if let Some(path) = addr.strip_prefix("unix://") {
         return send_unix_syslog(path, msg);
     }
     if let Some(target) = addr.strip_prefix("udp://") {
-        let dest = resolve_syslog_addr(target)?;
-        let sock = UdpSocket::bind(if dest.is_ipv6() {
-            "[::]:0"
-        } else {
-            "0.0.0.0:0"
-        })
-        .map_err(|e| e.to_string())?;
-        sock.send_to(msg.as_bytes(), dest)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        let addrs = resolve_syslog_addrs(target)?;
+        udp_send_any(&addrs, msg, &mut None)
     } else if let Some(target) = addr.strip_prefix("tcp://") {
         let mut s = syslog_connect(target, None, None)?;
-        write!(s, "{} {msg}", msg.len()).map_err(|e| e.to_string())?;
+        s.write_all(format!("{} {msg}", msg.len()).as_bytes())
+            .map_err(|e| e.to_string())?;
         s.flush().map_err(|e| e.to_string())
     } else if let Some(target) = addr.strip_prefix("tls://") {
         let tls = syslog_tls(c)?;
         let mut s = syslog_connect(target, Some(&tls), c.tls_server_name.as_deref())?;
-        write!(s, "{} {msg}", msg.len()).map_err(|e| e.to_string())?;
-        s.flush().map_err(|e| e.to_string())
+        s.write_all(format!("{} {msg}", msg.len()).as_bytes())
+            .map_err(|e| e.to_string())?;
+        s.flush().map_err(|e| e.to_string())?;
+        check_tls_alert(&mut s, alert_wait)
     } else {
         Err("invalid syslog address".to_owned())
     }
 }
+
+/// Seconds between attempts to build the TLS client of a sink whose certificate or key files are
+/// missing or invalid (the sink stays enabled and reports the error in its health meanwhile).
+const TLS_SETUP_RETRY: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(60)
+};
 
 /// Syslog over UDP, TCP, TLS (RFC 6587/5425), or Unix socket (`unix:///dev/log`).
 fn syslog_writer(
@@ -1755,23 +2054,33 @@ fn syslog_writer(
         return;
     };
     let target = target.to_owned();
-    let mut tls_cache = if scheme == "tls" {
-        match TlsClientCache::new(c) {
-            Ok(t) => Some(t),
-            Err(e) => {
-                metrics.record_error(&e);
-                warn!(sink = %c.name, error = %e, "event sink disabled: its TLS settings");
-                return;
-            }
-        }
-    } else {
-        None
-    };
+    let mut tls_cache: Option<TlsClientCache> = None;
+    // REQ: OBS-010 (T59.6) — a TLS sink whose certificate/key files can't be loaded keeps
+    // retrying (every `TLS_SETUP_RETRY`) instead of staying off until the next reconcile; its
+    // events are dropped and counted meanwhile, and the error shows in the sink's health.
+    let mut next_tls_try = Instant::now();
+    let mut tls_warned = false;
     let sni = c.tls_server_name.as_deref();
     let mut sock: Option<UdpSocket> = None;
-    let mut tcp: Option<Box<dyn Write + Send>> = None;
+    let mut tcp: Option<SyslogStream> = None;
     let mut warned = false;
     loop {
+        if scheme == "tls" && tls_cache.is_none() && Instant::now() >= next_tls_try {
+            match TlsClientCache::new(c) {
+                Ok(t) => {
+                    tls_cache = Some(t);
+                    tls_warned = false;
+                }
+                Err(e) => {
+                    next_tls_try = Instant::now() + TLS_SETUP_RETRY;
+                    metrics.record_error(&e);
+                    if !tls_warned {
+                        warn!(sink = %c.name, error = %e, "event sink can't load its TLS settings; retrying every minute");
+                        tls_warned = true;
+                    }
+                }
+            }
+        }
         let ev = match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(ev) => ev,
             Err(RecvTimeoutError::Timeout) => {
@@ -1782,6 +2091,10 @@ fn syslog_writer(
             }
             Err(RecvTimeoutError::Disconnected) => break,
         };
+        if scheme == "tls" && tls_cache.is_none() {
+            metrics.dropped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         if let Some(cache) = tls_cache.as_mut()
             && cache.refresh_if_rotated(false)
         {
@@ -1790,6 +2103,7 @@ fn syslog_writer(
         let Some(msg) = format_syslog_event(c, &ev, host) else {
             continue;
         };
+        let mut tls_failed = false;
         let result = match scheme {
             "unix" => send_unix_syslog(&target, &msg),
             "udp" => send_udp_syslog(&target, &msg, &mut sock),
@@ -1799,6 +2113,7 @@ fn syslog_writer(
                 sni,
                 &msg,
                 &mut tcp,
+                &mut tls_failed,
             ),
         };
         match result {
@@ -1807,8 +2122,11 @@ fn syslog_writer(
                 warned = false;
             }
             Err(e) => {
-                if let Some(cache) = tls_cache.as_mut()
-                    && cache.refresh_if_rotated(true)
+                // Only a TLS error (handshake, alert, certificate) re-reads the certificate
+                // files, and at most once per `MIN_FORCED_RELOAD`.
+                if tls_failed
+                    && let Some(cache) = tls_cache.as_mut()
+                    && cache.reload_after_tls_error()
                 {
                     tcp = None;
                 }
@@ -1823,43 +2141,78 @@ fn syslog_writer(
     }
 }
 
-fn send_udp_syslog(target: &str, msg: &str, sock: &mut Option<UdpSocket>) -> Result<(), String> {
-    let dest = resolve_syslog_addr(target)?;
-    if sock.is_none() {
-        *sock = UdpSocket::bind(if dest.is_ipv6() {
-            "[::]:0"
-        } else {
-            "0.0.0.0:0"
-        })
-        .ok();
-    }
-    match sock.as_ref() {
-        Some(s) => s
-            .send_to(msg.as_bytes(), dest)
-            .map(|_| ())
-            .map_err(|e| e.to_string()),
-        None => Err("cannot bind UDP socket".to_owned()),
-    }
+fn udp_bind_for(dest: &SocketAddr) -> Option<UdpSocket> {
+    UdpSocket::bind(if dest.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    })
+    .ok()
 }
 
+/// REQ: OBS-010 (T59.1) — sends one datagram to the first resolved address that accepts it
+/// (UDP can't tell a dead listener from a live one, so only a local send error moves on).
+fn udp_send_any(
+    addrs: &[SocketAddr],
+    msg: &str,
+    sock: &mut Option<UdpSocket>,
+) -> Result<(), String> {
+    let mut last = "no address to send to".to_owned();
+    for dest in addrs {
+        let fits = sock
+            .as_ref()
+            .and_then(|s| s.local_addr().ok())
+            .is_some_and(|l| l.is_ipv6() == dest.is_ipv6());
+        if !fits {
+            *sock = udp_bind_for(dest);
+        }
+        let Some(s) = sock.as_ref() else {
+            "cannot bind UDP socket".clone_into(&mut last);
+            continue;
+        };
+        match s.send_to(msg.as_bytes(), dest) {
+            Ok(_) => return Ok(()),
+            Err(e) => last = format!("send {dest}: {e}"),
+        }
+    }
+    Err(last)
+}
+
+fn send_udp_syslog(target: &str, msg: &str, sock: &mut Option<UdpSocket>) -> Result<(), String> {
+    let addrs = resolve_syslog_addrs(target)?;
+    udp_send_any(&addrs, msg, sock)
+}
+
+/// Writes one framed message on the (re)connected stream. `tls_failed` is set when the failure
+/// was a TLS error (handshake, alert, certificate) rather than a refused or reset connection.
 fn send_stream_syslog(
     target: &str,
     tls: Option<&Arc<rustls::ClientConfig>>,
     sni: Option<&str>,
     msg: &str,
-    tcp: &mut Option<Box<dyn Write + Send>>,
+    tcp: &mut Option<SyslogStream>,
+    tls_failed: &mut bool,
 ) -> Result<(), String> {
     if tcp.is_none() {
         *tcp = Some(syslog_connect(target, tls, sni)?);
     }
-    let ok = tcp
-        .as_mut()
-        .is_some_and(|t| write!(t, "{} {msg}", msg.len()).is_ok() && t.flush().is_ok());
-    if ok {
-        Ok(())
-    } else {
-        *tcp = None;
-        Err("write failed".to_owned())
+    let res = match tcp.as_mut() {
+        Some(t) => t
+            .write_all(format!("{} {msg}", msg.len()).as_bytes())
+            .and_then(|()| t.flush()),
+        None => return Err("write failed".to_owned()),
+    };
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            *tcp = None;
+            *tls_failed = is_tls_io_error(&e);
+            if *tls_failed {
+                Err(format!("write failed: TLS error ({e})"))
+            } else {
+                Err("write failed".to_owned())
+            }
+        }
     }
 }
 
@@ -1961,7 +2314,9 @@ impl SecretHeadersCache {
         {
             return Ok(Some(val.clone()));
         }
-        let raw = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        // The error names the field only: a path never goes into an error text (OBS-010).
+        let raw = std::fs::read_to_string(path)
+            .map_err(|_| "token_file: cannot read the file".to_owned())?;
         let header = format!("{} {}", self.token_scheme, raw.trim());
         self.cached_token = Some((header.clone(), Instant::now()));
         Ok(Some(header))
@@ -1974,7 +2329,8 @@ impl SecretHeadersCache {
             {
                 return Ok(vals.clone());
             }
-            let raw = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            let raw = std::fs::read_to_string(path)
+                .map_err(|_| "headers_file: cannot read the file".to_owned())?;
             let parsed = parse_headers_file(&raw)?;
             self.cached_headers = Some((parsed.clone(), Instant::now()));
             return Ok(parsed);
@@ -2028,6 +2384,17 @@ impl WebhookHttpClient {
     fn new(c: &SinkConfig, proxy: Option<String>) -> Result<Self, String> {
         let raw_url = c.url.as_deref().unwrap_or("");
         let target = ParsedUrl::parse(raw_url)?;
+        // REQ: OBS-010 (T59.6) — the proxy client has no client-certificate or SNI settings, so a
+        // sink that asks for them must fail instead of connecting without them.
+        if proxy.is_some()
+            && target.https
+            && (has_client_identity_field(c) || c.tls_server_name.is_some())
+        {
+            return Err(
+                "mTLS client certificates and tls_server_name can't be used through [outbound] proxy; set use_proxy = false"
+                    .to_owned(),
+            );
+        }
         let proxied = if let Some(p) = proxy {
             let parsed = telltale_filter::fetch::Proxy::parse(&p)
                 .map_err(|e| format!("[outbound] proxy: {e}"))?;
@@ -2070,18 +2437,17 @@ impl WebhookHttpClient {
         let addrs: Vec<SocketAddr> =
             tokio::net::lookup_host((self.target.bare_host.as_str(), self.target.port))
                 .await
-                .map_err(|e| format!("resolve {}: {e}", self.target.bare_host))?
+                .map_err(|e| format!("resolve the collector's name: {e}"))?
                 .collect();
         if addrs.is_empty() {
-            return Err(format!("resolve {}: no addresses", self.target.bare_host));
+            return Err("the collector's name resolved to no address".to_owned());
         }
         if let Some(bad) = addrs
             .iter()
             .find(|a| telltale_filter::fetch::is_link_local_or_metadata(a.ip()))
         {
             return Err(format!(
-                "{} resolved to refused link-local/metadata/unspecified address {}",
-                self.target.bare_host,
+                "the collector resolved to a refused link-local/metadata/unspecified address {}",
                 bad.ip()
             ));
         }
@@ -2105,10 +2471,18 @@ impl WebhookHttpClient {
                 self.tls_server_name.as_deref(),
                 self.target.bare_host.as_str(),
             )?;
-            let stream = tls
-                .connect(name, tcp)
-                .await
-                .map_err(|e| format!("TLS with {}: {e}", self.target.bare_host))?;
+            let stream = match tls.connect(name, tcp).await {
+                Ok(s) => s,
+                Err(e) => {
+                    // A TLS error (handshake, alert, certificate) re-reads the certificate files
+                    // for the next attempt, at most once per `MIN_FORCED_RELOAD` (OBS-010).
+                    let tls_err = is_tls_io_error(&e);
+                    if tls_err && let Some(cache) = self.tls_cache.as_mut() {
+                        cache.reload_after_tls_error();
+                    }
+                    return Err(format!("TLS handshake with the collector: {e}"));
+                }
+            };
             let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
                 .await
                 .map_err(|e| format!("HTTP handshake: {e}"))?;
@@ -2286,11 +2660,38 @@ fn sleep_interruptible(dur: Duration, shutdown: &AtomicBool) -> bool {
     shutdown.load(Ordering::Acquire)
 }
 
+/// Waits up to `dur`, counting every event that arrives as dropped. Returns `true` when the
+/// worker should stop (shutdown, or the channel closed).
+fn wait_discarding(
+    rx: &Receiver<Arc<SinkEvent>>,
+    metrics: &SinkMetrics,
+    shutdown: &AtomicBool,
+    dur: Duration,
+) -> bool {
+    let deadline = Instant::now() + dur;
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            return true;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        match rx.recv_timeout(left.min(Duration::from_secs(1))) {
+            Ok(_) => {
+                metrics.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return true,
+        }
+    }
+}
+
 /// Batches of `batch` events (or whatever arrived in `flush_secs`) posted to `url`.
 #[allow(clippy::too_many_arguments)]
 fn webhook_writer(
     c: &SinkConfig,
-    proxy: Option<String>,
+    proxy: Option<&str>,
     rx: &Receiver<Arc<SinkEvent>>,
     metrics: &SinkMetrics,
     shutdown: &AtomicBool,
@@ -2298,12 +2699,23 @@ fn webhook_writer(
     host: &str,
     spill: Option<&Spill>,
 ) {
-    let mut client = match WebhookHttpClient::new(c, proxy) {
-        Ok(cl) => cl,
-        Err(e) => {
-            metrics.record_error(&e);
-            warn!(sink = %c.name, error = %e, "event sink disabled");
-            return;
+    // REQ: OBS-010 (T59.6) — a client that can't be built (certificate or key files missing or
+    // invalid, say) is retried every `TLS_SETUP_RETRY`; the events that arrive meanwhile are
+    // dropped and counted, and the error shows in the sink's health.
+    let mut setup_warned = false;
+    let mut client = loop {
+        match WebhookHttpClient::new(c, proxy.map(str::to_owned)) {
+            Ok(cl) => break cl,
+            Err(e) => {
+                metrics.record_error(&e);
+                if !setup_warned {
+                    warn!(sink = %c.name, error = %e, "event sink can't start; retrying every minute");
+                    setup_warned = true;
+                }
+                if wait_discarding(rx, metrics, shutdown, TLS_SETUP_RETRY) {
+                    return;
+                }
+            }
         }
     };
     let resource = (c.format == SinkFormat::OtlpLogs).then(|| crate::otlp::resource(host));
@@ -2725,16 +3137,211 @@ mod tests {
     }
 
     #[test]
-    fn obs_010_syslog_ssrf_rejects_metadata_and_allows_lan() {
-        assert!(resolve_syslog_addr("169.254.169.254:514").is_err());
-        assert!(resolve_syslog_addr("[fe80::1]:514").is_err());
-        assert!(resolve_syslog_addr("[fd00:ec2::254]:514").is_err());
-        assert!(resolve_syslog_addr("0.0.0.0:514").is_err());
-        assert!(resolve_syslog_addr("[::]:514").is_err());
+    fn obs_010_syslog_destination_check_refuses_metadata_and_allows_lan() {
+        assert!(resolve_syslog_addrs("169.254.169.254:514").is_err());
+        assert!(resolve_syslog_addrs("[fe80::1]:514").is_err());
+        assert!(resolve_syslog_addrs("[fd00:ec2::254]:514").is_err());
+        assert!(resolve_syslog_addrs("0.0.0.0:514").is_err());
+        assert!(resolve_syslog_addrs("[::]:514").is_err());
 
-        assert!(resolve_syslog_addr("127.0.0.1:514").is_ok());
-        assert!(resolve_syslog_addr("10.20.30.40:514").is_ok());
-        assert!(resolve_syslog_addr("192.168.1.50:6514").is_ok());
+        assert!(resolve_syslog_addrs("127.0.0.1:514").is_ok());
+        assert!(resolve_syslog_addrs("10.20.30.40:514").is_ok());
+        assert!(resolve_syslog_addrs("192.168.1.50:6514").is_ok());
+    }
+
+    /// REQ: OBS-010 (T59.1) — a name that resolves to several addresses connects over the first
+    /// one that answers (the dual-stack case: `::1` first, a listener on `127.0.0.1` only), and
+    /// the whole target is refused when any of its addresses fails the destination check.
+    #[test]
+    fn obs_010_syslog_connect_tries_every_resolved_address() {
+        let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = live.local_addr().unwrap();
+        // A port nothing listens on: bind, note the port, close.
+        let dead_addr = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let stream = connect_any(&[dead_addr, live_addr]).unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), live_addr);
+        let (_srv, peer) = live.accept().unwrap();
+        assert_eq!(peer, stream.local_addr().unwrap());
+
+        let err = connect_any(&[dead_addr]).unwrap_err();
+        assert!(err.starts_with("connect 127.0.0.1:"), "{err}");
+
+        let metadata: SocketAddr = "169.254.169.254:514".parse().unwrap();
+        assert!(check_destinations(&[dead_addr, metadata]).is_err());
+        assert!(check_destinations(&[dead_addr, live_addr]).is_ok());
+        assert!(check_destinations(&[]).is_err());
+    }
+
+    /// REQ: OBS-010 (T59.1) — UDP syslog sends over the first address that accepts the datagram.
+    #[test]
+    fn obs_010_syslog_udp_sends_over_the_first_address_that_accepts() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let ok = rx.local_addr().unwrap();
+        let mut sock = None;
+        udp_send_any(&[ok], "<14>1 hello", &mut sock).unwrap();
+        let mut buf = [0u8; 64];
+        let n = rx.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"<14>1 hello");
+        assert!(udp_send_any(&[], "x", &mut sock).is_err());
+    }
+
+    /// REQ: OBS-010 (T59.6, ADR-292) — the validator takes a `tls_server_name` exactly when the TLS
+    /// client does (rustls' `ServerName`), so a name that validates never fails at connect time.
+    #[test]
+    fn obs_010_tls_server_name_validation_matches_the_client() {
+        let long_label = "a".repeat(64);
+        let long_name = format!(
+            "{}.{}.{}.{}.example",
+            "a".repeat(60),
+            "b".repeat(60),
+            "c".repeat(60),
+            "d".repeat(60)
+        );
+        // Names at the 253-character limit, with and without a trailing dot.
+        let at_limit = |last: usize, dot: bool| {
+            let l = "a".repeat(63);
+            format!(
+                "{l}.{l}.{l}.{}{}",
+                "a".repeat(last),
+                if dot { "." } else { "" }
+            )
+        };
+        let (n253, n254, n253_dot, n254_dot) = (
+            at_limit(61, false),
+            at_limit(62, false),
+            at_limit(60, true),
+            at_limit(61, true),
+        );
+        assert_eq!(
+            [n253.len(), n254.len(), n253_dot.len(), n254_dot.len()],
+            [253, 254, 253, 254]
+        );
+        let names = [
+            n253.as_str(),
+            n254.as_str(),
+            n253_dot.as_str(),
+            n254_dot.as_str(),
+            "siem.internal",
+            "SIEM-1.example.com",
+            "siem.internal.",
+            "a_b.example",
+            "_dmarc.example",
+            "10.0.0.5",
+            "::1",
+            "2001:db8::1",
+            "localhost",
+            "1",
+            "1.2.3",
+            "",
+            ".",
+            "-bad.example",
+            "bad-.example",
+            "a..b",
+            "has space.example",
+            "tab\there",
+            "under/slash",
+            "siem.internal:6514",
+            "[::1]",
+            "tls://siem.internal",
+            "ünï.example",
+            long_label.as_str(),
+            long_name.as_str(),
+        ];
+        let mut off = Vec::new();
+        for name in names {
+            let validates = telltale_config::Loader::new()
+                .toml_str(
+                    "t.toml",
+                    format!(
+                        "[[telemetry.sink]]\nname = \"s\"\ntype = \"syslog\"\naddress = \"tls://siem.internal:6514\"\ntls_server_name = {}\n",
+                        serde_json::to_string(name).unwrap()
+                    ),
+                )
+                .load()
+                .is_ok();
+            let client_takes = rustls::pki_types::ServerName::try_from(name.to_owned()).is_ok();
+            assert_eq!(
+                client_takes,
+                tls_server_name(Some(name), "x.example").is_ok(),
+                "{name:?}"
+            );
+            if validates != client_takes {
+                off.push((name, validates, client_takes));
+            }
+        }
+        assert!(
+            off.is_empty(),
+            "(name, validated, TLS client takes it): {off:?}"
+        );
+    }
+
+    /// REQ: OBS-010, API-002 (T59.1, T59.6) — the destination check is part of the connect.
+    #[test]
+    fn obs_010_syslog_connect_refuses_a_metadata_destination() {
+        assert!(syslog_connect("169.254.169.254:6514", None, None).is_err());
+    }
+
+    /// REQ: OBS-010 (ADR-292) — the client-group pre-filter selects by the position the live
+    /// client table gives a group: configured groups in file order, the synthetic `default`
+    /// last (`ClientTable::for_site`).
+    #[test]
+    fn obs_010_group_mask_follows_the_client_table_order() {
+        let cfg = telltale_config::Loader::new()
+            .toml_str(
+                "t.toml",
+                "[[group]]\nname = \"kids\"\nnetworks = [\"10.9.0.0/24\"]\n\
+                 [[group]]\nname = \"iot\"\nnetworks = [\"10.8.0.0/24\"]\n",
+            )
+            .load()
+            .unwrap()
+            .config;
+        let table = telltale_policy::clients::ClientTable::from_config(&cfg);
+        let index_of = |name: &str| -> u16 {
+            u16::try_from(
+                table
+                    .groups()
+                    .iter()
+                    .position(|g| &*g.name == name)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let sel = |names: &[&str]| -> u64 {
+            let v: Vec<telltale_config::SafeString> = names
+                .iter()
+                .map(|n| telltale_config::SafeString::new(*n).unwrap())
+                .collect();
+            build_group_mask(&v, &cfg)
+        };
+        assert_eq!(sel(&["default"]), group_bit(index_of("default")));
+        assert_eq!(sel(&["kids"]), group_bit(index_of("kids")));
+        assert_eq!(sel(&["iot"]), group_bit(index_of("iot")));
+        assert_eq!(
+            sel(&["kids", "default"]),
+            group_bit(index_of("kids")) | group_bit(index_of("default"))
+        );
+        assert_eq!(sel(&[]), u64::MAX);
+        assert_eq!(sel(&["nobody"]), 0);
+        // A configured `default` keeps its own position.
+        let cfg2 = telltale_config::Loader::new()
+            .toml_str(
+                "t.toml",
+                "[[group]]\nname = \"default\"\n[[group]]\nname = \"kids\"\nnetworks = [\"10.9.0.0/24\"]\n",
+            )
+            .load()
+            .unwrap()
+            .config;
+        let table2 = telltale_policy::clients::ClientTable::from_config(&cfg2);
+        let pos = |n: &str| table2.groups().iter().position(|g| &*g.name == n).unwrap();
+        let v = vec![telltale_config::SafeString::new("default").unwrap()];
+        assert_eq!(
+            build_group_mask(&v, &cfg2),
+            group_bit(u16::try_from(pos("default")).unwrap())
+        );
     }
 
     #[test]
@@ -2772,22 +3379,38 @@ match = ["id:phone-1"]
     async fn obs_010_privacy_level_3_suppresses_query_sink_events() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("events.jsonl");
-        let toml = format!(
-            "[telemetry.qlog]\nprivacy_level = 3\n[[telemetry.sink]]\nname = \"f\"\ntype = \"file\"\npath = \"{}\"\n",
-            file.display()
-        );
-        let (cfg, pipeline) = test_pipeline(&toml);
-        let mgr = SinkManager::new(&cfg, &pipeline, tokio::runtime::Handle::current());
-        let mut agg = mgr.aggregator_sink();
-
+        // The control: the same sink and event at privacy level 0 does write a row, and it is
+        // what the test waits on (a bounded poll), so "nothing written" is not just "not yet".
+        let control = dir.path().join("control.jsonl");
+        let make = |level: u8, path: &std::path::Path| {
+            let toml = format!(
+                "[telemetry.qlog]\nprivacy_level = {level}\n[[telemetry.sink]]\nname = \"f\"\ntype = \"file\"\npath = \"{}\"\n",
+                path.display()
+            );
+            let (cfg, pipeline) = test_pipeline(&toml);
+            let mgr = SinkManager::new(&cfg, &pipeline, tokio::runtime::Handle::current());
+            (mgr, pipeline)
+        };
+        let (mgr3, _p3) = make(3, &file);
+        let (mgr0, _p0) = make(0, &control);
         let rec = Record::Query(
             sample_query_event(Ipv4Addr::new(10, 0, 0, 5), 0, Status::Blocked),
             Name::from_wire(b"\x04ads\x07example\x03com\x00"),
         );
-        agg.record(&rec);
-        agg.tick(Instant::now());
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        for mgr in [&mgr3, &mgr0] {
+            let mut agg = mgr.aggregator_sink();
+            agg.record(&rec);
+            agg.tick(Instant::now());
+        }
 
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::fs::read_to_string(&control)
+            .unwrap_or_default()
+            .is_empty()
+        {
+            assert!(Instant::now() < deadline, "the level 0 control never wrote");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert!(
             !file.exists()
                 || std::fs::read_to_string(&file)
@@ -3361,6 +3984,27 @@ match = ["id:phone-1"]
         client_cert_pem: String,
         client_key_pem: String,
         verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+        issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+    }
+
+    impl MtlsTestPki {
+        /// A new client certificate and key (PEM) from the same CA, as a rotation would write.
+        fn issue_client(&self, name: &str) -> (String, String) {
+            use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair};
+            let key = KeyPair::generate().unwrap();
+            let mut params = CertificateParams::new(vec![name.to_owned()]).unwrap();
+            params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+            let cert = params.signed_by(&key, &self.issuer).unwrap();
+            (cert.pem(), key.serialize_pem())
+        }
+    }
+
+    fn pem_to_der(pem: &str) -> Vec<u8> {
+        use rustls::pki_types::pem::PemObject as _;
+        rustls::pki_types::CertificateDer::from_pem_slice(pem.as_bytes())
+            .unwrap()
+            .as_ref()
+            .to_vec()
     }
 
     fn make_mtls_pki(server_san: &str) -> MtlsTestPki {
@@ -3401,6 +4045,7 @@ match = ["id:phone-1"]
             client_cert_pem: cli_cert.pem(),
             client_key_pem: cli_key.serialize_pem(),
             verifier,
+            issuer,
         }
     }
 
@@ -3474,8 +4119,63 @@ match = ["id:phone-1"]
         let _ = srv.await;
     }
 
+    fn mtls_server_config(pki: &MtlsTestPki) -> Arc<rustls::ServerConfig> {
+        Arc::new(
+            rustls::ServerConfig::builder_with_provider(telltale_net::tls::process_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_client_cert_verifier(Arc::clone(&pki.verifier))
+                .with_single_cert(vec![pki.server_cert.clone()], pki.server_key.clone_key())
+                .unwrap(),
+        )
+    }
+
+    /// What one accepted connection showed the collector: the client certificate (DER) it presented
+    /// and the bytes it wrote.
+    type Seen = (Option<Vec<u8>>, Vec<u8>);
+
+    /// A TLS collector thread that takes `n` connections one after the other and reports each.
+    fn spawn_tls_collector(
+        srv_cfg: Arc<rustls::ServerConfig>,
+        listener: std::net::TcpListener,
+        n: usize,
+    ) -> std::sync::mpsc::Receiver<Seen> {
+        use std::io::Read as _;
+        let (tx, rx) = std::sync::mpsc::channel::<Seen>();
+        std::thread::spawn(move || {
+            for _ in 0..n {
+                let Ok((sock, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                let conn = rustls::ServerConnection::new(Arc::clone(&srv_cfg)).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, sock);
+                let mut data = Vec::new();
+                let mut buf = [0u8; 512];
+                loop {
+                    match tls.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => data.extend_from_slice(&buf[..k]),
+                    }
+                }
+                let peer = tls
+                    .conn
+                    .peer_certificates()
+                    .and_then(|c| c.first())
+                    .map(|c| c.as_ref().to_vec());
+                let _ = tx.send((peer, data));
+                // Let the client finish before closing, so unread bytes never turn the close
+                // into a reset that hides a TLS alert from it.
+                let _ = std::io::copy(&mut tls.sock, &mut std::io::sink());
+            }
+        });
+        rx
+    }
+
     /// REQ: OBS-010 (T59.6, ADR-292) — `tls://` syslog mTLS with file-based `tls_cert_file` /
-    /// `tls_key_file`, `tls_server_name` SNI override, and live cert-rotation detection.
+    /// `tls_key_file` and the `tls_server_name` SNI override; a rotation (a new certificate and key
+    /// written to the same files) is what the next connection presents, and a half-rotated pair
+    /// (new certificate, old key) keeps the previous identity.
     #[test]
     fn obs_010_syslog_tls_mtls_files_sni_and_rotation() {
         let pki = make_mtls_pki("syslog.internal");
@@ -3485,27 +4185,9 @@ match = ["id:phone-1"]
         std::fs::write(&cert_path, &pki.client_cert_pem).unwrap();
         std::fs::write(&key_path, &pki.client_key_pem).unwrap();
 
-        let srv_cfg = Arc::new(
-            rustls::ServerConfig::builder_with_provider(telltale_net::tls::process_provider())
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_client_cert_verifier(pki.verifier)
-                .with_single_cert(vec![pki.server_cert], pki.server_key)
-                .unwrap(),
-        );
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let received = Arc::new(std::sync::Mutex::new(String::new()));
-        let rec_clone = Arc::clone(&received);
-        let handle = std::thread::spawn(move || {
-            use std::io::Read as _;
-            let (sock, _) = listener.accept().unwrap();
-            let conn = rustls::ServerConnection::new(srv_cfg).unwrap();
-            let mut tls = rustls::StreamOwned::new(conn, sock);
-            let mut s = String::new();
-            let _ = tls.read_to_string(&mut s);
-            *rec_clone.lock().unwrap() = s;
-        });
+        let seen = spawn_tls_collector(mtls_server_config(&pki), listener, 4);
 
         let cfg: SinkConfig = serde_json::from_value(serde_json::json!({
             "name": "syslog-mtls",
@@ -3517,20 +4199,579 @@ match = ["id:phone-1"]
             "tls_server_name": "syslog.internal"
         }))
         .unwrap();
+        let wait = Duration::from_secs(10);
+        let old_der = pem_to_der(&pki.client_cert_pem);
+
+        // Files, SNI override, and the message arrives.
         send_one_syslog_message(
             &cfg,
             cfg.address.as_deref().unwrap(),
             "<134>1 t h telltale - query - {\"ok\":true}",
         )
         .unwrap();
-        handle.join().unwrap();
-        assert!(received.lock().unwrap().contains("{\"ok\":true}"));
+        let (peer, data) = seen.recv_timeout(wait).unwrap();
+        assert_eq!(peer.as_deref(), Some(old_der.as_slice()));
+        assert!(String::from_utf8_lossy(&data).contains("{\"ok\":true}"));
 
-        // Cert rotation detection: replacing cert file causes TlsClientCache::refresh_if_rotated to reload.
+        // One cached client, one connection per step.
+        let target = format!("127.0.0.1:{port}");
+        let send_with = |cache: &TlsClientCache| {
+            let mut s =
+                syslog_connect(&target, Some(cache.current()), Some("syslog.internal")).unwrap();
+            write!(s, "5 hello").unwrap();
+            s.flush().unwrap();
+        };
         let mut cache = TlsClientCache::new(&cfg).unwrap();
         assert!(!cache.refresh_if_rotated(false));
-        let rotated = format!("{}\n", pki.client_cert_pem);
-        std::fs::write(&cert_path, rotated).unwrap();
+        send_with(&cache);
+        assert_eq!(
+            seen.recv_timeout(wait).unwrap().0.as_deref(),
+            Some(old_der.as_slice())
+        );
+
+        // Rotation: a NEW pair from the same CA in the same files; the next connection presents it.
+        let (cert2, key2) = pki.issue_client("telltale-client-2");
+        std::fs::write(&cert_path, &cert2).unwrap();
+        std::fs::write(&key_path, &key2).unwrap();
         assert!(cache.refresh_if_rotated(true));
+        send_with(&cache);
+        let new_der = pem_to_der(&cert2);
+        assert_ne!(new_der, old_der);
+        assert_eq!(
+            seen.recv_timeout(wait).unwrap().0.as_deref(),
+            Some(new_der.as_slice())
+        );
+
+        // Half-rotated: a third certificate arrives before its key; the reload fails and the
+        // identity from the second pair stays in use.
+        let (cert3, _key3) = pki.issue_client("telltale-client-3");
+        std::fs::write(&cert_path, &cert3).unwrap();
+        assert!(!cache.refresh_if_rotated(true));
+        send_with(&cache);
+        assert_eq!(
+            seen.recv_timeout(wait).unwrap().0.as_deref(),
+            Some(new_der.as_slice())
+        );
+    }
+
+    /// REQ: OBS-010 (T59.6) — a collector that requires a client certificate refuses a sink that
+    /// has none, and the `/test` send reports it (TLS 1.3 sends the alert after the client has
+    /// finished, so the send waits briefly for it).
+    #[test]
+    fn obs_010_syslog_tls_server_requiring_a_client_certificate_refuses_a_sink_without_one() {
+        let pki = make_mtls_pki("syslog.internal");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = spawn_tls_collector(mtls_server_config(&pki), listener, 2);
+        let bare: SinkConfig = serde_json::from_value(serde_json::json!({
+            "name": "syslog-bare",
+            "type": "syslog",
+            "address": format!("tls://127.0.0.1:{port}"),
+            "tls_ca_pem": pki.ca_pem,
+            "tls_server_name": "syslog.internal"
+        }))
+        .unwrap();
+        let err = send_one_syslog_message_wait(
+            &bare,
+            bare.address.as_deref().unwrap(),
+            "<134>1 t h telltale - query - {}",
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        // The collector's alert reaches us on the read after the write, or on the write itself.
+        assert!(
+            err.contains("TLS") || err.to_lowercase().contains("alert"),
+            "{err}"
+        );
+        let (peer, _) = seen.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(peer.is_none());
+
+        // The control: with a client certificate the same collector takes the message.
+        let with_cert: SinkConfig = serde_json::from_value(serde_json::json!({
+            "name": "syslog-cert",
+            "type": "syslog",
+            "address": format!("tls://127.0.0.1:{port}"),
+            "tls_ca_pem": pki.ca_pem,
+            "tls_cert_pem": pki.client_cert_pem,
+            "tls_key_pem": pki.client_key_pem,
+            "tls_server_name": "syslog.internal"
+        }))
+        .unwrap();
+        send_one_syslog_message_wait(
+            &with_cert,
+            with_cert.address.as_deref().unwrap(),
+            "<134>1 t h telltale - query - {}",
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let (peer, _) = seen.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            peer.as_deref(),
+            Some(pem_to_der(&pki.client_cert_pem).as_slice())
+        );
+    }
+
+    /// REQ: OBS-010, API-005 (T59.6, ADR-292) — an error about a certificate, a key, or a file
+    /// never carries the text of the underlying parser error or the file path: for a key pasted on
+    /// one line that text can hold pieces of the key, and the error reaches logs, health, `/test`,
+    /// and the audit trail.
+    #[test]
+    fn obs_010_client_identity_errors_never_carry_key_text() {
+        let pki = make_mtls_pki("syslog.internal");
+        let marker = "MIIEvQIBADANBgkqhkiG9w0BAQEFAAS!KEYTEXTMARKER";
+        let one_line_key =
+            format!("-----BEGIN PRIVATE KEY----- {marker} -----END PRIVATE KEY-----");
+        let one_line_cert =
+            format!("-----BEGIN CERTIFICATE----- {marker} -----END CERTIFICATE-----");
+        let broken_body_key =
+            format!("-----BEGIN PRIVATE KEY-----\n{marker}\n-----END PRIVATE KEY-----\n");
+        let broken_body_cert =
+            format!("-----BEGIN CERTIFICATE-----\n{marker}\n-----END CERTIFICATE-----\n");
+        for (cert, key, want) in [
+            (
+                pki.client_cert_pem.as_str(),
+                one_line_key.as_str(),
+                "tls_key_pem: not a valid PEM private key",
+            ),
+            (
+                pki.client_cert_pem.as_str(),
+                broken_body_key.as_str(),
+                "tls_key_pem: not a valid PEM private key",
+            ),
+            (one_line_cert.as_str(), pki.client_key_pem.as_str(), ""),
+            (
+                broken_body_cert.as_str(),
+                pki.client_key_pem.as_str(),
+                "tls_cert_pem: not a valid PEM certificate",
+            ),
+        ] {
+            let c: SinkConfig = serde_json::from_value(serde_json::json!({
+                "name": "k",
+                "type": "syslog",
+                "address": "tls://127.0.0.1:6514",
+                "tls_cert_pem": cert,
+                "tls_key_pem": key,
+            }))
+            .unwrap();
+            let err = load_client_identity(&c).unwrap_err();
+            if want.is_empty() {
+                // A one-line certificate is "no certificate" or "not valid": both fixed texts.
+                assert!(
+                    err == "tls_cert_pem: no PEM certificate found"
+                        || err == "tls_cert_pem: not a valid PEM certificate",
+                    "{err}"
+                );
+            } else {
+                assert_eq!(err, want);
+            }
+            assert!(!err.contains(marker), "{err}");
+            let err = build_tls_config(&c).map(|_| ()).unwrap_err();
+            assert!(!err.contains(marker), "{err}");
+        }
+
+        // A key that parses but doesn't belong to the certificate: a fixed message.
+        let (_other_cert, other_key) = pki.issue_client("someone-else");
+        let c: SinkConfig = serde_json::from_value(serde_json::json!({
+            "name": "k",
+            "type": "syslog",
+            "address": "tls://127.0.0.1:6514",
+            "tls_cert_pem": pki.client_cert_pem,
+            "tls_key_pem": other_key,
+        }))
+        .unwrap();
+        let err = build_tls_config(&c).map(|_| ()).unwrap_err();
+        assert!(err.starts_with("mTLS: "), "{err}");
+
+        // File problems name the field, never the path or the OS error.
+        let dir = tempfile::tempdir().unwrap();
+        let missing_cert = dir.path().join("no-such-dir").join("client.crt");
+        let key_file = dir.path().join("client.key");
+        std::fs::write(&key_file, &one_line_key).unwrap();
+        let c: SinkConfig = serde_json::from_value(serde_json::json!({
+            "name": "k",
+            "type": "syslog",
+            "address": "tls://127.0.0.1:6514",
+            "tls_cert_file": missing_cert.to_str().unwrap(),
+            "tls_key_file": key_file.to_str().unwrap(),
+        }))
+        .unwrap();
+        let err = load_client_identity(&c).unwrap_err();
+        assert_eq!(err, "tls_cert_file: cannot read the file");
+        assert!(!err.contains("no-such-dir"), "{err}");
+        let cert_file = dir.path().join("client.crt");
+        std::fs::write(&cert_file, &pki.client_cert_pem).unwrap();
+        let c: SinkConfig = serde_json::from_value(serde_json::json!({
+            "name": "k",
+            "type": "syslog",
+            "address": "tls://127.0.0.1:6514",
+            "tls_cert_file": cert_file.to_str().unwrap(),
+            "tls_key_file": key_file.to_str().unwrap(),
+        }))
+        .unwrap();
+        let err = load_client_identity(&c).unwrap_err();
+        assert_eq!(err, "tls_key_file: not a valid PEM private key");
+        assert!(!err.contains(marker), "{err}");
+        assert!(!err.contains(key_file.to_str().unwrap()), "{err}");
+    }
+
+    /// REQ: OBS-010 (T59.6) — `PemString`'s `Debug` shows a length, never the text (a `SinkConfig`
+    /// derives `Debug`, and one of its fields is a key).
+    #[test]
+    fn obs_010_pem_string_debug_shows_no_text() {
+        let c: SinkConfig = serde_json::from_value(serde_json::json!({
+            "name": "k",
+            "type": "syslog",
+            "address": "tls://127.0.0.1:6514",
+            "tls_key_pem": "-----BEGIN PRIVATE KEY-----\nKEYTEXTMARKER\n-----END PRIVATE KEY-----\n",
+        }))
+        .unwrap();
+        let dbg = format!("{c:?}");
+        assert!(!dbg.contains("KEYTEXTMARKER"), "{dbg}");
+        assert!(dbg.contains("PemString"), "{dbg}");
+    }
+
+    /// REQ: OBS-010 (T59.6) — a half-set client identity, or one that a proxy route can't carry, is
+    /// an error at run time: the sink never connects without credentials it was asked to present.
+    #[test]
+    fn obs_010_a_half_set_or_proxied_client_identity_fails_closed() {
+        let pki = make_mtls_pki("siem.internal");
+        for half in [
+            serde_json::json!({"tls_cert_pem": pki.client_cert_pem}),
+            serde_json::json!({"tls_key_pem": pki.client_key_pem}),
+            serde_json::json!({"tls_cert_file": "/nonexistent/client.crt"}),
+            serde_json::json!({"tls_key_file": "/nonexistent/client.key"}),
+            serde_json::json!({"tls_cert_file": "/nonexistent/client.crt", "tls_key_pem": pki.client_key_pem}),
+        ] {
+            let mut v = serde_json::json!({
+                "name": "half",
+                "type": "syslog",
+                "address": "tls://127.0.0.1:6514",
+            });
+            v.as_object_mut()
+                .unwrap()
+                .extend(half.as_object().unwrap().clone());
+            let c: SinkConfig = serde_json::from_value(v).unwrap();
+            let err = load_client_identity(&c).unwrap_err();
+            // A file half with an inline half is "both ways" rather than "half".
+            assert!(
+                err.starts_with("mTLS needs both") || err.starts_with("mTLS: give"),
+                "{err}"
+            );
+            assert!(build_tls_config(&c).is_err());
+            assert!(TlsClientCache::new(&c).is_err());
+        }
+
+        // The control: neither half set is "no client identity", not an error.
+        let none: SinkConfig = serde_json::from_value(serde_json::json!({
+            "name": "none",
+            "type": "syslog",
+            "address": "tls://127.0.0.1:6514",
+        }))
+        .unwrap();
+        assert!(load_client_identity(&none).unwrap().is_none());
+
+        // A webhook through `[outbound] proxy` can't carry a client certificate or an SNI name.
+        for extra in [
+            serde_json::json!({"tls_cert_pem": pki.client_cert_pem, "tls_key_pem": pki.client_key_pem}),
+            serde_json::json!({"tls_server_name": "siem.internal"}),
+        ] {
+            let mut v = serde_json::json!({
+                "name": "hook",
+                "type": "webhook",
+                "url": "https://siem.internal/ingest",
+            });
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let c: SinkConfig = serde_json::from_value(v).unwrap();
+            let err = WebhookHttpClient::new(&c, Some("http://127.0.0.1:3128".to_owned()))
+                .err()
+                .unwrap();
+            assert!(err.contains("[outbound] proxy"), "{err}");
+        }
+    }
+
+    /// REQ: OBS-010 (T59.6) — a TLS error re-reads the certificate files at most once per
+    /// `MIN_FORCED_RELOAD`, however many errors arrive.
+    #[test]
+    fn obs_010_forced_certificate_reload_is_rate_limited() {
+        let pki = make_mtls_pki("syslog.internal");
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("client.crt");
+        let key_path = dir.path().join("client.key");
+        std::fs::write(&cert_path, &pki.client_cert_pem).unwrap();
+        std::fs::write(&key_path, &pki.client_key_pem).unwrap();
+        let cfg: SinkConfig = serde_json::from_value(serde_json::json!({
+            "name": "limited",
+            "type": "syslog",
+            "address": "tls://127.0.0.1:6514",
+            "tls_cert_file": cert_path.to_str().unwrap(),
+            "tls_key_file": key_path.to_str().unwrap(),
+        }))
+        .unwrap();
+        let mut cache = TlsClientCache::new(&cfg).unwrap();
+        assert!(cache.reload_after_tls_error(), "the first error reloads");
+        for _ in 0..5 {
+            assert!(
+                !cache.reload_after_tls_error(),
+                "within the interval: no read"
+            );
+        }
+        cache.last_forced = Instant::now().checked_sub(MIN_FORCED_RELOAD + Duration::from_secs(1));
+        assert!(cache.reload_after_tls_error(), "after the interval: reload");
+        // The ordinary timer path is not forced: unchanged files, nothing to do.
+        assert!(!cache.refresh_if_rotated(false));
+    }
+
+    /// REQ: OBS-010, CLU-004 (T59.6) — a TLS syslog sink whose certificate files can't be loaded
+    /// keeps its worker running and retrying: events are dropped and counted, the error is in its
+    /// health, and once the files are valid the next event is delivered.
+    #[test]
+    fn obs_010_syslog_tls_worker_retries_when_the_certificate_files_appear() {
+        let pki = make_mtls_pki("syslog.internal");
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("client.crt");
+        let key_path = dir.path().join("client.key");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = spawn_tls_collector(mtls_server_config(&pki), listener, 1);
+        let cfg: SinkConfig = serde_json::from_value(serde_json::json!({
+            "name": "retrying",
+            "type": "syslog",
+            "address": format!("tls://127.0.0.1:{port}"),
+            "tls_ca_pem": pki.ca_pem,
+            "tls_cert_file": cert_path.to_str().unwrap(),
+            "tls_key_file": key_path.to_str().unwrap(),
+            "tls_server_name": "syslog.internal"
+        }))
+        .unwrap();
+        let metrics = SinkMetrics::new();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = sync_channel::<Arc<SinkEvent>>(16);
+        let ev = || {
+            Arc::new(SinkEvent::Test(TestSinkEvent {
+                stream: "test",
+                time: "2026-12-17T10:00:00.000Z".to_owned(),
+                ts_unix_micros: 1_760_000_000_000_000,
+                node: "n".to_owned(),
+                message: "hello".to_owned(),
+            }))
+        };
+        let worker = {
+            let cfg = cfg.clone();
+            let shutdown = Arc::clone(&shutdown);
+            let dropped = Arc::clone(&metrics.dropped);
+            let errors = Arc::clone(&metrics.errors);
+            let last_error = Arc::clone(&metrics.last_error);
+            let last_ok_unix = Arc::clone(&metrics.last_ok_unix);
+            let sent = Arc::clone(&metrics.sent);
+            std::thread::spawn(move || {
+                let m = SinkMetrics {
+                    hidden: Arc::new(Vec::new()),
+                    dropped,
+                    sent,
+                    errors,
+                    spill_bytes: Arc::new(AtomicU64::new(0)),
+                    last_ok_unix,
+                    last_error,
+                };
+                syslog_writer(&cfg, &rx, "node-a", &m, &shutdown);
+            })
+        };
+        let poll = |what: &str, cond: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !cond() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // No files yet: the error is in the health, the worker is still running.
+        tx.send(ev()).unwrap();
+        poll("the setup error", &|| {
+            metrics.errors.load(Ordering::Relaxed) > 0
+        });
+        poll("the dropped event", &|| {
+            metrics.dropped.load(Ordering::Relaxed) > 0
+        });
+        let shown = metrics.last_error.lock().unwrap().clone().unwrap();
+        assert!(shown.starts_with("tls_cert_file: "), "{shown}");
+        assert!(!worker.is_finished());
+
+        // The files appear; a later event is delivered (the retry runs on a short test timer).
+        std::fs::write(&cert_path, &pki.client_cert_pem).unwrap();
+        std::fs::write(&key_path, &pki.client_key_pem).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while metrics.last_ok_unix.load(Ordering::Relaxed) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the worker never recovered: {:?} (errors {}, dropped {})",
+                metrics.last_error.lock().unwrap(),
+                metrics.errors.load(Ordering::Relaxed),
+                metrics.dropped.load(Ordering::Relaxed)
+            );
+            let _ = tx.try_send(ev());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // The collector reports a connection once it has been quiet for its read timeout.
+        let got = seen
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the collector saw the connection");
+        assert!(String::from_utf8_lossy(&got.1).contains("hello"));
+
+        shutdown.store(true, Ordering::Release);
+        drop(tx);
+        worker.join().unwrap();
+    }
+
+    fn sink_from(v: serde_json::Value) -> SinkConfig {
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// REQ: OBS-010, API-005 (ADR-292) — a sink's errors never carry a host name or address it is
+    /// configured with, in any letter case or script, including the name a TLS library quotes.
+    #[test]
+    fn obs_010_a_sinks_errors_never_name_its_configured_host() {
+        let c = sink_from(serde_json::json!({
+            "name": "s", "type": "syslog", "address": "tls://SIEM.internal:6514",
+            "tls_server_name": "Collector.Example."
+        }));
+        let hosts = sink_hosts(&c);
+        assert_eq!(hosts, ["Collector.Example", "SIEM.internal"]);
+        let rustls_style = r#"invalid peer certificate: certificate not valid for name "siem.INTERNAL"; certificate is only valid for DnsName("other.example")"#;
+        let got = scrub_hosts(rustls_style, &hosts);
+        assert!(!got.to_lowercase().contains("siem.internal"), "{got}");
+        assert!(got.contains("invalid peer certificate"), "{got}");
+        // Text in other scripts, and a host name in one: whole characters only.
+        let multi = sink_from(serde_json::json!({
+            "name": "m", "type": "webhook", "url": "https://u:pw@münchen.例え.example:8088/in?x=1"
+        }));
+        let hosts = sink_hosts(&multi);
+        assert_eq!(hosts, ["münchen.例え.example"]);
+        assert_eq!(
+            scrub_hosts(
+                "Fehler ✓ MÜNCHEN.例え.example münchen.例え.example 失败 ü",
+                &hosts
+            ),
+            "Fehler ✓ MÜNCHEN.例え.example (hidden) 失败 ü",
+            "only an ASCII letter case is folded: a name in another script is matched as written"
+        );
+        assert_eq!(scrub_hosts("ünï 例え", &hosts), "ünï 例え");
+        // Addresses: IPv6 in brackets, a unix path is no host, no hosts is no change.
+        assert_eq!(
+            sink_hosts(&sink_from(
+                serde_json::json!({"name": "a", "type": "syslog", "address": "udp://[::1]:514"})
+            )),
+            ["::1"]
+        );
+        assert_eq!(
+            sink_hosts(&sink_from(
+                serde_json::json!({"name": "u", "type": "syslog", "address": "unix:///dev/log"})
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(scrub_hosts("anything at all", &[]), "anything at all");
+        // What a sink records is scrubbed on its way in.
+        let mut m = SinkMetrics::new();
+        m.hidden = Arc::new(sink_hosts(&c));
+        m.record_error("TLS handshake with the collector: not valid for name \"siem.internal\"");
+        let shown = m.last_error.lock().unwrap().clone().unwrap();
+        assert!(!shown.contains("siem.internal"), "{shown}");
+    }
+
+    /// REQ: OBS-010, API-005 (ADR-292) — the error of a test send names no configured host: not
+    /// one a lookup could not resolve, over syslog or HTTP.
+    #[test]
+    fn obs_010_a_test_send_error_names_no_configured_host() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        for v in [
+            serde_json::json!({"name": "gone-sys", "type": "syslog", "address": "tcp://collector-gone.invalid:514"}),
+            serde_json::json!({"name": "gone-tls", "type": "syslog", "address": "tls://collector-gone.invalid:6514"}),
+            serde_json::json!({"name": "gone-web", "type": "webhook", "url": "https://collector-gone.invalid/in"}),
+        ] {
+            let c = sink_from(v);
+            let e = rt
+                .block_on(send_test_event(&c, None, "node-a"))
+                .unwrap_err();
+            assert!(!e.contains("collector-gone"), "{e}");
+        }
+    }
+
+    /// REQ: OBS-010, NFR-001 (ADR-292) — one test of a sink runs at a time: while one holds the
+    /// sink's place a second is refused at once, other sinks are not held up, and the place
+    /// comes back when the first ends.
+    #[test]
+    fn obs_010_a_second_test_of_a_sink_is_refused_while_one_runs() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let c = sink_from(serde_json::json!({"name": "guarded-sink", "type": "stdout"}));
+        let held = TestGuard::take("guarded-sink").unwrap();
+        assert!(TestGuard::take("guarded-sink").is_none());
+        assert_eq!(
+            rt.block_on(send_test_event(&c, None, "node-a"))
+                .unwrap_err(),
+            TEST_BUSY
+        );
+        drop(TestGuard::take("another-sink").unwrap());
+        drop(held);
+        assert!(rt.block_on(send_test_event(&c, None, "node-a")).is_ok());
+        // The place is back once the send has ended.
+        assert!(TestGuard::take("guarded-sink").is_some());
+    }
+
+    /// REQ: OBS-010 (ADR-292) — a client identity given as files and as inline text at once is an
+    /// error when the sink starts (the validator refuses it as well), whether each pair is
+    /// complete or not, and the error holds no key text.
+    #[test]
+    fn obs_010_a_client_identity_as_files_and_inline_fails_closed() {
+        let pki = make_mtls_pki("syslog.internal");
+        let dir = tempfile::tempdir().unwrap();
+        let (cert_path, key_path) = (dir.path().join("c.crt"), dir.path().join("c.key"));
+        std::fs::write(&cert_path, &pki.client_cert_pem).unwrap();
+        std::fs::write(&key_path, &pki.client_key_pem).unwrap();
+        let base = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({
+                "name": "both", "type": "syslog", "address": "tls://127.0.0.1:6514",
+                "tls_ca_pem": pki.ca_pem
+            });
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            sink_from(v)
+        };
+        let files = serde_json::json!({
+            "tls_cert_file": cert_path.to_str().unwrap(), "tls_key_file": key_path.to_str().unwrap()
+        });
+        let inline = serde_json::json!({
+            "tls_cert_pem": pki.client_cert_pem, "tls_key_pem": pki.client_key_pem
+        });
+        // Each way alone works.
+        assert!(
+            load_client_identity(&base(files.clone()))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            load_client_identity(&base(inline.clone()))
+                .unwrap()
+                .is_some()
+        );
+        let mut both = files.as_object().unwrap().clone();
+        both.extend(inline.as_object().unwrap().clone());
+        let mixed = serde_json::json!({
+            "tls_cert_file": cert_path.to_str().unwrap(), "tls_key_pem": pki.client_key_pem
+        });
+        for extra in [serde_json::Value::Object(both), mixed] {
+            let e = load_client_identity(&base(extra)).unwrap_err();
+            assert!(e.contains("not both"), "{e}");
+            assert!(!e.contains("PRIVATE KEY"), "{e}");
+        }
     }
 }

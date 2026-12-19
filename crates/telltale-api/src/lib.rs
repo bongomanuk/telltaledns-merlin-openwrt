@@ -1516,7 +1516,6 @@ fn rest_router(backend: Shared, auth: Arc<auth::Auth>) -> Router {
         .route("/api/v1/system/health", get(system_health))
         .route("/api/v1/system/probes", get(system_probes))
         .route("/api/v1/system/interfaces", get(system_interfaces))
-        .route("/api/v1/system/sinks", get(system_sinks))
         .route("/api/v1/cluster", get(cluster))
         .route("/api/v1/cluster/compare", get(compare::cluster_compare))
         .route("/api/v1/stats/summary", get(stats_summary))
@@ -1590,6 +1589,15 @@ fn rest_router(backend: Shared, auth: Arc<auth::Auth>) -> Router {
         // REQ: API-002, API-010 — configuration changes need operator (or a `write` token).
         .merge(
             config_api::routes(Arc::clone(&backend), Arc::clone(&auth))
+                .route_layer(from_fn(auth::routes::require_operator)),
+        )
+        // REQ: OBS-010, API-002 (T59.3, ADR-292) — the log-shipping sinks' delivery status names
+        // collectors and says what went wrong with them: operator (agents: `config:read` and an
+        // operator-level role, like the settings export).
+        .merge(
+            Router::new()
+                .route("/api/v1/system/sinks", get(system_sinks))
+                .with_state(Arc::clone(&backend))
                 .route_layer(from_fn(auth::routes::require_operator)),
         )
         // REQ: DNS-006 (T6.13) — flushing the cache needs operator (agents: ops:cache).
@@ -2142,12 +2150,22 @@ async fn system_interfaces(
 ///
 /// Reports per-sink counts (`sentTotal`, `droppedTotal`, `errorsTotal`, `spillBytes`), last
 /// successful delivery time, and last error across the node or cluster. Never includes
-/// credentials or secret URLs.
+/// credentials, secret URLs, addresses, or file paths (`lastError` is shown without them).
+/// Operators and administrators; an agent token needs `config:read` and an operator-level role.
 #[utoipa::path(get, path = "/api/v1/system/sinks", tag = "system",
-    responses((status = 200, body = model::SystemSinksView, description = "Per-sink delivery health across the node or cluster.")))]
+    responses(
+        (status = 200, body = model::SystemSinksView, description = "Per-sink delivery health across the node or cluster."),
+        (status = 403, body = Problem, description = "Requires the operator role."),
+    ))]
 async fn system_sinks(State(b): State<Shared>) -> Result<Json<model::SystemSinksView>, Problem> {
     let bk = Arc::clone(&b);
-    let view = blocking(move || Ok(bk.system_sinks())).await?;
+    let mut view = blocking(move || Ok(bk.system_sinks())).await?;
+    // REQ: API-005 — an error text can quote an address or a file path: it leaves without them.
+    for row in &mut view.items {
+        if let Some(e) = row.last_error.as_mut() {
+            *e = secret_fields::hide_places_in_text(e);
+        }
+    }
     Ok(Json(view))
 }
 

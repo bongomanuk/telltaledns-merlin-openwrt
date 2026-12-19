@@ -104,6 +104,8 @@
     nameLabel,
     namePlaceholder,
     nameHelp,
+    layout = 'card',
+    quiet = false,
   }: {
     kind: 'upstream' | 'upstream_group' | 'list' | 'group' | 'alert_destination' | 'alert_rule' | 'alerts_settings' | 'schedule' | 'ratelimit' | 'exclusions' | 'simulate' | 'reverse_dns' | 'rollout' | 'router' | 'listen_interfaces' | 'outbound_proxy' | 'kubernetes_map' | 'dnssec' | 'special' | 'slo' | 'upstream_check' | 'local' | 'identify' | 'zone' | 'access' | 'agents' | 'updates' | 'probe' | 'drill' | 'clients_settings' | 'filter_settings' | 'kubernetes_settings' | 'telemetry_sink';
     path: EntryPath;
@@ -152,6 +154,11 @@
     nameLabel?: string;
     namePlaceholder?: string;
     nameHelp?: string;
+    /** `row`: a single-entry setting drawn as one line inside the card of what it controls (REQ: API-005, ADR-294); valid only
+     *  with `singleton`, and without `extraTab`, `presets` and `rowAction`. It never draws the Git notice (the page draws one). */
+    layout?: 'card' | 'row';
+    /** No Git notice in the body (REQ: OPS-005): the page draws one for several editors. The drawer's own warning stays. */
+    quiet?: boolean;
   } = $props();
   let formOut = $state<{ ok: boolean; text: string } | null>(null);
   async function runFormAction() {
@@ -279,6 +286,10 @@
     return out;
   }
 
+  function resetTexts() {
+    texts = Object.fromEntries(fields.filter((f) => f.toText).map((f) => [f.key, f.toText!(editing!.values[f.key])]));
+  }
+
   function open(e?: S['ConfigEntry']) {
     preview = null;
     result = null;
@@ -289,7 +300,7 @@
     const def = (e?.definition ?? {}) as Record<string, unknown>;
     const initial = e ? {} : initialValues();
     editing = { name: e?.name ?? '', isNew: !e, values: unpackValues(def, initial), entry: e };
-    texts = Object.fromEntries(fields.filter((f) => f.toText).map((f) => [f.key, f.toText!(editing!.values[f.key])]));
+    resetTexts();
   }
 
   /** Opens the Add drawer pre-filled with a draft (e.g. customizing a suggested list). */
@@ -301,7 +312,7 @@
     selectedPreset = presetName;
     onopen?.();
     editing = { name, isNew: true, values: unpackValues(values, initialValues()) };
-    texts = Object.fromEntries(fields.filter((f) => f.toText).map((f) => [f.key, f.toText!(editing!.values[f.key])]));
+    resetTexts();
   }
 
   function pickPreset(name: string) {
@@ -314,7 +325,7 @@
     formOut = null;
     editing.name = p.name;
     editing.values = { ...initialValues(), ...(p.url ? { url: p.url } : {}), ...(p.values ?? {}) };
-    texts = Object.fromEntries(fields.filter((f) => f.toText).map((f) => [f.key, f.toText!(editing!.values[f.key])]));
+    resetTexts();
   }
 
   // The body: the fields shown, with empty ones left out (the defaults apply); other fields of
@@ -410,7 +421,46 @@
   const toLines = (s: string) => s.split('\n').map((x) => x.trim()).filter(Boolean);
 </script>
 
-{#if !hidden}
+{#snippet sum(e: S['ConfigEntry'])}
+  {e.definition ? summary(e.definition as Record<string, unknown>) : t('left out of the configuration')}{#if detail && e.definition}{@render detail(e.definition as Record<string, unknown>, e.name)}{/if}
+{/snippet}
+{#snippet flags(e: S['ConfigEntry'])}
+  {@const [label, cls] = badgeOf(e.source)}
+  {@const st = status?.(e)}
+  {@const says = unusedOf(e.source) || (entryReadOnly?.(e) ?? '')}
+  <span class="badge {cls}">{label}</span>{#if st}<span class="badge {st.cls}" data-testid="entry-status">{st.text}</span>{/if}{#if says}<p class="entry-note small muted" data-testid="entry-note">{says}</p>{/if}
+{/snippet}
+{#snippet actions(e: S['ConfigEntry'])}
+  {@const ro = entryReadOnly?.(e) ?? ''}
+  {#if roleWritable && rowAction && e.source !== 'hidden'}
+    <button class="link small" onclick={() => runAction(e.name)}>{rowAction.label}</button>
+  {/if}
+  {#if writable && !ro}
+    {#if e.source !== 'hidden'}<button class="link small" aria-describedby={layout === 'row' ? `erow-${kind}` : undefined} onclick={() => open(e)}>{t('Edit')}</button>{/if}
+    {#if e.source === 'override' || e.source === 'hidden'}
+      <button class="link small" disabled={busy} onclick={() => remove(e)}>{t('Revert to the file')}</button>
+    {:else if !singleton}
+      <button class="link small danger" disabled={busy} onclick={() => remove(e)}>{t('Remove')}</button>
+    {/if}
+  {/if}
+{/snippet}
+
+{#if !hidden && layout === 'row'}
+<!-- REQ: API-005 (ADR-294) — a one-line setting inside the card of the thing it controls: the title (one heading, named by the
+     group), the summary, the source badge, Edit. No table here: the card around it may have its own. -->
+<div class="erow" role="group" aria-labelledby="erow-{kind}" data-testid="editor-{kind}">
+  <h3 class="erow-title"><span id="erow-{kind}">{title}</span><HelpButton id={help ?? 'config-sources'} /></h3>
+  {#each entries as e (e.name)}
+    <div class="erow-line" data-testid="entry-row" data-entry={e.name}>
+      <span class="small muted">{@render sum(e)}</span>
+      {@render flags(e)}
+      {#if writable}<span class="erow-act">{@render actions(e)}</span>{/if}
+    </div>
+  {/each}
+  <ErrorNote {error} />
+  {#if caption}<p class="muted small caption">{@render caption()}</p>{/if}
+</div>
+{:else if !hidden}
 <section class="card" data-testid={`editor-${kind}`}>
   <div class="head">
     <h2>{title}{#if help}<HelpButton id={help} />{:else}<HelpButton id="config-sources" />{/if}</h2>
@@ -418,37 +468,26 @@
   </div>
   {#if extraTab}
     <div class="seg tabs" role="tablist" aria-label={title} bind:this={tablist}>
-      <button
-        type="button"
-        role="tab"
-        id="tab-{kind}-configured"
-        aria-selected={activeTab === 'configured'}
-        aria-controls="tabpanel-{kind}-configured"
-        tabindex={activeTab === 'configured' ? 0 : -1}
-        data-testid="tab-configured"
-        onclick={() => selectTab('configured')}
-        onkeydown={onTabKey}
-      >
-        {t('Configured')}<span class="count">{num(entries.length)}</span>
-      </button>
-      <button
-        type="button"
-        role="tab"
-        id="tab-{kind}-{extraTab.id}"
-        aria-selected={activeTab === extraTab.id}
-        aria-controls="tabpanel-{kind}-{extraTab.id}"
-        tabindex={activeTab === extraTab.id ? 0 : -1}
-        data-testid="tab-{extraTab.id}"
-        onclick={() => selectTab(extraTab.id)}
-        onkeydown={onTabKey}
-      >
-        {extraTab.label}{#if extraTab.count != null}<span class="count">{num(extraTab.count)}</span>{/if}
-      </button>
+      {#each [{ id: 'configured', label: t('Configured'), count: entries.length }, extraTab] as tab (tab.id)}
+        <button
+          type="button"
+          role="tab"
+          id="tab-{kind}-{tab.id}"
+          aria-selected={activeTab === tab.id}
+          aria-controls="tabpanel-{kind}-{tab.id}"
+          tabindex={activeTab === tab.id ? 0 : -1}
+          data-testid="tab-{tab.id}"
+          onclick={() => selectTab(tab.id)}
+          onkeydown={onTabKey}
+        >
+          {tab.label}{#if tab.count != null}<span class="count">{num(tab.count)}</span>{/if}
+        </button>
+      {/each}
     </div>
   {/if}
   {#if !extraTab || activeTab === 'configured'}
     <div role={extraTab ? 'tabpanel' : undefined} id={extraTab ? `tabpanel-${kind}-configured` : undefined} aria-labelledby={extraTab ? `tab-${kind}-configured` : undefined}>
-      <GitopsNotice role={role ?? 'operator'} />
+      {#if !quiet}<GitopsNotice role={role ?? 'operator'} />{/if}
       <ErrorNote {error} />
       {#if entries.length === 0}
         <p class="empty">{t('None yet.')}</p>
@@ -457,27 +496,11 @@
           <table class="compact">
             <tbody>
               {#each entries as e (e.name)}
-                {@const [label, cls] = badgeOf(e.source)}
-                {@const st = status?.(e)}
-                {@const ro = entryReadOnly?.(e) ?? ''}
-                {@const says = unusedOf(e.source) || ro}
-                <tr data-testid="entry-row">
-                  <td><strong translate="no">{e.name}</strong><span class="badge {cls}">{label}</span>{#if st}<span class="badge {st.cls}" data-testid="entry-status">{st.text}</span>{/if}{#if says}<p class="entry-note small muted" data-testid="entry-note">{says}</p>{/if}</td>
-                  <td class="small muted">{e.definition ? summary(e.definition as Record<string, unknown>) : t('left out of the configuration')}{#if detail && e.definition}{@render detail(e.definition as Record<string, unknown>, e.name)}{/if}</td>
+                <tr data-testid="entry-row" data-entry={e.name}>
+                  <td><strong translate="no">{e.name}</strong>{@render flags(e)}</td>
+                  <td class="small muted">{@render sum(e)}</td>
                   {#if writable || (roleWritable && rowAction)}
-                    <td class="actions">
-                      {#if roleWritable && rowAction && e.source !== 'hidden'}
-                        <button class="link small" onclick={() => runAction(e.name)}>{rowAction.label}</button>
-                      {/if}
-                      {#if writable && !ro}
-                        {#if e.source !== 'hidden'}<button class="link small" onclick={() => open(e)}>{t('Edit')}</button>{/if}
-                        {#if e.source === 'override' || e.source === 'hidden'}
-                          <button class="link small" disabled={busy} onclick={() => remove(e)}>{t('Revert to the file')}</button>
-                        {:else if !singleton}
-                          <button class="link small danger" disabled={busy} onclick={() => remove(e)}>{t('Remove')}</button>
-                        {/if}
-                      {/if}
-                    </td>
+                    <td class="actions">{@render actions(e)}</td>
                   {/if}
                 </tr>
               {/each}
@@ -672,34 +695,56 @@
     margin: 0;
   }
   .tabs {
-    justify-self: start;
-    max-width: 100%;
-    overflow-x: auto;
     margin-bottom: 12px;
-  }
-  .tabs button {
-    white-space: nowrap;
-  }
-  .tabs button[aria-selected='true'] {
-    background: var(--accent);
-    color: var(--accent-text);
-  }
-  .count {
-    display: inline-block;
-    margin-inline-start: 6px;
-    padding: 0 6px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-    background: var(--surface);
-    color: var(--muted);
-  }
-  [aria-selected='true'] .count {
-    background: rgb(255 255 255 / 25%);
-    color: inherit;
   }
   .badge {
     margin-left: 8px;
+  }
+  /* REQ: API-005 — the row layout: the title, then one line (summary, badge, Edit); the caption under both. */
+  .erow {
+    display: grid;
+    grid-template-columns: minmax(0, max-content) 1fr;
+    align-items: center;
+    gap: 4px 12px;
+    border-top: 1px solid var(--border);
+    padding: 10px 0;
+  }
+  .erow-title {
+    margin: 0;
+    font-size: inherit;
+  }
+  .erow-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 12px;
+    grid-column: 2;
+  }
+  .erow .badge {
+    margin: 0;
+  }
+  .erow .entry-note {
+    order: 1;
+    flex-basis: 100%;
+    max-width: none;
+  }
+  .erow > :global(.notice) {
+    grid-column: 1 / -1;
+  }
+  .erow-act {
+    margin-inline-start: auto;
+  }
+  .erow .caption {
+    grid-column: 1 / -1;
+    margin: 0;
+  }
+  @media (max-width: 480px) {
+    .erow {
+      grid-template-columns: 1fr;
+    }
+    .erow-line {
+      grid-column: 1;
+    }
   }
   .actions {
     text-align: right;

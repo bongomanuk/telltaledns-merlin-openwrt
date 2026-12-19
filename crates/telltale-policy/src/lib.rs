@@ -20,7 +20,7 @@ pub use clients::{
     AnswerFilter, BlockPolicy, Client, ClientTable, Group, IdSource, Identity, Lockdown, MacEntry,
     MacFrom, MacTable, Neighbors, Pause, Rewrite, RewriteTarget,
 };
-pub use local::{LoadReport, LocalData, reverse_name};
+pub use local::{Hit, LoadReport, LocalData, MAX_CHASE, chases, reverse_name};
 pub use quick::{QuickMatch, QuickRule, QuickRules, RuleScope, quick_ref};
 pub use ratelimit::RateLimiter;
 pub use special::{Special, classify};

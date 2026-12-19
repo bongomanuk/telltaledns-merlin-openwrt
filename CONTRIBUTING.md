@@ -29,7 +29,7 @@ Open an issue with the **Bug report** form. It asks for:
 - a **support package**, if you can make one.
 
 A support package is one `.tar.gz` that you make on your own machine; nothing is uploaded. Make it in
-**Settings → System → Support package**, or with `telltale support-package` (add `--offline` if the
+**Settings → Backup & restore → Support package**, or with `telltale support-package` (add `--offline` if the
 node won't start). At the default level, `strict`, addresses and names (of hosts, devices, clients,
 groups and nodes, among others) become pseudonyms, query names and secrets are left out, and the log
 keeps only warnings and errors. Log lines are redacted by pattern, which is best effort, so look the

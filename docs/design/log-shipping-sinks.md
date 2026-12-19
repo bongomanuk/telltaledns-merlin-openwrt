@@ -1,6 +1,6 @@
 # External Log & SIEM Shipping (Zero Hot-Path Penalty & Full UI Parity)
 
-**Status:** Proposed (ADR-292, Milestone M59)  
+**Status:** Accepted (ADR-292, Milestone M59)  
 **Requirements:** OBS-002, OBS-006, OBS-010, API-002, API-005, OPS-005, CLU-003, CLU-004, CLU-006, CLU-010, NFR-001, NFR-002
 
 ---
@@ -9,11 +9,11 @@
 
 TelltaleDNS stores query logs (`vqlog`), audit logs (`state.db`), device anomaly findings, and change markers locally so the tool works out of the box with no external dependencies. Operators running central log pipelines or SIEMs (Splunk, Grafana Loki, Elasticsearch / OpenSearch, Wazuh, Microsoft Sentinel, QRadar, Graylog, Datadog, OpenTelemetry Collector, Vector, Fluent Bit) also want to ship those streams externally.
 
-`[[telemetry.sink]]` already exists for query logs (`file`, `syslog`, `webhook` with `json_lines` / `json_array` / `otlp_logs`), but has four gaps:
+`[[telemetry.sink]]` already exists for query logs (`file`, `syslog`, `webhook` with `json_lines` / `json_array` / `otlp_logs`), but had four limits (each is addressed below):
 
 1. **Aggregator-thread bottleneck:** `EventSinks::record()` currently runs synchronously inside `Hub::spawn_aggregator()` while holding `Mutex<Aggregates>`, allocating 10–14 heap `String`s per query, re-running `policy.clients.identify()`, serializing JSON, cloning per sink, and—for `otlp_logs`—parsing the JSON string back into `serde_json::Value` and re-serializing it. Under heavy load or on Raspberry Pi hardware, this can stall the aggregator and trigger `telltale_telemetry_dropped_total`.
 2. **Incomplete streams and SIEM formats:** Only `Record::Query` is shipped (audit logs, anomalies, and annotations are excluded). Native SIEM formats (`splunk_hec`, `loki`, `elastic_bulk`, syslog `cef`, syslog `unix://`, `stdout` JSONL) and production transport features (webhook/OTLP `tls_ca`, custom `headers` / `headers_file`, `gzip` / `zstd` compression, HTTP/1.1 keep-alive, credential caching) are missing.
-3. **Pre-existing correctness gaps:** `EventSinks::row()` ignores `ev.client_ref` (dropping `clientName` for MAC- and client-ID-matched devices); `privacy_level = 3` does not suppress per-query sink emission; `syslog_connect()` skips the link-local/metadata SSRF check.
+3. **Correctness fixes:** sink rows resolve `clientName` through `ev.client_ref` (so MAC- and client-ID-matched devices carry their names); `privacy_level = 3` suppresses per-query sink emission; syslog destinations get the same link-local/metadata address check as HTTP fetches.
 4. **No API/UI parity or hot reload:** `[[telemetry.sink]]` is config-file only, node-local only, and restart-required. Standard-install (non-GitOps) admins cannot configure, test, or monitor external log shipping from the Web UI.
 
 ### Non-negotiable constraints
@@ -68,8 +68,8 @@ Dedicated Low-Priority Sink Router Thread (telltale_net::background_thread())
 4. **Connection reuse & credential caching:** Webhook sinks use a persistent `hyper` HTTP/1.1 keep-alive client per sink (with custom `tls_ca` / `tls_ca_pem` and optional `[outbound] proxy`) instead of opening a new TCP+TLS handshake per batch. `token_file` and `headers_file` are cached in memory and refreshed every 60 s or immediately on HTTP `401`/`403` (rotation-friendly without per-POST `read_to_string`).
 5. **Bug fixes included in Phase 1:**
    - **Device name lookup (`ev.client_ref`):** Resolve via `ev.client_ref` first (matching `qlog` / `tail`) before falling back to IP lookup, restoring `clientName` for MAC- and client-ID-matched devices (`by_client_id` accurately populated).
-   - **Privacy level 3 consistency:** At `privacy_level = 3` (no query logging), query events are suppressed from sinks by default (while `audit`, `anomalies`, and `annotations` still ship if subscribed). An explicit `allow_at_privacy_3 = false` (default) prevents silent privacy-policy bypasses.
-   - **Syslog SSRF protection:** Apply the same link-local / cloud-metadata guard (`169.254.169.254`, `fe80::/10`, etc.) used by HTTP fetches to syslog targets, while continuing to allow RFC 1918 / ULA private LAN SIEM collectors.
+   - **Privacy level 3 consistency:** At `privacy_level = 3` (no query logging), query events are suppressed from sinks by default (while `audit`, `anomalies`, and `annotations` still ship if subscribed). An explicit `allow_at_privacy_3 = false` (default) keeps the privacy level in force for sinks.
+   - **Syslog destination check:** Apply the same link-local / cloud-metadata guard (`169.254.169.254`, `fe80::/10`, etc.) used by HTTP fetches to syslog targets, while continuing to allow RFC 1918 / ULA private LAN SIEM collectors.
 
 ---
 
@@ -192,15 +192,15 @@ In a TelltaleDNS cluster (e.g., primary + Pi replicas, or Kubernetes controller 
   - `NODE_LOCAL` keeps `"telemetry"` (so older `v0.12.x` replicas ignore `"telemetry"` in `shared` without rejecting the config version — `CLU-010`).
   - `shared_part(cfg)` includes `"telemetry": { "sink": [...] }` **only** when there is at least one non-`node_only` sink.
   - `with_shared(local, shared)` merges the primary's shared sinks with the replica's own `node_only = true` sinks (by unique name, node-only wins on conflict).
-  - **Host-path withholding (mirrors `ADR-251`):** On a replica, a shared sink that references host filesystem paths (`type = "file"`, `syslog` `unix://`, `tls_ca` file path, or a `token_file`/`headers_file` outside the allowed secret directory) is withheld unless the replica's own config file defines the identical sink—preventing a compromised primary from pointing a replica at arbitrary files on disk. Network sinks with inline `token`, `headers`, `tls_ca_pem`, or `stdout` replicate cleanly and run immediately on every node.
+  - **Host-path withholding (mirrors `ADR-251`):** On a replica, a shared sink that references host filesystem paths (`type = "file"`, `syslog` `unix://`, `tls_ca` file path, or a `token_file`/`headers_file` outside the allowed secret directory) is withheld unless the replica's own config file defines the identical sink—so a replica reads or writes only the host paths its own files name. Network sinks with inline `token`, `headers`, `tls_ca_pem`, or `stdout` replicate cleanly and run immediately on every node.
 
-### 5.3 Unified Security & Redaction Table (`SINK_FIELDS`)
+### 5.3 Unified Redaction Table (`SINK_FIELDS`)
 Following `crates/telltale-config/src/alert_fields.rs` (`ADR-156`, `ADR-179`, `ADR-261`), a single `crates/telltale-config/src/sink_fields.rs` declares every field of `SinkConfig` with:
 - `Placement::{Tuning, Carrier, Routing}`:
-  - **Carriers** (`token`, `headers`, `url` query/userinfo): redacted as `(hidden)` in `GET /api/v1/config/entries`, `GET /api/v1/settings/diff`, audit logs, `keepInGit`, and `Idempotency-Key` replays; restored automatically on edit **only** when no `Routing` field changed (preventing secret exfiltration by changing `url` to an attacker host while keeping `token: "(hidden)"`).
+  - **Carriers** (`token`, `headers`, `url` query/userinfo): redacted as `(hidden)` in `GET /api/v1/config/entries`, `GET /api/v1/settings/diff`, audit logs, `keepInGit`, and `Idempotency-Key` replays; restored automatically on edit **only** when no `Routing` field changed (a `(hidden)` value is only kept while the sink still goes where it went: changing `url` while keeping `token: "(hidden)"` is refused).
   - **Routing** (`type`, `format`, `url` scheme/host/port/path, `address`, `path`, `tls_ca`, `tls_ca_pem`, `token_file`, `headers_file`, `token_scheme`, `use_proxy`, `node_only`).
   - **Tuning** (`name`, `enabled`, `streams`, `statuses`, `rcodes`, `groups`, `min_latency_ms`, `sample_every`, `batch`, `flush_secs`, `max_buffer`, `spill_max_bytes`, `compression`, `facility`, `max_bytes`, `keep`, `index`, `source`, `sourcetype`, `labels`).
-- `Support::{Word, Plain, Scan, Url, Secret}`: guarantees support bundles never leak `token`, `headers`, or URL credentials.
+- `Support::{Word, Plain, Scan, Url, Secret}`: keeps `token`, `headers`, `tls_key_pem`, and URL credentials out of support bundles.
 - **Host-path API guardrails (`ADR-180`, `ADR-284`):**
   - Arbitrary host paths (`type = "file"` with `path`, `syslog` with `unix://`, `tls_ca` file path) can only be set in `telltale.toml`. Attempting to set or modify them via the API returns `422` (`"can only be set in the configuration file"`). Existing file-defined sinks are shown read-only to administrators in the UI so operators always see the full active configuration.
   - `token_file` and `headers_file` follow `ADR-179` (administrator-only, restricted to configured secret directories, fail-closed on replicas).
@@ -214,13 +214,13 @@ Following `crates/telltale-config/src/alert_fields.rs` (`ADR-156`, `ADR-179`, `A
 | `/api/v1/config/entries?kind=telemetry_sink` | `GET` | **Admin only** | No (`Forbidden`) | List active sinks (file + `state.db`), credentials redacted |
 | `/api/v1/telemetry/sinks/{name}` | `PUT` | **Admin only** | No (`Forbidden`) | Create/update sink in `state.db` (`If-Match`, `dryRun=true`, `Idempotency-Key`, `409 gitops_managed`, `keepInGit`) |
 | `/api/v1/telemetry/sinks/{name}` | `DELETE` | **Admin only** | No (`Forbidden`) | Remove/hide sink (`If-Match`, `dryRun=true`, `409 gitops_managed`, `keepInGit`) |
-| `/api/v1/telemetry/sinks/{name}/test` | `POST` | **Admin only** | No (`Forbidden`) | Send 1 synthetic `stream: "test"` event (5 s timeout), return `{ ok, statusCode, latencyMs, error }`; **allowed under GitOps** (`ADR-048`) |
-| `/api/v1/system/sinks` | `GET` | **Operator+** | `system:read` | Per-sink live delivery health (`name`, `type`, `format`, `streams`, `enabled`, `sentTotal`, `droppedTotal`, `errorsTotal`, `spillBytes`, `lastOk`, `lastError`, federated across cluster nodes); contains **no credentials or secret URLs** |
+| `/api/v1/telemetry/sinks/{name}/test` | `POST` | **Admin only** | No (`Forbidden`) | Send 1 synthetic `stream: "test"` event (22 s at most in all, 5 s of it for a webhook request; one test at a time per sink), return `{ ok, statusCode, latencyMs, error }`; **allowed under GitOps** (`ADR-048`) |
+| `/api/v1/system/sinks` | `GET` | **Operator+** | `config:read` + operator role | Per-sink live delivery health (`name`, `type`, `format`, `streams`, `enabled`, `sentTotal`, `droppedTotal`, `errorsTotal`, `spillBytes`, `lastOk`, `lastError`, federated across cluster nodes); contains **no credentials or secret URLs**, and `lastError` is shown without the addresses, URLs, and file paths it names |
 
 - `ManagedKind::TelemetrySink` integrates automatically into `state.db`, `GET /api/v1/settings/diff` (`ADR-287`), settings export/import (`ADR-268`), `telltale ctl config-diff`, and OpenAPI (`docs/api/openapi.json`).
 
-### 5.5 Web UI Placement & UX (`Settings → System`)
-- **Location:** **Settings → System** (admin-only card: **External log shipping & SIEM**, beside existing system cards; lazy-loaded component if needed to stay well within the 425 KiB gzipped core UI cap of `ADR-283`).
+### 5.5 Web UI Placement & UX (`Settings → Audit & logs`)
+- **Location:** **Settings → Audit & logs** (admin-only card: **External log shipping & SIEM**, under the audit log; it sat on the System tab until M61; lazy-loaded component if needed to stay well within the 425 KiB gzipped core UI cap of `ADR-283`).
 - **Built on `ConfigEditor` (`ADR-284`):**
   - Uses `kind="telemetry_sink"`, `path="telemetry/sinks"`, `role="admin"`.
   - Automatically renders `GitopsNotice.svelte`:

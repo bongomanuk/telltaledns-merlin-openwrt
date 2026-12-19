@@ -3537,7 +3537,7 @@ dependencies = [
 
 [[package]]
 name = "telltale"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "allocation-counter",
  "arc-swap",
@@ -3591,7 +3591,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-api"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "argon2",
  "axum",
@@ -3619,7 +3619,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-cache"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "allocation-counter",
  "criterion",
@@ -3630,7 +3630,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-cluster"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "aws-lc-rs",
  "blake3",
@@ -3658,7 +3658,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-config"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "jiff 1.1.1",
  "schemars 1.2.3",
@@ -3672,7 +3672,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-filter"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "allocation-counter",
  "blake3",
@@ -3706,7 +3706,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-git"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -3717,7 +3717,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-net"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "bytes",
  "h3",
@@ -3741,7 +3741,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-policy"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "allocation-counter",
  "arc-swap",
@@ -3754,7 +3754,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-proto"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "criterion",
  "hickory-proto",
@@ -3765,7 +3765,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-recursor"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "parking_lot 0.13.0",
  "rand 0.10.5",
@@ -3777,7 +3777,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-store"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "blake3",
  "memchr",
@@ -3794,7 +3794,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-support"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "blake3",
  "miniz_oxide",
@@ -3807,7 +3807,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-telemetry"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "allocation-counter",
  "blake3",
@@ -3819,7 +3819,7 @@ dependencies = [
 
 [[package]]
 name = "telltale-upstream"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "allocation-counter",
  "aws-lc-rs",
