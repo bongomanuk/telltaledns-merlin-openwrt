@@ -2,9 +2,7 @@
 //! nodes' per-device times, and the rules that turn them into `lastSeen`, `lastSeenState` and
 //! `lastSeenSince` on `GET /api/v1/clients`. Pure functions, so every branch is a unit test.
 
-use std::collections::{BTreeMap, HashMap};
-
-use crate::model::{ClientInfo, CountBasis, DeviceActivity, DeviceTime, LastSeenState};
+use crate::model::{ClientInfo, CountBasis, DeviceActivity, LastSeenState};
 
 /// How far back a time is kept and shown: 30 days (the seen table's expiry).
 pub const WINDOW_S: u64 = 30 * 86_400;
@@ -13,50 +11,46 @@ pub const WINDOW_S: u64 = 30 * 86_400;
 /// `now`) and the best basis (one node can count by, then MAC not recognized, then nothing), the
 /// latest start of counting (not known when any node's is not), and `incomplete` when any node
 /// held back (`None`: a node at privacy level 2 and above, or one that cannot say). `None` when
-/// every part is `None`.
+/// every part is `None`. No map: every node lists its devices in the shared configuration's order,
+/// so a device is found at the same place in each part (and, if not, by a search).
 #[must_use]
 pub fn merge(parts: Vec<Option<DeviceActivity>>, now: u64) -> Option<DeviceActivity> {
     let incomplete = parts
         .iter()
         .any(|p| p.as_ref().is_none_or(|a| a.incomplete));
-    let rank = |b: CountBasis| match b {
-        CountBasis::Counted => 2,
-        CountBasis::MacNotRecognized => 1,
-        CountBasis::NotApplicable => 0,
-    };
-    let mut answered = false;
-    let mut since = 0;
+    let mut out: Option<DeviceActivity> = None;
     let mut since_known = true;
-    let mut devices: BTreeMap<String, DeviceTime> = BTreeMap::new();
-    for a in parts.into_iter().flatten() {
-        answered = true;
+    for mut a in parts.into_iter().flatten() {
         since_known &= a.since_unix_seconds != 0;
-        since = since.max(a.since_unix_seconds);
-        for d in a.devices {
-            let t = d.last_seen_unix_seconds.min(now);
-            match devices.get_mut(&d.name) {
+        for d in &mut a.devices {
+            d.last_seen_unix_seconds = d.last_seen_unix_seconds.min(now);
+        }
+        let Some(m) = out.as_mut() else {
+            out = Some(a);
+            continue;
+        };
+        m.since_unix_seconds = m.since_unix_seconds.max(a.since_unix_seconds);
+        for (i, d) in a.devices.into_iter().enumerate() {
+            let at = match m.devices.get(i) {
+                Some(e) if e.name == d.name => Some(i),
+                _ => m.devices.iter().position(|e| e.name == d.name),
+            };
+            match at.and_then(|at| m.devices.get_mut(at)) {
                 Some(e) => {
-                    e.last_seen_unix_seconds = e.last_seen_unix_seconds.max(t);
-                    if rank(d.basis) > rank(e.basis) {
-                        e.basis = d.basis;
-                    }
+                    e.last_seen_unix_seconds =
+                        e.last_seen_unix_seconds.max(d.last_seen_unix_seconds);
+                    e.basis = e.basis.min(d.basis);
                 }
-                None => {
-                    devices.insert(
-                        d.name.clone(),
-                        DeviceTime {
-                            last_seen_unix_seconds: t,
-                            ..d
-                        },
-                    );
-                }
+                None => m.devices.push(d),
             }
         }
     }
-    answered.then(|| DeviceActivity {
-        since_unix_seconds: if since_known { since } else { 0 },
-        incomplete,
-        devices: devices.into_values().collect(),
+    out.map(|mut m| {
+        if !since_known {
+            m.since_unix_seconds = 0;
+        }
+        m.incomplete = incomplete;
+        m
     })
 }
 
@@ -67,16 +61,20 @@ pub fn merge(parts: Vec<Option<DeviceActivity>>, now: u64) -> Option<DeviceActiv
 /// the date counting began only when that is why); a device with nothing to count by says so.
 pub fn apply(items: &mut [ClientInfo], act: &DeviceActivity, now: u64, missing: bool) {
     let floor = now.saturating_sub(WINDOW_S);
-    let by_name: HashMap<&str, &DeviceTime> =
-        act.devices.iter().map(|d| (d.name.as_str(), d)).collect();
     let answered = !missing && !act.incomplete;
     let since = act.since_unix_seconds;
     let counted_long = since != 0 && since.saturating_add(WINDOW_S) <= now;
-    for c in items {
-        let found = by_name.get(c.name.as_str()).copied();
+    let when = |s: u64| crate::time::format_us(s.saturating_mul(1_000_000));
+    for (i, c) in items.iter_mut().enumerate() {
+        // The devices of a node come in the configuration's order, as the list does.
+        let found = act
+            .devices
+            .get(i)
+            .filter(|d| d.name == c.name)
+            .or_else(|| act.devices.iter().find(|d| d.name == c.name));
         let t = found.map_or(0, |d| d.last_seen_unix_seconds);
         if t != 0 && t >= floor {
-            c.last_seen = Some(crate::time::format_us(t.min(now).saturating_mul(1_000_000)));
+            c.last_seen = Some(when(t.min(now)));
             continue;
         }
         let state = match found.map(|d| d.basis) {
@@ -86,7 +84,7 @@ pub fn apply(items: &mut [ClientInfo], act: &DeviceActivity, now: u64, missing: 
             _ => LastSeenState::Incomplete,
         };
         if state == LastSeenState::Incomplete && found.is_some() && answered && since != 0 {
-            c.last_seen_since = Some(crate::time::format_us(since.saturating_mul(1_000_000)));
+            c.last_seen_since = Some(when(since));
         }
         c.last_seen_state = Some(state);
     }
@@ -95,6 +93,7 @@ pub fn apply(items: &mut [ClientInfo], act: &DeviceActivity, now: u64, missing: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::DeviceTime;
 
     const NOW: u64 = 1_800_000_000;
     const DAY: u64 = 86_400;

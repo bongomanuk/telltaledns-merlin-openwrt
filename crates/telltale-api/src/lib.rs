@@ -60,16 +60,16 @@ use axum::routing::get;
 use utoipa::OpenApi;
 
 use crate::model::{
-    AnomalyFinding, AnomalyParams, ClientChange, ClientInfo, ClientInput, ClientsParams,
-    ClusterCheck, ClusterConflict, ClusterEvent, ClusterFailover, ClusterInfo, ClusterNode,
-    ClusterPeer, ClusterSource, ClusterView, ConfigChange, ConfigEntry, DhcpLease, EntriesQuery,
-    ExplainBlock, ExplainClient, ExplainFilter, ExplainLine, ExplainParams, ExplainRoute,
-    ExplainRule, Explanation, ForwardInfo, ForwardInput, GroupInfo, HostInfo, HostPoint,
-    HostReport, Hour, Items, LatencyBy, LatencyParams, LatencyRow, ListInfo, ListShare, LocalName,
-    MaskedClients, NameMatch, NewDomain, NewDomainParams, PromoteRequest, QueryPage, QueryParams,
-    QueryRow, RecordInput, RecordsInput, ScanStats, Step, Summary, SummaryParams, SystemInfo,
-    TailDropped, TailItem, TailParams, TimeBucket, TimeseriesParams, TopItem, TopKind, TopParams,
-    UpstreamInfo, VqlogCost, VqlogParams, VqlogResult, ZoneInfo,
+    AnomalyFinding, AnomalyParams, ClientChange, ClientInfo, ClientInput, ClusterCheck,
+    ClusterConflict, ClusterEvent, ClusterFailover, ClusterInfo, ClusterNode, ClusterPeer,
+    ClusterSource, ClusterView, ConfigChange, ConfigEntry, DhcpLease, EntriesQuery, ExplainBlock,
+    ExplainClient, ExplainFilter, ExplainLine, ExplainParams, ExplainRoute, ExplainRule,
+    Explanation, ForwardInfo, ForwardInput, GroupInfo, HostInfo, HostPoint, HostReport, Hour,
+    Items, LatencyBy, LatencyParams, LatencyRow, ListInfo, ListShare, LocalName, MaskedClients,
+    NameMatch, NewDomain, NewDomainParams, PromoteRequest, QueryPage, QueryParams, QueryRow,
+    RecordInput, RecordsInput, ScanStats, Step, Summary, SummaryParams, SystemInfo, TailDropped,
+    TailItem, TailParams, TimeBucket, TimeseriesParams, TopItem, TopKind, TopParams, UpstreamInfo,
+    VqlogCost, VqlogParams, VqlogResult, ZoneInfo,
 };
 use crate::problem::Problem;
 
@@ -2864,18 +2864,22 @@ fn restricted_group(ext: &axum::http::Extensions) -> Option<String> {
 /// (none counted in 30 days, not known yet, nothing to count by). A caller who may not gets none
 /// of the three, which means hidden, not "never seen". `lastSeen=false` leaves them out and skips
 /// the cluster read behind them. `missingNodes` names the nodes that did not answer.
-#[utoipa::path(get, path = "/api/v1/clients", tag = "config", params(ClientsParams),
+#[utoipa::path(get, path = "/api/v1/clients", tag = "config",
+    params(("lastSeen" = Option<bool>, Query,
+        description = "`false`: leave out `lastSeen`, `lastSeenState` and `lastSeenSince`, and the cluster read behind them. Default: `true`.")),
     responses((status = 200, body = Items<ClientInfo>, description = "The result.")))]
 async fn clients(
     State(b): State<Shared>,
-    Query(p): Query<ClientsParams>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     ext: axum::http::Extensions,
 ) -> Result<impl IntoResponse, Problem> {
     // REQ: AGT-004 — a group-restricted agent sees its group's devices only.
     let group = restricted_group(&ext);
     // REQ: OBS-046 (ADR-300) — the times go to whoever may read the Last hour list; for anyone else
     // (and when the caller opts out) the cluster read behind them is not made.
-    let shows = p.last_seen != Some(false)
+    // (`lastSeen=false` is the only value that matters: read from the raw query, so the one
+    // parameter needs no derived parser of its own.)
+    let shows = !query.is_some_and(|q| q.split('&').any(|kv| kv == "lastSeen=false"))
         && auth::routes::principal(&ext).is_ok_and(|who| auth::agent::may_read_activity(&who));
     // REQ: CLU-004 (ADR-174) — all the reads can wait for the cluster (a replica asks the primary
     // for the version, and every node for the identities and the times): off the runtime's worker,

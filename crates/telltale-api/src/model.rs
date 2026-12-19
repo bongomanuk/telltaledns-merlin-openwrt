@@ -1176,17 +1176,6 @@ pub struct ClientInfo {
     pub last_seen_since: Option<String>,
 }
 
-/// REQ: OBS-046 (ADR-300) — `GET /api/v1/clients` parameters.
-#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
-#[into_params(parameter_in = Query)]
-#[serde(rename_all = "camelCase")]
-pub struct ClientsParams {
-    /// `false`: leave out `lastSeen`, `lastSeenState` and `lastSeenSince`, and the cluster read
-    /// behind them (a picker or a tool that does not show them). Default: `true`; a caller who may
-    /// not read them gets none either way.
-    pub last_seen: Option<bool>,
-}
-
 /// REQ: OBS-046 (ADR-300) — why a device has no `lastSeen`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub enum LastSeenState {
@@ -1206,9 +1195,9 @@ pub enum LastSeenState {
     MacNotRecognized,
 }
 
-/// REQ: OBS-046 (ADR-300) — what one node can count a device by (peer wire only).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// REQ: OBS-046 (ADR-300) — what one node can count a device by (peer wire only; sent as a number
+/// so the read needs no derived (de)serialiser of its own).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CountBasis {
     /// A client-ID key, or an address the device is looked up at.
     Counted,
@@ -1218,9 +1207,26 @@ pub enum CountBasis {
     NotApplicable,
 }
 
+impl CountBasis {
+    fn code(self) -> u8 {
+        match self {
+            Self::Counted => 0,
+            Self::MacNotRecognized => 1,
+            Self::NotApplicable => 2,
+        }
+    }
+    /// An unknown code (a newer node) counts as nothing to count by.
+    fn from_code(c: u8) -> Self {
+        match c {
+            0 => Self::Counted,
+            1 => Self::MacNotRecognized,
+            _ => Self::NotApplicable,
+        }
+    }
+}
+
 /// REQ: OBS-046 (ADR-300) — one device's latest counted query on one node (peer wire only).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceTime {
     pub name: String,
     /// Unix seconds of the latest counted query within 30 days; `0`: none.
@@ -1228,17 +1234,50 @@ pub struct DeviceTime {
     pub basis: CountBasis,
 }
 
+/// The wire form of [`DeviceActivity`]: `(since, incomplete, [(name, last seen, basis code)])`, a
+/// tuple of standard types, so no (de)serialiser is derived for the three structs of this read.
+type ActivityWire = (u64, bool, Vec<(String, u64, u8)>);
+
 /// REQ: OBS-046 (ADR-300) — what a node knows of its devices' last queries, for the cluster read
 /// `GET /api/v1/clients` merges (peer wire only, never in the API's schema).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(from = "ActivityWire", into = "ActivityWire")]
 pub struct DeviceActivity {
     /// The Unix second from which the node's times are complete (`0`: not known).
     pub since_unix_seconds: u64,
     /// Set by the merge: some node held back or counted for less than the others.
-    #[serde(default)]
     pub incomplete: bool,
     pub devices: Vec<DeviceTime>,
+}
+
+impl From<ActivityWire> for DeviceActivity {
+    fn from((since_unix_seconds, incomplete, devices): ActivityWire) -> Self {
+        Self {
+            since_unix_seconds,
+            incomplete,
+            devices: devices
+                .into_iter()
+                .map(|(name, last_seen_unix_seconds, basis)| DeviceTime {
+                    name,
+                    last_seen_unix_seconds,
+                    basis: CountBasis::from_code(basis),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<DeviceActivity> for ActivityWire {
+    fn from(a: DeviceActivity) -> Self {
+        (
+            a.since_unix_seconds,
+            a.incomplete,
+            a.devices
+                .into_iter()
+                .map(|d| (d.name, d.last_seen_unix_seconds, d.basis.code()))
+                .collect(),
+        )
+    }
 }
 
 /// REQ: FLT-005 (ADR-220) — the groups a device gets at one site: the one a node of that site

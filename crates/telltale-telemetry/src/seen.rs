@@ -68,7 +68,7 @@ pub struct Seen {
     /// ([`crate::client_id::key`]). Kept apart from `clients`: a device key stays out of the
     /// seen table and the drill tables (ADR-218 condition 8). At most [`MAX_DEVICES`] entries;
     /// an entry older than [`EXPIRY_S`] goes. Only keys and times are stored.
-    #[serde(default, with = "pairs")]
+    #[serde(default, with = "device_pairs")]
     pub devices: HashMap<[u8; 16], u64>,
     /// REQ: OBS-046 (ADR-300) — the Unix second from which this node's per-device times are
     /// complete (`0`: not set yet). The binary sets it to the process start when the saved file has
@@ -268,6 +268,30 @@ mod pairs {
         d: D,
     ) -> Result<HashMap<[u8; 16], V>, D::Error> {
         Ok(Vec::<([u8; 16], V)>::deserialize(d)?.into_iter().collect())
+    }
+}
+
+/// REQ: OBS-046 — the device times as a list of `(key, second)` pairs, in no order (the table is
+/// small and not compared as text): no sort, which `pairs` needs for the seen table's stable file,
+/// so this adds no sorting code to the binary.
+mod device_pairs {
+    use std::collections::HashMap;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        m: &HashMap<[u8; 16], u64>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        s.collect_seq(m)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<HashMap<[u8; 16], u64>, D::Error> {
+        Ok(Vec::<([u8; 16], u64)>::deserialize(d)?
+            .into_iter()
+            .collect())
     }
 }
 
