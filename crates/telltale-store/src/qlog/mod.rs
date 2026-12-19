@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 
 pub use failing::{Cause, Failing};
 pub use search::{
-    Cursor, Estimate, Filter, NameMatch, Not, Options, Page, Row, SearchStats, estimate, search,
-    search_with,
+    ClientPiece, ClientSpans, Cursor, Estimate, Filter, MAX_PIECES, NameMatch, Not, Options, Page,
+    Row, SearchStats, TooManyPieces, estimate, search, search_with,
 };
 pub use writer::{Builder, Settings, Stats, hidden_name};
 
@@ -156,6 +156,8 @@ fn list(dir: &Path, follow_links: bool) -> io::Result<Vec<(SegmentId, PathBuf)>>
     Ok(out)
 }
 
+#[cfg(test)]
+mod client_spans_tests;
 #[cfg(test)]
 mod sweep_tests;
 #[cfg(test)]

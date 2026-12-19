@@ -21,7 +21,9 @@
 use std::path::Path;
 use std::time::Instant;
 
-use telltale_store::qlog::{self, Filter, NameMatch, segment_path, writer};
+use telltale_store::qlog::{
+    self, ClientPiece, ClientSpans, Filter, NameMatch, segment_path, writer,
+};
 use telltale_telemetry::{Proto, QueryEvent, Status};
 
 const HOUR_US: u64 = 3_600_000_000;
@@ -225,6 +227,42 @@ fn suite(dir: &Path, threads: usize) {
             Filter {
                 client_ip: Some(ip(37)),
                 status: vec![Status::Blocked],
+                ..Filter::default()
+            },
+            1000,
+        ),
+        // REQ: OBS-003 (ADR-301) — a search by the name of a device recognized by client ID: one
+        // `client_ref` over its last week (one piece), and over five stretches of two references.
+        (
+            "by device: one piece, last 7 d",
+            Filter {
+                client_spans: Some(
+                    ClientSpans::new(vec![ClientPiece {
+                        client_ref: 5,
+                        from_us: last - 7 * 24 * HOUR_US,
+                        to_us: u64::MAX,
+                    }])
+                    .expect("one piece"),
+                ),
+                ..Filter::default()
+            },
+            1000,
+        ),
+        (
+            "by device: five pieces, 30 d",
+            Filter {
+                client_spans: Some(
+                    ClientSpans::new(
+                        (0..5u64)
+                            .map(|i| ClientPiece {
+                                client_ref: if i % 2 == 0 { 3 } else { 7 },
+                                from_us: last - (30 - 6 * i) * 24 * HOUR_US,
+                                to_us: last - (30 - 6 * i - 5) * 24 * HOUR_US,
+                            })
+                            .collect(),
+                    )
+                    .expect("five pieces"),
+                ),
                 ..Filter::default()
             },
             1000,
