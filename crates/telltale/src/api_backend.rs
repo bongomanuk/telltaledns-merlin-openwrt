@@ -3111,6 +3111,66 @@ impl Backend for ApiBackend {
         (rows, Some(looked_up))
     }
 
+    // REQ: OBS-046 (ADR-300) — each configured device's latest query this node counted within 30
+    // days, and what it can count the device by. `None` at query-log privacy level 2 and above (no
+    // client is recorded there, the hub's level is the one the drain uses). The counter is read
+    // under the key of the device's name for every device (a device that gains or loses an ID
+    // keeps its history), the seen table under each of its single addresses, or, for a device
+    // named only by a MAC, under the addresses where the MAC table recognizes it now; the lookups
+    // come first (one pass over the MAC table), then one lock of the aggregates for all devices.
+    fn device_activity(&self) -> Option<telltale_api::model::DeviceActivity> {
+        use telltale_api::model::{CountBasis, DeviceActivity, DeviceTime};
+        let telemetry = &self.src.pipeline.telemetry;
+        if telemetry.privacy() >= 2 {
+            return None;
+        }
+        let now = self.now_unix_seconds();
+        let floor = now.saturating_sub(telltale_telemetry::seen::EXPIRY_S);
+        let cfg = self.src.config.load();
+        let lookup = DeviceLookup::new(&self.src, cfg.client.iter());
+        let looked: Vec<Vec<[u8; 16]>> = cfg.client.iter().map(|c| lookup.keys(c)).collect();
+        let agg = telemetry.aggregates();
+        let seen = agg.seen();
+        let devices = cfg
+            .client
+            .iter()
+            .zip(&looked)
+            .map(|(c, addresses)| {
+                let counted = seen
+                    .devices
+                    .get(&telltale_telemetry::client_id::key(c.name.as_str()))
+                    .copied()
+                    .into_iter()
+                    .chain(
+                        addresses
+                            .iter()
+                            .filter_map(|a| seen.clients.get(a).map(|e| e.last_s)),
+                    )
+                    .max()
+                    .unwrap_or(0);
+                let basis = if telltale_config::client_id_keyed(c) || !addresses.is_empty() {
+                    CountBasis::Counted
+                } else if device_macs(c).next().is_some() {
+                    CountBasis::MacNotRecognized
+                } else {
+                    CountBasis::NotApplicable
+                };
+                DeviceTime {
+                    name: c.name.to_string(),
+                    // A time older than 30 days is no time; one after now (a clock that was set
+                    // back) is now.
+                    last_seen_unix_seconds: if counted < floor { 0 } else { counted.min(now) },
+                    basis,
+                }
+            })
+            .collect();
+        Some(DeviceActivity {
+            since_unix_seconds: seen.since_s,
+            incomplete: false,
+            devices,
+        })
+    }
+
     // REQ: OBS-025 (T13.3)
     fn identities(&self) -> Vec<telltale_api::model::DeviceIdentity> {
         self.src.identify.list()
@@ -5411,6 +5471,9 @@ fn client_info(
         groups_by_site: Vec::new(),
         kind: c.kind.map(|k| k.as_str().to_owned()),
         identity: None,
+        last_seen: None,
+        last_seen_state: None,
+        last_seen_since: None,
     }
 }
 
@@ -11758,6 +11821,11 @@ mod client_rows_tests;
 #[cfg(test)]
 #[path = "api_backend_device_search_tests.rs"]
 mod device_search_tests;
+
+// REQ: OBS-046 (ADR-300) — when each configured device last asked, as this node counted it.
+#[cfg(test)]
+#[path = "api_backend_last_seen_tests.rs"]
+mod last_seen_tests;
 
 // REQ: T8.2 (issue 150) — what a node accepts when a DHCP server pushes its leases.
 #[cfg(test)]

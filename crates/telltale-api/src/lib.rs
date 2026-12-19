@@ -16,6 +16,7 @@ pub mod attribution;
 pub mod auth;
 pub mod blocking_api;
 pub mod cache_api;
+pub mod client_activity;
 pub mod client_ids;
 pub mod cluster_nodes_api;
 pub mod compare;
@@ -59,16 +60,16 @@ use axum::routing::get;
 use utoipa::OpenApi;
 
 use crate::model::{
-    AnomalyFinding, AnomalyParams, ClientChange, ClientInfo, ClientInput, ClusterCheck,
-    ClusterConflict, ClusterEvent, ClusterFailover, ClusterInfo, ClusterNode, ClusterPeer,
-    ClusterSource, ClusterView, ConfigChange, ConfigEntry, DhcpLease, EntriesQuery, ExplainBlock,
-    ExplainClient, ExplainFilter, ExplainLine, ExplainParams, ExplainRoute, ExplainRule,
-    Explanation, ForwardInfo, ForwardInput, GroupInfo, HostInfo, HostPoint, HostReport, Hour,
-    Items, LatencyBy, LatencyParams, LatencyRow, ListInfo, ListShare, LocalName, MaskedClients,
-    NameMatch, NewDomain, NewDomainParams, PromoteRequest, QueryPage, QueryParams, QueryRow,
-    RecordInput, RecordsInput, ScanStats, Step, Summary, SummaryParams, SystemInfo, TailDropped,
-    TailItem, TailParams, TimeBucket, TimeseriesParams, TopItem, TopKind, TopParams, UpstreamInfo,
-    VqlogCost, VqlogParams, VqlogResult, ZoneInfo,
+    AnomalyFinding, AnomalyParams, ClientChange, ClientInfo, ClientInput, ClientsParams,
+    ClusterCheck, ClusterConflict, ClusterEvent, ClusterFailover, ClusterInfo, ClusterNode,
+    ClusterPeer, ClusterSource, ClusterView, ConfigChange, ConfigEntry, DhcpLease, EntriesQuery,
+    ExplainBlock, ExplainClient, ExplainFilter, ExplainLine, ExplainParams, ExplainRoute,
+    ExplainRule, Explanation, ForwardInfo, ForwardInput, GroupInfo, HostInfo, HostPoint,
+    HostReport, Hour, Items, LatencyBy, LatencyParams, LatencyRow, ListInfo, ListShare, LocalName,
+    MaskedClients, NameMatch, NewDomain, NewDomainParams, PromoteRequest, QueryPage, QueryParams,
+    QueryRow, RecordInput, RecordsInput, ScanStats, Step, Summary, SummaryParams, SystemInfo,
+    TailDropped, TailItem, TailParams, TimeBucket, TimeseriesParams, TopItem, TopKind, TopParams,
+    UpstreamInfo, VqlogCost, VqlogParams, VqlogResult, ZoneInfo,
 };
 use crate::problem::Problem;
 
@@ -440,6 +441,13 @@ pub trait Backend: Send + Sync + 'static {
         Option<std::collections::HashMap<String, Vec<String>>>,
     ) {
         (self.clients(), None)
+    }
+    /// REQ: OBS-046 (ADR-300) — each configured device's latest counted query within 30 days and
+    /// what it is counted by, over the nodes this backend reads (in a cluster, every node's, merged
+    /// by [`client_activity::merge`]); `None` when the backend cannot say (query-log privacy
+    /// level 2 and above, or no counter): then `GET /api/v1/clients` shows none of the fields.
+    fn device_activity(&self) -> Option<model::DeviceActivity> {
+        None
     }
     fn upstreams(&self) -> Vec<UpstreamInfo>;
     /// The configuration version (bumped by every change made through the API; ADR-040).
@@ -1744,7 +1752,7 @@ async fn fallback(
         Problem, problem::Code, model::NodeUpdate, model::NodeUpdateRequest, model::NodeUpdatePending, model::NodeUpdateRun, model::NodeUpdateHeld, SystemInfo, MaskedClients, ClusterInfo, ClusterPeer, ClusterView, ClusterNode, ClusterEvent, ClusterCheck, ClusterConflict, ClusterFailover, ClusterSource, HostReport, HostInfo, HostPoint, model::RuleInput, model::RuleInfo, model::CacheNodeStats, model::AnswerRecord, model::ExplainChainHop, model::CacheEntry, model::CacheLookup, model::CacheFlushRequest, model::CacheFlushNode, model::CacheFlushResult, model::CacheSettings, model::CacheWarmStart, model::CachePoint, model::CacheSizing, model::CacheSizingStep, model::CacheMakeup, model::CacheTopEntry, model::CacheNodeEntries, model::BlockingRequest, model::BlockingNode, model::PauseInfo, model::ConfigEntry, plans::Plan, model::ServiceInfo, model::UpstreamPresets, model::UpstreamPresetSet, model::UpstreamPresetProvider, model::UpstreamPresetProtocol, model::UpstreamPresetEntry, PromoteRequest, model::PromotePlan, Summary, TimeBucket, TopItem, model::ClientStatusCounts, LatencyRow, QueryPage, QueryRow,
         TailDropped,
         ScanStats, Explanation, ExplainClient, ExplainBlock, ExplainFilter, ExplainRule,
-        ExplainLine, ExplainRoute, ListPreset, ListInfo, GroupInfo, ClientInfo, ClientInput, ClientChange, LocalName, RecordInput, RecordsInput, ForwardInfo, ForwardInput, ConfigChange, model::SettingsImport, model::SettingsImportEntry, model::SettingsDiff, model::SettingsDiffEntry, model::SettingsDiffNotCompared, model::SettingsDiffLeftOut, AnomalyFinding, model::AnomalyAckInfo, model::AnomalyAckRequest, model::AnomalyAckResult, model::Annotation, model::AnnotationPage, model::NoteRequest, model::Health, model::HealthReason, health_overview::OverviewAnswer, health_overview::HealthOverview, health_overview::HealthSummary, health_overview::SummaryEvent, health_overview::SummaryText, health_overview::Coded, health_overview::CodedParam, health_overview::OverviewStatus, health_overview::OverviewIncident, health_overview::OverviewSignals, health_overview::ResolutionSignal, health_overview::LatencySignal, health_overview::NodesSignal, health_overview::UpstreamsSignal, health_overview::ClientsSignal, health_overview::OverviewSeries, health_overview::CauseSeries, health_overview::NodeRow, health_overview::NodeRun, health_overview::UpstreamRow, health_overview::OverviewEvent, health_overview::OverviewCheck, health_overview::MissingNode, model::NodeMaintenance, model::MaintenanceRequest, model::MaintenanceResult, model::DrillAll, model::DrillTargets, model::DrillRequest, model::DrillMode, model::DrillCheck, model::DrillTargetDevice, model::DrillStart, model::ActiveDrill, model::DrillDevice, model::DrillNodeCount, model::DrillSummary, model::DrillReport, model::DrillPage, model::AffinityNode, model::AffinityRow, model::AffinityPage, model::FailoverTestRequest, model::FailoverTestCheck, model::FailoverTestStart, model::FailoverTestProbe, model::ActiveFailoverTest, model::FailoverTestUpstream, model::FailoverTestResult, model::FailoverTestState, model::GuardReadings, model::ClusterPin, model::ClusterRollout, model::RolloutFailure, model::RolloutNode, model::RolloutStatus, model::ClusterVersion, model::ClusterVersions, model::PinRequest, model::RolloutAction, model::NodeRemoval, model::SupportPackageRequest, model::DeviceIdentity, model::IdentityEvidence, model::WorkloadEvidence, model::ExplainWorkload, model::WorkloadInfo, model::WorkloadPod, model::WorkloadPage, model::KubernetesStatus, model::MatchedDomain, model::IdentityRunnerUp, model::Simulation, model::SimulatedClass, model::SimulatedName, model::SimulatedDevice, model::SimulatedGroup, model::SimulateRequest, model::SloStatus, attribution::SloAttribution, attribution::AttributionBudget, attribution::AttributionPoint, attribution::AttributionRow, attribution::AttributionCoverage, heatmap::Heatmap, flow::QueryFlow, flow::FlowNode, flow::FlowLink, compare::NodeCompare, compare::NodeNumbers, compare::NodeSeries, compare::NodeFinding, rhythm_api::ClientRhythm, rhythm_api::RhythmDomain, timeline::DeviceTimeline, timeline::TimelineLane, timeline::TimelineEvent, latency_heatmap::LatencyHeatmap, latency_heatmap::LatencyExemplar, latency_heatmap::LatencyExemplars, model::SloObjective, model::SloBurn, model::ProbeResult, model::NetworkInterface, model::UpstreamChecks, model::UpstreamQuality, model::EdeCount, model::UpstreamDisagreement, model::ShadowListStats, model::NameCount, model::OverblockSuspect, NewDomain, VqlogResult, VqlogCost, ZoneInfo, model::RewriteInfo, model::AlertsStatus, model::FiringAlert, model::AlertDelivery, model::AlertTest, model::SinkTest, model::SystemSinkRow, model::SystemSinksView, model::CheckResult, model::ListNowResult, ListShare, DhcpLease, model::DhcpLeasePush, model::DhcpLeaseIn, model::DhcpLeasePushed, UpstreamInfo, Step, TopKind,
+        ExplainLine, ExplainRoute, ListPreset, ListInfo, GroupInfo, ClientInfo, ClientInput, ClientChange, model::LastSeenState, LocalName, RecordInput, RecordsInput, ForwardInfo, ForwardInput, ConfigChange, model::SettingsImport, model::SettingsImportEntry, model::SettingsDiff, model::SettingsDiffEntry, model::SettingsDiffNotCompared, model::SettingsDiffLeftOut, AnomalyFinding, model::AnomalyAckInfo, model::AnomalyAckRequest, model::AnomalyAckResult, model::Annotation, model::AnnotationPage, model::NoteRequest, model::Health, model::HealthReason, health_overview::OverviewAnswer, health_overview::HealthOverview, health_overview::HealthSummary, health_overview::SummaryEvent, health_overview::SummaryText, health_overview::Coded, health_overview::CodedParam, health_overview::OverviewStatus, health_overview::OverviewIncident, health_overview::OverviewSignals, health_overview::ResolutionSignal, health_overview::LatencySignal, health_overview::NodesSignal, health_overview::UpstreamsSignal, health_overview::ClientsSignal, health_overview::OverviewSeries, health_overview::CauseSeries, health_overview::NodeRow, health_overview::NodeRun, health_overview::UpstreamRow, health_overview::OverviewEvent, health_overview::OverviewCheck, health_overview::MissingNode, model::NodeMaintenance, model::MaintenanceRequest, model::MaintenanceResult, model::DrillAll, model::DrillTargets, model::DrillRequest, model::DrillMode, model::DrillCheck, model::DrillTargetDevice, model::DrillStart, model::ActiveDrill, model::DrillDevice, model::DrillNodeCount, model::DrillSummary, model::DrillReport, model::DrillPage, model::AffinityNode, model::AffinityRow, model::AffinityPage, model::FailoverTestRequest, model::FailoverTestCheck, model::FailoverTestStart, model::FailoverTestProbe, model::ActiveFailoverTest, model::FailoverTestUpstream, model::FailoverTestResult, model::FailoverTestState, model::GuardReadings, model::ClusterPin, model::ClusterRollout, model::RolloutFailure, model::RolloutNode, model::RolloutStatus, model::ClusterVersion, model::ClusterVersions, model::PinRequest, model::RolloutAction, model::NodeRemoval, model::SupportPackageRequest, model::DeviceIdentity, model::IdentityEvidence, model::WorkloadEvidence, model::ExplainWorkload, model::WorkloadInfo, model::WorkloadPod, model::WorkloadPage, model::KubernetesStatus, model::MatchedDomain, model::IdentityRunnerUp, model::Simulation, model::SimulatedClass, model::SimulatedName, model::SimulatedDevice, model::SimulatedGroup, model::SimulateRequest, model::SloStatus, attribution::SloAttribution, attribution::AttributionBudget, attribution::AttributionPoint, attribution::AttributionRow, attribution::AttributionCoverage, heatmap::Heatmap, flow::QueryFlow, flow::FlowNode, flow::FlowLink, compare::NodeCompare, compare::NodeNumbers, compare::NodeSeries, compare::NodeFinding, rhythm_api::ClientRhythm, rhythm_api::RhythmDomain, timeline::DeviceTimeline, timeline::TimelineLane, timeline::TimelineEvent, latency_heatmap::LatencyHeatmap, latency_heatmap::LatencyExemplar, latency_heatmap::LatencyExemplars, model::SloObjective, model::SloBurn, model::ProbeResult, model::NetworkInterface, model::UpstreamChecks, model::UpstreamQuality, model::EdeCount, model::UpstreamDisagreement, model::ShadowListStats, model::NameCount, model::OverblockSuspect, NewDomain, VqlogResult, VqlogCost, ZoneInfo, model::RewriteInfo, model::AlertsStatus, model::FiringAlert, model::AlertDelivery, model::AlertTest, model::SinkTest, model::SystemSinkRow, model::SystemSinksView, model::CheckResult, model::ListNowResult, ListShare, DhcpLease, model::DhcpLeasePush, model::DhcpLeaseIn, model::DhcpLeasePushed, UpstreamInfo, Step, TopKind,
         Hour, model::TopHour, LatencyBy, NameMatch, auth::Role, auth::Scope, auth::routes::Me,
         auth::routes::AuthStatus, auth::routes::SetupRequest, auth::routes::LoginRequest,
         auth::routes::LoginResponse, auth::routes::PasswordChange, auth::routes::TotpSetup,
@@ -2849,32 +2857,54 @@ fn restricted_group(ext: &axum::http::Extensions) -> Option<String> {
 ///
 /// Each device's name, the IPs, CIDRs, MACs, or client IDs that identify it, and its groups in
 /// priority order (the first group's settings apply). Unknown devices use the `default` group.
-#[utoipa::path(get, path = "/api/v1/clients", tag = "config",
+///
+/// For a caller who may read the Last hour list (and not at query-log privacy level 2 and above)
+/// each device also says when it last asked: `lastSeen` (the latest query a node counted within 30
+/// days, over every node), and, when there is none, `lastSeenState` and `lastSeenSince` say why
+/// (none counted in 30 days, not known yet, nothing to count by). A caller who may not gets none
+/// of the three, which means hidden, not "never seen". `lastSeen=false` leaves them out and skips
+/// the cluster read behind them. `missingNodes` names the nodes that did not answer.
+#[utoipa::path(get, path = "/api/v1/clients", tag = "config", params(ClientsParams),
     responses((status = 200, body = Items<ClientInfo>, description = "The result.")))]
 async fn clients(
     State(b): State<Shared>,
+    Query(p): Query<ClientsParams>,
     ext: axum::http::Extensions,
 ) -> Result<impl IntoResponse, Problem> {
     // REQ: AGT-004 — a group-restricted agent sees its group's devices only.
     let group = restricted_group(&ext);
-    // REQ: CLU-004 (ADR-174) — both reads can wait for the cluster (a replica asks the primary
-    // for the version, and every node for the identities): off the runtime's worker, in one
-    // closure so they hold one pool thread.
-    let (version, items) = blocking(move || {
+    // REQ: OBS-046 (ADR-300) — the times go to whoever may read the Last hour list; for anyone else
+    // (and when the caller opts out) the cluster read behind them is not made.
+    let shows = p.last_seen != Some(false)
+        && auth::routes::principal(&ext).is_ok_and(|who| auth::agent::may_read_activity(&who));
+    // REQ: CLU-004 (ADR-174) — all the reads can wait for the cluster (a replica asks the primary
+    // for the version, and every node for the identities and the times): off the runtime's worker,
+    // in one closure so they hold one pool thread.
+    let (version, items, missing_nodes) = blocking(move || {
         // The config version for `If-Match` on writes (ADR-040).
         let version = b.config_version();
         let mut items = b.clients();
         if let Some(g) = &group {
             items.retain(|c| c.in_group(g));
         }
-        Ok((version, items))
+        // REQ: CLU-002 — every read of a node leaves the list of nodes that did not answer it,
+        // so the list is the union of what each read named (the last read alone would drop one
+        // that failed only the first).
+        let mut missing = b.missing_nodes();
+        if shows && let Some(act) = b.device_activity() {
+            missing.extend(b.missing_nodes());
+            missing.sort();
+            missing.dedup();
+            client_activity::apply(&mut items, &act, b.now_unix_seconds(), !missing.is_empty());
+        }
+        Ok((version, items, missing))
     })
     .await?;
     Ok((
         [(axum::http::header::ETAG, format!("\"{version}\""))],
         Json(Items {
-            missing_nodes: Vec::new(),
             items,
+            missing_nodes,
         }),
     ))
 }

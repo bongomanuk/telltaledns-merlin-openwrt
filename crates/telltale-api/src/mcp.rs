@@ -258,7 +258,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "get_client_profile",
-            description: "Read-only. A device's profile: its identity, groups, top domains this hour, its rhythm (per tracked domain, how regularly it's queried: the dominant period such as 'every 2.5 s' and its share), and its most recent and slowest queries (with latency and status), from every address the device has (up to 64; for a device named only by its MAC, where that MAC is recognized now; `clientTruncated` says when more were left out). Give a device name or IP. Recent queries need the querylog:read scope; without it that part is reported as not allowed. A device recognized by client ID (DoT/DoH) is given by its name: its rhythm is its own, whatever addresses its queries came from; its recent queries are the rows the log names as it (this node's own rows, through its history of the device list), and its IDs are never shown.",
+            description: "Read-only. A device's profile: its identity, groups, top domains this hour, its rhythm (per tracked domain, how regularly it's queried: the dominant period such as 'every 2.5 s' and its share), and its most recent and slowest queries (with latency and status), from every address the device has (up to 64; for a device named only by its MAC, where that MAC is recognized now; `clientTruncated` says when more were left out). Give a device name or IP. The device object says when it last asked (`lastSeen`, the latest query a node counted within 30 days; when there is none, `lastSeenState` says why: none counted in 30 days, not known yet, nothing to count by); both need analytics:read as well as config:read, and are left out without it. Recent queries need the querylog:read scope; without it that part is reported as not allowed. A device recognized by client ID (DoT/DoH) is given by its name: its rhythm is its own, whatever addresses its queries came from; its recent queries are the rows the log names as it (this node's own rows, through its history of the device list), and its IDs are never shown.",
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "client": {"type": "string", "description": "Device name (as in the device list) or IP."},
@@ -315,7 +315,7 @@ pub fn tools() -> Vec<Tool> {
             calls: |a| {
                 s(a, "name").ok_or("`name` is required")?;
                 Ok(vec![
-                    ("devices".into(), "/api/v1/clients".into()),
+                    ("devices".into(), "/api/v1/clients?lastSeen=false".into()),
                     ("workloads".into(), "/api/v1/kubernetes/workloads".into()),
                 ])
             },
@@ -2381,7 +2381,7 @@ pub fn resources() -> Vec<Resource> {
             description: "The running configuration as the API shows it, without secrets (a header's value, a plugin's argument, and the password and query values in an address read `(hidden)`): upstreams, upstream groups, lists, and groups (with where each comes from), devices, local names, forwarded domains, and quick rules. The sections only an administrator changes (access, agent settings, updates, probe, drill, client identification) are not part of it.",
             reads: &[
                 ("entries", "/api/v1/config/entries"),
-                ("devices", "/api/v1/clients"),
+                ("devices", "/api/v1/clients?lastSeen=false"),
                 ("localNames", "/api/v1/records"),
                 ("forwards", "/api/v1/forwards"),
                 ("rules", "/api/v1/rules"),
@@ -2839,7 +2839,9 @@ impl Mcp {
             return Ok(());
         };
         if kind == "client" {
-            let (ok, list) = self.get("/api/v1/clients", auth, client).await;
+            let (ok, list) = self
+                .get("/api/v1/clients?lastSeen=false", auth, client)
+                .await;
             if !ok {
                 return Err(format!("reading the devices failed: {list}"));
             }

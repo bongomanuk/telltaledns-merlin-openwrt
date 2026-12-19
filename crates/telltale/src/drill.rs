@@ -1950,18 +1950,29 @@ const SEEN_FILE: &str = "clients-seen.json";
 const SEEN_EVERY: Duration = Duration::from_secs(3600);
 
 /// REQ: CLU-014 (AC 6) — folds the saved seen table into the aggregates (at start).
+///
+/// REQ: OBS-046 (ADR-300) — the saved per-device times come with it, and are not pruned against
+/// the configured devices (a list that is short for a while must not lose them: only the cap and
+/// the 30-day expiry bound them). The start of counting (`since_s`) is the one the file holds; a
+/// first start, an older file and an unreadable file have none, so it is now, and then it is
+/// provisional: it comes from a clock that may not be set yet (a Pi has none), so a step of the
+/// clock moves it until the first save.
 pub(crate) fn load_seen(src: &Sources) {
     let path = Path::new(src.config.load().node.data_dir.as_str()).join(SEEN_FILE);
-    let Some(saved) = std::fs::read(&path)
+    let saved = std::fs::read(&path)
         .ok()
-        .and_then(|b| serde_json::from_slice::<telltale_telemetry::seen::Seen>(&b).ok())
-    else {
-        return;
-    };
+        .and_then(|b| serde_json::from_slice::<telltale_telemetry::seen::Seen>(&b).ok());
+    let now_s = now_ms() / 1000;
     let mut agg = src.pipeline.telemetry.aggregates();
     let seen = agg.seen_mut();
-    seen.merge(saved);
-    seen.expire(now_ms() / 1000);
+    if let Some(saved) = saved {
+        seen.merge(saved);
+    }
+    if seen.since_s == 0 {
+        seen.since_s = now_s;
+        seen.since_provisional = true;
+    }
+    seen.expire(now_s);
 }
 
 /// REQ: CLU-014 — saves the seen table (expired entries dropped first).
@@ -1969,7 +1980,10 @@ pub(crate) fn save_seen(src: &Sources) {
     let path = Path::new(src.config.load().node.data_dir.as_str()).join(SEEN_FILE);
     let seen = {
         let mut agg = src.pipeline.telemetry.aggregates();
-        agg.seen_mut().expire(now_ms() / 1000);
+        let seen = agg.seen_mut();
+        seen.expire(now_ms() / 1000);
+        // REQ: OBS-046 — what is saved is final: a later step of the clock no longer moves it.
+        seen.since_provisional = false;
         agg.seen().clone()
     };
     if let Err(e) = write_json(&path, &seen) {

@@ -180,6 +180,9 @@ mod tests {
             groups_by_site: Vec::new(),
             kind: None,
             identity: None,
+            last_seen: None,
+            last_seen_state: None,
+            last_seen_since: None,
         }
     }
 

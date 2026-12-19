@@ -89,6 +89,9 @@ enum Read {
     },
     /// REQ: OBS-025 — what each device looks like (older peers don't know it).
     Identities,
+    /// REQ: OBS-046 (ADR-300) — each configured device's latest counted query on the peer, and
+    /// the start of its counting (older peers don't know it: they are listed as missing).
+    DeviceActivity,
     /// REQ: OBS-025 — one device, with the evidence.
     Identity {
         client: String,
@@ -376,6 +379,8 @@ fn answer(b: &dyn Backend, r: Read) -> Result<Vec<u8>, String> {
         Read::LatencyHist { by, hour } => serde_json::to_vec(&b.latency_hists(by, hour)),
         Read::NewDevices { since_s } => serde_json::to_vec(&b.new_devices(since_s)),
         Read::Identities => serde_json::to_vec(&b.identities()),
+        // REQ: OBS-046 — `null` when this node holds back (privacy level 2 and above).
+        Read::DeviceActivity => serde_json::to_vec(&b.device_activity()),
         // REQ: FLT-006, CLU-002 (ADR-183) — no `recognition` for a peer: the entry node keeps its own.
         Read::Identity { client } => serde_json::to_vec(&b.identity_for_peer(&client).ok()),
         Read::ClientRhythm { client } => serde_json::to_vec(&b.client_rhythm(&client).ok()),
@@ -2261,6 +2266,19 @@ impl Backend for Federated {
         }
         rows
     }
+    // REQ: OBS-046, CLU-002 (ADR-300) — each device's latest counted query over this node and the
+    // peers that answer (a peer that holds back answers `null`: the times are then incomplete; one
+    // that does not answer, or does not know the read, is in `missing_nodes`).
+    fn device_activity(&self) -> Option<telltale_api::model::DeviceActivity> {
+        let mut parts = Vec::new();
+        if self.with_me() {
+            parts.push(self.local.device_activity());
+        }
+        parts.extend(
+            self.everyone::<Option<telltale_api::model::DeviceActivity>>(|| Read::DeviceActivity),
+        );
+        telltale_api::client_activity::merge(parts, self.local.now_unix_seconds())
+    }
     // REQ: OBS-025 — every node identifies the devices it sees; one per device, the most
     // confident (`identify::merge`), labelled with its node.
     fn identities(&self) -> Vec<telltale_api::model::DeviceIdentity> {
@@ -3640,6 +3658,9 @@ mod mac_only_clients_tests {
             groups_by_site: Vec::new(),
             kind: None,
             identity,
+            last_seen: None,
+            last_seen_state: None,
+            last_seen_since: None,
         }
     }
 
@@ -4661,6 +4682,8 @@ mod ephemeral_tests {
             Read::ConfigEntries { kind: None },
             Read::ConfigVersion,
             Read::ClusterNodes,
+            // REQ: OBS-046 — a pod is answered no device times, and has no use for them.
+            Read::DeviceActivity,
             Read::Health,
             Read::Anomalies { since_s: 0 },
             Read::CacheStats,
@@ -5184,6 +5207,39 @@ mod bridge_tests {
                 },
             )])
         }
+        // REQ: OBS-046 — what this node counted itself.
+        fn device_activity(&self) -> Option<telltale_api::model::DeviceActivity> {
+            Some(obs_046_own(obs_046_now()))
+        }
+    }
+
+    /// The real time, in Unix seconds (the merge reads a time after now as now).
+    fn obs_046_now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    }
+
+    /// REQ: OBS-046 — what this node counted itself: `tv` asked 3,000 s before `now`, `phone`
+    /// never, counting since 40 days before `now`.
+    fn obs_046_own(now: u64) -> telltale_api::model::DeviceActivity {
+        use telltale_api::model::{CountBasis, DeviceTime};
+        telltale_api::model::DeviceActivity {
+            since_unix_seconds: now - 40 * 86_400,
+            incomplete: false,
+            devices: vec![
+                DeviceTime {
+                    name: "tv".into(),
+                    last_seen_unix_seconds: now - 3_000,
+                    basis: CountBasis::Counted,
+                },
+                DeviceTime {
+                    name: "phone".into(),
+                    last_seen_unix_seconds: 0,
+                    basis: CountBasis::Counted,
+                },
+            ],
+        }
     }
 
     /// A replica's federated backend, and the primary it asks (which answers one read: its
@@ -5352,6 +5408,87 @@ mod bridge_tests {
             nodes.fed.missing_nodes(),
             [nodes.fed.label_of(&nodes.primary)]
         );
+    }
+
+    /// REQ: OBS-046, CLU-002 (ADR-300, AC 5) — a device's time is the latest over this node and the
+    /// peers (here the peer saw `tv` later and `phone` once, and started counting later), the
+    /// start of counting is the latest of the nodes', and no node is missing.
+    #[test]
+    fn obs_046_the_cluster_takes_the_latest_time_over_the_nodes() {
+        let now = obs_046_now();
+        let handler: RpcHandler = Arc::new(move |_peer, _kind, body| {
+            Box::pin(async move {
+                match serde_json::from_slice::<Read>(&body) {
+                    Ok(Read::DeviceActivity) => {
+                        let mut peer = obs_046_own(now);
+                        peer.since_unix_seconds = now - 2 * 86_400;
+                        peer.devices[0].last_seen_unix_seconds = now - 60;
+                        peer.devices[1].last_seen_unix_seconds = now - 7_000;
+                        serde_json::to_vec(&Some(peer)).map_err(|e| e.to_string())
+                    }
+                    _ => Err("a read this test doesn't ask".to_owned()),
+                }
+            })
+        });
+        let nodes = two_nodes_answering(handler);
+        let _in = nodes.rt.enter();
+        let a = nodes.fed.device_activity().expect("both nodes answered");
+        let get = |n: &str| a.devices.iter().find(|d| d.name == n).unwrap();
+        assert_eq!(
+            get("tv").last_seen_unix_seconds,
+            now - 60,
+            "the peer's, later"
+        );
+        assert_eq!(
+            get("phone").last_seen_unix_seconds,
+            now - 7_000,
+            "only the peer saw it"
+        );
+        assert_eq!(a.since_unix_seconds, now - 2 * 86_400, "the later start");
+        assert!(!a.incomplete);
+        assert_eq!(nodes.fed.missing_nodes(), Vec::<String>::new());
+    }
+
+    /// REQ: OBS-046, CLU-002 (ADR-300, AC 5) — a peer that does not know the read (an older one
+    /// replies `bad read`) is named in `missing_nodes`, and the times are this node's own, not an
+    /// error; a peer that held back (privacy level 2 and above) answers `null`: the times are
+    /// incomplete, and nobody is missing.
+    #[test]
+    fn obs_046_a_peer_that_does_not_know_the_read_is_missing_and_the_devices_incomplete() {
+        let handler: RpcHandler = Arc::new(|_peer, _kind, body| {
+            Box::pin(async move {
+                match serde_json::from_slice::<Read>(&body) {
+                    Ok(Read::DeviceActivity) => {
+                        Err("bad read: unknown variant `device_activity`".to_owned())
+                    }
+                    _ => Err("a read this test doesn't ask".to_owned()),
+                }
+            })
+        });
+        let nodes = two_nodes_answering(handler);
+        let _in = nodes.rt.enter();
+        let a = nodes.fed.device_activity().expect("this node's own part");
+        assert_eq!(a.devices.len(), 2);
+        assert_eq!(
+            nodes.fed.missing_nodes(),
+            [nodes.fed.label_of(&nodes.primary)]
+        );
+        let held_back: RpcHandler = Arc::new(|_peer, _kind, body| {
+            Box::pin(async move {
+                match serde_json::from_slice::<Read>(&body) {
+                    Ok(Read::DeviceActivity) => {
+                        serde_json::to_vec(&None::<telltale_api::model::DeviceActivity>)
+                            .map_err(|e| e.to_string())
+                    }
+                    _ => Err("a read this test doesn't ask".to_owned()),
+                }
+            })
+        });
+        let nodes = two_nodes_answering(held_back);
+        let _in = nodes.rt.enter();
+        let a = nodes.fed.device_activity().expect("this node's own part");
+        assert!(a.incomplete, "a node held back");
+        assert_eq!(nodes.fed.missing_nodes(), Vec::<String>::new());
     }
 
     /// REQ: FLT-004, CLU-002 (ADR-206) — a replica sends Check now and Refresh now to the primary,

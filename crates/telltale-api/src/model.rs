@@ -1155,6 +1155,90 @@ pub struct ClientInfo {
     /// has it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<DeviceIdentity>,
+    /// REQ: OBS-046 (ADR-300) — the latest query this device made that a node counted, within the
+    /// last 30 days (RFC 3339; the latest over the nodes). It is in `GET /api/v1/clients` only,
+    /// for a caller who may read the Last hour list and not at query-log privacy level 2 and above:
+    /// without it, with no `lastSeenState` either, the answer is hidden from the caller, not
+    /// "never seen". A query left out of the statistics (an exclusion, a probe, an event dropped
+    /// under overload) is not counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = "2026-12-19T08:30:00Z")]
+    pub last_seen: Option<String>,
+    /// REQ: OBS-046 (ADR-300) — why `lastSeen` is absent, when the caller may see it: no counted
+    /// query in 30 days, or not known (yet), or nothing to count by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_state: Option<LastSeenState>,
+    /// REQ: OBS-046 (ADR-300) — with `incomplete`: when counting began (RFC 3339), because the
+    /// node counts from its start and has not counted 30 days yet; absent when a node did not
+    /// answer or cannot say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = "2026-12-19T08:30:00Z")]
+    pub last_seen_since: Option<String>,
+}
+
+/// REQ: OBS-046 (ADR-300) — `GET /api/v1/clients` parameters.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientsParams {
+    /// `false`: leave out `lastSeen`, `lastSeenState` and `lastSeenSince`, and the cluster read
+    /// behind them (a picker or a tool that does not show them). Default: `true`; a caller who may
+    /// not read them gets none either way.
+    pub last_seen: Option<bool>,
+}
+
+/// REQ: OBS-046 (ADR-300) — why a device has no `lastSeen`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub enum LastSeenState {
+    /// Every node answered and has counted for 30 days or more, and none counted a query of this
+    /// device in that time.
+    #[serde(rename = "none_in_30_days")]
+    NoneIn30Days,
+    /// Not known: a node counted for less than 30 days (`lastSeenSince` says when counting
+    /// began), did not answer, or cannot say (privacy level 2 and above).
+    #[serde(rename = "incomplete")]
+    Incomplete,
+    /// The device is matched by a network only, or has nothing to count by.
+    #[serde(rename = "not_applicable")]
+    NotApplicable,
+    /// The device is named by its MAC only, and no address recognizes that MAC now.
+    #[serde(rename = "mac_not_recognized")]
+    MacNotRecognized,
+}
+
+/// REQ: OBS-046 (ADR-300) — what one node can count a device by (peer wire only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CountBasis {
+    /// A client-ID key, or an address the device is looked up at.
+    Counted,
+    /// Named by a MAC that no address recognizes now.
+    MacNotRecognized,
+    /// Matched by a network only.
+    NotApplicable,
+}
+
+/// REQ: OBS-046 (ADR-300) — one device's latest counted query on one node (peer wire only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceTime {
+    pub name: String,
+    /// Unix seconds of the latest counted query within 30 days; `0`: none.
+    pub last_seen_unix_seconds: u64,
+    pub basis: CountBasis,
+}
+
+/// REQ: OBS-046 (ADR-300) — what a node knows of its devices' last queries, for the cluster read
+/// `GET /api/v1/clients` merges (peer wire only, never in the API's schema).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceActivity {
+    /// The Unix second from which the node's times are complete (`0`: not known).
+    pub since_unix_seconds: u64,
+    /// Set by the merge: some node held back or counted for less than the others.
+    #[serde(default)]
+    pub incomplete: bool,
+    pub devices: Vec<DeviceTime>,
 }
 
 /// REQ: FLT-005 (ADR-220) — the groups a device gets at one site: the one a node of that site
