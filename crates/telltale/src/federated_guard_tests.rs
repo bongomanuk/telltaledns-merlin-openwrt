@@ -214,10 +214,10 @@ const ALLOWED: &[Allowed] = &[
         file: "telltale/src/federated.rs",
         in_fn: "answer",
         method: "*",
-        count: 35,
+        count: 34,
         why: "`answer` runs a peer's read on this node's own backend (`b` is the local \
-              `ApiBackend`): one call for each kind of read (`QueriesByDevice` adds one: it answers from this node's \
-              own rows, ADR-301). A new kind of read adds a call, and has to be looked at. (`Read::Identity` calls `identity_for_peer`, which asks the \
+              `ApiBackend`): one call for each kind of read (`QueriesByDevice` shares the arm of \
+              `Queries`: it answers from this node's own rows, ADR-301). A new kind of read adds a call, and has to be looked at. (`Read::Identity` calls `identity_for_peer`, which asks the \
               local backend alone and never federates, so it isn't counted: ADR-183)",
     },
     Allowed {

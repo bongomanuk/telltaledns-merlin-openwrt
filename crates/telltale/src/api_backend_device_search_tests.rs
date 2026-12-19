@@ -617,7 +617,7 @@ async fn obs_003_client_not_with_a_keyed_device_is_refused() {
     assert!(
         v["detail"]
             .as_str()
-            .is_some_and(|d| d.contains("phone-a") && d.contains("did not come from")),
+            .is_some_and(|d| !d.contains("phone-a") && d.contains("did not come from")),
         "{v}"
     );
     // The name can be negated: `nameNot` goes with the device's name.
@@ -625,6 +625,63 @@ async fn obs_003_client_not_with_a_keyed_device_is_refused() {
     assert_eq!(names(&found), ["a.example.com"], "{found:?}");
     let (found, _) = pages(&n, "&client=phone-a&status=blocked&statusNot=true", 1000).await;
     assert_eq!(found.len(), 2, "{found:?}");
+}
+
+// REQ: OBS-003 (ADR-301) — a hand-made history that gives a device more pieces than one search carries
+// (256 spans, nine device numbers each, the key changing every span: 1,152 pieces that do not touch)
+// is refused whole, 422 `client_id_device_unsupported` with a fixed text and no segment read, never
+// answered with the pieces cut; a shorter time range carries fewer pieces, and searches.
+#[tokio::test]
+#[allow(clippy::many_single_char_names)]
+async fn obs_003_a_history_with_too_many_pieces_is_refused_whole_and_a_shorter_range_searches() {
+    let n = logging_node(BASE);
+    let t0 = t0();
+    let (a, b) = (device_key("phone-a"), device_key("phone-b"));
+    for i in 0..256u64 {
+        let key = if i % 2 == 0 { a } else { b };
+        change(&n, t0 + i * 10 * S, (1..=9).map(|r| (r, key)).collect());
+    }
+    // Span 6 starts a minute in and names number 1 as the device (past the guard second).
+    write_rows(
+        &n,
+        "qlog",
+        &[at(t0 + 65 * S, 0, 1, "x.example.com".to_owned())],
+    );
+    super::SEARCH_DIR_CALLS.with(|c| c.set(0));
+    let (s, _, body) = ask(&n, &n.admin, "phone-a").await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["code"], "client_id_device_unsupported", "{v}");
+    assert_eq!(
+        v["detail"], "the device's history is too long to search by name",
+        "{v}"
+    );
+    assert!(
+        v["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("shorter time range")),
+        "{v}"
+    );
+    assert_eq!(
+        super::SEARCH_DIR_CALLS.with(Cell::get),
+        0,
+        "a segment was read"
+    );
+    // Another device's name and an address are searched as ever.
+    let (s, _, body) = ask(&n, &n.admin, "phone-b").await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (s, _, body) = ask(&n, &n.admin, "10.0.0.7").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    // A minute and a bit of the history: a few pieces, the row is found.
+    let (s, _, body) = raw(
+        &n,
+        "/api/v1/queries?from=-89m&to=-88m&client=phone-a",
+        &n.admin,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(names(&shown(&v)), ["x.example.com"], "{v}");
 }
 
 // REQ: OBS-003, AGT-004 (ADR-301, ADR-229) — an unrestricted caller who gives `group` and the name of a

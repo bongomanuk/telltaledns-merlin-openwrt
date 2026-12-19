@@ -293,13 +293,38 @@ impl RowNames {
     /// What names this node's own rows now: `None` at privacy level 2 and above, without a history
     /// or without a device that has a key in the list in force.
     pub(crate) fn of(history: &History, clients: &ClientTable, privacy_level: u8) -> Option<Self> {
+        Self::with(history, Names::of(clients), privacy_level)
+    }
+
+    /// [`Self::of`] with the names of the list in force already built: a search by a device's name
+    /// reads the list and the history once, so the filter and the rows it names agree (REQ: OBS-003,
+    /// ADR-301).
+    pub(crate) fn with(history: &History, names: Names, privacy_level: u8) -> Option<Self> {
         // REQ: OBS-003, OBS-009 (ADR-231) — at level 2 and above a row holds no client: none is named.
         if privacy_level >= 2 {
             return None;
         }
         let spans = history.spans().filter(|s| s.any())?;
-        let names = Names::of(clients);
         (!names.is_empty()).then_some(Self { spans, names })
+    }
+
+    /// REQ: OBS-003 (ADR-301) — the span filter of a search by the name of a device recognized by
+    /// client ID (any case, spaces at its ends dropped): what this history names as that device, in
+    /// the pieces that meet the time range (`to_us` 0 is no end). Empty (it matches no row) at a
+    /// name that is no keyed device of the list.
+    pub(crate) fn device_spans(
+        &self,
+        name: &str,
+        (from_us, to_us): (u64, u64),
+    ) -> Result<ClientSpans, TooManyPieces> {
+        let Some((key, _)) = self.names.device(name) else {
+            return ClientSpans::new(Vec::new());
+        };
+        let mut pieces = pieces_of(&self.spans, &key)?;
+        // The filter's own range: `to_us` 0 is no end.
+        let to_us = if to_us == 0 { u64::MAX } else { to_us };
+        pieces.retain(|p| p.to_us >= from_us && p.from_us <= to_us);
+        ClientSpans::new(pieces)
     }
 
     /// The configured name of the device `client_ref` was at `ts_us`.
@@ -367,29 +392,6 @@ pub(crate) fn pieces_of(spans: &Spans, key: &[u8; 16]) -> Result<Vec<ClientPiece
     Ok(out)
 }
 
-/// REQ: OBS-003 (ADR-301) — the span filter of a search by the name of a device recognized by client
-/// ID: what `history` names as the device `name` (any case, spaces at its ends dropped) in the list
-/// `clients`. Empty (it matches no row) without a history, at a name that is no keyed device in the
-/// list, or at privacy level 2 and above, where no row is named.
-pub(crate) fn device_spans(
-    history: &History,
-    clients: &ClientTable,
-    privacy_level: u8,
-    name: &str,
-) -> Result<ClientSpans, TooManyPieces> {
-    let empty = || ClientSpans::new(Vec::new());
-    if privacy_level >= 2 {
-        return empty();
-    }
-    let Some(spans) = history.spans() else {
-        return empty();
-    };
-    let Some((key, _)) = Names::of(clients).device(name) else {
-        return empty();
-    };
-    ClientSpans::new(pieces_of(&spans, &key)?)
-}
-
 /// Microseconds since the Unix epoch, now.
 pub(crate) fn now_us() -> u64 {
     std::time::SystemTime::now()
@@ -409,6 +411,19 @@ mod tests {
             .unwrap()
             .config;
         ClientTable::from_config(&cfg)
+    }
+
+    /// The span filter of a search by `name` over all time, as the backend builds it.
+    fn device_spans(
+        h: &History,
+        t: &ClientTable,
+        level: u8,
+        name: &str,
+    ) -> Result<ClientSpans, TooManyPieces> {
+        RowNames::of(h, t, level).map_or_else(
+            || ClientSpans::new(Vec::new()),
+            |r| r.device_spans(name, (0, u64::MAX)),
+        )
     }
 
     const DEVICES: &str = r#"
@@ -1007,6 +1022,20 @@ match = ["fd00:0:0:5::/64", "id:fake-lab-1"]
                 "{name:?}"
             );
         }
+        // Only the pieces that meet the time range are carried: a shorter range is how a history
+        // with more pieces than a search can carry is searched.
+        let rows = RowNames::of(&h, &t, 0).unwrap();
+        assert!(
+            rows.device_spans("phone-a", (0, 99 * S))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            rows.device_spans("phone-a", (200 * S, u64::MAX))
+                .unwrap()
+                .pieces(),
+            want
+        );
         assert!(device_spans(&h, &t, 0, "tv").unwrap().is_empty(), "no ID");
         assert!(device_spans(&h, &t, 0, "nobody").unwrap().is_empty());
         assert!(device_spans(&h, &t, 0, "10.0.0.20").unwrap().is_empty());

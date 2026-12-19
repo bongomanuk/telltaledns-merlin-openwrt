@@ -1489,7 +1489,7 @@ async fn api_010_the_queries_route_passes_a_keyed_device_and_refuses_the_negated
     assert!(
         v["detail"]
             .as_str()
-            .is_some_and(|d| d.contains("dev-a") && d.contains("did not come from")),
+            .is_some_and(|d| !d.contains("dev-a") && d.contains("did not come from")),
         "{v}"
     );
     // Not a keyed device: a negated address search is as it was.

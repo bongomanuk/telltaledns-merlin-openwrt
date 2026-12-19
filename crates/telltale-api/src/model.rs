@@ -513,10 +513,8 @@ pub struct QueryParams {
     /// at (a network alone, or a MAC recognized nowhere now) is a 404; at query-log privacy level 2
     /// and above every device's name is a 422 (`privacy_level`). A device recognized by client ID
     /// (keyed: an `id:` key and no wide network) is searched by its name through each node's
-    /// history of the device list: the rows the log names as it (`byClientId`), on each node's own
-    /// rows (`shippedNotSearched` says when rows shipped to a node were left out), not older ones.
-    /// With `clientNot` it is refused (`client_id_device_unsupported`). A client ID itself is
-    /// refused too (`client_id_given`).
+    /// history of the device list (`byClientId`); with `clientNot` it is refused
+    /// (`client_id_device_unsupported`). A client ID itself is refused too (`client_id_given`).
     pub client: Option<String>,
     /// Keep the rows from every client except `client`. Needs `client`. Default: false.
     pub client_not: Option<bool>,

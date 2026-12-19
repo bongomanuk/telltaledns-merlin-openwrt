@@ -333,6 +333,19 @@ fn own_read(
 #[allow(clippy::too_many_lines)] // one arm per kind of read
 fn answer(b: &dyn Backend, r: Read) -> Result<Vec<u8>, String> {
     let text = |p: Problem| p.detail;
+    // REQ: OBS-003, CLU-002 (ADR-301) — a read by a device's name is answered only if THIS node's
+    // list has a device recognized by client ID of that name (in the group, when one is given): else
+    // the node says so, and the asking node lists it as missing, as it does a node that does not know
+    // the read. Never an answer by the addresses of a device this node does not key. No name in the
+    // text: it reaches the asking node's debug log.
+    if let Read::QueriesByDevice { params, .. } = &r
+        && !b.searches_by_client_id(
+            params.client.as_deref().unwrap_or_default(),
+            params.group.as_deref(),
+        )
+    {
+        return Err("not a device recognized by client ID on this node".to_owned());
+    }
     match r {
         Read::Timeseries { step, from_s, to_s } => {
             serde_json::to_vec(&b.timeseries(step, from_s, to_s))
@@ -385,29 +398,15 @@ fn answer(b: &dyn Backend, r: Read) -> Result<Vec<u8>, String> {
             from_us,
             to_us,
             limit,
-        } => {
-            // REQ: OBS-003 — at most the API's own page (the asking node sends the API's `limit`).
-            let limit = limit.min(telltale_api::MAX_QUERY_PAGE);
-            serde_json::to_vec(&b.queries(&params, from_us, to_us, limit).map_err(text)?)
         }
-        // REQ: OBS-003, CLU-002 (ADR-301) — the name must be a device recognized by client ID on THIS
-        // node's list (in the group, when one is given): else the node says so, and the asking node
-        // lists it as missing, as it does a node that does not know the read. Never an answer by
-        // the addresses of a device this node does not key.
-        Read::QueriesByDevice {
+        | Read::QueriesByDevice {
             params,
             from_us,
             to_us,
             limit,
         } => {
+            // REQ: OBS-003 — at most the API's own page (the asking node sends the API's `limit`).
             let limit = limit.min(telltale_api::MAX_QUERY_PAGE);
-            let name = params.client.as_deref().unwrap_or_default();
-            if !b.searches_by_client_id(name, params.group.as_deref()) {
-                return Err(format!(
-                    "`{}` is not a device recognized by client ID on this node",
-                    name.trim()
-                ));
-            }
             serde_json::to_vec(&b.queries(&params, from_us, to_us, limit).map_err(text)?)
         }
         Read::QueriesShipped {
@@ -2294,11 +2293,6 @@ impl Backend for Federated {
     // device's key is the same on every node: this node's answer is everyone's.
     fn client_id_device(&self, client: &str) -> Option<(IpAddr, String)> {
         self.local.client_id_device(client)
-    }
-    // REQ: OBS-003, CLU-002 (ADR-301) — this node's own list decides how a search is sent; each
-    // node then checks it against its own list (`Read::QueriesByDevice`).
-    fn searches_by_client_id(&self, client: &str, group: Option<&str>) -> bool {
-        self.local.searches_by_client_id(client, group)
     }
     fn kubernetes_status(&self) -> telltale_api::model::KubernetesStatus {
         self.local.kubernetes_status()
@@ -7465,8 +7459,8 @@ mod bridge_tests {
         for name in ["tv", "10.0.0.7", "nobody", "id:fake-alpha-1"] {
             let e = ask(name, 10).unwrap_err();
             assert!(
-                e.contains("not a device recognized by client ID"),
-                "{name}: {e}"
+                e.contains("not a device recognized by client ID") && !e.contains(name),
+                "{name}: {e} (a peer's refusal reaches the asking node's debug log: no name in it)"
             );
         }
     }
@@ -7490,12 +7484,81 @@ mod bridge_tests {
             d.fed.queries(&hidden, 0, 0, 100).unwrap_err(),
             d.fed.queries(&unknown, 0, 0, 100).unwrap_err(),
         );
-        assert_eq!((a.status, a.code), (b.status, b.code));
+        // The whole problem (status, code, title, text, hint), the queried name masked.
+        let masked =
+            |p: &Problem, name: &str| serde_json::to_string(p).unwrap().replace(name, "<name>");
+        assert_eq!(masked(&a, "phone-a"), masked(&b, "nobody"));
         assert!(
             !reads(&d.seen).contains(&"queries_by_device"),
             "{:?}",
             reads(&d.seen)
         );
+    }
+
+    // REQ: OBS-003, CLU-002 (ADR-301) — a search by device paged across two nodes whose rows
+    // interleave in time: every page is the federated one (a cursor of per-node bounds), each node is
+    // asked by device every time, and the pages together list every row of both nodes once, newest
+    // first, at every page size.
+    #[test]
+    fn obs_003_paging_a_search_by_device_across_two_nodes_lists_every_row_once() {
+        let d = device_cluster(false, true, 0);
+        let _in = d.n.rt.enter();
+        let all = d.fed.queries(&by("phone-a"), 0, 0, 100).unwrap();
+        let want: Vec<u64> = all.items.iter().map(|r| r.ts_unix_micros).collect();
+        assert_eq!(
+            want.len(),
+            12,
+            "five of this node's and seven of the peer's"
+        );
+        assert!(want.windows(2).all(|w| w[0] > w[1]), "newest first");
+        for limit in [1, 2, 3, 5] {
+            let (mut got, mut cursor, mut pages) = (Vec::new(), None, 0);
+            loop {
+                let q = QueryParams {
+                    cursor: cursor.take(),
+                    ..by("phone-a")
+                };
+                let page = d.fed.queries(&q, 0, 0, limit).unwrap();
+                assert!(page.missing_nodes.is_empty(), "limit {limit}");
+                got.extend(page.items.iter().map(|r| r.ts_unix_micros));
+                pages += 1;
+                assert!(pages < 40, "limit {limit}: the walk ends");
+                match page.next_cursor {
+                    Some(c) => cursor = Some(c),
+                    None => break,
+                }
+            }
+            assert_eq!(got, want, "limit {limit}");
+        }
+        assert!(
+            reads(&d.seen).iter().all(|r| *r == "queries_by_device"),
+            "{:?}",
+            reads(&d.seen)
+        );
+    }
+
+    // REQ: OBS-003, CLU-002 (ADR-301) — the wire tag of the read is pinned: an older build, which
+    // does not know it, fails to decode it (so the peer is listed as missing, as the tests above
+    // simulate), and a body with a read of no known kind fails the way a real node's decode does.
+    #[test]
+    fn obs_003_the_read_by_device_has_its_own_wire_tag_and_an_unknown_tag_does_not_decode() {
+        let read = Read::QueriesByDevice {
+            params: Box::new(by("phone-a")),
+            from_us: 1,
+            to_us: 2,
+            limit: 3,
+        };
+        let v = serde_json::to_value(&read).unwrap();
+        assert_eq!(v["read"], "queries_by_device", "{v}");
+        let back: Read = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(read_name(&back), "queries_by_device");
+        let mut unknown = v;
+        unknown["read"] = "queries_by_device_of_the_future".into();
+        assert!(
+            serde_json::from_slice::<Read>(&serde_json::to_vec(&unknown).unwrap()).is_err(),
+            "a read of an unknown kind decodes as none"
+        );
+        assert!(serde_json::from_slice::<Read>(br#"{"read":"queries_by_name"}"#).is_err());
     }
 
     // REQ: OBS-003, CLU-002, CLU-007 (ADR-301) — a deployment whose resolver pods ship their log to

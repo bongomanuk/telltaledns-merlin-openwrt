@@ -50,19 +50,29 @@ pub fn query_log_refused(name: &str) -> Problem {
 
 /// REQ: API-010, OBS-003 (ADR-301) — the refusal of a negated search (`clientNot`) by the name of a
 /// device recognized by client ID: the rows that did not come from it are not what a node's history
-/// can name, so the search is not offered rather than answered with the wrong rows.
-pub fn query_log_negated_refused(name: &str) -> Problem {
+/// can name, so the search is not offered rather than answered with the wrong rows. No name in it:
+/// the same text from the route and the backend.
+pub fn query_log_negated_refused() -> Problem {
     Problem::new(
         Code::ClientIdDeviceUnsupported,
-        format!(
-            "`{name}` is recognized by client ID: a search for the queries that did not come from \
-             it isn't available"
-        ),
+        "a search for the queries that did not come from a device recognized by client ID isn't \
+         available",
     )
     .hint(
         "Drop `clientNot` to search the device's own queries by its name, or search by an address \
          with `clientNot`.",
     )
+}
+
+/// REQ: API-010, OBS-003 (ADR-301) — a device's history holds more pieces than one search carries
+/// (only a hand-made history file does): refused whole, never cut. A shorter time range carries
+/// fewer.
+pub fn history_too_long_refused() -> Problem {
+    Problem::new(
+        Code::ClientIdDeviceUnsupported,
+        "the device's history is too long to search by name",
+    )
+    .hint("Give a shorter time range, or search by an address.")
 }
 
 /// REQ: API-010, OBS-003, OBS-009 (ADR-218 condition 5; ADR-231) — the refusal of a read of the
@@ -142,15 +152,15 @@ pub fn queries(
     restricted: Option<GroupDevices<'_>>,
     negated: bool,
 ) -> Result<(), Problem> {
-    let Some((_, name)) = analytics_for(b, client, restricted)? else {
+    if analytics_for(b, client, restricted)?.is_none() {
         return Ok(());
-    };
+    }
     let privacy = b.qlog_privacy_level();
     if privacy >= 2 {
         return Err(privacy_refused(privacy));
     }
     if negated {
-        return Err(query_log_negated_refused(&name));
+        return Err(query_log_negated_refused());
     }
     Ok(())
 }

@@ -2574,7 +2574,7 @@ pub const MAX_QUERY_PAGE: usize = 1_000;
 #[utoipa::path(get, path = "/api/v1/queries", tag = "queries", params(QueryParams),
     responses((status = 200, body = QueryPage, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
         (status = 404, body = Problem, description = "`client` names a device that no node has an address to search at (named by a network alone, or by a MAC recognized nowhere now)."),
-        (status = 422, body = Problem, description = "`client_id_device_unsupported`: `clientNot` was given with the name of a device recognized by client ID (a negated search by such a name is not offered); `client_id_given`: a client ID was given; `privacy_level`: `client` names a device and the query log's privacy level (2 and above) hides clients, where no row is named."),
+        (status = 422, body = Problem, description = "`client_id_device_unsupported`: `clientNot` with the name of a device recognized by client ID, or the device's history is too long to search by name (give a shorter time range); `client_id_given`: a client ID was given; `privacy_level`: `client` names a device and the query log's privacy level (2 and above) hides clients, where no row is named."),
         (status = 503, body = Problem, description = "The query log is off.")))]
 async fn queries(
     State(b): State<Shared>,
