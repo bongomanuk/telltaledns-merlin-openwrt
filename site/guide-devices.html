@@ -25,6 +25,7 @@
     <li><a href="#router">Names from your router and mDNS</a></li>
     <li><a href="#reverse-dns">Names from reverse DNS</a></li>
     <li><a href="#identify">What is this device?</a></li>
+    <li><a href="#last-seen">When did a device last ask?</a></li>
     <li><a href="#local">Names on your network</a></li>
     <li><a href="#answers">Per-group answers</a></li>
     <li><a href="#reach">Real addresses, access, and rate limits</a></li>
@@ -296,6 +297,18 @@ device_classes = ["camera", "doorbell", "plug", "bulb", "hub", "thermostat", "va
     <li><b>Wrong guess?</b> Name the device and set <b>What it is</b> (<code>[[client]] kind = "camera"</code>, or <code>"unknown"</code> to stop guessing).</li>
     <li>It never changes how a query is answered. It's off at query-log privacy level 1 and above, and with <code>[identify] enabled = false</code> (editable under <b>Clients → Discovered → Device identification</b> or <code>PUT /api/v1/identify-settings/default</code>; <code>signatures_file</code> is config-file-only; <code>device_classes</code> is in each group's editor). <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#what-is-this-device">How it works</a>.</li>
   </ul>
+</section>
+
+<section id="last-seen">
+  <h2>When did a device last ask?</h2>
+  <p>The <b>Devices</b> tab of <b>Clients</b> has a sortable <b>Last seen</b> column: when each device you named last asked this server, looking back 30 days (the latest over every node of a cluster). It is also <code>lastSeen</code> on each device of <code>GET /api/v1/clients</code>. Use it to find the device that went quiet.</p>
+  <ul>
+    <li><b>What is counted:</b> the queries the statistics count. A device recognized by client ID is counted under its own key; a device with single addresses takes the time of those addresses; a device named only by its MAC address takes the time of the addresses where that MAC is recognized now. A query left out by an exclusion, a probe, or an event dropped under overload is not counted.</li>
+    <li><b>When there is no time</b> the column says why: <i>no query counted in 30 days</i>; <i>no query counted since Dec 19</i> (counting began then, and an older node has no earlier count: the first 30 days after an upgrade cannot say "nothing in 30 days"); <i>not known</i> (a node did not answer, or holds back at privacy level 2 and above); <i>its MAC isn't seen now</i> (no address recognizes the MAC: what an offline device looks like). A device matched by a network only has no time and no reason.</li>
+    <li><b>Who sees it:</b> whoever may read the <b>Last hour</b> list, on the devices they already see; never a display session, and nothing at query-log privacy level 2 and above.</li>
+    <li><b>Limits:</b> a shared address shows the latest query of everyone behind it; the times are saved hourly in <code>clients-seen.json</code> (not in a backup, so a restored node counts again; a resolver pod counts from its start).</li>
+  </ul>
+  <p class="muted">Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#when-did-a-device-last-ask">When did a device last ask?</a> in the docs.</p>
 </section>
 
 <section id="local">

@@ -322,7 +322,7 @@ For agents that start their tools as a subprocess, use the stdio transport. It r
 | `top_items` | top domains / blocked / NXDOMAIN / clients, per client or group |
 | `search_queries` | the query log, filtered and paged (needs `querylog:read`) |
 | `explain_decision` | why a name was blocked or routed for a client, with the names its cached answer points to (`chain`, and `chainNote` when there is none) |
-| `get_client_profile` | a device: identity, groups, recent and slow queries from every address it has |
+| `get_client_profile` | a device: identity, groups, recent and slow queries from every address it has, and when it last asked (`lastSeen`, `lastSeenState`: needs `analytics:read` as well as `config:read`) |
 | `latency_breakdown` | percentiles by stage, upstream, client, or query type |
 | `health` | healthy, degraded, or severe, and why (start here when something seems wrong) |
 | `health_overview` | the [Service health overview](#service-health-overview) in brief (at most 4 KB): the level in one sentence, a problem that cleared earlier, the signals, the nodes that didn't answer and why, and the 10 newest changes |
