@@ -4633,7 +4633,7 @@ REQ: T8.2, API-010, FLT-006, API-002, CLU-009, CLU-002.
 
 REQ: OBS-040, OBS-041, OBS-042, OBS-043, OBS-044, OBS-045, OBS-015, OBS-016, CLU-002, CLU-004.
 
-## ADR-226 — The running guide becomes a start page and topic pages; every old heading stays as a stub; docs pages have a size budget (Proposed)
+## ADR-226 — The running guide becomes a start page and topic pages; every old heading stays as a stub; docs pages have a size budget (Accepted)
 
 **Context:** DOC-006, DOC-005. `docs/running.md` is the one page that says how to run TelltaleDNS. It has grown to about 519 KB, past the 500 KiB at which GitHub documents truncating a rendered README, and most changes edit it, so branches that run in parallel meet in it often and a page that long is slow to open from a phone or a Pi (every "?" in the web UI and every guide's "Details" link opens it). About a hundred of its heading anchors are used from outside the page: the site, the README, the web UI's help, the chart's notes, unit files, and messages that released binaries print and other people's posts quote, none of which can be edited afterwards. GitHub can't send a link with a fragment to another file.
 
