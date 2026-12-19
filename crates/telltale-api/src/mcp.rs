@@ -174,11 +174,11 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "search_queries",
-            description: "Read-only. Search the query log, newest first: who asked for what, the answer, and timings. Filter by client, group, name (substring), status (blocked, cached, forwarded, local, ...), qtype, rcode, minimum latency, and time, or find the one query a trace ID names (from an exemplar or an exported trace). Each of name, client, status, qtype, and rcode can be turned around with its Not flag (name with nameNot: every query whose name does not contain the text; on a long log give a time range too). Pages with `cursor` (from the previous result's nextCursor). Needs the querylog:read scope; subject to the privacy level. A row of a device recognized by client ID (DoT/DoH) shows the device's name in clientName, with byClientId true, and the address the query came from in client (rows this node wrote only, and not at privacy level 2 and above: a row another node shipped here, and a row read at level 2, show the address, and a row written at level 2 holds none). Such a device is found by its name too (`client`): the rows the log names as it, from every address, on this node's own rows through its history of the device list. Not found: rows another node shipped here (the answer says shippedNotSearched when such rows were left out; a resolver pod's rows are found until the pod delivers them, and once the pod delivers them they are no longer found by name, so the result shrinks as parts ship), rows from before this node's history or before the device had a client ID, the second before and after a change of the device list, and the old rows of a device that was renamed or removed: search the address its queries came from for those, and give a time range on a long log. In a cluster a node that cannot answer by name is listed in missingNodes. A negated search (clientNot) by such a name is refused (client_id_device_unsupported).",
+            description: "Read-only. Search the query log, newest first: who asked for what, the answer, and timings. Filter by client, group, name (substring), status (blocked, cached, forwarded, local, ...), qtype, rcode, minimum latency, and time, or find the one query a trace ID names (from an exemplar or an exported trace). Each of name, client, status, qtype, and rcode can be turned around with its Not flag (name with nameNot: every query whose name does not contain the text; on a long log give a time range too). Pages with `cursor` (from the previous result's nextCursor). Needs the querylog:read scope; subject to the privacy level. A row of a device recognized by client ID (DoT/DoH) shows the device's name in clientName, with byClientId true, and the address in client (rows this node wrote only, and not at privacy level 2 and above: a row written at level 2 holds none). Such a device is found by its name too (`client`): the rows the log names as it, on this node's own rows through its history of the device list. Not found: rows another node shipped here (shippedNotSearched says so; a resolver pod's rows are found only until the pod delivers them, so the result shrinks as parts ship), rows from before this node's history, and a renamed or removed device's old rows: search the address, and give a time range on a long log. A node that cannot answer by name is in missingNodes. clientNot with such a name is refused (client_id_device_unsupported).",
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "name": {"type": "string", "description": "Part of the queried name."},
-                "client": {"type": "string", "description": "Client IP address, device name (searched at every address the device has, up to 64; `clientTruncated` in the answer says when more were left out), or Kubernetes workload (namespace/kind/name). With `group`, a device is found by its name only if it is in that group. A device with no address to search at (a network alone, or a MAC recognized nowhere now) is a 404 (not_found); at query-log privacy level 2 and above a device's name is refused (privacy_level). A device recognized by client ID is searched by its name too: the rows the log names as it (clientName, byClientId true), with the address each query came from in client, on this node's own rows; with clientNot it is refused (client_id_device_unsupported)."},
+                "client": {"type": "string", "description": "Client IP address, device name (searched at every address the device has, up to 64; `clientTruncated` in the answer says when more were left out), or Kubernetes workload (namespace/kind/name). With `group`, a device is found by its name only if it is in that group. A device with no address to search at (a network alone, or a MAC recognized nowhere now) is a 404 (not_found); at query-log privacy level 2 and above a device's name is refused (privacy_level). A device recognized by client ID is searched by its name too (this node's own rows); with clientNot it is refused (client_id_device_unsupported)."},
                 "group": {"type": "string", "description": "Client group."},
                 "status": {"type": "string", "description": "blocked, cached, forwarded, local, refused, error, ..."},
                 "qtype": {"type": "string", "description": "A, AAAA, HTTPS, ..."},
@@ -3738,8 +3738,6 @@ mod tests {
             "searched by its name",
             "client_id_device_unsupported",
             "privacy_level",
-            "clientName",
-            "byClientId",
         ] {
             assert!(client.contains(word), "{word}: {client}");
         }
@@ -3754,8 +3752,10 @@ mod tests {
             "found by its name too",
             "shippedNotSearched",
             "before this node's history",
-            "once the pod delivers",
+            "until the pod delivers",
             "give a time range",
+            "clientName",
+            "byClientId",
         ] {
             assert!(
                 tool.description.contains(word),

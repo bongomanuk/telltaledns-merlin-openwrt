@@ -1515,12 +1515,9 @@ impl ApiBackend {
             privacy,
             name,
         )
-        .map_err(|e| {
-            Problem::internal(format!(
-                "the device history holds too many pieces for one search ({})",
-                e.0
-            ))
-            .hint("Search by the address its queries came from, or give a shorter time range.")
+        .map_err(|_| {
+            Problem::internal("the device's history is too long to search by name")
+                .hint("Search by the address its queries came from.")
         })?;
         let mut plain = q.clone();
         plain.client = None;

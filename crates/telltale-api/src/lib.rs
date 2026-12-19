@@ -2565,18 +2565,12 @@ pub const MAX_QUERY_PAGE: usize = 1_000;
 /// name does not contain `doubleclick`. A negated search reads every block the time range and
 /// the other filters leave, so give a time range or another filter on a long log. A row of a
 /// device recognized by client ID shows the device's name as `clientName`, with `byClientId`
-/// true, and the address the query came from as `client`: only for a row this node wrote (not
-/// one another node shipped here), and not at query-log privacy level 2 and above; searching
-/// by such a device's name works too: `?client=Kids%20phone` returns the rows the log names as that
-/// device (`byClientId` true), whatever address each came from, as each node's history of the device
-/// list names them. That is a node's own rows (a log another node shipped to it is not searched by
-/// name: `shippedNotSearched` says when such rows were left out, and a resolver pod's rows are found
-/// only until the pod delivers them), not rows from before the history or before the device had a
-/// client ID, nor the second before and after a change of the device list, nor a renamed or removed
-/// device's old rows: search the address for those, and give a time range on a long log (a search by
-/// name reads two columns of every block in the range). In a cluster a node that can't answer by
-/// name (not upgraded yet, or its list does not recognize the name) is listed in `missingNodes`.
-/// `clientNot` with such a name is refused (`client_id_device_unsupported`).
+/// true, and the address the query came from as `client`: only for a row this node wrote, and
+/// not at query-log privacy level 2 and above. Searching by such a device's name works too:
+/// `?client=Kids%20phone` returns the rows each node's history names as that device, on each
+/// node's own rows (`shippedNotSearched` says when rows shipped to a node were left out). Older
+/// rows and renamed devices are not found: search the address, and give a time range. A node
+/// that can't answer by name is in `missingNodes`. `clientNot` with such a name is refused.
 #[utoipa::path(get, path = "/api/v1/queries", tag = "queries", params(QueryParams),
     responses((status = 200, body = QueryPage, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
         (status = 404, body = Problem, description = "`client` names a device that no node has an address to search at (named by a network alone, or by a MAC recognized nowhere now)."),

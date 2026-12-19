@@ -281,37 +281,47 @@ fn node_read(
     peer: &str,
     node: &str,
     params: &QueryParams,
+    at: (u64, u64, usize),
+    by_device: bool,
+) -> Read {
+    if peer != node && !by_device {
+        let (from_us, to_us, limit) = at;
+        return Read::QueriesShipped {
+            node: node.to_owned(),
+            params: Box::new(params.clone()),
+            from_us,
+            to_us,
+            limit,
+        };
+    }
+    own_read(params, at, by_device)
+}
+
+/// REQ: OBS-003, CLU-002 (ADR-171, ADR-301) — the read that asks a node for its own rows: by a
+/// device's name, with a negation (a read an older node doesn't know), or plain.
+fn own_read(
+    params: &QueryParams,
     (from_us, to_us, limit): (u64, u64, usize),
     by_device: bool,
 ) -> Read {
-    let boxed = Box::new(params.clone());
+    let params = Box::new(params.clone());
     if by_device {
-        return Read::QueriesByDevice {
-            params: boxed,
+        Read::QueriesByDevice {
+            params,
             from_us,
             to_us,
             limit,
-        };
-    }
-    if peer != node {
-        return Read::QueriesShipped {
-            node: node.to_owned(),
-            params: boxed,
-            from_us,
-            to_us,
-            limit,
-        };
-    }
-    if params.negates() {
+        }
+    } else if params.negates() {
         Read::QueriesNegated {
-            params: boxed,
+            params,
             from_us,
             to_us,
             limit,
         }
     } else {
         Read::Queries {
-            params: boxed,
+            params,
             from_us,
             to_us,
             limit,
@@ -2134,29 +2144,7 @@ impl Backend for Federated {
             .into_iter()
             .filter_map(|p| {
                 let to = until(&p)?;
-                let (params, from_us, to_us) = (Box::new(params.clone()), from_us, to);
-                let read = if by_device {
-                    Read::QueriesByDevice {
-                        params,
-                        from_us,
-                        to_us,
-                        limit,
-                    }
-                } else if params.negates() {
-                    Read::QueriesNegated {
-                        params,
-                        from_us,
-                        to_us,
-                        limit,
-                    }
-                } else {
-                    Read::Queries {
-                        params,
-                        from_us,
-                        to_us,
-                        limit,
-                    }
-                };
+                let read = own_read(&params, (from_us, to, limit), by_device);
                 Some((p, read))
             })
             .collect();

@@ -513,13 +513,10 @@ pub struct QueryParams {
     /// at (a network alone, or a MAC recognized nowhere now) is a 404; at query-log privacy level 2
     /// and above every device's name is a 422 (`privacy_level`). A device recognized by client ID
     /// (keyed: an `id:` key and no wide network) is searched by its name through each node's
-    /// history of the device list: the rows the log names as it (`clientName`, `byClientId`),
-    /// whatever address each came from, on each node's own rows (`shippedNotSearched` says when rows
-    /// shipped to a node were left out); not rows from before the history, before the device had a
-    /// client ID, the second before and after a change of the device list, or a renamed or removed
-    /// device's old rows. With `clientNot` it is refused (`client_id_device_unsupported`), and at
-    /// privacy level 2 and above `privacy_level`. A client ID itself is refused too
-    /// (`client_id_given`).
+    /// history of the device list: the rows the log names as it (`byClientId`), on each node's own
+    /// rows (`shippedNotSearched` says when rows shipped to a node were left out), not older ones.
+    /// With `clientNot` it is refused (`client_id_device_unsupported`). A client ID itself is
+    /// refused too (`client_id_given`).
     pub client: Option<String>,
     /// Keep the rows from every client except `client`. Needs `client`. Default: false.
     pub client_not: Option<bool>,
@@ -654,10 +651,8 @@ pub struct QueryPage {
     /// are missing too, and the page is then empty.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub client_unresolved: bool,
-    /// REQ: OBS-003, AGT-006 (ADR-301) — `client` named a device recognized by client ID and a node
-    /// that answered holds rows other nodes shipped to it (a resolver pod's log kept on the primary):
-    /// a search by such a name reads a node's own rows only, so those rows were not searched, and an
-    /// empty or short page does not mean the device sent no more. Merged across nodes with OR.
+    /// REQ: OBS-003, AGT-006 (ADR-301) — a search by a client-ID device's name left out rows that
+    /// another node shipped to a node that answered. Merged across nodes with OR.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shipped_not_searched: bool,
 }
