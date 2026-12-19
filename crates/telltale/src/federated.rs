@@ -4914,7 +4914,14 @@ mod ephemeral_tests {
         );
         let fed = methods(include_str!("federated.rs"), "impl Backend for Federated");
         // REQ: OBS-028 (ADR-219) — `shipped_queries` too: `node_log` asks each node's own backend.
-        let peer_only = ["latency_hists", "shipped_timeseries", "shipped_queries"];
+        // REQ: OBS-003 (ADR-301) — and `searches_by_client_id`: the entry node asks its own list
+        // (`self.local`) and each node answers a search by device from its own.
+        let peer_only = [
+            "latency_hists",
+            "shipped_timeseries",
+            "shipped_queries",
+            "searches_by_client_id",
+        ];
         let missing: Vec<&String> = api
             .iter()
             .filter(|m| !fed.contains(*m) && !peer_only.contains(&m.as_str()))

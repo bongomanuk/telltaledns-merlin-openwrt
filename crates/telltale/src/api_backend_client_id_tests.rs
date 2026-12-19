@@ -582,8 +582,6 @@ async fn api_010_client_id_device_reads_work_or_refuse_with_the_reason() {
     };
     for path in [
         "/api/v1/clients/phone-a/timeline",
-        // REQ: OBS-003 (ADR-301) — `/queries` takes the name; only a negated search is refused.
-        "/api/v1/queries?client=phone-a&clientNot=true",
         "/api/v1/queries/stream?client=phone-a",
         "/api/v1/analytics/vqlog?q=where%20client%20%3D%20phone-a",
         "/api/v1/analytics/vqlog?q=where%20status%20%3D%20blocked%20or%20client%20in%20(10.0.0.9%2C%20Phone-A)",
@@ -594,6 +592,18 @@ async fn api_010_client_id_device_reads_work_or_refuse_with_the_reason() {
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {v}");
         assert!(refused(&v), "{path}: {v}");
     }
+    // REQ: OBS-003 (ADR-301) — `/queries` takes the name; only a negated search is refused, and its
+    // text names no device.
+    let (s, v) = n
+        .send(
+            "GET",
+            "/api/v1/queries?client=phone-a&clientNot=true",
+            &n.admin,
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["code"], "client_id_device_unsupported", "{v}");
     // A drill's targets: `drill::tests::clu_014_client_id_key_is_never_a_drill_target`.
     let profile = mcp(
         &n,

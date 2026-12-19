@@ -439,6 +439,7 @@ fn obs_003_the_hull_narrows_the_segments_opened() {
 // added to what a search reads (`predicate_columns` of a filter without it is what it was, and
 // with it adds none: the columns are read where the rows are tested), and a search with it does count.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn obs_003_an_unused_span_filter_costs_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     log(tmp.path());
