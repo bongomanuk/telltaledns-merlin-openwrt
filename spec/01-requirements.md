@@ -74,7 +74,7 @@ Detailed behavior lives in the referenced spec section. If this table and a sect
 |---|---|---|
 | OBS-001 | P0 | Every transaction emits a QueryEvent (full schema in `06`), including a per-stage timing breakdown. |
 | OBS-002 | P0 | The hot path never blocks on telemetry: per-worker lock-free ring buffers; overflow increments a drop counter that is itself exported. |
-| OBS-003 | P0 | Embedded query-log store: segmented, columnar, compressed, and indexed; retention by age and size (shipped logs of every sender expire by age and share one byte limit, ADR-299). |
+| OBS-003 | P0 | Embedded query-log store: segmented, columnar, compressed, and indexed; retention by age and size (shipped logs of every sender expire by age and share one byte limit, ADR-299); searchable by the name of a device recognized by client ID on a node's own rows (ADR-301). |
 | OBS-004 | P0 | Real-time rollups: counts by status/qtype/rcode/upstream/client/group; top-K domains/clients/blocked (Space-Saving); latency histograms (HDR) per upstream, client, qtype, and stage. |
 | OBS-005 | P0 | Prometheus `/metrics` endpoint (low-cardinality by default; per-client series opt-in with a cap). |
 | OBS-006 | P1 | OpenTelemetry OTLP export (metrics; optional logs for QueryEvents). |
