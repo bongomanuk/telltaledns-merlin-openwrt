@@ -495,7 +495,9 @@ fn obs_003_an_unused_span_filter_costs_nothing() {
         let p = search(tmp.path(), f, 50, None).unwrap();
         seen.push((p.rows.len(), p.stats));
         let _ = estimate(tmp.path(), f).unwrap();
-        let _ = search_with(
+        // The counter is the test thread's own, so only a search that runs here can show a call:
+        // the worker threads of a parallel search are checked by the rows they return (the same).
+        let threaded = search_with(
             tmp.path(),
             f,
             50,
@@ -506,6 +508,11 @@ fn obs_003_an_unused_span_filter_costs_nothing() {
             },
         )
         .unwrap();
+        let times = |p: &Page| p.rows.iter().map(|r| r.ts_us).collect::<Vec<_>>();
+        assert_eq!(
+            times(&threaded),
+            times(&search(tmp.path(), f, 50, None).unwrap())
+        );
     }
     assert!(seen.iter().all(|(n, _)| *n > 0), "{seen:?}");
     assert_eq!(
