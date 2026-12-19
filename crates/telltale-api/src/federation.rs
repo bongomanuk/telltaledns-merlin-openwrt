@@ -326,6 +326,8 @@ pub fn merge_queries(pages: Vec<NodePage>, limit: usize, prev: &Bounds, to_us: u
     let client_truncated = pages.iter().any(|p| p.page.client_truncated);
     // REQ: OBS-003, CLU-002 (ADR-229) — a device no node had an address for: every node says so.
     let client_unresolved = !pages.is_empty() && pages.iter().all(|p| p.page.client_unresolved);
+    // REQ: OBS-003, AGT-006 (ADR-301) — shipped rows were left out of the search if any node says so.
+    let shipped_not_searched = pages.iter().any(|p| p.page.shipped_not_searched);
     for p in pages {
         scanned.segments += p.page.scanned.segments;
         scanned.blocks_read += p.page.scanned.blocks_read;
@@ -371,6 +373,7 @@ pub fn merge_queries(pages: Vec<NodePage>, limit: usize, prev: &Bounds, to_us: u
         missing_nodes: Vec::new(),
         client_truncated,
         client_unresolved,
+        shipped_not_searched,
     }
 }
 
@@ -803,6 +806,7 @@ mod tests {
             missing_nodes: Vec::new(),
             client_truncated: false,
             client_unresolved: unresolved,
+            shipped_not_searched: false,
         };
         let from = |name: &str, p: QueryPage| NodePage {
             node: name.into(),
@@ -836,6 +840,7 @@ mod tests {
             missing_nodes: Vec::new(),
             client_truncated: false,
             client_unresolved: false,
+            shipped_not_searched: false,
         };
         let first = merge_queries(
             vec![
@@ -918,6 +923,7 @@ mod tests {
                     missing_nodes: Vec::new(),
                     client_truncated: false,
                     client_unresolved: false,
+                    shipped_not_searched: false,
                 },
                 asked,
             }

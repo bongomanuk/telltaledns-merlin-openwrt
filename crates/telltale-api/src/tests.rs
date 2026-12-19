@@ -340,6 +340,7 @@ impl Backend for Fake {
             client_truncated: false,
             // REQ: OBS-003 (ADR-229) — a device no node has an address for.
             client_unresolved: q.client.as_deref() == Some("ghost"),
+            shipped_not_searched: false,
         })
     }
     fn tail(
@@ -1436,12 +1437,9 @@ async fn agt_004_a_restricted_tokens_client_costs_one_device_list_read_whatever_
             "{route}: a device outside the group answers as a string that is no device"
         );
         if route.contains("queries") {
+            // REQ: OBS-003, API-010 (ADR-301) — a device the API token is shown is searched by its name.
             for visible in ["dev-a", "dev-c"] {
-                assert_eq!(
-                    statuses[visible],
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "{visible}"
-                );
+                assert_eq!(statuses[visible], StatusCode::OK, "{visible}");
             }
             assert_eq!(statuses["dev-b"], StatusCode::OK);
         }
@@ -1451,6 +1449,83 @@ async fn agt_004_a_restricted_tokens_client_costs_one_device_list_read_whatever_
         let (_, _, _) = ask(format!("{route}dev-b"), app.bearer.clone()).await;
         assert_eq!(reads() - before, 0, "{route}: an unrestricted token");
     }
+}
+
+// REQ: API-010, OBS-003 (ADR-301) — `GET /queries?client=<name>` takes the name of a device
+// recognized by client ID (the backend searches the log by it); a client ID is refused as ever, and
+// `clientNot` with such a name is refused with its own words. Every other negation passes with it
+// (`statusNot`, `nameNot`, `qtypeNot`, `rcodeNot` are the backend's, and the cluster read does not
+// depend on them: `Federated::queries`).
+#[tokio::test]
+async fn api_010_the_queries_route_passes_a_keyed_device_and_refuses_the_negated_one() {
+    let (app, fake) = app();
+    fake.devices
+        .lock()
+        .unwrap()
+        .push(id_device("dev-a", &["kids"], &["kids"]));
+    let get = |uri: &str| {
+        send(
+            &app,
+            Request::get(uri.to_owned())
+                .header("authorization", format!("Bearer {}", app.bearer))
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let (s, _, v) = get("/api/v1/queries?client=dev-a").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    for other in [
+        "&statusNot=true&status=blocked",
+        "&nameNot=true&name=ads",
+        "&qtypeNot=true&qtype=A",
+        "&rcodeNot=true&rcode=NXDOMAIN",
+    ] {
+        let (s, _, v) = get(&format!("/api/v1/queries?client=dev-a{other}")).await;
+        assert_eq!(s, StatusCode::OK, "{other}: {v}");
+    }
+    let (s, _, v) = get("/api/v1/queries?client=dev-a&clientNot=true").await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["code"], "client_id_device_unsupported", "{v}");
+    assert!(
+        v["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("dev-a") && d.contains("did not come from")),
+        "{v}"
+    );
+    // Not a keyed device: a negated address search is as it was.
+    let (s, _, v) = get("/api/v1/queries?client=10.0.0.1&clientNot=true").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, _, v) = get("/api/v1/queries?client=id:fake-dev-a").await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["code"], "client_id_given", "{v}");
+}
+
+// REQ: OBS-003, AGT-006 (ADR-301) — the route's description says what `client` takes now: the name
+// of a device recognized by client ID too (this node's own rows, through its history), with the
+// refusal that is left (`clientNot`), and the page's `shippedNotSearched` flag.
+#[test]
+fn obs_003_the_queries_route_documents_its_422() {
+    use utoipa::OpenApi as _;
+    let doc = serde_json::to_value(crate::ApiDoc::openapi()).unwrap();
+    let op = &doc["paths"]["/api/v1/queries"]["get"];
+    let text = op["description"].as_str().unwrap_or_default();
+    assert!(
+        !text.contains("isn't available yet"),
+        "the description still says the search is not available: {text}"
+    );
+    for word in ["recognized by client ID", "history", "shippedNotSearched"] {
+        assert!(text.contains(word), "{word}: {text}");
+    }
+    let unprocessable = op["responses"]["422"]["description"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        unprocessable.contains("`clientNot`") && !unprocessable.contains("can't be read by such"),
+        "{unprocessable}"
+    );
+    assert!(unprocessable.contains("privacy_level"), "{unprocessable}");
+    let page = &doc["components"]["schemas"]["QueryPage"]["properties"];
+    assert!(page["shippedNotSearched"].is_object(), "{page}");
 }
 
 // REQ: AGT-004, AGT-005, AGT-009 — an agent token over HTTP: its scopes and nothing else,

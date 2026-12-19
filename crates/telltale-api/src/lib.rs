@@ -738,6 +738,15 @@ pub trait Backend: Send + Sync + 'static {
         let _ = client;
         None
     }
+    /// REQ: OBS-003, CLU-002 (ADR-301) — whether a search of the query log for `client` (and `group`,
+    /// when the search is for one) is a search by the name of a device recognized by client ID on
+    /// THIS node's list: the node then answers it from its own rows through its own history, and a
+    /// cluster sends it as `QueriesByDevice`. False for an address, a workload, a name no keyed
+    /// device has, and a keyed device outside `group`.
+    fn searches_by_client_id(&self, client: &str, group: Option<&str>) -> bool {
+        let _ = (client, group);
+        false
+    }
     /// REQ: FLT-017 — the Kubernetes workloads, from the table this node holds (every node
     /// gets the watcher's), with this node's counts (a cluster sums every node's).
     fn kubernetes_workloads(&self) -> Result<Vec<model::WorkloadInfo>, Problem> {
@@ -2558,11 +2567,20 @@ pub const MAX_QUERY_PAGE: usize = 1_000;
 /// device recognized by client ID shows the device's name as `clientName`, with `byClientId`
 /// true, and the address the query came from as `client`: only for a row this node wrote (not
 /// one another node shipped here), and not at query-log privacy level 2 and above; searching
-/// by such a device's name isn't available yet.
+/// by such a device's name works too: `?client=Kids%20phone` returns the rows the log names as that
+/// device (`byClientId` true), whatever address each came from, as each node's history of the device
+/// list names them. That is a node's own rows (a log another node shipped to it is not searched by
+/// name: `shippedNotSearched` says when such rows were left out, and a resolver pod's rows are found
+/// only until the pod delivers them), not rows from before the history or before the device had a
+/// client ID, nor the second before and after a change of the device list, nor a renamed or removed
+/// device's old rows: search the address for those, and give a time range on a long log (a search by
+/// name reads two columns of every block in the range). In a cluster a node that can't answer by
+/// name (not upgraded yet, or its list does not recognize the name) is listed in `missingNodes`.
+/// `clientNot` with such a name is refused (`client_id_device_unsupported`).
 #[utoipa::path(get, path = "/api/v1/queries", tag = "queries", params(QueryParams),
     responses((status = 200, body = QueryPage, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
         (status = 404, body = Problem, description = "`client` names a device that no node has an address to search at (named by a network alone, or by a MAC recognized nowhere now)."),
-        (status = 422, body = Problem, description = "`client_id_device_unsupported`: `client` names a device recognized by client ID (the query log can't be read by such a name yet: its rows show the device's name, and the address each query came from); `client_id_given`: a client ID was given; `privacy_level`: `client` names a device and the query log's privacy level (2 and above) hides clients, where no row is named."),
+        (status = 422, body = Problem, description = "`client_id_device_unsupported`: `clientNot` was given with the name of a device recognized by client ID (a negated search by such a name is not offered); `client_id_given`: a client ID was given; `privacy_level`: `client` names a device and the query log's privacy level (2 and above) hides clients, where no row is named."),
         (status = 503, body = Problem, description = "The query log is off.")))]
 async fn queries(
     State(b): State<Shared>,
@@ -2595,22 +2613,24 @@ async fn queries(
         ("qtypeNot", p.qtype_not, "qtype", listed(p.qtype.as_ref())),
         ("rcodeNot", p.rcode_not, "rcode", listed(p.rcode.as_ref())),
     ])?;
-    // REQ: API-010, OBS-003, AGT-004 (ADR-218, condition 9; ADR-229, ADR-231) — the query log can't be
-    // searched by a device recognized by client ID's name yet (its rows show the name): refused with
-    // the reason, or `privacy_level` at level 2 and above. An ID names nothing. This check comes
-    // before the backend, which finds any other device by its name (ADR-229: all of its address keys).
-    // A group-restricted principal is told this only of a device `/clients` shows it: any other name
-    // answers as a string that is no device does, so the answer doesn't say that the device exists
-    // (the list is read only in that case).
+    // REQ: API-010, OBS-003, AGT-004 (ADR-218, condition 9; ADR-229, ADR-231, ADR-301) — a device
+    // recognized by client ID is searched by its name through each node's history, so only the
+    // refusals are made here: `privacy_level` at level 2 and above, `clientNot` (a negated search by
+    // such a name), and an ID, which names nothing. This check comes before the backend, which finds
+    // any other device by its name (ADR-229: all of its address keys). A group-restricted principal
+    // is told this only of a device `/clients` shows it: any other name answers as a string that is
+    // no device does, so the answer doesn't say that the device exists (the list is read only in that
+    // case).
+    let negated = p.client_not == Some(true);
     if let Some(c) = &p.client {
         match group {
-            None => client_ids::queries(b.as_ref(), c, None)?,
+            None => client_ids::queries(b.as_ref(), c, None, negated)?,
             Some(g) => {
                 let (bk, c) = (Arc::clone(&b), c.clone());
                 blocking(move || {
                     let list = || devices.clients();
                     let shown: &dyn Fn() -> Vec<model::ClientInfo> = &list;
-                    client_ids::queries(bk.as_ref(), &c, Some((g.as_str(), shown)))
+                    client_ids::queries(bk.as_ref(), &c, Some((g.as_str(), shown)), negated)
                 })
                 .await?;
             }
