@@ -381,7 +381,7 @@ fn obs_003_the_span_filter_skips_blocks_by_header_after_the_time_range() {
         estimate(tmp.path(), &by_range).unwrap().blocks
     );
     // The rows are the piece's, and only that reference's.
-    assert!(!with.rows.is_empty());
+    assert_ne!(with.rows.len(), 0);
     assert!(
         with.rows
             .iter()
@@ -514,7 +514,7 @@ fn obs_003_an_unused_span_filter_costs_nothing() {
         "a filter that is not used was tested"
     );
     // The columns a search reads: unchanged by the new field, and none added by it.
-    assert!(predicate_columns(&Filter::default()).is_empty());
+    assert_eq!(predicate_columns(&Filter::default()).len(), 0);
     let busy = Filter {
         status: vec![Status::Blocked],
         qtype: vec![1],

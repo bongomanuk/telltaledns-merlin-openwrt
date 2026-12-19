@@ -21,7 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use arc_swap::ArcSwapOption;
 use serde::{Deserialize, Serialize};
 use telltale_policy::ClientTable;
-use telltale_telemetry::client_id::{self, Span, Spans};
+use telltale_store::qlog::{ClientPiece, ClientSpans, TooManyPieces};
+use telltale_telemetry::client_id::{self, GUARD_US, Span, Spans};
 
 /// The history file, in the data directory.
 pub(crate) const FILE: &str = "client-refs.json";
@@ -306,6 +307,87 @@ impl RowNames {
         let key = self.spans.key_at(client_ref, ts_us)?;
         self.names.name(&key)
     }
+}
+
+/// REQ: OBS-003 (ADR-301) — the stretches of time in which `spans` gives some `client_ref` the key
+/// `key`: exactly the `(client_ref, time)` pairs where [`Spans::key_at`] answers `Some(key)`, as
+/// closed ranges. Per span and per device of the span with that key: from the span's start to just
+/// before the next span's start, or to its clean stop if that comes first (none before the first
+/// span, none between a clean stop and the next start); and with the guard of `key_at` cut out
+/// (across a boundary whose earlier span has no clean stop and where the device's key on the other
+/// side differs, the later piece starts [`GUARD_US`] after the change and the earlier one ends
+/// [`GUARD_US`] before it; a stretch shorter than that gives none).
+///
+/// More than `MAX_RAW` pieces (a hand-made history) is refused as too many: nothing is ever cut.
+pub(crate) fn pieces_of(spans: &Spans, key: &[u8; 16]) -> Result<Vec<ClientPiece>, TooManyPieces> {
+    /// Far above what a history this node wrote can give (256 spans, a handful of devices each).
+    const MAX_RAW: usize = 65_536;
+    let all = spans.spans();
+    let mut out = Vec::new();
+    for (i, s) in all.iter().enumerate() {
+        let prev = i.checked_sub(1).and_then(|j| all.get(j));
+        let next = all.get(i + 1);
+        for (cr, k) in &s.refs {
+            if k != key || *cr == 0 {
+                continue;
+            }
+            let mut from = s.from_us;
+            // A running process's earlier span is still open at the change: the first second after it
+            // names nothing where its key for this device differs.
+            if prev.is_some_and(|p| p.to_us.is_none() && p.key(*cr) != Some(*key)) {
+                from = from.saturating_add(GUARD_US);
+            }
+            let mut to = u64::MAX;
+            if let Some(n) = next {
+                to = n.from_us.saturating_sub(1);
+                if s.to_us.is_none() && n.key(*cr) != Some(*key) {
+                    // The second before the next change names nothing either; the change itself is
+                    // within a guard of the start when the next span starts earlier than that.
+                    match n.from_us.checked_sub(GUARD_US) {
+                        Some(end) => to = to.min(end),
+                        None => continue,
+                    }
+                }
+            }
+            if let Some(stop) = s.to_us {
+                to = to.min(stop);
+            }
+            if from <= to {
+                out.push(ClientPiece {
+                    client_ref: *cr,
+                    from_us: from,
+                    to_us: to,
+                });
+                if out.len() > MAX_RAW {
+                    return Err(TooManyPieces(out.len()));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// REQ: OBS-003 (ADR-301) — the span filter of a search by the name of a device recognized by client
+/// ID: what `history` names as the device `name` (any case, spaces at its ends dropped) in the list
+/// `clients`. Empty (it matches no row) without a history, at a name that is no keyed device in the
+/// list, or at privacy level 2 and above, where no row is named.
+pub(crate) fn device_spans(
+    history: &History,
+    clients: &ClientTable,
+    privacy_level: u8,
+    name: &str,
+) -> Result<ClientSpans, TooManyPieces> {
+    let empty = || ClientSpans::new(Vec::new());
+    if privacy_level >= 2 {
+        return empty();
+    }
+    let Some(spans) = history.spans() else {
+        return empty();
+    };
+    let Some((key, _)) = Names::of(clients).device(name) else {
+        return empty();
+    };
+    ClientSpans::new(pieces_of(&spans, &key)?)
 }
 
 /// Microseconds since the Unix epoch, now.
@@ -712,5 +794,271 @@ match = ["fd00:0:0:5::/64", "id:fake-lab-1"]
         let n = RowNames::of(&h, &clients, 0).unwrap();
         assert_eq!(n.name(2, 399 * S), Some("laptop"));
         assert_eq!(n.name(2, 401 * S), None, "after a clean stop");
+    }
+
+    /// A small deterministic generator (no dependency).
+    fn next(x: &mut u64) -> u64 {
+        *x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *x >> 33
+    }
+
+    fn keys() -> [[u8; 16]; 3] {
+        [
+            client_id::key("phone-a"),
+            client_id::key("phone-b"),
+            client_id::key("laptop"),
+        ]
+    }
+
+    /// Whether `(cr, ts)` is in one of `pieces`, by a scan.
+    fn in_pieces(pieces: &[ClientPiece], cr: u32, ts: u64) -> bool {
+        pieces
+            .iter()
+            .any(|p| p.client_ref == cr && p.from_us <= ts && ts <= p.to_us)
+    }
+
+    // REQ: OBS-001, OBS-003 (ADR-301) — the pieces of a key are exactly where `key_at` answers that
+    // key: on random histories (starts closer than the guard, clean stops, devices that appear, go
+    // and change key), at every boundary and a second around it, for every device and key.
+    #[test]
+    fn obs_001_pieces_of_a_key_match_key_at_everywhere() {
+        let ks = keys();
+        let mut x = 11;
+        for round in 0..400 {
+            let mut raw = Vec::new();
+            let mut at = next(&mut x) % 3_000_000;
+            for _ in 0..=(next(&mut x) % 6) {
+                at += 1 + next(&mut x) % 3_500_000;
+                let mut refs = Vec::new();
+                for cr in 1..=4u32 {
+                    if !next(&mut x).is_multiple_of(3) {
+                        refs.push((cr, ks[usize::try_from(next(&mut x) % 3).unwrap()]));
+                    }
+                }
+                let to_us = next(&mut x)
+                    .is_multiple_of(4)
+                    .then(|| at + next(&mut x) % 5_000_000);
+                raw.push(Span {
+                    from_us: at,
+                    to_us,
+                    refs,
+                });
+            }
+            let spans = Spans::restore(raw, 0);
+            let mut times = vec![0, u64::MAX];
+            for s in spans.spans() {
+                for t in [Some(s.from_us), s.to_us].into_iter().flatten() {
+                    for d in [0, 1, GUARD_US - 1, GUARD_US, GUARD_US + 1, 2 * GUARD_US] {
+                        times.push(t.saturating_add(d));
+                        times.push(t.saturating_sub(d));
+                    }
+                }
+            }
+            for key in &ks {
+                let pieces = pieces_of(&spans, key).unwrap();
+                for cr in 0..=5u32 {
+                    for &ts in &times {
+                        assert_eq!(
+                            in_pieces(&pieces, cr, ts),
+                            spans.key_at(cr, ts) == Some(*key),
+                            "round {round}: client_ref {cr} at {ts}: {spans:?} -> {pieces:?}"
+                        );
+                    }
+                }
+                // The merged filter says the same.
+                let f = ClientSpans::new(pieces).unwrap();
+                for cr in 0..=5u32 {
+                    for &ts in &times {
+                        assert_eq!(f.contains(cr, ts), spans.key_at(cr, ts) == Some(*key));
+                    }
+                }
+            }
+        }
+    }
+
+    // REQ: OBS-001, OBS-003 (ADR-301) — the pieces follow the list in force: a device that keeps its
+    // key across a change is one stretch, a change of key or of the device's number splits it with
+    // a second cut out on each side of a running process's change, a clean stop and a later start
+    // leave a gap with no guard, a device that is gone ends its stretch; and the name rules:
+    // other case and spaces at its ends find the device, a device without a key, an unknown name
+    // and privacy level 2 give no piece, and without a history nothing is named.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn obs_001_pieces_follow_the_list_in_force_and_the_name_rules() {
+        const S: u64 = 1_000_000;
+        let (a, b) = (client_id::key("phone-a"), client_id::key("phone-b"));
+        let spans = Spans::restore(
+            vec![
+                Span {
+                    from_us: 100 * S,
+                    to_us: None,
+                    refs: vec![(1, a), (2, b)],
+                },
+                // The list changed in a running process: phone-a keeps its number, phone-b goes.
+                Span {
+                    from_us: 200 * S,
+                    to_us: Some(300 * S),
+                    refs: vec![(1, a)],
+                },
+                // A restart after a clean stop: phone-a is number 2 now.
+                Span {
+                    from_us: 400 * S,
+                    to_us: None,
+                    refs: vec![(2, a)],
+                },
+            ],
+            0,
+        );
+        let piece = |client_ref, from, to| ClientPiece {
+            client_ref,
+            from_us: from,
+            to_us: to,
+        };
+        let pa = pieces_of(&spans, &a).unwrap();
+        assert_eq!(
+            pa,
+            vec![
+                // Same key across the running change: one stretch each side, no guard.
+                piece(1, 100 * S, 199 * S + (S - 1)),
+                // Stops cleanly at 300 s.
+                piece(1, 200 * S, 300 * S),
+                // After the stop: no guard (the earlier span ended cleanly), until the end of time.
+                piece(2, 400 * S, u64::MAX),
+            ]
+        );
+        // phone-b: the running change at 200 s ends it, with a second cut off before the change.
+        assert_eq!(
+            pieces_of(&spans, &b).unwrap(),
+            vec![piece(2, 100 * S, 199 * S)]
+        );
+        // A device that appears at a running change: its first second names nothing.
+        let later = Spans::restore(
+            vec![
+                Span {
+                    from_us: 10 * S,
+                    to_us: None,
+                    refs: vec![(1, a)],
+                },
+                Span {
+                    from_us: 20 * S,
+                    to_us: None,
+                    refs: vec![(1, a), (2, b)],
+                },
+            ],
+            0,
+        );
+        assert_eq!(
+            pieces_of(&later, &b).unwrap(),
+            vec![piece(2, 21 * S, u64::MAX)]
+        );
+        // Two changes within a second: the stretch between them is shorter than two guards.
+        let quick = Spans::restore(
+            vec![
+                Span {
+                    from_us: 10 * S,
+                    to_us: None,
+                    refs: vec![(1, b)],
+                },
+                Span {
+                    from_us: 20 * S,
+                    to_us: None,
+                    refs: vec![(1, a)],
+                },
+                Span {
+                    from_us: 20 * S + 500_000,
+                    to_us: None,
+                    refs: vec![(1, b)],
+                },
+            ],
+            0,
+        );
+        assert_eq!(
+            pieces_of(&quick, &a).unwrap(),
+            Vec::new(),
+            "half a second between two changes is inside both guards"
+        );
+        // The pieces are what `key_at` says at the edges.
+        assert_eq!(spans.key_at(1, 100 * S), Some(a));
+        assert_eq!(spans.key_at(1, 301 * S), None);
+
+        // The names: through the list in force and the history.
+        let t = table(DEVICES);
+        let h = History::default();
+        let tmp = tempfile::tempdir().unwrap();
+        // No history: no piece.
+        assert!(device_spans(&h, &t, 0, "Phone-A").unwrap().is_empty());
+        record_change(
+            &h,
+            tmp.path(),
+            100 * S,
+            vec![
+                (2, client_id::key("phone-a")),
+                (3, client_id::key("laptop")),
+            ],
+            30,
+        );
+        let want = vec![piece(2, 100 * S, u64::MAX)];
+        for name in ["Phone-A", "phone-a", "  PHONE-a  "] {
+            assert_eq!(
+                device_spans(&h, &t, 0, name).unwrap().pieces(),
+                want,
+                "{name:?}"
+            );
+        }
+        assert!(device_spans(&h, &t, 0, "tv").unwrap().is_empty(), "no ID");
+        assert!(device_spans(&h, &t, 0, "nobody").unwrap().is_empty());
+        assert!(device_spans(&h, &t, 0, "10.0.0.20").unwrap().is_empty());
+        assert!(!device_spans(&h, &t, 1, "phone-a").unwrap().is_empty());
+        assert!(device_spans(&h, &t, 2, "phone-a").unwrap().is_empty());
+        assert!(device_spans(&h, &t, 3, "phone-a").unwrap().is_empty());
+        // A device whose name is not in the list in force is not found (the old name's rows stay
+        // unnamed), though the history still holds its key.
+        let renamed = table(
+            "[[client]]\nname = \"tv\"\nmatch = [\"10.0.0.20\"]\n\n[[client]]\nname = \"Phone-C\"\nmatch = [\"id:fake-alpha-1\"]\n",
+        );
+        assert!(device_spans(&h, &renamed, 0, "phone-a").unwrap().is_empty());
+    }
+
+    // REQ: OBS-003 (ADR-301) — a history that gives a device more pieces than a search can carry is
+    // an error with the count, never a shortened list.
+    #[test]
+    fn obs_003_a_history_with_more_pieces_than_the_bound_gives_a_clear_error() {
+        let (a, b) = (client_id::key("phone-a"), client_id::key("phone-b"));
+        // 256 spans, alternating keys for one number: at most 256 pieces, fine.
+        let spans = Spans::restore(
+            (0..256u64)
+                .map(|i| Span {
+                    from_us: (i + 1) * 10_000_000,
+                    to_us: None,
+                    refs: vec![(1, if i % 2 == 0 { a } else { b })],
+                })
+                .collect(),
+            0,
+        );
+        assert_eq!(
+            ClientSpans::new(pieces_of(&spans, &a).unwrap())
+                .unwrap()
+                .pieces()
+                .len(),
+            128
+        );
+        // A hand-made file with a device number per span, 2,000 pieces apart: refused.
+        let many = Spans::restore(
+            vec![Span {
+                from_us: 1,
+                to_us: None,
+                refs: (1..=2_000u32).map(|r| (r, a)).collect(),
+            }],
+            0,
+        );
+        let pieces = pieces_of(&many, &a).unwrap();
+        assert_eq!(pieces.len(), 2_000);
+        assert_eq!(
+            ClientSpans::new(pieces).unwrap_err(),
+            TooManyPieces(2_000),
+            "the count is told, nothing is cut"
+        );
     }
 }

@@ -568,10 +568,10 @@ async fn obs_001_no_client_id_leaves_the_configuration_views() {
 
 // REQ: API-010, OBS-034, OBS-003, AGT-012 (ADR-218, condition 9) — every read that takes a
 // `client` either works for a device recognized by client ID, given by its name, or refuses with
-// the reason: the reads from the query log (a device's day, the query log, the live tail, vqlog,
-// a device's flow, the profile's recent queries) say they can't take such a device by its name yet
-// (the query log's rows do show its name); explain and drills, which act on an address, say so; the
-// analytics reads work.
+// the reason: the reads from the query log (a device's day, a negated query-log search, the live
+// tail, vqlog, a device's flow) say they can't take such a device by its name yet (the query log's
+// rows do show its name, and `/queries` searches by it: ADR-301); explain and drills, which act on
+// an address, say so; the analytics reads work.
 #[tokio::test]
 async fn api_010_client_id_device_reads_work_or_refuse_with_the_reason() {
     let n = node(BASE);
@@ -582,7 +582,7 @@ async fn api_010_client_id_device_reads_work_or_refuse_with_the_reason() {
     };
     for path in [
         "/api/v1/clients/phone-a/timeline",
-        "/api/v1/queries?client=phone-a",
+        // REQ: OBS-003 (ADR-301) — `/queries` takes the name; only a negated search is refused.
         "/api/v1/queries?client=phone-a&clientNot=true",
         "/api/v1/queries/stream?client=phone-a",
         "/api/v1/analytics/vqlog?q=where%20client%20%3D%20phone-a",
@@ -601,8 +601,10 @@ async fn api_010_client_id_device_reads_work_or_refuse_with_the_reason() {
         serde_json::json!({"client": "phone-a"}),
     )
     .await;
+    // This node's query log is off here: the profile asks `/queries` by the name, which no longer
+    // refuses it (REQ: OBS-003, ADR-301; the search itself is in `device_search_tests`).
     assert!(
-        profile.contains("client_id_device_unsupported"),
+        !profile.contains("client_id_device_unsupported"),
         "the profile's recent queries: {profile}"
     );
     for path in [

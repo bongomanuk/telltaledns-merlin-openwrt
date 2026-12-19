@@ -963,6 +963,14 @@ fn stale_days(
 /// REQ: FLT-017 — most pod addresses one workload's query-log search covers.
 const MAX_WORKLOAD_ADDRESSES: usize = 64;
 
+#[cfg(test)]
+thread_local! {
+    /// REQ: AGT-004, OBS-003 (ADR-301) — how many query-log directories [`ApiBackend::search_dir`]
+    /// opened on this thread: a test counts them to show that a name the caller is not shown reads
+    /// no segment (so how long the answer takes says nothing about whether the device exists).
+    pub(crate) static SEARCH_DIR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn qlog_filter(q: &QueryParams, from_us: u64, to_us: u64) -> Result<qlog::Filter, Problem> {
     let name = q
         .name
@@ -1378,6 +1386,23 @@ impl ApiBackend {
             .client
             .as_deref()
             .and_then(|c| crate::kubernetes::workload_ref(c, &self.src.pipeline.workloads.load()));
+        // REQ: OBS-001, OBS-003, AGT-004 (ADR-301) — `client` may name a device recognized by client
+        // ID in this node's list (in `group`, when one is given): this node's own rows, through its
+        // history of the device list.
+        if workload.is_none()
+            && let Some(name) = q
+                .client
+                .as_deref()
+                .filter(|c| self.searches_by_client_id(c, q.group.as_deref()))
+        {
+            return self.search_by_client_id(
+                q,
+                name,
+                (from_us, to_us, limit),
+                &data_dir,
+                (matches!(logs, Logs::ShippedFrom(_)), !shipped.is_empty()),
+            );
+        }
         // REQ: OBS-003, OBS-025, AGT-004 (ADR-229) — `client` may name a configured device: the
         // search covers every address it is looked up at (up to `MAX_DEVICE_ADDRESSES`).
         let device = match &workload {
@@ -1447,6 +1472,75 @@ impl ApiBackend {
         Ok(page)
     }
 
+    /// REQ: OBS-001, OBS-003, AGT-004, CLU-004 (ADR-301) — a search of this node's own query log by
+    /// the name of a device recognized by client ID: the rows this node's history names as the device
+    /// (a [`qlog::ClientSpans`] filter built from the history and the list in force), never the
+    /// address its rows came from, and never a log another node shipped here (those rows are named by
+    /// the node that wrote them, ADR-231): `shipped_present` says some are kept here, and the page says
+    /// they were not searched. `at` is (from, to, limit); `shipped_only` is a read of one node's
+    /// shipped copy, which holds nothing by this name.
+    fn search_by_client_id(
+        &self,
+        q: &QueryParams,
+        name: &str,
+        at: (u64, u64, usize),
+        data_dir: &str,
+        (shipped_only, shipped_present): (bool, bool),
+    ) -> Result<QueryPage, Problem> {
+        let (from_us, to_us, limit) = at;
+        let privacy = self.src.config.load().telemetry.qlog.privacy_level;
+        // REQ: OBS-003, OBS-009 (ADR-231) — at level 2 and above no row is named: a page of no rows
+        // would read as "no queries".
+        if privacy >= 2 {
+            return Err(telltale_api::client_ids::privacy_refused(privacy));
+        }
+        if q.client_not == Some(true) {
+            let configured = self
+                .id_names()
+                .device(name)
+                .map_or_else(|| name.to_owned(), |(_, n)| n.to_owned());
+            return Err(telltale_api::client_ids::query_log_negated_refused(
+                &configured,
+            ));
+        }
+        if shipped_only {
+            return Ok(QueryPage {
+                shipped_not_searched: shipped_present,
+                ..QueryPage::default()
+            });
+        }
+        let spans = crate::client_ids::device_spans(
+            &self.src.client_history,
+            &self.src.pipeline.current().policy.clients,
+            privacy,
+            name,
+        )
+        .map_err(|e| {
+            Problem::internal(format!(
+                "the device history holds too many pieces for one search ({})",
+                e.0
+            ))
+            .hint("Search by the address its queries came from, or give a shorter time range.")
+        })?;
+        let mut plain = q.clone();
+        plain.client = None;
+        plain.client_not = None;
+        let mut filter = qlog_filter(&plain, from_us, to_us)?;
+        filter.client_spans = Some(spans);
+        if let Some(g) = &q.group {
+            filter.group = Some(self.group_index(g)?);
+        }
+        // A federated cursor ("fed:") is not one of this search: it only reads this node's own log.
+        let cursor = match &q.cursor {
+            None => None,
+            Some(c) => Some(qlog::Cursor::decode(c).ok_or_else(bad_cursor)?),
+        };
+        let dir = Path::new(data_dir).join("qlog");
+        let mut page = self.search_dir(&dir, &filter, limit, cursor, None, true)?;
+        page.shipped_not_searched = shipped_present;
+        Ok(page)
+    }
+
     /// One query-log directory, as an API page. `node` labels its rows (shipped logs). `own`: it is
     /// this node's own `qlog/`, whose rows this node's history can name (REQ: OBS-001, API-010;
     /// ADR-231); `node` isn't the signal, a log shipped here is read unlabelled too.
@@ -1459,6 +1553,8 @@ impl ApiBackend {
         node: Option<&str>,
         own: bool,
     ) -> Result<QueryPage, Problem> {
+        #[cfg(test)]
+        SEARCH_DIR_CALLS.with(|n| n.set(n.get() + 1));
         let opts = qlog::Options {
             threads: std::thread::available_parallelism().map_or(1, |n| n.get().min(4)),
             on_thread_start: Some(telltale_net::background_thread),
@@ -1536,6 +1632,7 @@ impl ApiBackend {
             missing_nodes: Vec::new(),
             client_truncated: false,
             client_unresolved: false,
+            shipped_not_searched: false,
         })
     }
 
@@ -3115,6 +3212,30 @@ impl Backend for ApiBackend {
         self.id_names()
             .device(client)
             .map(|(k, n)| (IpAddr::V6(std::net::Ipv6Addr::from(k)), n.to_owned()))
+    }
+
+    // REQ: OBS-003, CLU-002 (ADR-301) — a search by the name of a device recognized by client ID in
+    // THIS node's list (and, with `group`, in that group): the answer comes from the node's own rows
+    // through its own history.
+    fn searches_by_client_id(&self, client: &str, group: Option<&str>) -> bool {
+        if client.trim().parse::<IpAddr>().is_ok()
+            || crate::client_ids::is_id_value(client)
+            || self.workload(client).is_some()
+        {
+            return false;
+        }
+        let names = self.id_names();
+        let Some((_, name)) = names.device(client) else {
+            return false;
+        };
+        let Some(g) = group else {
+            return true;
+        };
+        let cfg = self.src.config.load();
+        cfg.client
+            .iter()
+            .find(|c| c.name.as_str() == name)
+            .is_some_and(|c| device_in_group(&self.src.pipeline.current().policy.clients, c, g))
     }
 
     fn kubernetes_workloads(&self) -> Result<Vec<telltale_api::model::WorkloadInfo>, Problem> {
@@ -11638,6 +11759,12 @@ mod site_write_tests;
 #[cfg(test)]
 #[path = "api_backend_client_rows_tests.rs"]
 mod client_rows_tests;
+
+// REQ: OBS-001, OBS-003, API-010, AGT-004 (ADR-301) — `GET /queries?client=<name>` of a device
+// recognized by client ID: exactly the rows this node's own log names as it, through its history.
+#[cfg(test)]
+#[path = "api_backend_device_search_tests.rs"]
+mod device_search_tests;
 
 // REQ: T8.2 (issue 150) — what a node accepts when a DHCP server pushes its leases.
 #[cfg(test)]

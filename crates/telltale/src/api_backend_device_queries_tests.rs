@@ -802,7 +802,8 @@ async fn obs_003_privacy_level_two_refuses_every_device_name() {
             ("camera", StatusCode::OK),
             ("tablet", StatusCode::OK),
             ("lan", StatusCode::NOT_FOUND),
-            ("phone-a", StatusCode::UNPROCESSABLE_ENTITY),
+            // REQ: OBS-003 (ADR-301) — a device recognized by client ID is searched by its name.
+            ("phone-a", StatusCode::OK),
         ] {
             let (s, v) = get(&n, &n.admin, &format!("/api/v1/queries?client={name}")).await;
             if level >= 2 {
@@ -989,17 +990,17 @@ fn table_node(level: u8) -> Node {
 
 // REQ: OBS-003, API-010, FLT-006, AGT-004 (ADR-229, ADR-231) — what `GET /api/v1/queries?client=<name>`
 // answers for a caller who may see the device, at privacy levels 0 and 1, by how the device is named:
-// by addresses, the rows of all of them; by an ID (alone, or with one address, or more), the refusal
-// that the query log can't be read by such a name yet, and the address is not searched; by a MAC, the
-// rows where the MAC is recognized now, else a 404; by a network alone, or by a network and an ID (an
-// ID with a wider network has no key), the same 404. The search is the same for an unrestricted token
-// and for one restricted to the device's group.
+// by addresses, the rows of all of them; by an ID (alone, or with one address, or more), the rows the
+// node's history names as the device (ADR-301: none here, this node has no history of the device
+// list), and the address is not searched; by a MAC, the rows where the MAC is recognized now, else a
+// 404; by a network alone, or by a network and an ID (an ID with a wider network has no key), the
+// same 404. The search is the same for an unrestricted API token and for one restricted to the device's
+// group.
 #[tokio::test]
 async fn obs_003_a_device_name_answers_by_how_the_device_is_keyed() {
     for level in 0..=1u8 {
         let n = table_node(level);
         let kids = kids_agent(&n);
-        let unsupported = |v: &serde_json::Value| v["code"] == "client_id_device_unsupported";
         for (who, creds) in [("admin", &n.admin), ("kids", &kids)] {
             let at = format!("level {level}, {who}");
             // (a) Address keys only: all of them, in the rows of the device.
@@ -1007,11 +1008,12 @@ async fn obs_003_a_device_name_answers_by_how_the_device_is_keyed() {
             assert_eq!(s, StatusCode::OK, "{at}: {v}");
             assert_eq!(clients(&v), ["10.0.0.11", "10.0.0.12"], "{at}: {v}");
             assert!(v.get("clientTruncated").is_none(), "{at}: {v}");
-            // (b) A keyed device, alone by its ID: the refusal, whatever else the log holds.
+            // (b) A keyed device, alone by its ID: searched through the node's history, which has
+            // none here, so no row, whatever else the log holds (never the rows of its address).
             for name in ["kid-phone", "tv"] {
                 let (s, v) = get(&n, creds, &format!("/api/v1/queries?client={name}")).await;
-                assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{at}, {name}: {v}");
-                assert!(unsupported(&v), "{at}, {name}: {v}");
+                assert_eq!(s, StatusCode::OK, "{at}, {name}: {v}");
+                assert!(clients(&v).is_empty(), "{at}, {name}: {v}");
             }
             // (d) By a MAC nothing recognizes: a 404 that shows no address.
             let (s, v) = get(&n, creds, "/api/v1/queries?client=tablet").await;
@@ -1027,12 +1029,8 @@ async fn obs_003_a_device_name_answers_by_how_the_device_is_keyed() {
         assert_eq!(clients(&v), ["10.0.0.30"], "level {level}: {v}");
         for name in ["phone-a", "tv-out"] {
             let (s, v) = get(&n, &n.admin, &format!("/api/v1/queries?client={name}")).await;
-            assert_eq!(
-                s,
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "level {level}, {name}: {v}"
-            );
-            assert!(unsupported(&v), "level {level}, {name}: {v}");
+            assert_eq!(s, StatusCode::OK, "level {level}, {name}: {v}");
+            assert!(clients(&v).is_empty(), "level {level}, {name}: {v}");
         }
         // (c) The address of a device that has an ID too is not what its name searches at: the
         // refusal comes first, and the address, given as an address, is searched as ever.

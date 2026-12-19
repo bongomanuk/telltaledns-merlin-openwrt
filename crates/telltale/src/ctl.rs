@@ -26,7 +26,7 @@ pub(crate) enum CtlCommand {
         /// Names containing this.
         #[arg(long)]
         name: Option<String>,
-        /// One device (its address).
+        /// One device: its address, or its name.
         #[arg(long)]
         client: Option<String>,
         /// `blocked`, `cached`, `forwarded`, ...

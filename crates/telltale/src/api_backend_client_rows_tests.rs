@@ -22,23 +22,23 @@ use super::client_id_tests::{
 use super::local_access_tests::{Creds, Node};
 
 /// A second, in microseconds.
-const S: u64 = 1_000_000;
+pub(super) const S: u64 = 1_000_000;
 /// A device nobody configured.
-const PLAIN: [u8; 4] = [10, 0, 0, 50];
+pub(super) const PLAIN: [u8; 4] = [10, 0, 0, 50];
 /// `phone-b`'s own address.
-const PHONE_B_ADDR: [u8; 4] = [10, 0, 0, 66];
+pub(super) const PHONE_B_ADDR: [u8; 4] = [10, 0, 0, 66];
 
 /// The start of the history in these tests: an hour and a half ago, inside what a log keeps.
-fn t0() -> u64 {
+pub(super) fn t0() -> u64 {
     crate::client_ids::now_us() - 5_400 * S
 }
 
 /// `(time, transport address, client_ref, group, queried name)`.
-type Row = (u64, [u8; 16], u32, u16, &'static str);
+pub(super) type Row = (u64, [u8; 16], u32, u16, &'static str);
 
 /// Rows in the query log under `<data>/<sub>`: `qlog` is this node's, `qlog-nodes/<id>` is what
 /// another node shipped here.
-fn write_rows(n: &Node, sub: &str, rows: &[Row]) {
+pub(super) fn write_rows(n: &Node, sub: &str, rows: &[Row]) {
     let mut b = Builder::spawn(Settings {
         dir: Path::new(&n.data()).join(sub),
         node: 0,
@@ -59,7 +59,7 @@ fn write_rows(n: &Node, sub: &str, rows: &[Row]) {
 }
 
 /// The node's device list in force, recorded in its history from `at_us` on, as the server does.
-fn record(n: &Node, at_us: u64) {
+pub(super) fn record(n: &Node, at_us: u64) {
     crate::client_ids::record_change(
         &n.src.client_history,
         Path::new(&n.data()),
@@ -69,7 +69,7 @@ fn record(n: &Node, at_us: u64) {
     );
 }
 
-fn set_level(n: &Node, level: u8) {
+pub(super) fn set_level(n: &Node, level: u8) {
     let mut cfg = (*n.src.config.load_full()).clone();
     cfg.telemetry.qlog.privacy_level = level;
     n.src.config.store(Arc::new(cfg));
@@ -77,7 +77,7 @@ fn set_level(n: &Node, level: u8) {
 }
 
 /// The rows of a page as `(queried name, clientName, byClientId, client)`.
-fn shown(v: &serde_json::Value) -> Vec<(String, Option<String>, bool, String)> {
+pub(super) fn shown(v: &serde_json::Value) -> Vec<(String, Option<String>, bool, String)> {
     v["items"]
         .as_array()
         .unwrap_or(&Vec::new())
@@ -94,14 +94,14 @@ fn shown(v: &serde_json::Value) -> Vec<(String, Option<String>, bool, String)> {
 }
 
 /// What the row for `name` shows: `(clientName, byClientId, client)`.
-fn row_of(v: &serde_json::Value, name: &str) -> (Option<String>, bool, String) {
+pub(super) fn row_of(v: &serde_json::Value, name: &str) -> (Option<String>, bool, String) {
     shown(v)
         .into_iter()
         .find(|r| r.0 == name)
         .map_or_else(|| panic!("no row for {name} in {v}"), |r| (r.1, r.2, r.3))
 }
 
-async fn log(n: &Node, query: &str) -> serde_json::Value {
+pub(super) async fn log(n: &Node, query: &str) -> serde_json::Value {
     let (s, v) = n
         .send(
             "GET",
@@ -494,7 +494,7 @@ async fn obs_001_shipped_rows_are_not_named_by_this_nodes_history() {
 // REQ: OBS-003, OBS-009 (ADR-231, ADR-218 condition 5) — at privacy levels 0 and 1 the rows are
 // named (level 1 keeps `client_ref`); at 2 and above nothing is, also rows written at level 0 and read
 // at 2, and a device's name given as `client` is refused as the other reads of a device are:
-// `privacy_level`. At 0 and 1 that read says it can't take the name yet.
+// `privacy_level`. At 0 and 1 that read searches by the name (ADR-301).
 #[tokio::test]
 async fn obs_003_privacy_levels_and_named_rows() {
     for level in [0u8, 1, 2] {
@@ -522,13 +522,14 @@ async fn obs_003_privacy_levels_and_named_rows() {
         let (s, v) = n
             .send("GET", "/api/v1/queries?client=phone-a", &n.admin, None)
             .await;
-        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "level {level}: {v}");
-        let code = if level < 2 {
-            "client_id_device_unsupported"
+        if level < 2 {
+            // REQ: OBS-003 (ADR-301) — below level 2 the name is searched through the history.
+            assert_eq!(s, StatusCode::OK, "level {level}: {v}");
+            assert_eq!(shown(&v).len(), 1, "level {level}: {v}");
         } else {
-            "privacy_level"
-        };
-        assert_eq!(v["code"], code, "level {level}: {v}");
+            assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "level {level}: {v}");
+            assert_eq!(v["code"], "privacy_level", "level {level}: {v}");
+        }
         no_key_or_id(&v.to_string());
     }
 }
@@ -567,7 +568,7 @@ async fn obs_001_an_unconfigured_id_and_a_forged_source_name_no_row() {
 /// The three-group list the restricted-token tests use. `dev-a` is in `adults` and `kids`, `dev-b` in
 /// `adults` only, and `dev-c` has no group of its own: its address is in `kids`' network, which
 /// `/clients` lists as its effective group.
-const GROUPS: &str = r#"
+pub(super) const GROUPS: &str = r#"
 [[group]]
 name = "default"
 lists = []
@@ -597,7 +598,11 @@ match = ["10.0.9.5", "id:fake-c-3"]
 "#;
 
 /// One GET with the answer's status, headers (without the length) and text.
-async fn raw(n: &Node, uri: &str, creds: &Creds) -> (StatusCode, Vec<(String, String)>, String) {
+pub(super) async fn raw(
+    n: &Node,
+    uri: &str,
+    creds: &Creds,
+) -> (StatusCode, Vec<(String, String)>, String) {
     let mut req = axum::http::Request::builder()
         .method("GET")
         .uri(uri)
@@ -626,7 +631,12 @@ async fn raw(n: &Node, uri: &str, creds: &Creds) -> (StatusCode, Vec<(String, St
 }
 
 /// One MCP tool call: the whole JSON-RPC answer.
-async fn mcp_as(n: &Node, creds: &Creds, tool: &str, args: serde_json::Value) -> serde_json::Value {
+pub(super) async fn mcp_as(
+    n: &Node,
+    creds: &Creds,
+    tool: &str,
+    args: serde_json::Value,
+) -> serde_json::Value {
     let (_, v) = n
         .send(
             "POST",
@@ -644,8 +654,8 @@ async fn mcp_as(n: &Node, creds: &Creds, tool: &str, args: serde_json::Value) ->
 // REQ: AGT-004, API-010 (ADR-231) — a group-restricted token learns nothing about a device outside
 // its group from `client`: a device `/clients` doesn't show it answers as any string that is no
 // device does (the same status, headers and text, the echoed value apart), through the REST route
-// and the MCP tool; a device it sees answers as before; an unrestricted token gets the refusal for
-// every device.
+// and the MCP tool; a device it sees is searched by its name (ADR-301), as it is for an unrestricted
+// token.
 #[tokio::test]
 async fn agt_004_a_device_outside_the_tokens_group_answers_like_an_unknown_string() {
     let n = logging_node(GROUPS);
@@ -685,26 +695,21 @@ async fn agt_004_a_device_outside_the_tokens_group_answers_like_an_unknown_strin
             outside, unknown,
             "{route}: a device outside the group answers as an unknown string"
         );
-        // A device the token sees: refused as before (the query log can't take it by name yet), or,
+        // A device the API token sees: searched by its name (ADR-301; no rows are written here), or,
         // for the analytics, the group the token is forced into doesn't combine with it.
         for visible in ["dev-a", "dev-c"] {
             let (s, _, b) = raw(&n, &format!("{route}{visible}"), &kids).await;
             if route.contains("queries") {
-                assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{visible}: {b}");
-                assert!(b.contains("client_id_device_unsupported"), "{visible}: {b}");
+                assert_eq!(s, StatusCode::OK, "{visible}: {b}");
             } else {
                 assert_eq!(s, StatusCode::BAD_REQUEST, "{visible}: {b}");
                 assert!(b.contains("use either"), "{visible}: {b}");
             }
         }
-        // An unrestricted token: the same as before for every device.
+        // An unrestricted API token: every device is answered.
         for any in ["dev-a", "dev-b", "dev-c"] {
             let (s, _, b) = raw(&n, &format!("{route}{any}"), &n.admin).await;
-            if route.contains("queries") {
-                assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{any}: {b}");
-            } else {
-                assert_eq!(s, StatusCode::OK, "{any}: {b}");
-            }
+            assert_eq!(s, StatusCode::OK, "{any}: {b}");
         }
     }
     // MCP: the tool calls the same route as the same token.
@@ -723,7 +728,12 @@ async fn agt_004_a_device_outside_the_tokens_group_answers_like_an_unknown_strin
         text(&unknown, "no-such-device"),
         "{outside} against {unknown}"
     );
-    assert!(text(&ask("dev-a").await, "dev-a").contains("client_id_device_unsupported"));
+    // A device the token is shown is searched by its name (an empty page here: no rows).
+    assert!(
+        !text(&ask("dev-a").await, "dev-a").contains("client_id_device_unsupported"),
+        "{}",
+        ask("dev-a").await
+    );
     // At privacy level 2 the shapes stay: the device outside the group is still the unknown
     // string's 400, and the device the token is shown is `privacy_level`.
     set_level(&n, 2);
