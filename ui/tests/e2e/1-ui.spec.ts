@@ -1458,7 +1458,7 @@ test('api_010 name a device from the dashboard', async () => {
   await page.goto('/#/');
   const widget = listOf('Top clients');
   // A slow form load must not wipe what was typed (CI flake on 2026-10-04): delay it.
-  const slow = '**/api/v1/clients';
+  const slow = /\/api\/v1\/clients(\?.*)?$/; // the form asks with ?lastSeen=false (OBS-046)
   await page.route(slow, async (r) => {
     await new Promise((done) => setTimeout(done, 800));
     await r.continue();
@@ -5068,7 +5068,8 @@ test('flt_005_quick_rule_why_explanation_does_not_wait_for_the_device_list', asy
   let release = () => {};
   const gate = new Promise<void>((resolve) => (release = resolve));
   let asked = 0;
-  await page.route('**/api/v1/clients', async (route) => {
+  const listUrl = /\/api\/v1\/clients(\?.*)?$/; // with or without ?lastSeen=false (OBS-046)
+  await page.route(listUrl, async (route) => {
     asked++;
     await gate;
     await route.continue();
@@ -5084,7 +5085,7 @@ test('flt_005_quick_rule_why_explanation_does_not_wait_for_the_device_list', asy
     expect(asked, 'the device list was asked for once, by the drawer; the form took it from there').toBe(1);
   } finally {
     release();
-    await page.unroute('**/api/v1/clients');
+    await page.unroute(listUrl);
   }
 });
 

@@ -1045,6 +1045,13 @@ export interface paths {
          * Configured clients (devices) and how they're recognized.
          * @description Each device's name, the IPs, CIDRs, MACs, or client IDs that identify it, and its groups in
          *     priority order (the first group's settings apply). Unknown devices use the `default` group.
+         *
+         *     For a caller who may read the Last hour list (and not at query-log privacy level 2 and above)
+         *     each device also says when it last asked: `lastSeen` (the latest query a node counted within 30
+         *     days, over every node), and, when there is none, `lastSeenState` and `lastSeenSince` say why
+         *     (none counted in 30 days, not known yet, nothing to count by). A caller who may not gets none
+         *     of the three, which means hidden, not "never seen". `lastSeen=false` leaves them out and skips
+         *     the cluster read behind them. `missingNodes` names the nodes that did not answer.
          */
         get: operations["clients"];
         put?: never;
@@ -5094,6 +5101,24 @@ export interface components {
              * @example camera
              */
             kind?: string | null;
+            /**
+             * @description REQ: OBS-046 (ADR-300) — the latest query this device made that a node counted, within the
+             *     last 30 days (RFC 3339; the latest over the nodes). It is in `GET /api/v1/clients` only,
+             *     for a caller who may read the Last hour list and not at query-log privacy level 2 and above:
+             *     without it, with no `lastSeenState` either, the answer is hidden from the caller, not
+             *     "never seen". A query left out of the statistics (an exclusion, a probe, an event dropped
+             *     under overload) is not counted.
+             * @example 2026-12-19T08:30:00Z
+             */
+            lastSeen?: string | null;
+            /**
+             * @description REQ: OBS-046 (ADR-300) — with `incomplete`: when counting began (RFC 3339), because the
+             *     node counts from its start and has not counted 30 days yet; absent when a node did not
+             *     answer or cannot say.
+             * @example 2026-12-19T08:30:00Z
+             */
+            lastSeenSince?: string | null;
+            lastSeenState?: components["schemas"]["LastSeenState"] | null;
             /** @description IPs, CIDRs, MACs, or `id:<client-id>` this device is recognized by. */
             match: string[];
             name: string;
@@ -7282,6 +7307,24 @@ export interface components {
                  * @example camera
                  */
                 kind?: string | null;
+                /**
+                 * @description REQ: OBS-046 (ADR-300) — the latest query this device made that a node counted, within the
+                 *     last 30 days (RFC 3339; the latest over the nodes). It is in `GET /api/v1/clients` only,
+                 *     for a caller who may read the Last hour list and not at query-log privacy level 2 and above:
+                 *     without it, with no `lastSeenState` either, the answer is hidden from the caller, not
+                 *     "never seen". A query left out of the statistics (an exclusion, a probe, an event dropped
+                 *     under overload) is not counted.
+                 * @example 2026-12-19T08:30:00Z
+                 */
+                lastSeen?: string | null;
+                /**
+                 * @description REQ: OBS-046 (ADR-300) — with `incomplete`: when counting began (RFC 3339), because the
+                 *     node counts from its start and has not counted 30 days yet; absent when a node did not
+                 *     answer or cannot say.
+                 * @example 2026-12-19T08:30:00Z
+                 */
+                lastSeenSince?: string | null;
+                lastSeenState?: components["schemas"]["LastSeenState"] | null;
                 /** @description IPs, CIDRs, MACs, or `id:<client-id>` this device is recognized by. */
                 match: string[];
                 name: string;
@@ -8086,6 +8129,11 @@ export interface components {
             /** Format: int64 */
             workloads: number;
         };
+        /**
+         * @description REQ: OBS-046 (ADR-300) — why a device has no `lastSeen`.
+         * @enum {string}
+         */
+        LastSeenState: "none_in_30_days" | "incomplete" | "not_applicable" | "mac_not_recognized";
         /**
          * @description What `GET /stats/latency` groups by.
          * @enum {string}
@@ -13428,7 +13476,14 @@ export interface operations {
     };
     clients: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description `false`: leave out `lastSeen`, `lastSeenState` and `lastSeenSince`, and the cluster read
+                 *     behind them (a picker or a tool that does not show them). Default: `true`; a caller who may
+                 *     not read them gets none either way.
+                 */
+                lastSeen?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;

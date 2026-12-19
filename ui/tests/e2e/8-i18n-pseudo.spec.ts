@@ -1386,11 +1386,11 @@ test('api_012 pseudo locale leaves no literal text: clients, with workloads, rou
   await page.route('**/api/v1/clients', (r) =>
     r.fulfill({
       json: ITEMS([
-        { name: 'work-pc', match: ['192.168.1.20', 'a4:5e:60:12:34:56'], groups: ['kids'], effectiveGroups: ['kids'], groupsFrom: 'client', source: 'api', identity: null, kind: null },
-        { name: 'den-tv', match: ['192.168.1.30'], groups: [], effectiveGroups: [], groupsFrom: 'network', source: 'file', identity: null, kind: null },
-        { name: 'hall-cam', match: ['192.168.1.31'], groups: [], effectiveGroups: ['guests'], groupsFrom: 'default', source: 'api', identity: null, kind: null },
+        { name: 'work-pc', match: ['192.168.1.20', 'a4:5e:60:12:34:56'], groups: ['kids'], effectiveGroups: ['kids'], groupsFrom: 'client', source: 'api', identity: null, kind: null, lastSeen: new Date(Date.now() - 3 * 3600_000).toISOString() },
+        { name: 'den-tv', match: ['192.168.1.30'], groups: [], effectiveGroups: [], groupsFrom: 'network', source: 'file', identity: null, kind: null, lastSeenState: 'none_in_30_days' },
+        { name: 'hall-cam', match: ['192.168.1.31'], groups: [], effectiveGroups: ['guests'], groupsFrom: 'default', source: 'api', identity: null, kind: null, lastSeenState: 'incomplete', lastSeenSince: '2026-12-01T00:00:00.000Z' },
         // REQ: FLT-005 (ADR-220) — an address whose group depends on the site of the node that answers.
-        { name: 'attic-tv', match: ['192.168.1.50'], groups: [], effectiveGroups: [], groupsFrom: 'site', groupsBySite: [{ site: 'home1', groups: ['kids'] }, { site: 'home2', groups: ['guests'] }, { groups: ['default'] }], source: 'api', identity: null, kind: null },
+        { name: 'attic-tv', match: ['192.168.1.50'], groups: [], effectiveGroups: [], groupsFrom: 'site', groupsBySite: [{ site: 'home1', groups: ['kids'] }, { site: 'home2', groups: ['guests'] }, { groups: ['default'] }], source: 'api', identity: null, kind: null, lastSeenState: 'mac_not_recognized' },
       ]),
     }),
   );

@@ -267,7 +267,8 @@ export const api = {
   groups: () => get<S['Items_GroupInfo']>('/groups'),
   // REQ: FLT-012 (T7.9) — the blockable services.
   services: () => get<S['Items_ServiceInfo']>('/services'),
-  clients: () => get<S['Items_ClientInfo']>('/clients'),
+  // REQ: OBS-046 — `lastSeen` false: leave out when each device last asked (and the cluster read behind it): for a picker.
+  clients: (lastSeen = true) => get<S['Items_ClientInfo']>('/clients', lastSeen ? undefined : { lastSeen: false }),
   // REQ: OBS-038 — `muted` true also lists findings an anomaly mute matched (each has `mutedBy`).
   anomalies: (since = '-7d', acknowledged?: boolean, muted?: boolean) =>
     get<S['Items_AnomalyFinding']>('/analytics/anomalies', {
