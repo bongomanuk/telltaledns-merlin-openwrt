@@ -34,7 +34,7 @@ node won't start). At the default level, `strict`, addresses and names (of hosts
 groups and nodes, among others) become pseudonyms, query names and secrets are left out, and the log
 keeps only warnings and errors. Log lines are redacted by pattern, which is best effort, so look the
 package over before you attach it, and don't attach the pseudonym map (`--keep-map`): it holds your
-real names. [Support package](docs/running.md#support-package) in `docs/running.md` lists what it
+real names. [Support package](docs/running/install-and-operate.md#support-package) in `docs/running/install-and-operate.md` lists what it
 holds at each level.
 
 **Security problems are not reported in public.** Report them privately, as [`SECURITY.md`](SECURITY.md) describes.
@@ -113,7 +113,7 @@ A change people can see (a setting, a page, a command) updates the user docs in 
 and the matching page of the project site in [`site/`](site/), in the same pull request.
 `python3 site/build.py --check` checks that the site builds and that its links resolve.
 
-Links to a heading in the docs (`docs/running.md#clusters`, in the docs themselves, the site, the
+Links to a heading in the docs (`docs/running/cluster.md#clusters`, in the docs themselves, the site, the
 README, the Helm chart notes, and the `?` help in the web UI) are checked in CI too, and so is the
 size of each docs page (a warning over 450,000 bytes, a failure at 512,000). If you rename or move
 a heading, the check names every link that no longer finds it; update those links in the same
@@ -151,9 +151,18 @@ A change to a topic edits its page and, where one exists, the matching guide of 
 | [`docs/running/kubernetes.md`](docs/running/kubernetes.md) | `guide-kubernetes`, `kubernetes`, `kubernetes-workloads` |
 | [`docs/running/web-ui-api-and-agents.md`](docs/running/web-ui-api-and-agents.md) | `guide-settings`, `guide-monitoring` (the Service health section), `agents` |
 | [`docs/running/users-and-sign-in.md`](docs/running/users-and-sign-in.md) | `guide-users` |
+| [`docs/running/install-and-operate.md`](docs/running/install-and-operate.md) | `install`, `start`, `guide-upgrades` |
+| [`docs/running/encrypted-dns-and-upstreams.md`](docs/running/encrypted-dns-and-upstreams.md) | `guide-encrypted` |
+| [`docs/running/how-queries-are-answered.md`](docs/running/how-queries-are-answered.md) | `how-it-works` |
+| [`docs/running/blocking.md`](docs/running/blocking.md) | `guide-blocking` |
+| [`docs/running/devices-and-groups.md`](docs/running/devices-and-groups.md) | `guide-devices`, `groups` |
+| [`docs/running/routers.md`](docs/running/routers.md) | `guide-devices` (the router sections) |
+| [`docs/running/cluster.md`](docs/running/cluster.md) | `guide-cluster`, `guide-upgrades` (upgrading a cluster) |
+| [`docs/running/safe-changes.md`](docs/running/safe-changes.md) | `guide-changes`, `failover-drills` |
 
-The other topics are still sections of `docs/running.md` until their page exists; the pages
-planned for them are listed in `topics.toml`, and this table grows as each moves.
+Every topic of the running guide has its page; the start page, `docs/running.md`, keeps the
+list of them and a stub for each heading. A topic that is added later goes into `topics.toml`
+and this table.
 
 ## Pull requests
 
