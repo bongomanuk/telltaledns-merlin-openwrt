@@ -69,9 +69,9 @@ docker compose exec telltale telltale auth setup-token     # then open http://<h
 ```
 The web UI and API use plain HTTP by default. Before using them beyond a network you trust, turn on HTTPS with `[api] tls = { self_signed = true }` (see [Users, roles and sign-in](docs/running/users-and-sign-in.md), "HTTPS without a proxy").
 
-Check port 53 before the first start: `sudo ss -Hultpn 'sport = :53'` should print nothing. On Ubuntu, systemd-resolved holds the port, and the container then stops at start with "Address in use" and Docker restarts it in a loop. To run beside it, uncomment the `[[listen]]` example in `telltale.toml` and put in this machine's own address ("Port 53 already in use" in [`docs/running.md`](docs/running/install-and-operate.md#raspberry-pi-and-linux)).
+Check port 53 before the first start: `sudo ss -Hultpn 'sport = :53'` should print nothing. On Ubuntu, systemd-resolved holds the port, and the container then stops at start with "Address in use" and Docker restarts it in a loop. To run beside it, uncomment the `[[listen]]` example in `telltale.toml` and put in this machine's own address ("Port 53 already in use" in [`docs/running/install-and-operate.md`](docs/running/install-and-operate.md#raspberry-pi-and-linux)).
 
-Kubernetes (Helm) is covered in [`docs/running/kubernetes.md`](docs/running/kubernetes.md); clustering, and moving from Pi-hole or Technitium, in [`docs/running.md`](docs/running.md).
+Kubernetes (Helm) is covered in [`docs/running/kubernetes.md`](docs/running/kubernetes.md); clustering in [`docs/running/cluster.md`](docs/running/cluster.md), and moving from Pi-hole or Technitium in [`docs/running/install-and-operate.md`](docs/running/install-and-operate.md).
 
 **Status:** pre-1.0. Tagged [releases](https://github.com/paimonsoror/telltaledns/releases) are stable (`latest`), and `edge` is built from every commit on `main`. Releases before 1.0 can still change configuration keys and APIs, and their notes call out every such change; the [roadmap](spec/10-roadmap-and-tasks.md) shows what's next. Project site: **https://paimonsoror.github.io/telltaledns/**
 

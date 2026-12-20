@@ -1,7 +1,7 @@
 # TelltaleDNS starter config (REQ: OPS-004) — the same file the Compose bundle and install.sh use.
 # Every key is optional; see docs/configuration.md. Check edits with:
 #   telltale config check /etc/telltale/telltale.toml
-# Changes apply on reload (SIGHUP / with Docker see "Reload in Docker" in docs/running.md) without dropping queries.
+# Changes apply on reload (SIGHUP / with Docker see "Reload in Docker" in docs/running/install-and-operate.md) without dropping queries.
 config_version = 1
 
 # DNS listens on UDP and TCP port 53 on every address (IPv4 and IPv6) unless [[listen]] is
@@ -12,7 +12,7 @@ config_version = 1
 # If another program on this machine already uses port 53 (the start stops with "Address
 # already in use"), listen on this machine's own address instead: uncomment these and put in
 # its LAN address. Only the listed addresses answer then. See "Port 53 already in use" in
-# docs/running.md.
+# docs/running/install-and-operate.md.
 # [[listen]]
 # proto = "udp"
 # addr = "192.168.1.2:53"

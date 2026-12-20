@@ -70,7 +70,7 @@ a user. If a release breaks it, open an issue.
   Keep them readable only by the container's user: `chown 99:100 FILE && chmod 600 FILE`.
 
 The `[[router]]` settings are in "Names from your router (UniFi, OPNsense)" in
-[docs/running.md](../../docs/running.md). On `br0` the container reaches the router like any
+[docs/running/routers.md](../../docs/running/routers.md#names-from-your-router-unifi-opnsense-mikrotik-fritzbox). On `br0` the container reaches the router like any
 other device on the LAN.
 
 **Notes**
