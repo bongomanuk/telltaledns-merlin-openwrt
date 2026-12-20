@@ -35,7 +35,7 @@ has "gatewayApi: the API group" "$tmp/gw.yaml" 'apiGroups: \[gateway.networking.
 has "gatewayApi: gateways and httproutes" "$tmp/gw.yaml" 'resources: \[gateways, httproutes\]'
 has "gatewayApi: read-only verbs" "$tmp/gw.yaml" 'verbs: \[get, list, watch\]'
 lacks "gatewayApi: no write verb" "$tmp/gw.yaml" 'verbs:.*(create|update|patch|delete)'
-lacks "gatewayApi alone: no pods role" "$tmp/gw.yaml" 'name: gw-telltale-workloads'
+lacks "gatewayApi alone: no pods role" "$tmp/gw.yaml" 'resources: \[pods, namespaces\]'
 lacks "gatewayApi alone: no CoreDNS route" "$tmp/gw.yaml" 'kubernetes-dns'
 has "gatewayApi: the config table" "$tmp/gw.yaml" '\[kubernetes.gateway_api\]'
 has "gatewayApi: enabled in the config" "$tmp/gw.yaml" 'routes = \["HTTPRoute"\]'

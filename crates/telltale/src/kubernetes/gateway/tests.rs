@@ -1204,3 +1204,53 @@ async fn dns_023_a_refused_list_leaves_the_zone_unready() {
         t.abort();
     }
 }
+
+// REQ: DNS-023 (ADR-306) — the metrics count names per zone and what was left out by reason, and
+// carry no Gateway, route or namespace name; with the reader off nothing is written.
+#[test]
+fn dns_023_the_metrics_count_names_and_name_no_object() {
+    let names = telltale_policy::ClusterNames::new();
+    let kube = Kube::default();
+    let render = |kube: &Kube| {
+        let mut w = telltale_telemetry::prom::PromWriter::new();
+        kube.render_gateway(&mut w);
+        w.finish()
+    };
+    assert!(
+        !render(&kube).contains("telltale_kubernetes_route_names"),
+        "off: nothing"
+    );
+    let zone = zone_a();
+    let model = Mutex::new(lan_model(&[Kind::Gateway, Kind::Http, Kind::Grpc]));
+    let kinds = [Kind::Gateway, Kind::Http, Kind::Grpc];
+    refresh(
+        &model,
+        &kube,
+        &names,
+        &[zone],
+        &kinds,
+        &mut Applied::default(),
+        100,
+    );
+    let text = render(&kube);
+    assert!(
+        text.contains("telltale_kubernetes_route_names{zone=\"home.example\",groups=\"\"} 1"),
+        "{text}"
+    );
+    for why in Skip::ALL {
+        assert!(
+            text.contains(&format!(
+                "telltale_kubernetes_routes_skipped{{reason=\"{}\"}}",
+                why.label()
+            )),
+            "{text}"
+        );
+    }
+    assert!(text.contains("telltale_kubernetes_gateways 1"), "{text}");
+    for object in ["lan-a", "lan", "app", "gateways"] {
+        assert!(
+            !text.contains(&format!("\"{object}\"")),
+            "{object} in the metrics: {text}"
+        );
+    }
+}
