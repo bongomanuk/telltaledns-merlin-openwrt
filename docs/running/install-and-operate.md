@@ -5,7 +5,7 @@ The container image, Raspberry Pi and Linux, Unraid and OpenWrt, moving in from 
 Back to [running.md](../running.md).
 
 ## Container image
-`ghcr.io/paimonsoror/telltale:latest` is the newest stable release (also `:X.Y.Z`, `:X.Y`, and `:X`; `:edge` is built from every commit on `main`), for `linux/amd64`, `linux/arm64` (Raspberry Pi 3/4/5 with a 64-bit OS), and `linux/arm/v7` (32-bit Pi OS). It contains one static binary and time-zone data, about 16 MiB compressed (15.4 to 16.2 MiB by architecture at v0.13.0; the build fails above 16.40 MiB), with no shell and no certificate bundle: TLS clients use the roots compiled into the binary (ADR-168). It runs as user `65532:65532`.
+`ghcr.io/paimonsoror/telltale:latest` is the newest stable release (also `:X.Y.Z`, `:X.Y`, and `:X`; `:edge` is built from every commit on `main`), for `linux/amd64`, `linux/arm64` (Raspberry Pi 3/4/5 with a 64-bit OS), and `linux/arm/v7` (32-bit Pi OS). It contains one static binary and time-zone data, about 16 MiB compressed (15.4 to 16.2 MiB by architecture at v0.13.0; the build fails above 16.50 MiB), with no shell and no certificate bundle: TLS clients use the roots compiled into the binary (ADR-168). It runs as user `65532:65532`.
 ```sh
 docker run -d --name telltale --restart unless-stopped \
   --read-only --cap-drop ALL --security-opt no-new-privileges \

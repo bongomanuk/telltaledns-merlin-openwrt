@@ -6402,6 +6402,7 @@ REQ: API-002, API-005, OPS-005.
 - The next change of that size needs E first, or another decision.
 - *Amended by ADR-289 (Accepted):* the MAC vendor table's new layout gives back about 0.10 MiB of that room on amd64 (the size proxy: 108,518 B).
 - *Amended by ADR-304 (Accepted):* the gate rises from 16.25 to 16.40 MiB per architecture, for the features of T62.6, T63.1 and T63.2.
+- *Amended by ADR-307 (Proposed):* the gate rises from 16.40 to 16.50 MiB per architecture, for the zone names taken from Gateway API routes (DNS-023).
 
 REQ: NFR-001, OPS-001.
 
@@ -6909,6 +6910,7 @@ REQ: CLU-007, CLU-002, AGT-011, OBS-028.
 - Places that give 16.25 MiB as a past fact stay as they are: ADR-285 and the ADRs that quote it, the 0.12.0 release notes, the roadmap entries of T59.5 and T60.5, `docs/design/` notes, the measured figures on the performance and budget pages, and `docs/openwrt.md` (a measured size).
 - The next `image` run on `main` reads the real sizes; if amd64 reads more than 16.30 MiB the arithmetic above is wrong and this decision is revisited before the limit is used.
 - *Amends ADR-285 (Accepted):* the number in its decision 1 is 16.40 once this ADR is accepted.
+- *Superseded in part by ADR-307 (Proposed):* the cap is 16.50 MiB per architecture once that ADR is accepted; the reasoning above stays as it was for 16.40.
 
 REQ: NFR-001, OPS-001.
 
@@ -6931,3 +6933,27 @@ REQ: NFR-001, OPS-001.
 **Consequences:** a 0.13 node refuses a file naming the keys and ignores the shared ones; upgrade every node before setting the keys in files or `config:`; the UI card is last and droppable; a switched-off kind and a quiet kind look alike in the counters, so the gauge and the finding mark tell them apart. Amends ADR-161 (the way to switch a detector off).
 
 REQ: OBS-047, OBS-013, OBS-038, CLU-003.
+
+## ADR-307 — The image size cap rises from 16.40 MiB to 16.50 MiB per architecture, for zone names from Gateway API routes (Proposed)
+
+**Context:** NFR-001, OPS-001, DNS-023, ADR-269, ADR-285, ADR-304. ADR-304 set the compressed image cap to 16.40 MiB per architecture. The `image` workflow's size gate measured amd64, the tightest architecture, at 16.28 MiB at `db2d6433`, and the one fix of the next batch (#237) adds about 16 KB, so about 0.10 MiB is left. The zone names taken from Gateway API routes (DNS-023, GitHub issue #234) are read by one more list-and-watch of the Kubernetes API, merged into a zone away from the query path, shown in the API, and shipped with a chart role. Their size was measured before the design was final, with the gate's size proxy (the stripped release binary, gzip -9, UI built first), base and tip built in the same job on one host (the second build VM) against `935f1cc6` (16,616,043 B):
+- The first reader (typed structs for each of the three kinds, one list-and-watch instantiation each): +102,626 B gzip (+258,176 B stripped). The same reader over `serde_json::Value`: +58,262 B, but a peak of 62.8 MB to parse 2,000 routes (the typed reader: 11.5 MB).
+- The reader with one shared loop over one typed object: +79,535 B gzip (+186,368 B stripped). Of that, the configuration keys and their validation are +13.6 KB, the counting logic, metrics and wiring +12.8 KB, and the reader +53.2 KB. A symbol view showed the derive code for the object built twice (once for the parser of a list, once for `Value`); one of the two is removed in the commit that follows.
+The cap of ADR-304 does not hold this feature. The owner chose to spend the room on it.
+
+**Decision:**
+1. **The cap is 16.50 MiB per architecture,** `16 * 1024 * 1024 + 512 * 1024` bytes. The expected image of amd64 after #237 and the whole feature (at most +130 KB of the proxy, measured again after each stage; the feature's optional parts are shed above +110 KB and the work stops above +150 KB) is about 16.42 MiB, which leaves about 0.08 MiB.
+2. **The number is in one gate and in the documents that state it,** the places ADR-304 listed: `LIMIT` in `deploy/image/size.py`, the step name in `.github/workflows/image.yml`, `Makefile`, `AGENTS.md` (rule 8), `CONTRIBUTING.md`, `spec/00-overview.md`, `docs/v1-gate.md`, `README.md`, `docs/running/install-and-operate.md` and the site pages that state the cap.
+3. **Nothing else changes.** The cap is a gate: a build over it still fails.
+
+**Alternatives:**
+- **Keep 16.40 MiB and leave the feature out:** not taken; the owner wants it.
+- **Cut the feature to fit:** the measured floor of a reader of this design is about +60 KB (the object, the loop, the configuration, the logic), which is more than the room under 16.40 MiB once #237 is in.
+- **E of ADR-269, the cold modules of the `telltale` binary crate in a size-optimized crate of their own:** still open, estimated at -0.5 to -1.0 MiB; it is the lasting way to win room back and a later decision may lower the cap again.
+- **A larger cap (17 MiB):** not taken; the rise asked for is the size of this one feature and a little room.
+
+**Consequences:**
+- The next `image` run on `main` reads the real sizes; if amd64 reads more than 16.45 MiB the arithmetic above is wrong and this decision is revisited.
+- *Supersedes in part ADR-304 (Accepted):* its number, once this ADR is accepted. ADR-304's text stays as it was.
+
+REQ: NFR-001, OPS-001, DNS-023.

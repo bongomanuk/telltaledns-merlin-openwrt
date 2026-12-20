@@ -156,7 +156,7 @@ dig @192.168.1.2 doubleclick.net      # 0.0.0.0 or NXDOMAIN: the blocklist works
   ghcr.io/paimonsoror/telltale:latest
 docker exec telltale telltale auth setup-token</code></pre>
       <p class="muted">The web UI and API use plain HTTP by default. Before using them beyond a network you trust, <a href="guide-users.html#https">turn on HTTPS</a>.</p>
-      <p class="muted">amd64, arm64, and arm/v7; about 16 MiB compressed (under the 16.40 MiB limit), web UI included; runs as a non-root user. Published ports can hide each device's own address behind Docker's (the UI warns if they do): on a home network, <code>--network host</code> (or the Compose bundle above) makes sure each device shows up as itself. A starter config is in <a href="#configure">step 2</a>.</p>
+      <p class="muted">amd64, arm64, and arm/v7; about 16 MiB compressed (under the 16.50 MiB limit), web UI included; runs as a non-root user. Published ports can hide each device's own address behind Docker's (the UI warns if they do): on a home network, <code>--network host</code> (or the Compose bundle above) makes sure each device shows up as itself. A starter config is in <a href="#configure">step 2</a>.</p>
       <p class="muted"><strong>Unraid:</strong> a Docker template with its own LAN address (<code>br0</code>), appdata folders for the config, data, and secrets, and the same locked-down settings is in <a href="https://github.com/paimonsoror/telltaledns/tree/main/deploy/unraid"><code>deploy/unraid</code></a>, with install steps.</p>
     </div>
 
