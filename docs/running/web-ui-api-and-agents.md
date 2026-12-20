@@ -185,6 +185,7 @@ listen = "0.0.0.0:8053"
 | `GET /api/v1/system/health` | `healthy`, `degraded`, or `severe`, with every reason, its node, and where to look ([Health](#health)) |
 | `GET /api/v1/health/overview?range=6h` | the level in one sentence, the signals, the series over the range, each node's DNS state and each upstream by name, what changed, and the checks; `detail=summary` for 4 KB of it ([Service health overview](#service-health-overview)) |
 | `GET /api/v1/analytics/anomalies?acknowledged=false` | device anomalies from every node, each with its `id` and who acknowledged it; `POST /api/v1/analytics/anomalies/acknowledge` (or `/unacknowledge`) with `{"ids": [...], "note": "..."}` marks them seen ([Acknowledging](monitoring.md#acknowledging-findings)); `muted=true` also lists findings an [anomaly mute](monitoring.md#muting-a-kind-of-finding-for-a-device) matched, each with `mutedBy` |
+| `PUT` / `DELETE /api/v1/anomaly-settings/default` | administrators: switch kinds of device anomaly finding off and set a floor for rate and volume findings, or go back to the configuration file's values ([Switching a kind off](monitoring.md#switching-a-kind-off-and-the-volume-floor)); a write replaces both keys; listed by `GET /api/v1/config/entries?kind=anomaly_settings`; not available to agent tools |
 | `PUT` / `DELETE /api/v1/anomaly-mutes/<name>` | mute kinds of finding for devices or groups, or remove the mute ([Muting](monitoring.md#muting-a-kind-of-finding-for-a-device)); listed by `GET /api/v1/config/entries?kind=anomaly_mute` |
 | `GET /api/v1/stats/summary?from=-24h` | queries, blocked %, cache hit %, NXDOMAIN/SERVFAIL, active clients, latency by path |
 | `GET /api/v1/stats/timeseries?step=minute&from=-1h` | counts per second or minute by status, type, and response code |
@@ -328,7 +329,7 @@ For agents that start their tools as a subprocess, use the stdio transport. It r
 | `health_overview` | the [Service health overview](#service-health-overview) in brief (at most 4 KB): the level in one sentence, a problem that cleared earlier, the signals, the nodes that didn't answer and why, and the 10 newest changes |
 | `upstream_health` | upstream health (healthy, benched, probing), latency |
 | `list_effectiveness` | list sizes, updates, errors, hits, unique names, and overlap |
-| `find_anomalies` | device anomalies from every node with evidence (including NXDOMAIN storms and DGA-like names), optionally only the unacknowledged ones, or with `muted` also the ones a mute matched |
+| `find_anomalies` | device anomalies from every node with evidence (including NXDOMAIN storms and DGA-like names), optionally only the unacknowledged ones, or with `muted` also the ones a mute matched; a finding with `kindDisabled` is of a kind an administrator has since switched off |
 | `list_anomaly_mutes` | the [anomaly mutes](monitoring.md#muting-a-kind-of-finding-for-a-device): devices or groups, kinds, end time, note (needs `config:read`) |
 | `acknowledge_anomalies` | marks findings as seen on every node, or takes it back with `undo` (needs `ops:anomalies`; changes at once, audited) |
 | `new_domains` | domains devices contacted for the first time, with DGA scores |

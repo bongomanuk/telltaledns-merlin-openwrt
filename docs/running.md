@@ -463,6 +463,9 @@ Moved to [Monitoring and alerts](running/monitoring.md#event-sinks).
 ## Device anomalies
 Moved to [Monitoring and alerts](running/monitoring.md#device-anomalies).
 
+### Switching a kind off, and the volume floor
+Moved to [Monitoring and alerts](running/monitoring.md#switching-a-kind-off-and-the-volume-floor).
+
 ### A device's rhythm
 Moved to [Monitoring and alerts](running/monitoring.md#a-devices-rhythm).
 
