@@ -941,6 +941,7 @@
           "type": "integer",
           "format": "uint32",
           "default": 0,
+          "maximum": 65535,
           "minimum": 0
         }
       },
