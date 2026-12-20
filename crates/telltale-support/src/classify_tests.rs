@@ -180,6 +180,35 @@ fn ops_011_none_keeps_names_and_still_drops_secrets() {
     }
 }
 
+// REQ: OPS-011, DNS-023 — the Gateway API keys: the route kinds are fixed words and stay; a Gateway
+// class and a Gateway's name are pseudonyms at `strict` and `standard`, and shown at `off`.
+#[test]
+fn ops_011_the_gateway_api_keys_are_classified() {
+    let cfg = json!({
+        "kubernetes": { "gateway_api": { "enabled": true, "routes": ["HTTPRoute", "GRPCRoute"] } },
+        "zone": [{
+            "name": "home.example",
+            "kubernetes": { "gateway_classes": ["tailnet-class"], "gateways": ["infra-ns/edge-gateway"], "ttl": 60 }
+        }]
+    });
+    for level in [Level::Strict, Level::Standard] {
+        let view = config_view(&cfg, &mut red(level));
+        let text = serde_json::to_string(&view.value).unwrap();
+        for gone in ["tailnet-class", "infra-ns", "edge-gateway"] {
+            assert!(!text.contains(gone), "{level:?}: {gone} survived: {text}");
+        }
+        for kept in ["HTTPRoute", "GRPCRoute"] {
+            assert!(text.contains(kept), "{level:?}: {kept} missing: {text}");
+        }
+        assert!(text.contains("ns-"), "{level:?}: no pseudonym: {text}");
+        assert!(view.unclassified.is_empty(), "{:?}", view.unclassified);
+    }
+    let view = config_view(&cfg, &mut red(Level::Off));
+    let text = serde_json::to_string(&view.value).unwrap();
+    assert!(text.contains("tailnet-class") && text.contains("infra-ns/edge-gateway"));
+    assert!(view.unclassified.is_empty(), "{:?}", view.unclassified);
+}
+
 #[test]
 fn ops_011_an_unknown_string_field_is_dropped_and_listed() {
     let mut r = red(Level::Standard);
