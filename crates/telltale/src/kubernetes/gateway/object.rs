@@ -13,14 +13,47 @@ const GROUP: &str = "gateway.networking.k8s.io";
 pub(super) struct Object {
     pub(super) metadata: Meta,
     pub(super) spec: Spec,
+    #[serde(deserialize_with = "status_or_text")]
     pub(super) status: Status,
+    /// Only in the `Status` object of a watch `ERROR` event: its HTTP-like `code` (410: the
+    /// resource version is too old).
+    pub(super) code: u16,
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 pub(super) struct Meta {
     pub(super) name: String,
     pub(super) namespace: String,
+    pub(super) resource_version: String,
+}
+
+/// `status` is a map in a Gateway or a route and the text `Failure` in the `Status` object
+/// of an `ERROR` watch event: the text reads as no status.
+fn status_or_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Status, D::Error> {
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = Status;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a status map or text")
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Status, E> {
+            Ok(Status::default())
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, m: A) -> Result<Status, A::Error> {
+            Status::deserialize(serde::de::value::MapAccessDeserializer::new(m))
+        }
+    }
+    d.deserialize_any(V)
+}
+
+/// One line of a watch: the event type and its object.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct Event {
+    #[serde(rename = "type")]
+    pub(super) kind: String,
+    pub(super) object: Object,
 }
 
 #[derive(Debug, Default, Deserialize)]

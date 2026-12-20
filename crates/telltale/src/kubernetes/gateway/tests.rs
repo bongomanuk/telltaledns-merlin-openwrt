@@ -499,6 +499,18 @@ fn dns_023_watch_lines_update_the_model() {
     assert_eq!(on(b"  ").unwrap(), None);
     let gone = br#"{"type":"ERROR","object":{"code":410}}"#;
     assert!(matches!(on(gone), Err(ApiError::Gone)));
+    // The Status object a server really sends: its `status` is the text `Failure`.
+    let gone = br#"{"type":"ERROR","object":{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","message":"too old resource version: 5 (9)","reason":"Expired","code":410}}"#;
+    assert!(matches!(on(gone), Err(ApiError::Gone)));
+    let other = br#"{"type":"ERROR","object":{"kind":"Status","status":"Failure","message":"private-text","code":500}}"#;
+    let e = on(other).unwrap_err();
+    assert!(
+        e.to_string().contains("500") && !e.to_string().contains("private-text"),
+        "{e}"
+    );
+    // A route's own `status` is a map and still read.
+    let with_status = br#"{"type":"MODIFIED","object":{"metadata":{"name":"c","namespace":"apps","resourceVersion":"11"},"status":{"parents":[]}}}"#;
+    assert_eq!(on(with_status).unwrap().as_deref(), Some("11"));
     let e = on(br#"{"type":"ADDED","object":{"spec":{"hostnames":"secret-text"}}}"#).unwrap_err();
     assert!(!e.to_string().contains("secret-text"), "{e}");
 }

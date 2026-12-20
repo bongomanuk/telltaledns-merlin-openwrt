@@ -14,15 +14,13 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
-
-use super::{Api, ApiError, Backoff, Kube, WatchEvent, now_s};
+use super::{Api, ApiError, Backoff, Kube, now_s};
 
 mod object;
 #[cfg(test)]
 mod tests;
 
-use object::{Listener, Object, Parent};
+use object::{Event, Listener, Object, Parent};
 
 /// The Gateway API group and version read (Gateway API 1.0 or newer).
 const API: &str = "/apis/gateway.networking.k8s.io/v1";
@@ -386,27 +384,21 @@ fn watch_line(m: &Mutex<Model>, kind: Kind, line: &[u8]) -> Result<Option<String
     if line.iter().all(u8::is_ascii_whitespace) {
         return Ok(None);
     }
-    let ev: WatchEvent =
-        serde_json::from_slice(line).map_err(|e| ApiError::Other(format!("watch event: {e}")))?;
+    // The line is parsed straight into the typed event (no `serde_json::Value` between). The
+    // parser's message can quote the text it choked on: it is not kept.
+    let ev: Event = serde_json::from_slice(line)
+        .map_err(|_| ApiError::Other("watch event: not a valid event".into()))?;
     if ev.kind == "ERROR" {
-        let code = ev.object.get("code").and_then(Value::as_u64);
-        return Err(if code == Some(410) {
+        return Err(if ev.object.code == 410 {
             ApiError::Gone
         } else {
-            ApiError::Other(format!("watch error: {}", ev.object))
+            ApiError::Other(format!("watch error: code {}", ev.object.code))
         });
     }
-    let rv = ev
-        .object
-        .pointer("/metadata/resourceVersion")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let rv = Some(ev.object.metadata.resource_version.clone()).filter(|v| !v.is_empty());
     if ev.kind != "BOOKMARK" {
-        // The parser's message can quote the text it choked on: it is not kept.
-        let o: Object = serde_json::from_value(ev.object)
-            .map_err(|_| ApiError::Other("watch object: a field of the wrong kind".into()))?;
         let mut m = m.lock().unwrap_or_else(PoisonError::into_inner);
-        m.apply(kind, o, ev.kind == "DELETED");
+        m.apply(kind, ev.object, ev.kind == "DELETED");
     }
     Ok(rv)
 }
