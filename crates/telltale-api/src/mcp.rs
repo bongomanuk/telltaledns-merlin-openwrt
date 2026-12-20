@@ -174,7 +174,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "search_queries",
-            description: "Read-only. Search the query log, newest first: who asked for what, the answer, and timings. Filter by client, group, name (substring), status (blocked, cached, forwarded, local, ...), qtype, rcode, minimum latency, and time, or find the one query a trace ID names (from an exemplar or an exported trace). Each of name, client, status, qtype, and rcode can be turned around with its Not flag (name with nameNot: every query whose name does not contain the text; on a long log give a time range too). Pages with `cursor` (from the previous result's nextCursor). Needs the querylog:read scope; subject to the privacy level. A row of a device recognized by client ID (DoT/DoH) shows the device's name in clientName, with byClientId true, and the address in client (rows this node wrote only, and not at privacy level 2 and above: a row written at level 2 holds none). Such a device is found by its name too (`client`): the rows the log names as it, on this node's own rows through its history of the device list. Not found: rows another node shipped here (shippedNotSearched says so; a resolver pod's rows are found only until the pod delivers them, so the result shrinks as parts ship), rows from before this node's history, and a renamed or removed device's old rows: search the address, and give a time range on a long log. A node that cannot answer by name is in missingNodes. clientNot with such a name is refused (client_id_device_unsupported).",
+            description: "Read-only. Search the query log, newest first: who asked for what, the answer, and timings. Filter by client, group, name (substring), status (blocked, cached, forwarded, local, ...), qtype, rcode, minimum latency, and time, or find the one query a trace ID names (from an exemplar or an exported trace). Each of name, client, status, qtype, and rcode can be turned around with its Not flag (name with nameNot: every query whose name does not contain the text; on a long log give a time range too). Pages with `cursor` (from the previous result's nextCursor). With `scope` of `site:<name>` or `node:<id>` the rows are those of that site's or node's nodes, wherever kept: on the node, or delivered to another node (a site read takes up to two steps; missingNodes lists a node that did not answer). Needs the querylog:read scope; subject to the privacy level. A row of a device recognized by client ID (DoT/DoH) shows the device's name in clientName, with byClientId true, and the address in client (rows this node wrote only, and not at privacy level 2 and above: a row written at level 2 holds none). Such a device is found by its name too (`client`): the rows the log names as it, on this node's own rows through its history of the device list. Not found: rows another node shipped here (shippedNotSearched says so; a resolver pod's rows are found only until the pod delivers them, so the result shrinks as parts ship), rows from before this node's history, and a renamed or removed device's old rows: search the address, and give a time range on a long log. A node that cannot answer by name is in missingNodes. clientNot with such a name is refused (client_id_device_unsupported).",
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "name": {"type": "string", "description": "Part of the queried name."},
@@ -3694,6 +3694,25 @@ mod tests {
         let (text, cut) = capped(&big);
         assert!(cut && text.len() <= MAX_BYTES);
         assert!(!capped(&json!({"a": 1})).1);
+    }
+
+    // REQ: AGT-011, CLU-007 (ADR-303) — what `search_queries` and the REST parameter tell a caller a
+    // site scope reads: the rows of the site's nodes, wherever kept, and no other site's.
+    #[test]
+    fn agt_011_search_queries_text_says_what_a_site_scope_reads() {
+        let t = tools();
+        let tool = t.iter().find(|x| x.name == "search_queries").unwrap();
+        assert!(
+            tool.description
+                .contains("`scope` of `site:<name>` or `node:<id>`"),
+            "{}",
+            tool.description
+        );
+        assert!(
+            tool.description.contains("delivered to another node"),
+            "{}",
+            tool.description
+        );
     }
 
     // REQ: AGT-006, API-010, OBS-003 (ADR-229, ADR-231, ADR-301) — what `search_queries` tells a

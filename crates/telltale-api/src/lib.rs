@@ -389,6 +389,19 @@ pub trait Backend: Send + Sync + 'static {
         let _ = (node, q, from_us, to_us, limit);
         Ok(QueryPage::default())
     }
+    /// REQ: CLU-007, OBS-028 (ADR-303) — the query-log rows the nodes of `site` delivered to this
+    /// node, and no others: an empty page when none did.
+    fn shipped_site_queries(
+        &self,
+        site: &str,
+        q: &QueryParams,
+        from_us: u64,
+        to_us: u64,
+        limit: usize,
+    ) -> Result<QueryPage, Problem> {
+        let _ = (site, q, from_us, to_us, limit);
+        Ok(QueryPage::default())
+    }
     fn explain(&self, p: &ExplainParams) -> Result<Explanation, Problem>;
     /// Configured lists; `GET /api/v1/lists` fills each one's `hits` from
     /// [`Backend::list_hits`].

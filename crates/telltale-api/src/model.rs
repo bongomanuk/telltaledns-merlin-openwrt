@@ -550,7 +550,9 @@ pub struct QueryParams {
     /// `cluster` (default, every node), `site:<name>`, `node:<name or ID>`, or `node:local`
     /// (this node). Federated reads list nodes that didn't answer in `missingNodes`. A node's
     /// scope is that node's rows wherever they are kept: what a node in ship mode delivered to
-    /// another node is included, and what other nodes delivered to it is not (ADR-219).
+    /// another node is included, and what other nodes delivered to it is not (ADR-219). A site's
+    /// scope is the same over the nodes of the site, read in two steps (the nodes' own rows, then
+    /// what they delivered to the nodes that keep logs, ADR-303).
     pub scope: Option<String>,
     /// REQ: OBS-017 (ADR-110) — the query a trace ID names (32 hex digits, from an exemplar
     /// on `/metrics` or an exported trace). Replaces `from` and `to`.

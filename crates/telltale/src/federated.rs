@@ -43,6 +43,10 @@ mod health_cluster;
 #[path = "federated_guard_tests.rs"]
 mod guard_tests;
 
+#[cfg(test)]
+#[path = "federated_site_tests.rs"]
+mod site_tests;
+
 /// How long a replica waits for the primary's configuration version before using its own.
 const VERSION_DEADLINE: Duration = Duration::from_secs(1);
 
@@ -151,6 +155,16 @@ enum Read {
     /// listed as missing).
     QueriesShipped {
         node: String,
+        params: Box<QueryParams>,
+        from_us: u64,
+        to_us: u64,
+        limit: usize,
+    },
+    /// REQ: CLU-007, OBS-028 (ADR-303) — `Queries` over only what the nodes of `site` delivered to
+    /// the answering node: the second step of a read scoped to a site (older peers don't know it,
+    /// and are listed as missing).
+    QueriesShippedSite {
+        site: String,
         params: Box<QueryParams>,
         from_us: u64,
         to_us: u64,
@@ -424,6 +438,19 @@ fn answer(b: &dyn Backend, r: Read) -> Result<Vec<u8>, String> {
             let limit = limit.min(telltale_api::MAX_QUERY_PAGE);
             serde_json::to_vec(
                 &b.shipped_queries(&node, &params, from_us, to_us, limit)
+                    .map_err(text)?,
+            )
+        }
+        Read::QueriesShippedSite {
+            site,
+            params,
+            from_us,
+            to_us,
+            limit,
+        } => {
+            let limit = limit.min(telltale_api::MAX_QUERY_PAGE);
+            serde_json::to_vec(
+                &b.shipped_site_queries(&site, &params, from_us, to_us, limit)
                     .map_err(text)?,
             )
         }
@@ -1214,6 +1241,80 @@ impl Federated {
         Ok(page)
     }
 
+    /// REQ: CLU-007, OBS-028, CLU-002 (ADR-303) — the second step of a read scoped to a site, after the
+    /// site's nodes answered their own rows: every node that keeps delivered logs (a connected serving
+    /// member that is not known to be ephemeral, and this node if it is not) answers what the nodes of
+    /// `site` delivered to it, one page each, under the cursor key `held:<ID>`. `missingNodes` is the
+    /// union of both steps and every such member that is not connected, in the site or not.
+    fn held_pages(
+        &self,
+        site: &str,
+        params: &QueryParams,
+        (from_us, to_us, limit): (u64, u64, usize),
+        prev: &Bounds,
+        pages: &mut Vec<NodePage>,
+    ) {
+        let registry = self.cluster.identity.registry();
+        let keeps = |id: &str| !registry.iter().any(|n| n.node_id == id && n.ephemeral);
+        let key = |id: &str| format!("{}{id}", federation::HELD_PREFIX);
+        let reads: Vec<(String, Read)> = self
+            .cluster
+            .serving_peers()
+            .into_iter()
+            .filter(|p| keeps(p))
+            .filter_map(|p| {
+                let to = federation::until(prev, &key(&p), to_us)?;
+                let read = Read::QueriesShippedSite {
+                    site: site.to_owned(),
+                    params: Box::new(params.clone()),
+                    from_us,
+                    to_us: to,
+                    limit,
+                };
+                Some((p, read))
+            })
+            .collect();
+        let mut missing = self.missing_nodes();
+        for (peer, body) in self.gather(reads) {
+            if let Ok(page) = serde_json::from_slice::<QueryPage>(&body) {
+                pages.push(NodePage {
+                    node: key(&peer),
+                    label: String::new(),
+                    page,
+                    asked: limit,
+                });
+            }
+        }
+        // The answers of this step replaced the list: the first step's join it again.
+        missing.extend(self.missing_nodes());
+        let me = self.cluster.identity.meta.node_id.clone();
+        if !self.cluster.is_ephemeral()
+            && let Some(to) = federation::until(prev, &key(&me), to_us)
+        {
+            match self
+                .local
+                .shipped_site_queries(site, params, from_us, to, limit)
+            {
+                Ok(page) => pages.push(NodePage {
+                    node: key(&me),
+                    label: String::new(),
+                    page,
+                    asked: limit,
+                }),
+                Err(_) => missing.push(self.own_label()),
+            }
+        }
+        let witnesses = self.cluster.witnesses();
+        missing.extend(
+            self.cluster
+                .members()
+                .into_iter()
+                .filter(|m| !m.connected && keeps(&m.node_id) && !witnesses.contains(&m.node_id))
+                .map(|m| if m.site.is_empty() { m.node_id } else { m.site }),
+        );
+        self.record_missing(missing);
+    }
+
     /// Where this node's configuration writes go.
     fn write_route(&self) -> WriteRoute {
         if self.cluster.is_primary() && !self.cluster.may_publish() {
@@ -1576,7 +1677,9 @@ impl Backend for Federated {
     // REQ: AGT-011, CLU-002 (T7.3) — the same reads over some of the nodes.
     fn scoped(&self, scope: &str) -> Result<Shared, Problem> {
         let only = self.narrow(scope)?;
-        if only.me && only.peers.is_empty() {
+        // REQ: CLU-007 (ADR-303) — a site of this node alone is still read through the cluster: the
+        // nodes that keep what the site delivered are asked, this node among them.
+        if only.me && only.peers.is_empty() && !scope.starts_with("site:") {
             return Ok(Arc::clone(&self.local));
         }
         Ok(Arc::new(Self {
@@ -2145,6 +2248,12 @@ impl Backend for Federated {
         let until = |node: &str| federation::until(&prev, node, to_us);
         let mut params = q.clone();
         params.cursor = None;
+        // REQ: CLU-007 (ADR-303) — a site's nodes answer their own rows (this step), and the nodes
+        // that keep delivered logs answer what the site delivered (the step after, `held_pages`).
+        let site = q.scope.as_deref().and_then(|s| s.strip_prefix("site:"));
+        if site.is_some() {
+            params.scope = Some("node:local".to_owned());
+        }
         let me = self.cluster.identity.meta.node_id.clone();
         // REQ: OBS-003, CLU-002 (ADR-301) — the name of a device recognized by client ID on this
         // node's list (and `clientNot` not given): every node searches its own rows through its own
@@ -2184,18 +2293,20 @@ impl Backend for Federated {
                 Err(e) => local_error = Some(e),
             }
         }
-        let mut page = match local_error {
+        if let Some(e) = local_error {
             // Only this node can say why its own log is unavailable; peers' rows still help.
-            Some(e) if pages.is_empty() => return Err(e),
-            Some(_) => {
-                self.missing
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(self.own_label());
-                federation::merge_queries(pages, limit, &prev, to_us)
+            if pages.is_empty() {
+                return Err(e);
             }
-            None => federation::merge_queries(pages, limit, &prev, to_us),
-        };
+            self.missing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(self.own_label());
+        }
+        if let Some(site) = site {
+            self.held_pages(site, &params, (from_us, to_us, limit), &prev, &mut pages);
+        }
+        let mut page = federation::merge_queries(pages, limit, &prev, to_us);
         name_rows(&mut page.items, |ip| self.local.client_name(ip));
         Ok(page)
     }
@@ -4966,6 +5077,7 @@ mod ephemeral_tests {
             "latency_hists",
             "shipped_timeseries",
             "shipped_queries",
+            "shipped_site_queries",
             "searches_by_client_id",
         ];
         let missing: Vec<&String> = api
@@ -5271,10 +5383,10 @@ mod bridge_tests {
 
     /// A replica's federated backend, and the primary it asks (which answers one read: its
     /// configuration version, 4242).
-    struct Nodes {
-        rt: tokio::runtime::Runtime,
-        fed: Arc<Federated>,
-        primary: String,
+    pub(super) struct Nodes {
+        pub(super) rt: tokio::runtime::Runtime,
+        pub(super) fed: Arc<Federated>,
+        pub(super) primary: String,
         _stop: tokio::sync::watch::Sender<bool>,
         _dirs: (tempfile::TempDir, tempfile::TempDir),
     }
@@ -5294,7 +5406,7 @@ mod bridge_tests {
     }
 
     /// As [`two_nodes`], with the primary answering with `handler`.
-    fn two_nodes_answering(handler: RpcHandler) -> Nodes {
+    pub(super) fn two_nodes_answering(handler: RpcHandler) -> Nodes {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -5994,12 +6106,18 @@ mod bridge_tests {
     /// A query log in `dir` (a `qlog` directory, or one under `qlog-nodes`): `n` queries named
     /// `<prefix><i>.example.com`, one every 3 s from midnight UTC two days ago plus `offset_s` (so
     /// no two logs share a microsecond).
-    fn write_log(dir: &std::path::Path, prefix: &str, n: u64, offset_s: u64) {
+    pub(super) fn write_log(dir: &std::path::Path, prefix: &str, n: u64, offset_s: u64) {
         write_log_ref(dir, prefix, n, offset_s, 0);
     }
 
     /// [`write_log`], with every row's `client_ref` (the device number a node's history names).
-    fn write_log_ref(dir: &std::path::Path, prefix: &str, n: u64, offset_s: u64, client_ref: u32) {
+    pub(super) fn write_log_ref(
+        dir: &std::path::Path,
+        prefix: &str,
+        n: u64,
+        offset_s: u64,
+        client_ref: u32,
+    ) {
         use telltale_store::qlog::{Builder, Settings};
         let now_s = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -6053,7 +6171,7 @@ mod bridge_tests {
     }
 
     /// A node's own backend over its data directory `dir`, with the query log on.
-    fn backend_in(dir: &std::path::Path) -> crate::api_backend::ApiBackend {
+    pub(super) fn backend_in(dir: &std::path::Path) -> crate::api_backend::ApiBackend {
         let mut src = crate::http::tests::sources_in(dir);
         src.qlog = Some(Arc::new(telltale_store::qlog::Stats::default()));
         crate::api_backend::ApiBackend { src: Arc::new(src) }
@@ -7355,6 +7473,17 @@ mod bridge_tests {
         privacy: u8,
         history: bool,
     ) -> crate::api_backend::ApiBackend {
+        device_backend_in(dir, keyed, privacy, history, None)
+    }
+
+    /// [`device_backend`] in a cluster (`cluster`): the registry names the sites of the nodes.
+    pub(super) fn device_backend_in(
+        dir: &std::path::Path,
+        keyed: bool,
+        privacy: u8,
+        history: bool,
+        cluster: Option<Arc<Cluster>>,
+    ) -> crate::api_backend::ApiBackend {
         let toml = DEVICE_LIST.replace("MATCH", if keyed { "id:fake-alpha-1" } else { "10.0.0.9" });
         let mut cfg: telltale_config::Config = telltale_config::Loader::new()
             .toml_str("t.toml", &toml)
@@ -7368,6 +7497,7 @@ mod bridge_tests {
         src.qlog = Some(Arc::new(telltale_store::qlog::Stats::default()));
         src.file_config = arc_swap::ArcSwap::from_pointee(cfg.clone());
         src.config = arc_swap::ArcSwap::from_pointee(cfg.clone());
+        src.cluster = cluster;
         let src = Arc::new(src);
         src.pipeline.reload(
             Arc::new(telltale_upstream::Router::default()),
@@ -7394,16 +7524,21 @@ mod bridge_tests {
             Read::Queries { .. } => "queries",
             Read::QueriesNegated { .. } => "queries_negated",
             Read::QueriesShipped { .. } => "queries_shipped",
+            Read::QueriesShippedSite { .. } => "queries_shipped_site",
             Read::QueriesByDevice { .. } => "queries_by_device",
             _ => "other",
         }
     }
 
-    type Seen = Arc<Mutex<Vec<&'static str>>>;
+    pub(super) type Seen = Arc<Mutex<Vec<&'static str>>>;
 
     /// The peer: answers query-log reads as any node does (`answer`) and records which read each was;
     /// `older` is a build before this change, which does not know `QueriesByDevice`.
-    fn device_peer(b: Arc<crate::api_backend::ApiBackend>, seen: Seen, older: bool) -> RpcHandler {
+    pub(super) fn device_peer(
+        b: Arc<crate::api_backend::ApiBackend>,
+        seen: Seen,
+        older: bool,
+    ) -> RpcHandler {
         Arc::new(move |_peer, _kind, body| {
             let (b, seen) = (Arc::clone(&b), Arc::clone(&seen));
             Box::pin(async move {
@@ -7455,14 +7590,14 @@ mod bridge_tests {
         }
     }
 
-    fn by(name: &str) -> QueryParams {
+    pub(super) fn by(name: &str) -> QueryParams {
         QueryParams {
             client: Some(name.to_owned()),
             ..QueryParams::default()
         }
     }
 
-    fn reads(seen: &Seen) -> Vec<&'static str> {
+    pub(super) fn reads(seen: &Seen) -> Vec<&'static str> {
         seen.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 

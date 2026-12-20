@@ -1373,8 +1373,14 @@ impl ApiBackend {
                 .into_iter()
                 .filter(|(id, _)| id == node)
                 .collect(),
+            // REQ: CLU-007 (ADR-303) — the logs the nodes of a site delivered here.
+            Logs::ShippedSite(site) => crate::ship::shipped_dirs(&data_dir)
+                .into_iter()
+                .filter(|(id, _)| self.in_site(id, site))
+                .collect(),
         };
-        if matches!(logs, Logs::ShippedFrom(_)) && shipped.is_empty() {
+        let delivered = matches!(logs, Logs::ShippedFrom(_) | Logs::ShippedSite(_));
+        if delivered && shipped.is_empty() {
             // It shipped nothing here: nothing to read, and nothing missing.
             return Ok(QueryPage::default());
         }
@@ -1404,7 +1410,7 @@ impl ApiBackend {
                     (name, names),
                     (from_us, to_us, limit),
                     &data_dir,
-                    (matches!(logs, Logs::ShippedFrom(_)), !shipped.is_empty()),
+                    (delivered, !shipped.is_empty()),
                 );
             }
         }
@@ -1450,6 +1456,11 @@ impl ApiBackend {
                 // Another node's rows: never named by this node's history (ADR-231).
                 self.search_dir(&d, &filter, limit, plain_cursor()?, None, None)?
             }
+            // REQ: CLU-007 (ADR-303) — what the site's nodes delivered here, one directory at a time
+            // folded into one page (the asker keeps its own end for it: no cursor of ours).
+            Logs::ShippedSite(_) => {
+                self.search_site_dirs(&filter, limit, shipped, SHIPPED_SITE_BUDGET)?
+            }
             _ if shipped.is_empty() => {
                 let rows = self.own_row_names();
                 self.search_dir(&dir, &filter, limit, plain_cursor()?, None, rows.as_ref())?
@@ -1472,6 +1483,42 @@ impl ApiBackend {
             });
         }
         Ok(page)
+    }
+
+    /// REQ: CLU-007, OBS-028, CLU-004 (ADR-303) — the rows the nodes of a site delivered here, newest
+    /// first: each directory is read in turn and folded into one page of `limit` rows (two pages in
+    /// memory, however many directories), labelled with the sender's site and never named by this
+    /// node's history (ADR-231). Past `budget` between two directories the read is refused, so the
+    /// asker lists this node as missing instead of showing a page that leaves some out.
+    pub(crate) fn search_site_dirs(
+        &self,
+        filter: &qlog::Filter,
+        limit: usize,
+        dirs: Vec<(String, std::path::PathBuf)>,
+        budget: std::time::Duration,
+    ) -> Result<QueryPage, Problem> {
+        let started = std::time::Instant::now();
+        let mut folded = QueryPage::default();
+        for (i, (id, dir)) in dirs.into_iter().enumerate() {
+            if i > 0 && started.elapsed() > budget {
+                return Err(
+                    Problem::unavailable("too many delivered query logs to read in time")
+                        .hint("Give a shorter time range."),
+                );
+            }
+            let label = self.site_of(&id);
+            let page = self.search_dir(&dir, filter, limit, None, Some(label.as_str()), None)?;
+            folded.items.extend(page.items);
+            folded
+                .items
+                .sort_by_key(|r| std::cmp::Reverse(r.ts_unix_micros));
+            folded.items.truncate(limit);
+            folded.scanned.segments += page.scanned.segments;
+            folded.scanned.blocks_read += page.scanned.blocks_read;
+            folded.scanned.blocks_total += page.scanned.blocks_total;
+            folded.scanned.rows_scanned += page.scanned.rows_scanned;
+        }
+        Ok(folded)
     }
 
     /// REQ: OBS-001, OBS-003, AGT-004, CLU-004 (ADR-301) — a search of this node's own query log by
@@ -1581,6 +1628,20 @@ impl ApiBackend {
         };
         let page = qlog::search_with(dir, filter, limit, cursor, &opts)
             .map_err(|e| Problem::internal(format!("query log: {e}")))?;
+        let scanned = ScanStats {
+            segments: page.stats.segments,
+            blocks_read: page.stats.blocks_read,
+            blocks_total: page.stats.blocks_total,
+            rows_scanned: page.stats.rows_scanned,
+        };
+        // REQ: CLU-007 (ADR-303) — a directory with no row in range needs none of the names below.
+        if page.rows.is_empty() {
+            return Ok(QueryPage {
+                next_cursor: page.next.map(|c| c.encode()),
+                scanned,
+                ..QueryPage::default()
+            });
+        }
         let lists = self.list_names();
         let policy = &self.src.pipeline.current().policy;
         let groups = policy.clients.groups();
@@ -1632,12 +1693,7 @@ impl ApiBackend {
         Ok(QueryPage {
             items,
             next_cursor: page.next.map(|c| c.encode()),
-            scanned: ScanStats {
-                segments: page.stats.segments,
-                blocks_read: page.stats.blocks_read,
-                blocks_total: page.stats.blocks_total,
-                rows_scanned: page.stats.rows_scanned,
-            },
+            scanned,
             missing_nodes: Vec::new(),
             client_truncated: false,
             client_unresolved: false,
@@ -1801,9 +1857,13 @@ impl ApiBackend {
 
     /// A cluster node's site (else its ID), for labelling shipped rows.
     fn site_of(&self, id: &str) -> String {
-        let Some(c) = &self.src.cluster else {
-            return id.to_owned();
-        };
+        self.site_known(id).unwrap_or_else(|| id.to_owned())
+    }
+
+    /// A cluster node's site as the cluster knows it now (its member record, else its registry
+    /// record), or none.
+    fn site_known(&self, id: &str) -> Option<String> {
+        let c = self.src.cluster.as_ref()?;
         c.members()
             .into_iter()
             .find(|m| m.node_id == id)
@@ -1817,7 +1877,13 @@ impl ApiBackend {
                     .map(|n| n.site)
                     .filter(|s| !s.is_empty())
             })
-            .unwrap_or_else(|| id.to_owned())
+    }
+
+    /// REQ: CLU-007 (ADR-303) — whether the logs node `id` delivered here belong to `site`: the
+    /// cluster's membership and registry as they are now say so (a node that moved takes its history
+    /// with it); never a value the sender put in its data.
+    fn in_site(&self, id: &str, site: &str) -> bool {
+        self.site_known(id).as_deref() == Some(site)
     }
 
     /// This node's own site (else its ID; empty outside a cluster).
@@ -1842,7 +1908,13 @@ enum Logs<'a> {
     Own,
     /// Only the log node `.0` (its ID) shipped here.
     ShippedFrom(&'a str),
+    /// REQ: CLU-007 (ADR-303) — only the logs the nodes of site `.0` delivered here.
+    ShippedSite(&'a str),
 }
+
+/// REQ: CLU-007, CLU-004 (ADR-303) — how long a keeper reads the directories of one site's delivered
+/// logs, between two directories, before it refuses the read.
+const SHIPPED_SITE_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
 
 fn bad_cursor() -> Problem {
     Problem::invalid("`cursor`: not a cursor from this API")
@@ -2748,7 +2820,11 @@ impl Backend for ApiBackend {
     ) -> Result<QueryPage, Problem> {
         // REQ: OBS-028, CLU-007 (ADR-219) — `node:local` is this node's own rows, not what other
         // nodes shipped here (the node asking for a node's rows reads those where they are kept).
-        let logs = if q.scope.as_deref() == Some("node:local") {
+        // REQ: CLU-007 (ADR-303) — and so is a site's: its nodes answer their own rows, and the nodes
+        // that keep delivered logs answer what the site delivered (`shipped_site_queries`).
+        let logs = if q.scope.as_deref() == Some("node:local")
+            || q.scope.as_deref().is_some_and(|s| s.starts_with("site:"))
+        {
             Logs::Own
         } else {
             Logs::All
@@ -2766,6 +2842,18 @@ impl Backend for ApiBackend {
         limit: usize,
     ) -> Result<QueryPage, Problem> {
         self.search_logs(q, from_us, to_us, limit, Logs::ShippedFrom(node))
+    }
+
+    // REQ: CLU-007, OBS-028 (ADR-303) — only what the nodes of `site` delivered here.
+    fn shipped_site_queries(
+        &self,
+        site: &str,
+        q: &QueryParams,
+        from_us: u64,
+        to_us: u64,
+        limit: usize,
+    ) -> Result<QueryPage, Problem> {
+        self.search_logs(q, from_us, to_us, limit, Logs::ShippedSite(site))
     }
 
     #[allow(clippy::too_many_lines)] // the explanation's fields, one by one
