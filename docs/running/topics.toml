@@ -112,20 +112,27 @@ sections = ["Filter lists", "Quick rules", "Why was it blocked? (explain)"]
 [[page]]
 file = "devices-and-groups"
 title = "Devices, groups and local names"
-description = "Local records, groups of devices, per-group settings and naming the devices on your network."
+description = "Local records, groups of devices, per-group settings, when a device last asked and what it is."
 order = 6
-moved = false
-# The router sections ("Supported routers", "Names from your router", "Names devices announce (mDNS)")
-# are sub-sections of "Groups and devices" and go to their own page, `routers`, in a later step.
-sections = ["Local records", "Groups and devices"]
+moved = true
+# The sections that name devices (the router page's) were sub-sections of "Groups and devices" and went
+# up a level, so each is a section of its own; docs/index.py's EDITED list says so for --lossless.
+sections = ["Local records", "Groups and devices", "When did a device last ask?", "What is this device?"]
 
 [[page]]
 file = "routers"
-title = "Names from your router"
-description = "Reading device names from UniFi, OPNsense, MikroTik and FRITZ!Box routers, and mDNS."
+title = "Naming your devices"
+description = "Reading device names from UniFi, OPNsense, MikroTik and FRITZ!Box routers, dnsmasq leases, mDNS and reverse DNS, and naming devices in the UI."
 order = 7
-moved = false
-sections = []
+moved = true
+sections = [
+  "Supported routers",
+  "Names from your router (UniFi, OPNsense, MikroTik, FRITZ!Box)",
+  "Names from dnsmasq's lease file",
+  "Names devices announce (mDNS)",
+  "Names from reverse DNS",
+  "Naming devices in the UI",
+]
 
 [[page]]
 file = "cluster"

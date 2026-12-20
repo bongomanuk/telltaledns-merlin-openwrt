@@ -437,6 +437,19 @@ def freeze(root):
 # Words changed on purpose after a move, as (the old text, the new text): the proof applies them to the old
 # page first, so that it still says "nothing was lost" and every other difference is still found.
 EDITED = [
+    # Eight headings under "Groups and devices" went up a level, so that the router page and the page of the devices can
+    # take them as sections of their own (the text of a heading is unchanged, so its anchor is too).
+    ("\n### {}\n".format(h), "\n## {}\n".format(h)) for h in (
+        "Supported routers",
+        "Names from your router (UniFi, OPNsense, MikroTik, FRITZ!Box)",
+        "Names from dnsmasq's lease file",
+        "Names devices announce (mDNS)",
+        "Names from reverse DNS",
+        "Naming devices in the UI",
+        "When did a device last ask?",
+        "What is this device?",
+    )
+] + [
     # A shell comment that said "below" for a section that is now on another page.
     ('TOKEN=tt_...   # create one under "API tokens" below', 'TOKEN=tt_...   # create one under "API tokens" in users-and-sign-in.md'),
 ]
