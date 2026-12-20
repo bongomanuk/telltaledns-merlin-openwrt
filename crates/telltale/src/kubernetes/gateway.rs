@@ -4,6 +4,9 @@
 //! Gateway has accepted, the hostname intersection of a route and a listener, and the address
 //! rule. Off by default (`[kubernetes.gateway_api] enabled`). Nothing here is on a query path;
 //! the names are counted (status, metrics) and not yet used by a zone.
+//!
+//! One loop (one list, one watch, one task shape) serves all three kinds, over one typed
+//! object ([`object::Object`]); the model keeps the parsed objects as they are.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -11,7 +14,6 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
 use serde_json::Value;
 
 use super::{Api, ApiError, Backoff, Kube, WatchEvent, now_s};
@@ -20,13 +22,13 @@ mod object;
 #[cfg(test)]
 mod tests;
 
-use object::{GatewayObject, RouteObject, gateway_of, route_of};
+use object::{Listener, Object, Parent};
 
 /// The Gateway API group and version read (Gateway API 1.0 or newer).
 const API: &str = "/apis/gateway.networking.k8s.io/v1";
-/// Most Gateways, routes, and addresses per name kept; past them an item is dropped, counted.
-const MAX_GATEWAYS: usize = 500;
-const MAX_ROUTES: usize = 2_000;
+/// Most items kept of each kind (Gateway, `HTTPRoute`, `GRPCRoute`); past it an item is
+/// dropped, counted.
+const CAPS: [usize; 3] = [500, 2_000, 2_000];
 const MAX_ADDRESSES: usize = 8;
 /// Most (route, listener, hostname) combinations one rebuild visits.
 const MAX_WORK: usize = 100_000;
@@ -34,7 +36,7 @@ const MAX_WORK: usize = 100_000;
 const CRD_RETRY: Duration = Duration::from_secs(60);
 
 /// What a loop reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Gateway,
     Http,
@@ -52,124 +54,57 @@ impl Kind {
     }
 
     fn resource(self) -> &'static str {
-        match self {
-            Self::Gateway => "gateways",
-            Self::Http => "httproutes",
-            Self::Grpc => "grpcroutes",
-        }
+        ["gateways", "httproutes", "grpcroutes"][self as usize]
     }
-}
-
-// ---- What the model keeps ----
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Gateway {
-    pub(super) namespace: String,
-    pub(super) name: String,
-    /// `spec.gatewayClassName`: what a zone selects by (the selection comes with the zones).
-    #[allow(dead_code)] // REQ: DNS-023 — read by the zone selection, a later commit
-    pub(super) class: String,
-    pub(super) listeners: Vec<Listener>,
-    pub(super) addresses: Vec<Address>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Listener {
-    pub(super) name: String,
-    pub(super) hostname: Option<String>,
-    pub(super) port: u16,
-}
-
-/// A Gateway's address: an `IPAddress`, or a `Hostname`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Address {
-    pub(super) host: bool,
-    pub(super) value: String,
-}
-
-/// A reference to a Gateway, from a route's `spec.parentRefs` or `status.parents`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Parent {
-    pub(super) namespace: String,
-    pub(super) name: String,
-    pub(super) section: Option<String>,
-    pub(super) port: Option<u16>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Route {
-    pub(super) namespace: String,
-    pub(super) name: String,
-    pub(super) hostnames: Vec<String>,
-    /// `spec.parentRefs` that name a Gateway.
-    pub(super) parents: Vec<Parent>,
-    /// `status.parents` entries marked `Accepted=True` for a Gateway.
-    pub(super) accepted: Vec<Parent>,
 }
 
 /// The Gateways and routes last read.
 #[derive(Debug, Default)]
 pub(super) struct Model {
-    gateways: BTreeMap<(String, String), Gateway>,
-    routes: BTreeMap<(Kind, String, String), Route>,
+    /// By kind (`Kind as usize`), then (namespace, name).
+    items: [BTreeMap<(String, String), Object>; 3],
     /// Bumped by every change: a rebuild is skipped while it is the same.
     changes: u64,
     /// Items left out past the caps.
     dropped: u64,
-    /// The kinds whose first list has completed (a 404 is a complete answer).
-    listed: [bool; 3],
-    /// The kinds whose CRD the API server does not know.
+    /// The kinds the API server does not know (the CRDs are not installed): a complete
+    /// answer, asked again later.
     missing: [bool; 3],
 }
 
 impl Model {
-    fn gateways_listed(&mut self, items: Vec<GatewayObject>) {
-        self.gateways.clear();
+    /// A whole list of `kind`: replaces what was held.
+    fn replace(&mut self, kind: Kind, items: Vec<Object>) {
+        self.items[kind as usize].clear();
+        self.missing[kind as usize] = false;
         for o in items {
-            self.gateway_event(&o, false);
+            self.apply(kind, o, false);
         }
-        self.mark_listed(Kind::Gateway, false);
+        self.changes += 1;
     }
 
-    fn routes_listed(&mut self, kind: Kind, items: Vec<RouteObject>) {
-        self.routes.retain(|k, _| k.0 != kind);
-        for o in items {
-            self.route_event(kind, &o, false);
-        }
-        self.mark_listed(kind, false);
-    }
-
-    fn gateway_event(&mut self, o: &GatewayObject, deleted: bool) {
-        let g = gateway_of(o);
-        let key = (g.namespace.clone(), g.name.clone());
+    /// One added, modified or deleted object.
+    fn apply(&mut self, kind: Kind, o: Object, deleted: bool) {
+        let map = &mut self.items[kind as usize];
+        let key = (o.metadata.namespace.clone(), o.metadata.name.clone());
         if deleted {
-            self.gateways.remove(&key);
-        } else if self.gateways.len() < MAX_GATEWAYS || self.gateways.contains_key(&key) {
-            self.gateways.insert(key, g);
+            map.remove(&key);
+        } else if map.len() < CAPS[kind as usize] || map.contains_key(&key) {
+            map.insert(key, o);
         } else {
             self.dropped += 1;
         }
         self.changes += 1;
     }
 
-    fn route_event(&mut self, kind: Kind, o: &RouteObject, deleted: bool) {
-        let r = route_of(o);
-        let key = (kind, r.namespace.clone(), r.name.clone());
-        if deleted {
-            self.routes.remove(&key);
-        } else if self.routes.len() < MAX_ROUTES || self.routes.contains_key(&key) {
-            self.routes.insert(key, r);
-        } else {
-            self.dropped += 1;
-        }
-        self.changes += 1;
+    fn gateways(&self) -> impl Iterator<Item = &Object> {
+        self.items[Kind::Gateway as usize].values()
     }
 
-    /// The first list of `kind` came back (`missing`: the API server has no such kind).
-    fn mark_listed(&mut self, kind: Kind, missing: bool) {
-        self.listed[kind as usize] = true;
-        self.missing[kind as usize] = missing;
-        self.changes += 1;
+    fn routes(&self) -> impl Iterator<Item = &Object> {
+        self.items[Kind::Http as usize]
+            .values()
+            .chain(self.items[Kind::Grpc as usize].values())
     }
 }
 
@@ -207,21 +142,21 @@ impl Skip {
     ];
 
     pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::NotAccepted => "not_accepted",
-            Self::OutsideZone => "outside_zone",
-            Self::MatchesEveryName => "matches_every_name",
-            Self::NoAddress => "no_address",
-            Self::CnameAtApex => "cname_at_apex",
-            Self::Dropped => "dropped",
-        }
+        [
+            "not_accepted",
+            "outside_zone",
+            "matches_every_name",
+            "no_address",
+            "cname_at_apex",
+            "dropped",
+        ][self as usize]
     }
 }
 
 /// The finished names of one selection of Gateways.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Built {
-    /// Lowercase names (`*.x` for a wildcard) and their answers.
+    /// Names (`*.x` for a wildcard) and their answers.
     pub(super) names: BTreeMap<String, Target>,
     pub(super) skipped: [u64; Skip::ALL.len()],
 }
@@ -262,63 +197,65 @@ fn in_zone(name: &str, apex: &str) -> bool {
     n == apex || under(n, apex)
 }
 
-/// A route's parent reference `p` names Gateway `g`.
-fn names(p: &Parent, g: &Gateway) -> bool {
-    p.namespace == g.namespace && p.name == g.name
-}
-
-/// The listeners of `g` that route `r` is accepted on through its parent reference `p`: the
-/// status entry must name the same Gateway and be accepted. A status entry matches when it
-/// has the same section (or none) and port (or none); a spec entry without a section takes the
-/// listeners the accepted entries name (all, if one names none). Empty: not accepted.
-fn accepted_listeners<'a>(r: &Route, p: &Parent, g: &'a Gateway) -> Vec<&'a Listener> {
+/// The listeners of `g` that route `r` is accepted on through its parent reference `p`: a
+/// status entry must name the same Gateway and be accepted. It matches when it has the same
+/// section (or none) and port (or none); a spec entry without a section takes the listeners
+/// the accepted entries name (all, if one names none). Empty: not accepted.
+fn accepted_listeners<'a>(r: &Object, p: &Parent, g: &'a Object) -> Vec<&'a Listener> {
+    let ns = &r.metadata.namespace;
     let hits: Vec<&Parent> = r
-        .accepted
+        .status
+        .parents
         .iter()
+        .filter(|s| s.accepted() && s.parent_ref.names(ns, g))
+        .map(|s| &s.parent_ref)
         .filter(|s| {
-            names(s, g)
-                && (p.section.is_none() || s.section.is_none() || s.section == p.section)
-                && (p.port.is_none() || s.port.is_none() || s.port == p.port)
+            (p.section_name.is_empty()
+                || s.section_name.is_empty()
+                || s.section_name == p.section_name)
+                && (p.port == 0 || s.port == 0 || s.port == p.port)
         })
         .collect();
     if hits.is_empty() {
         return Vec::new();
     }
-    g.listeners
+    g.spec
+        .listeners
         .iter()
         .filter(|l| {
-            let section = match &p.section {
-                Some(n) => &l.name == n,
-                None => {
-                    hits.iter().any(|s| s.section.is_none())
-                        || hits.iter().any(|s| s.section.as_deref() == Some(&l.name))
-                }
+            let section = if p.section_name.is_empty() {
+                hits.iter()
+                    .any(|s| s.section_name.is_empty() || s.section_name == l.name)
+            } else {
+                p.section_name == l.name
             };
-            section && p.port.is_none_or(|n| n == l.port)
+            section && (p.port == 0 || p.port == l.port)
         })
         .collect()
 }
 
 /// The names that the routes `m` holds get on the Gateways `selected` picks, answered with each
 /// Gateway's addresses. `apex`: only names in that zone (the rest are counted).
-pub(super) fn build(m: &Model, selected: &dyn Fn(&Gateway) -> bool, apex: Option<&str>) -> Built {
+fn build(m: &Model, selected: &dyn Fn(&Object) -> bool, apex: Option<&str>) -> Built {
     let mut out = Built::default();
     // name → (addresses, hostnames) over every Gateway that carries it
     let mut found: BTreeMap<String, (Vec<IpAddr>, Vec<&str>)> = BTreeMap::new();
     let mut work = 0usize;
     let skip = |out: &mut Built, why: Skip| out.skipped[why as usize] += 1;
-    'gateways: for g in m.gateways.values().filter(|g| selected(g)) {
-        for r in m.routes.values() {
-            for p in r.parents.iter().filter(|p| names(p, g)) {
+    'gateways: for g in m.gateways().filter(|g| selected(g)) {
+        for r in m.routes() {
+            let ns = &r.metadata.namespace;
+            for p in r.spec.parent_refs.iter().filter(|p| p.names(ns, g)) {
                 let listeners = accepted_listeners(r, p, g);
                 if listeners.is_empty() {
                     skip(&mut out, Skip::NotAccepted);
                     continue;
                 }
-                let routed: Vec<Option<&str>> = if r.hostnames.is_empty() {
-                    vec![None]
+                // A route with no hostnames takes the listener's.
+                let routed: Vec<&str> = if r.spec.hostnames.is_empty() {
+                    vec![""]
                 } else {
-                    r.hostnames.iter().map(|h| Some(h.as_str())).collect()
+                    r.spec.hostnames.iter().map(String::as_str).collect()
                 };
                 for l in listeners {
                     for h in &routed {
@@ -327,13 +264,13 @@ pub(super) fn build(m: &Model, selected: &dyn Fn(&Gateway) -> bool, apex: Option
                             skip(&mut out, Skip::Dropped);
                             break 'gateways;
                         }
-                        let name = match (l.hostname.as_deref(), *h) {
-                            (None, None) => {
+                        let name = match (l.hostname.as_str(), *h) {
+                            ("", "") => {
                                 skip(&mut out, Skip::MatchesEveryName);
                                 continue;
                             }
-                            (Some(x), None) | (None, Some(x)) => Some(x.to_owned()),
-                            (Some(a), Some(b)) => intersect(a, b),
+                            (x, "") | ("", x) => Some(x.to_owned()),
+                            (a, b) => intersect(a, b),
                         };
                         let Some(name) = name else { continue };
                         if !valid(&name) {
@@ -342,11 +279,11 @@ pub(super) fn build(m: &Model, selected: &dyn Fn(&Gateway) -> bool, apex: Option
                             skip(&mut out, Skip::OutsideZone);
                         } else {
                             let e = found.entry(name).or_default();
-                            for a in &g.addresses {
-                                if a.host {
-                                    e.1.push(&a.value);
-                                } else if let Ok(ip) = a.value.parse() {
-                                    e.0.push(ip);
+                            for a in &g.status.addresses {
+                                match a.kind.as_str() {
+                                    "Hostname" => e.1.push(&a.value),
+                                    "" | "IPAddress" => e.0.extend(a.value.parse::<IpAddr>()),
+                                    _ => {}
                                 }
                             }
                         }
@@ -405,8 +342,8 @@ pub(super) fn refresh(model: &Mutex<Model>, kube: &Kube, seen: &mut u64) {
     skipped[Skip::Dropped as usize] += m.dropped;
     let stats = Stats {
         enabled: true,
-        gateways: m.gateways.len(),
-        routes: m.routes.len(),
+        gateways: m.items[Kind::Gateway as usize].len(),
+        routes: m.routes().count(),
         names: built.names.len(),
         skipped,
         crds_missing: m.missing.contains(&true),
@@ -438,32 +375,14 @@ pub(super) fn spawn(
     routes: &[String],
     shared: &Shared,
 ) -> Vec<tokio::task::JoinHandle<()>> {
-    let mut tasks = vec![tokio::spawn(resource_loop::<GatewayObject>(
-        Arc::clone(api),
-        Kind::Gateway,
-        shared.clone(),
-        |m, _, items| m.gateways_listed(items),
-        |m, _, o, deleted| m.gateway_event(&o, deleted),
-    ))];
-    for kind in routes.iter().filter_map(|r| Kind::of(r)) {
-        tasks.push(tokio::spawn(resource_loop::<RouteObject>(
-            Arc::clone(api),
-            kind,
-            shared.clone(),
-            Model::routes_listed,
-            |m, kind, o, deleted| m.route_event(kind, &o, deleted),
-        )));
-    }
-    tasks
+    std::iter::once(Kind::Gateway)
+        .chain(routes.iter().filter_map(|r| Kind::of(r)))
+        .map(|kind| tokio::spawn(resource_loop(Arc::clone(api), kind, shared.clone())))
+        .collect()
 }
 
 /// One watch event line: applied to the model; the resource version it carries.
-fn watch_line<T: for<'de> Deserialize<'de>>(
-    m: &Mutex<Model>,
-    kind: Kind,
-    line: &[u8],
-    on_event: fn(&mut Model, Kind, T, bool),
-) -> Result<Option<String>, ApiError> {
+fn watch_line(m: &Mutex<Model>, kind: Kind, line: &[u8]) -> Result<Option<String>, ApiError> {
     if line.iter().all(u8::is_ascii_whitespace) {
         return Ok(None);
     }
@@ -484,69 +403,54 @@ fn watch_line<T: for<'de> Deserialize<'de>>(
         .map(str::to_owned);
     if ev.kind != "BOOKMARK" {
         // The parser's message can quote the text it choked on: it is not kept.
-        let o: T = serde_json::from_value(ev.object).map_err(|e| {
-            ApiError::Other(format!(
-                "watch object: a field of the wrong kind ({:?})",
-                e.classify()
-            ))
-        })?;
+        let o: Object = serde_json::from_value(ev.object)
+            .map_err(|_| ApiError::Other("watch object: a field of the wrong kind".into()))?;
         let mut m = m.lock().unwrap_or_else(PoisonError::into_inner);
-        on_event(&mut m, kind, o, ev.kind == "DELETED");
+        m.apply(kind, o, ev.kind == "DELETED");
     }
     Ok(rv)
 }
 
 /// List, then watch until the watch ends, forever: one kind, in every namespace.
-async fn resource_loop<T: for<'de> Deserialize<'de> + Default>(
-    api: Arc<Api>,
-    kind: Kind,
-    sh: Shared,
-    on_list: fn(&mut Model, Kind, Vec<T>),
-    on_event: fn(&mut Model, Kind, T, bool),
-) {
+async fn resource_loop(api: Arc<Api>, kind: Kind, sh: Shared) {
     let path = format!("{API}/{}", kind.resource());
-    let what = kind.resource();
     let mut backoff = Backoff(0);
     loop {
-        let (items, rv) = match api.list::<T>(&path, "").await {
+        let (items, rv) = match api.list::<Object>(&path, "").await {
             Ok(x) => x,
             Err(ApiError::NotFound(_)) => {
                 // The CRDs are not installed (yet): a complete answer, asked again later.
-                sh.model
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .mark_listed(kind, true);
+                {
+                    let mut m = sh.model.lock().unwrap_or_else(PoisonError::into_inner);
+                    m.replace(kind, Vec::new());
+                    m.missing[kind as usize] = true;
+                }
                 sh.changed.notify_one();
                 tokio::time::sleep(CRD_RETRY).await;
                 continue;
             }
             Err(e) => {
                 sh.kube.sync_failed.fetch_add(1, Ordering::Relaxed);
-                sh.kube.error(&format!("listing {what}"), &denied(&e, what));
+                sh.kube.error(&path, &denied(&e));
                 backoff.wait().await;
                 continue;
             }
         };
-        {
-            let mut m = sh.model.lock().unwrap_or_else(PoisonError::into_inner);
-            on_list(&mut m, kind, items);
-        }
+        sh.model
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(kind, items);
         sh.kube.sync_ok.fetch_add(1, Ordering::Relaxed);
         sh.kube.synced(now_s());
         sh.changed.notify_one();
         backoff.reset();
-        let (m, k, c) = (
-            Arc::clone(&sh.model),
-            Arc::clone(&sh.kube),
-            Arc::clone(&sh.changed),
-        );
         let started = Instant::now();
         match api
             .watch(&path, "", &rv, |l| {
-                let r = watch_line(&m, kind, l, on_event);
+                let r = watch_line(&sh.model, kind, l);
                 if r.is_ok() {
-                    k.synced(now_s());
-                    c.notify_one();
+                    sh.kube.synced(now_s());
+                    sh.changed.notify_one();
                 }
                 r
             })
@@ -555,20 +459,19 @@ async fn resource_loop<T: for<'de> Deserialize<'de> + Default>(
             Ok(_) if started.elapsed() < Duration::from_secs(5) => backoff.wait().await,
             Ok(_) | Err(ApiError::Gone) => {}
             Err(e) => {
-                sh.kube
-                    .error(&format!("watching {what}"), &denied(&e, what));
+                sh.kube.error(&path, &denied(&e));
                 backoff.wait().await;
             }
         }
     }
 }
 
-/// An API error's text; a refusal names the resource the service account needs.
-fn denied(e: &ApiError, what: &str) -> String {
+/// An API error's text; a refusal says what the service account needs.
+fn denied(e: &ApiError) -> String {
     match e {
-        ApiError::Denied(_) => format!(
-            "{API}/{what}: not allowed (the service account needs get/list/watch on {what} of gateway.networking.k8s.io)"
-        ),
+        ApiError::Denied(_) => "not allowed (the service account needs get/list/watch on \
+             gateways and the route kinds of gateway.networking.k8s.io)"
+            .to_owned(),
         e => e.to_string(),
     }
 }

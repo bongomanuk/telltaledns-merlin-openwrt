@@ -1,183 +1,118 @@
-//! REQ: DNS-023 — the Gateway API objects as the API server sends them (only the fields used),
-//! and what the model keeps of each. Typed reader; `managedFields` and the rest of an object are
-//! skipped by the parser and never kept.
+//! REQ: DNS-023 — one set of typed structs for the three kinds read (`Gateway`, `HTTPRoute`,
+//! `GRPCRoute`): the union of the fields the design uses, so one list/watch instantiation
+//! serves all three. Plain strings and numbers, with `""` and `0` for "absent"; everything
+//! else in an object (`managedFields` and the rest) is skipped by the parser and never kept.
 
 use serde::Deserialize;
-
-use super::{Address, Gateway, Listener, Parent, Route};
 
 /// The group of a parent reference that names a Gateway (its default).
 const GROUP: &str = "gateway.networking.k8s.io";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-struct Meta {
-    name: String,
-    namespace: String,
+pub(super) struct Object {
+    pub(super) metadata: Meta,
+    pub(super) spec: Spec,
+    pub(super) status: Status,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-pub(super) struct GatewayObject {
-    metadata: Meta,
-    spec: GatewaySpec,
-    status: GatewayStatus,
+pub(super) struct Meta {
+    pub(super) name: String,
+    pub(super) namespace: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-struct GatewaySpec {
-    gateway_class_name: String,
-    listeners: Vec<ListenerObject>,
+pub(super) struct Spec {
+    /// Gateway: `spec.gatewayClassName`, what a zone selects by.
+    #[allow(dead_code)] // REQ: DNS-023 — read by the zone selection, a later commit
+    pub(super) gateway_class_name: String,
+    pub(super) listeners: Vec<Listener>,
+    /// Routes: `spec.hostnames` and `spec.parentRefs`.
+    pub(super) hostnames: Vec<String>,
+    pub(super) parent_refs: Vec<Parent>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-struct ListenerObject {
-    name: String,
-    hostname: Option<String>,
-    port: u16,
+pub(super) struct Listener {
+    pub(super) name: String,
+    /// `""`: the listener has no hostname.
+    pub(super) hostname: String,
+    pub(super) port: u16,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct Status {
+    /// Gateway: `status.addresses`.
+    pub(super) addresses: Vec<Address>,
+    /// Routes: `status.parents`.
+    pub(super) parents: Vec<ParentStatus>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-struct GatewayStatus {
-    addresses: Vec<AddressObject>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct AddressObject {
+pub(super) struct Address {
+    /// `""` or `IPAddress`, `Hostname`, `NamedAddress`.
     #[serde(rename = "type")]
-    kind: Option<String>,
-    value: String,
+    pub(super) kind: String,
+    pub(super) value: String,
 }
 
+/// A reference to a Gateway: a route's `spec.parentRefs` entry, or the `parentRef` of a
+/// `status.parents` entry.
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub(super) struct RouteObject {
-    metadata: Meta,
-    spec: RouteSpec,
-    status: RouteStatus,
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct Parent {
+    pub(super) group: String,
+    pub(super) kind: String,
+    pub(super) namespace: String,
+    pub(super) name: String,
+    /// `""`: no `sectionName`.
+    pub(super) section_name: String,
+    /// `0`: no `port`.
+    pub(super) port: u16,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-struct RouteSpec {
-    hostnames: Vec<String>,
-    parent_refs: Vec<ParentObject>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct ParentObject {
-    group: Option<String>,
-    kind: Option<String>,
-    namespace: Option<String>,
-    name: String,
-    section_name: Option<String>,
-    port: Option<u16>,
+pub(super) struct ParentStatus {
+    pub(super) parent_ref: Parent,
+    pub(super) conditions: Vec<Condition>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-struct RouteStatus {
-    parents: Vec<ParentStatusObject>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct ParentStatusObject {
-    parent_ref: ParentObject,
-    conditions: Vec<Condition>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct Condition {
+pub(super) struct Condition {
     #[serde(rename = "type")]
-    kind: String,
-    status: String,
+    pub(super) kind: String,
+    pub(super) status: String,
 }
 
-impl ParentObject {
-    /// The reference when it names a Gateway (group and kind default to it; the namespace
-    /// defaults to the route's).
-    fn gateway(&self, route_ns: &str) -> Option<Parent> {
-        (self.group.as_deref().unwrap_or(GROUP) == GROUP
-            && self.kind.as_deref().unwrap_or("Gateway") == "Gateway")
-            .then(|| Parent {
-                namespace: self.namespace.as_deref().unwrap_or(route_ns).to_owned(),
-                name: self.name.clone(),
-                section: self.section_name.clone(),
-                port: self.port,
-            })
+impl Parent {
+    /// Whether this reference names Gateway `g` (group, kind and namespace default to the
+    /// Gateway API group, `Gateway`, and the route's namespace `route_ns`).
+    pub(super) fn names(&self, route_ns: &str, g: &Object) -> bool {
+        let ns = if self.namespace.is_empty() {
+            route_ns
+        } else {
+            &self.namespace
+        };
+        (self.group.is_empty() || self.group == GROUP)
+            && (self.kind.is_empty() || self.kind == "Gateway")
+            && self.name == g.metadata.name
+            && ns == g.metadata.namespace
     }
 }
 
-pub(super) fn gateway_of(o: &GatewayObject) -> Gateway {
-    Gateway {
-        namespace: o.metadata.namespace.clone(),
-        name: o.metadata.name.clone(),
-        class: o.spec.gateway_class_name.clone(),
-        listeners: o
-            .spec
-            .listeners
+impl ParentStatus {
+    /// A controller marked the route `Accepted=True` for this parent.
+    pub(super) fn accepted(&self) -> bool {
+        self.conditions
             .iter()
-            .map(|l| Listener {
-                name: l.name.clone(),
-                hostname: l.hostname.as_ref().map(|h| h.to_ascii_lowercase()),
-                port: l.port,
-            })
-            .collect(),
-        // `IPAddress` is the default type; `NamedAddress` and other types are ignored.
-        addresses: o
-            .status
-            .addresses
-            .iter()
-            .filter_map(|a| match a.kind.as_deref().unwrap_or("IPAddress") {
-                "IPAddress" => Some(Address {
-                    host: false,
-                    value: a.value.clone(),
-                }),
-                "Hostname" => Some(Address {
-                    host: true,
-                    value: a.value.to_ascii_lowercase(),
-                }),
-                _ => None,
-            })
-            .collect(),
-    }
-}
-
-pub(super) fn route_of(o: &RouteObject) -> Route {
-    let ns = o.metadata.namespace.as_str();
-    Route {
-        namespace: o.metadata.namespace.clone(),
-        name: o.metadata.name.clone(),
-        hostnames: o
-            .spec
-            .hostnames
-            .iter()
-            .map(|h| h.to_ascii_lowercase())
-            .collect(),
-        parents: o
-            .spec
-            .parent_refs
-            .iter()
-            .filter_map(|p| p.gateway(ns))
-            .collect(),
-        // Only the entries a controller marked `Accepted=True`.
-        accepted: o
-            .status
-            .parents
-            .iter()
-            .filter(|s| {
-                s.conditions
-                    .iter()
-                    .any(|c| c.kind == "Accepted" && c.status == "True")
-            })
-            .filter_map(|s| s.parent_ref.gateway(ns))
-            .collect(),
+            .any(|c| c.kind == "Accepted" && c.status == "True")
     }
 }

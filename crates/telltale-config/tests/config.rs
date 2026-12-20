@@ -1873,17 +1873,15 @@ fn dns_023_gateway_api_config() {
             .is_some()
     );
 
-    for (routes, path) in [
-        ("[]", "kubernetes.gateway_api.routes"),
-        ("[\"TLSRoute\"]", "kubernetes.gateway_api.routes[0]"),
-        ("[\"Ingress\"]", "kubernetes.gateway_api.routes[0]"),
-        (
-            "[\"HTTPRoute\", \"HTTPRoute\"]",
-            "kubernetes.gateway_api.routes[1]",
-        ),
+    for routes in [
+        "[]",
+        "[\"TLSRoute\"]",
+        "[\"Ingress\"]",
+        "[\"HTTPRoute\", \"HTTPRoute\"]",
+        "[\"HTTPRoute\", \"GRPCRoute\", \"HTTPRoute\"]",
     ] {
         let errs = load_str(&format!("[kubernetes.gateway_api]\nroutes = {routes}\n")).unwrap_err();
-        assert_eq!(paths(&errs), [path], "{routes}");
+        assert_eq!(paths(&errs), ["kubernetes.gateway_api.routes"], "{routes}");
     }
     assert!(load_str("[kubernetes.gateway_api]\nnope = 1\n").is_err());
 }

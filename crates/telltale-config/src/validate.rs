@@ -704,22 +704,17 @@ fn kubernetes(cfg: &Config, r: &mut Report<'_>) {
 
 // REQ: DNS-023 — the route kinds read: `HTTPRoute`, and `GRPCRoute` when listed.
 fn gateway_api(g: &crate::schema::GatewayApiConfig, r: &mut Report<'_>) {
-    if g.routes.is_empty() {
+    let known = |k: &SafeString| matches!(k.as_str(), "HTTPRoute" | "GRPCRoute");
+    let list = &g.routes;
+    if list.is_empty()
+        || list.len() > 2
+        || !list.iter().all(known)
+        || (list.len() == 2 && list[0] == list[1])
+    {
         r.err(
             "kubernetes.gateway_api.routes",
-            "name the route kinds to read: `HTTPRoute`, and `GRPCRoute` if you use it",
+            "`HTTPRoute`, `GRPCRoute`, or both, each once (`TLSRoute` is not supported yet)",
         );
-    }
-    for (i, k) in g.routes.iter().enumerate() {
-        let path = format!("kubernetes.gateway_api.routes[{i}]");
-        match k.as_str() {
-            "HTTPRoute" | "GRPCRoute" if g.routes[..i].contains(k) => {
-                r.err(path, format!("`{k}` is listed twice"));
-            }
-            "HTTPRoute" | "GRPCRoute" => {}
-            "TLSRoute" => r.err(path, "`TLSRoute` is not supported yet"),
-            _ => r.err(path, "`HTTPRoute` or `GRPCRoute`"),
-        }
     }
 }
 
