@@ -3635,6 +3635,7 @@ impl Backend for ApiBackend {
                     muted_by: f.muted_by,
                     // REQ: OBS-038 (ADR-186) — a storm-only mute a counted sweep names.
                     storm_mute: f.storm_mute,
+                    kind_disabled: false,
                 })
             })
             .collect();
@@ -3644,6 +3645,7 @@ impl Backend for ApiBackend {
 
     // REQ: OBS-014 — this node's acknowledgements (the primary's, on a replica).
     fn annotate_acks(&self, items: &mut [telltale_api::model::AnomalyFinding]) {
+        mark_kind_disabled(items, self.src.anomalies.as_deref());
         let Some(auth) = self.src.auth.get() else {
             return;
         };
@@ -5019,6 +5021,12 @@ impl Backend for ApiBackend {
             "kubernetes_settings",
             e.kubernetes_settings.is_some(),
             singleton_section(ManagedKind::KubernetesSettings, &cfg),
+        );
+        // REQ: OBS-047 — the kinds switched off and the volume floor.
+        push_singleton(
+            "anomaly_settings",
+            e.anomaly_settings.is_some(),
+            singleton_section(ManagedKind::AnomalySettings, &cfg),
         );
         if want("zone") {
             rows("zone", &cfg.zone, &file.zone, &e.zones, &mut out);
@@ -6494,6 +6502,7 @@ fn kind_name(k: ManagedKind) -> &'static str {
         ManagedKind::ClientsSettings => crate::managed::CLIENTS_SETTINGS,
         ManagedKind::FilterSettings => crate::managed::FILTER_SETTINGS,
         ManagedKind::KubernetesSettings => crate::managed::KUBERNETES_SETTINGS,
+        ManagedKind::AnomalySettings => crate::managed::ANOMALY_SETTINGS,
     }
 }
 
@@ -7279,6 +7288,12 @@ fn managed_impact(src: &Sources, kind: ManagedKind, name: &str, setting: bool) -
         (ManagedKind::KubernetesSettings, false) => {
             "The config file's [kubernetes] settings (or the defaults) apply again.".into()
         }
+        (ManagedKind::AnomalySettings, true) => {
+            "Applies to new device anomaly findings right away on every node, with no restart. Findings already listed stay listed.".into()
+        }
+        (ManagedKind::AnomalySettings, false) => {
+            "The config file's [telemetry.anomaly] disabled_kinds and volume_floor (or none) apply again right away.".into()
+        }
     };
     (recent_queries, impact)
 }
@@ -7402,6 +7417,7 @@ fn plan_managed_with(
             | ManagedKind::ClientsSettings
             | ManagedKind::FilterSettings
             | ManagedKind::KubernetesSettings
+            | ManagedKind::AnomalySettings
     ) {
         return plan_singleton(src, state, w);
     }
@@ -7667,6 +7683,10 @@ pub(crate) fn singleton_section(
                 label: cfg.kubernetes.label.clone(),
             })
         }
+        ManagedKind::AnomalySettings => serde_json::to_value(crate::managed::AnomalySettings {
+            disabled_kinds: cfg.telemetry.anomaly.disabled_kinds.clone(),
+            volume_floor: cfg.telemetry.anomaly.volume_floor,
+        }),
         _ => serde_json::to_value(&cfg.ratelimit),
     }
     .unwrap_or_default();
@@ -7721,6 +7741,7 @@ fn singleton_noun(kind: ManagedKind) -> &'static str {
         ManagedKind::ClientsSettings => "client identification settings",
         ManagedKind::FilterSettings => "filter settings",
         ManagedKind::KubernetesSettings => "Kubernetes settings",
+        ManagedKind::AnomalySettings => "anomaly detector settings",
         _ => "rate limit",
     }
 }
@@ -7980,6 +8001,13 @@ fn singleton_store(
         let text = serde_json::to_string(&x).unwrap_or_default();
         entries.kubernetes_settings = Some(x);
         text
+    } else if kind == ManagedKind::AnomalySettings {
+        // REQ: OBS-047 — a write replaces both keys (a key left out takes its default); the
+        // merged configuration's validation refuses a floor above the bound and a kind listed twice.
+        let x: crate::managed::AnomalySettings = serde_json::from_value(v.clone()).map_err(bad)?;
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.anomaly_settings = Some(x);
+        text
     } else {
         let r: telltale_config::RateLimitConfig = serde_json::from_value(v.clone()).map_err(bad)?;
         let text = serde_json::to_string(&r).unwrap_or_default();
@@ -8037,6 +8065,7 @@ fn singleton_change_with(
             ManagedKind::ClientsSettings => entries.clients_settings.take().is_some(),
             ManagedKind::FilterSettings => entries.filter_settings.take().is_some(),
             ManagedKind::KubernetesSettings => entries.kubernetes_settings.take().is_some(),
+            ManagedKind::AnomalySettings => entries.anomaly_settings.take().is_some(),
             _ => entries.ratelimit.take().is_some(),
         };
         if !had {
@@ -8088,6 +8117,66 @@ fn singleton_change_with(
         body: stored,
         merged,
     })
+}
+
+/// REQ: OBS-047 (ADR-305) — says of each finding whether its kind is switched off on this node (the
+/// one that answers): `true` or `false`, whatever the finding carried from another node. Called
+/// before anything else of an answer is put on a finding, so no early return skips it.
+pub(crate) fn mark_kind_disabled(
+    items: &mut [telltale_api::model::AnomalyFinding],
+    engine: Option<&crate::anomaly::Anomalies>,
+) {
+    let off: Vec<&'static str> = engine.map_or_else(Vec::new, |a| {
+        a.switches()
+            .0
+            .into_iter()
+            .filter(|(_, on)| !on)
+            .map(|(k, _)| k.label())
+            .collect()
+    });
+    for f in items {
+        f.kind_disabled = off.contains(&f.kind.as_str());
+    }
+}
+
+/// REQ: OBS-047 (ADR-305) — the warnings of a write to the anomaly detector settings: the engine
+/// does not run on this node, every kind is off (`enabled = false` is the way to turn detection
+/// off), and the findings of a switched-off kind that stay listed.
+fn anomaly_settings_warnings(src: &Sources, merged: &telltale_config::Config) -> Vec<String> {
+    use telltale_config::AnomalyKind;
+    let mut out = Vec::new();
+    let a = &merged.telemetry.anomaly;
+    if !a.enabled || merged.telemetry.qlog.privacy_level >= 1 {
+        out.push(
+            "Device anomaly detection isn't running on this node (it is off, or the query-log privacy level hides names), so these settings have no effect until it is."
+                .into(),
+        );
+    }
+    if a.disabled_kinds.len() >= 8 {
+        out.push(
+            "Every kind of finding is switched off. To turn device anomaly detection off, set `enabled = false` in [telemetry.anomaly] in the config file."
+                .into(),
+        );
+    }
+    if let Some(engine) = &src.anomalies {
+        let listed = engine
+            .findings_with_rhythm()
+            .iter()
+            .filter(|(f, _)| {
+                a.disabled_kinds
+                    .iter()
+                    .any(|k: &AnomalyKind| k.label() == f.kind.label())
+            })
+            .count();
+        if listed > 0 {
+            out.push(format!(
+                "{listed} finding{} of a switched-off kind stay{} listed (marked `kindDisabled`); only new findings are left out.",
+                if listed == 1 { "" } else { "s" },
+                if listed == 1 { "s" } else { "" },
+            ));
+        }
+    }
+    out
 }
 
 /// REQ: DNS-014, OBS-022 — plans a write to a one-of section (see [`singleton_change`]).
@@ -8158,6 +8247,10 @@ fn plan_singleton(
                 "Filter download and limit settings take effect on the next list refresh (or after a restart)."
                     .into(),
             );
+        }
+        // REQ: OBS-047 — what the answer should not leave to be guessed.
+        if w.kind == ManagedKind::AnomalySettings {
+            warnings.extend(anomaly_settings_warnings(src, &change.merged));
         }
     }
     let (recent_queries, mut impact) =
@@ -10174,7 +10267,20 @@ fn singleton_in_git(
         Some(a) if set => {
             let mut root = toml::Table::new();
             if let Ok(toml::Value::Table(t)) = toml::Value::try_from(a) {
-                root.insert(section.to_owned(), toml::Value::Table(t));
+                // REQ: OBS-047 — a nested section (`telemetry.anomaly`, `cluster.rollout`) is its
+                // parts' tables inside one another, not one table named with a dot.
+                let mut table = t;
+                let mut parts: Vec<&str> = section.split('.').collect();
+                while parts.len() > 1 {
+                    let last = parts.pop().unwrap_or_default();
+                    let mut outer = toml::Table::new();
+                    outer.insert(last.to_owned(), toml::Value::Table(table));
+                    table = outer;
+                }
+                root.insert(
+                    parts.first().copied().unwrap_or(section).to_owned(),
+                    toml::Value::Table(table),
+                );
             }
             format!("{head}{}", toml::to_string(&root).unwrap_or_default())
         }
@@ -10248,6 +10354,7 @@ fn keep_in_git(
         ManagedKind::ClientsSettings => "clients",
         ManagedKind::FilterSettings => "filter",
         ManagedKind::KubernetesSettings => "kubernetes",
+        ManagedKind::AnomalySettings => "telemetry.anomaly",
     };
     let head = "# Add to the configuration in Git (with the Helm chart: under `config:`).\n";
     // REQ: FLT-017 — a map rule: `[[kubernetes.map]]`, or a label on the namespace or pod.
@@ -10324,6 +10431,7 @@ fn keep_in_git(
             | ManagedKind::ClientsSettings
             | ManagedKind::FilterSettings
             | ManagedKind::KubernetesSettings
+            | ManagedKind::AnomalySettings
     ) {
         return singleton_in_git(head, section, body.is_some(), after);
     }
@@ -10842,6 +10950,26 @@ mod keep_in_git_tests {
         assert!(gone.starts_with("# Remove the [[list]] `ads`"), "{gone}");
         let back = keep_in_git(ManagedKind::List, "ads", None, Some(&serde_json::json!({})));
         assert!(back.contains("Nothing to change in Git"), "{back}");
+    }
+
+    /// REQ: OBS-047 — on a node whose configuration comes from Git, the answer to a write of the
+    /// anomaly detector settings gives the keys to add under `[telemetry.anomaly]`, and a removal
+    /// says nothing is to change there.
+    #[test]
+    fn obs_047_the_git_text_names_the_telemetry_anomaly_keys() {
+        let body = serde_json::json!({ "disabled_kinds": ["drift"], "volume_floor": 500 });
+        let text = keep_in_git(
+            ManagedKind::AnomalySettings,
+            "default",
+            Some(&body),
+            Some(&body),
+        );
+        let doc: toml::Table = text.parse().unwrap();
+        let section = doc["telemetry"]["anomaly"].as_table().unwrap();
+        assert_eq!(section["volume_floor"].as_integer(), Some(500));
+        assert_eq!(section["disabled_kinds"].as_array().unwrap().len(), 1);
+        let gone = keep_in_git(ManagedKind::AnomalySettings, "default", None, Some(&body));
+        assert!(gone.contains("Nothing to change in Git"), "{gone}");
     }
 }
 

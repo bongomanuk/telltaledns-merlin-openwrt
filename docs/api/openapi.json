@@ -1086,7 +1086,7 @@
           "stats"
         ],
         "summary": "Device anomalies: rate spikes, heavy volume to one domain, drift, beaconing (OBS-013).",
-        "description": "Each finding compares a device with its own learned baseline (after a learning period,\n7 days by default) and carries the evidence: observed value, usual value ± spread, the\nthreshold, and the window. Findings are alert-only; TelltaleDNS never blocks on them.\nNewest first. In a cluster every node's findings are included (each node learns from the\nqueries it answers), with `nodes` saying which found each. Each has a stable `id` for\nacknowledging it (OBS-014); `acknowledged` says who did and when, and `acknowledged=false`\nreturns only the ones nobody has. A finding an anomaly mute matched (OBS-038) is left out\nunless `muted=true`; it then carries `mutedBy`, the mute's name.",
+        "description": "Each finding compares a device with its own learned baseline (after a learning period,\n7 days by default) and carries the evidence: observed value, usual value ± spread, the\nthreshold, and the window. Findings are alert-only; TelltaleDNS never blocks on them.\nNewest first. In a cluster every node's findings are included (each node learns from the\nqueries it answers), with `nodes` saying which found each. Each has a stable `id` for\nacknowledging it (OBS-014); `acknowledged` says who did and when, and `acknowledged=false`\nreturns only the ones nobody has. A finding an anomaly mute matched (OBS-038) is left out\nunless `muted=true`; it then carries `mutedBy`, the mute's name. A finding of a kind that is\nswitched off on the answering node (OBS-047) stays listed, with `kindDisabled: true`.",
         "operationId": "anomalies",
         "parameters": [
           {
@@ -1797,6 +1797,206 @@
           },
           "503": {
             "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/anomaly-settings/default": {
+      "put": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Switch off kinds of device anomaly finding and set a floor for volume findings (OBS-047).",
+        "description": "The body has the config's own names: `{\"disabled_kinds\": [\"drift\"], \"volume_floor\": 500}`.\n`disabled_kinds` lists kinds (`rate_spike`, `domain_volume`, `drift`, `beacon`, `nxdomain_storm`,\n`reverse_sweep`, `dga`, `chatty_loop`) that record nothing from now on, on every node: no finding\nand no count; findings recorded before stay listed, marked `kindDisabled`. `volume_floor` (0 to\n65535) is the number of queries in an hour below which a `rate_spike` or `domain_volume` finding\nis not raised; it can only raise the built-in minimums of 300 and 200. A PUT replaces both\nkeys: a field left out takes its default and so shadows the configuration file's value for that\nkey; `dryRun=true` shows before and after. A DELETE removes the entry and both keys revert to\nthe file. The rest of `[telemetry.anomaly]` stays in the file. Admins only; never for agent\ntools.",
+        "operationId": "put_anomaly_settings",
+        "parameters": [
+          {
+            "name": "dryRun",
+            "in": "query",
+            "description": "Validate and report the change without applying it.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "simulate",
+            "in": "query",
+            "description": "REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,\n`7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the\nchange would have done to those queries (`simulation`). `auto`: only when\n`[simulate] plans_by_default` is on.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "simulateUntil",
+            "in": "query",
+            "description": "REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).\nDefault now.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Applied (or, with dryRun, what would change); `warnings` say what stays listed and what is not running.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigChange"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Needs an administrator (never agent tools).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "GitOps-managed, Idempotency-Key conflict, or change in progress.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "The configuration changed since the If-Match version: re-read it and retry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A kind is unknown or listed twice, or the floor is above 65535.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Revert the anomaly switches to the configuration file (OBS-047).",
+        "description": "Removes the stored `disabled_kinds` and `volume_floor` so the configuration file's values (or\nthe defaults) apply again on every node. Admins only; returns 404 when no entry is stored.",
+        "operationId": "delete_anomaly_settings",
+        "parameters": [
+          {
+            "name": "dryRun",
+            "in": "query",
+            "description": "Validate and report the change without applying it.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "simulate",
+            "in": "query",
+            "description": "REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,\n`7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the\nchange would have done to those queries (`simulation`). `auto`: only when\n`[simulate] plans_by_default` is on.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "simulateUntil",
+            "in": "query",
+            "description": "REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).\nDefault now.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigChange"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Needs an administrator (never agent tools).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No anomaly settings entry is stored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "GitOps-managed, Idempotency-Key conflict, or change in progress.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once.",
             "content": {
               "application/json": {
                 "schema": {
@@ -14935,6 +15135,10 @@
             "description": "`rate_spike`, `domain_volume`, `drift`, `beacon`, `nxdomain_storm`, `dga`, `chatty_loop`,\nor `reverse_sweep` (a sweep of private reverse names: a device looking up the names of\nmany addresses on the local network).",
             "example": "domain_volume"
           },
+          "kindDisabled": {
+            "type": "boolean",
+            "description": "REQ: OBS-047 — this kind of finding is switched off on the node that answered\n(`disabled_kinds`): the finding was raised before it was, and stays listed. Absent when the\nkind is on. In a cluster it follows the answering node's settings."
+          },
           "mutedBy": {
             "type": [
               "string",
@@ -20998,6 +21202,10 @@
                   "type": "string",
                   "description": "`rate_spike`, `domain_volume`, `drift`, `beacon`, `nxdomain_storm`, `dga`, `chatty_loop`,\nor `reverse_sweep` (a sweep of private reverse names: a device looking up the names of\nmany addresses on the local network).",
                   "example": "domain_volume"
+                },
+                "kindDisabled": {
+                  "type": "boolean",
+                  "description": "REQ: OBS-047 — this kind of finding is switched off on the node that answered\n(`disabled_kinds`): the finding was raised before it was, and stays listed. Absent when the\nkind is on. In a cluster it follows the answering node's settings."
                 },
                 "mutedBy": {
                   "type": [

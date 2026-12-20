@@ -464,7 +464,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Read-only. Device anomalies with their evidence: rate spikes, heavy volume to one domain, behavior drift, beaconing (regular call-home patterns), NXDOMAIN storms, sweeps of private reverse names (reverse_sweep: a device looking up the names of many addresses on the local network), and machine-generated-looking (DGA) new domains, from every cluster node. Each has an id (for acknowledge_anomalies) and, once someone looked at it, who acknowledged it. A counted reverse_sweep may have stormMute: a mute of nxdomain_storm for that device, probably made for the sweep before it was its own kind, which doesn't cover it. Alert-only; nothing is blocked automatically.",
+    "description": "Read-only. Device anomalies with their evidence: rate spikes, heavy volume to one domain, behavior drift, beaconing (regular call-home patterns), NXDOMAIN storms, sweeps of private reverse names (reverse_sweep: a device looking up the names of many addresses on the local network), and machine-generated-looking (DGA) new domains, from every cluster node. Each has an id (for acknowledge_anomalies) and, once someone looked at it, who acknowledged it. A counted reverse_sweep may have stormMute: a mute of nxdomain_storm for that device, probably made for the sweep before it was its own kind, which doesn't cover it. A finding with kindDisabled: true is of a kind an administrator has since switched off on this node; it stays listed, and no new findings of that kind are raised. Alert-only; nothing is blocked automatically.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {

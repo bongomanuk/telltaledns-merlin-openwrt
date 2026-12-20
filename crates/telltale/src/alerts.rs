@@ -1624,6 +1624,7 @@ mod tests {
             informational,
             muted_by: None,
             storm_mute: None,
+            kind_disabled: false,
         };
         let b = Stub {
             view: telltale_api::model::ClusterView {
@@ -1689,6 +1690,7 @@ mod tests {
             informational: false,
             muted_by: None,
             storm_mute: None,
+            kind_disabled: false,
         };
         let b = Stub {
             view: telltale_api::model::ClusterView {

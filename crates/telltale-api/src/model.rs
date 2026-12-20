@@ -2711,6 +2711,11 @@ pub struct AnomalyFinding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(example = "lg-tv-ptr-sweep")]
     pub storm_mute: Option<String>,
+    /// REQ: OBS-047 — this kind of finding is switched off on the node that answered
+    /// (`disabled_kinds`): the finding was raised before it was, and stays listed. Absent when the
+    /// kind is on. In a cluster it follows the answering node's settings.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kind_disabled: bool,
 }
 
 /// REQ: OPS-011 (ADR-156) — `POST /system/support-package`: what the package should hold.

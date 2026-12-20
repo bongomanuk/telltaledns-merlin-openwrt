@@ -220,7 +220,8 @@ export interface paths {
          *     queries it answers), with `nodes` saying which found each. Each has a stable `id` for
          *     acknowledging it (OBS-014); `acknowledged` says who did and when, and `acknowledged=false`
          *     returns only the ones nobody has. A finding an anomaly mute matched (OBS-038) is left out
-         *     unless `muted=true`; it then carries `mutedBy`, the mute's name.
+         *     unless `muted=true`; it then carries `mutedBy`, the mute's name. A finding of a kind that is
+         *     switched off on the answering node (OBS-047) stays listed, with `kindDisabled: true`.
          */
         get: operations["anomalies"];
         put?: never;
@@ -474,6 +475,40 @@ export interface paths {
          * @description Findings created from now on count again; ones recorded while the mute held stay muted.
          */
         delete: operations["delete_anomaly_mute"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/anomaly-settings/default": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Switch off kinds of device anomaly finding and set a floor for volume findings (OBS-047).
+         * @description The body has the config's own names: `{"disabled_kinds": ["drift"], "volume_floor": 500}`.
+         *     `disabled_kinds` lists kinds (`rate_spike`, `domain_volume`, `drift`, `beacon`, `nxdomain_storm`,
+         *     `reverse_sweep`, `dga`, `chatty_loop`) that record nothing from now on, on every node: no finding
+         *     and no count; findings recorded before stay listed, marked `kindDisabled`. `volume_floor` (0 to
+         *     65535) is the number of queries in an hour below which a `rate_spike` or `domain_volume` finding
+         *     is not raised; it can only raise the built-in minimums of 300 and 200. A PUT replaces both
+         *     keys: a field left out takes its default and so shadows the configuration file's value for that
+         *     key; `dryRun=true` shows before and after. A DELETE removes the entry and both keys revert to
+         *     the file. The rest of `[telemetry.anomaly]` stays in the file. Admins only; never for agent
+         *     tools.
+         */
+        put: operations["put_anomaly_settings"];
+        post?: never;
+        /**
+         * Revert the anomaly switches to the configuration file (OBS-047).
+         * @description Removes the stored `disabled_kinds` and `volume_floor` so the configuration file's values (or
+         *     the defaults) apply again on every node. Admins only; returns 404 when no entry is stored.
+         */
+        delete: operations["delete_anomaly_settings"];
         options?: never;
         head?: never;
         patch?: never;
@@ -4443,6 +4478,12 @@ export interface components {
              */
             kind: string;
             /**
+             * @description REQ: OBS-047 — this kind of finding is switched off on the node that answered
+             *     (`disabled_kinds`): the finding was raised before it was, and stays listed. Absent when the
+             *     kind is on. In a cluster it follows the answering node's settings.
+             */
+            kindDisabled?: boolean;
+            /**
              * @description REQ: OBS-038 (ADR-161) — the anomaly mute (its name) that matched this finding when it
              *     was created. A muted finding is kept and listed, but not counted in
              *     `telltale_anomalies_total`, the sidebar badge, or the `anomaly` alert rule. Absent when no
@@ -7165,6 +7206,12 @@ export interface components {
                  * @example domain_volume
                  */
                 kind: string;
+                /**
+                 * @description REQ: OBS-047 — this kind of finding is switched off on the node that answered
+                 *     (`disabled_kinds`): the finding was raised before it was, and stays listed. Absent when the
+                 *     kind is on. In a cluster it follows the answering node's settings.
+                 */
+                kindDisabled?: boolean;
                 /**
                  * @description REQ: OBS-038 (ADR-161) — the anomaly mute (its name) that matched this finding when it
                  *     was created. A muted finding is kept and listed, but not counted in
@@ -12646,6 +12693,161 @@ export interface operations {
                 };
             };
             /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    put_anomaly_settings: {
+        parameters: {
+            query?: {
+                /** @description Validate and report the change without applying it. */
+                dryRun?: boolean;
+                /**
+                 * @description REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,
+                 *     `7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the
+                 *     change would have done to those queries (`simulation`). `auto`: only when
+                 *     `[simulate] plans_by_default` is on.
+                 */
+                simulate?: string;
+                /**
+                 * @description REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).
+                 *     Default now.
+                 */
+                simulateUntil?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description Applied (or, with dryRun, what would change); `warnings` say what stays listed and what is not running. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigChange"];
+                };
+            };
+            /** @description Needs an administrator (never agent tools). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description GitOps-managed, Idempotency-Key conflict, or change in progress. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The configuration changed since the If-Match version: re-read it and retry. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A kind is unknown or listed twice, or the floor is above 65535. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_anomaly_settings: {
+        parameters: {
+            query?: {
+                /** @description Validate and report the change without applying it. */
+                dryRun?: boolean;
+                /**
+                 * @description REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,
+                 *     `7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the
+                 *     change would have done to those queries (`simulation`). `auto`: only when
+                 *     `[simulate] plans_by_default` is on.
+                 */
+                simulate?: string;
+                /**
+                 * @description REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).
+                 *     Default now.
+                 */
+                simulateUntil?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigChange"];
+                };
+            };
+            /** @description Needs an administrator (never agent tools). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No anomaly settings entry is stored. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description GitOps-managed, Idempotency-Key conflict, or change in progress. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once. */
             503: {
                 headers: {
                     [name: string]: unknown;

@@ -1278,6 +1278,11 @@ pub enum ManagedKind {
     /// REQ: API-002, OBS-010 (T59.3, ADR-292) — `[[telemetry.sink]]` (`/telemetry/sinks/{name}`):
     /// external log & SIEM shipping sink (host-path sinks stay config-file only). Admins only.
     TelemetrySink,
+    /// REQ: API-002, OBS-047 (ADR-305) — `disabled_kinds` and `volume_floor` of
+    /// `[telemetry.anomaly]` (`/anomaly-settings/default`): kinds of device anomaly finding that
+    /// record nothing, and a floor for volume findings. A partial override: the rest of the
+    /// table stays in the file. Admins only; never for agent tools.
+    AnomalySettings,
 }
 
 impl ManagedKind {
@@ -1758,6 +1763,7 @@ async fn fallback(
         config_api::put_clients_settings, config_api::delete_clients_settings,
         config_api::put_filter_settings, config_api::delete_filter_settings,
         config_api::put_kubernetes_settings, config_api::delete_kubernetes_settings,
+        config_api::put_anomaly_settings, config_api::delete_anomaly_settings,
         config_api::put_telemetry_sink, config_api::delete_telemetry_sink, config_api::test_telemetry_sink,
         system_sinks
     ),
@@ -2953,7 +2959,8 @@ async fn clients(
 /// queries it answers), with `nodes` saying which found each. Each has a stable `id` for
 /// acknowledging it (OBS-014); `acknowledged` says who did and when, and `acknowledged=false`
 /// returns only the ones nobody has. A finding an anomaly mute matched (OBS-038) is left out
-/// unless `muted=true`; it then carries `mutedBy`, the mute's name.
+/// unless `muted=true`; it then carries `mutedBy`, the mute's name. A finding of a kind that is
+/// switched off on the answering node (OBS-047) stays listed, with `kindDisabled: true`.
 #[utoipa::path(get, path = "/api/v1/analytics/anomalies", tag = "stats",
     params(AnomalyParams),
     responses((status = 200, body = Items<AnomalyFinding>, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it.")))]

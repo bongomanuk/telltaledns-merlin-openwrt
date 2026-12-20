@@ -1391,6 +1391,7 @@ mod tests {
             "/api/v1/clients-settings/default",
             "/api/v1/filter-settings/default",
             "/api/v1/kubernetes-settings/default",
+            "/api/v1/anomaly-settings/default",
         ];
         for path in paths {
             assert_eq!(required(&Method::PUT, path), Need::Forbidden, "PUT {path}");
@@ -1409,6 +1410,16 @@ mod tests {
             required(&Method::PUT, "/api/v1/alerts/rules/r1"),
             Need::Scope("config:write:alerts")
         );
+    }
+
+    // REQ: OBS-047, AGT-009 — the anomaly detector settings are an administrator's: no agent tool
+    // writes them, with any permission (the catalog has no tool for them either).
+    #[test]
+    fn agt_009_anomaly_settings_are_forbidden_for_agent_tools() {
+        let path = "/api/v1/anomaly-settings/default";
+        for method in [Method::PUT, Method::DELETE] {
+            assert_eq!(required(&method, path), Need::Forbidden, "{method} {path}");
+        }
     }
 
     // REQ: AGT-009 — the kill switch, rate limits, required reasons, group restriction.

@@ -898,11 +898,11 @@ fn ops_005_select_names_the_kinds_there_are() {
 #[test]
 fn ops_005_every_managed_kind_is_compared() {
     use ManagedKind::{
-        Access, Agents, AlertDestination, AlertRule, AlertsSettings, AnomalyMute, ClientsSettings,
-        Dnssec, Drill, Exclusions, FilterSettings, Forward, Group, Identify, KubernetesMap,
-        KubernetesSettings, List, ListenInterfaces, Local, OutboundProxy, Probe, RateLimit, Record,
-        ReverseDns, Rollout, Router, Rule, Schedule, Simulate, Slo, Special, TelemetrySink,
-        Updates, Upstream as Up, UpstreamCheck, UpstreamGroup, Zone,
+        Access, Agents, AlertDestination, AlertRule, AlertsSettings, AnomalyMute, AnomalySettings,
+        ClientsSettings, Dnssec, Drill, Exclusions, FilterSettings, Forward, Group, Identify,
+        KubernetesMap, KubernetesSettings, List, ListenInterfaces, Local, OutboundProxy, Probe,
+        RateLimit, Record, ReverseDns, Rollout, Router, Rule, Schedule, Simulate, Slo, Special,
+        TelemetrySink, Updates, Upstream as Up, UpstreamCheck, UpstreamGroup, Zone,
     };
     let all = [
         Record,
@@ -941,6 +941,7 @@ fn ops_005_every_managed_kind_is_compared() {
         ClientsSettings,
         FilterSettings,
         KubernetesSettings,
+        AnomalySettings,
         TelemetrySink,
     ];
     for k in all {

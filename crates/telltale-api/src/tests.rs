@@ -709,6 +709,7 @@ format = 1
             informational: false,
             muted_by: None,
             storm_mute: None,
+            kind_disabled: false,
             rhythm: None,
         }];
         // REQ: OBS-038 — one a mute matched: listed only with `muted=true`.
@@ -730,6 +731,7 @@ format = 1
             informational: false,
             muted_by: Some("tv-sweep".into()),
             storm_mute: None,
+            kind_disabled: false,
             rhythm: None,
         });
         self.annotate_acks(&mut v);
@@ -2531,8 +2533,9 @@ async fn api_001_openapi_is_served_and_documents_every_route() {
     // upstream_check, local, identify, alerts_settings, zones, access, agents, updates, probe,
     // drill, clients_settings, filter_settings, kubernetes_settings); 148 with OPS-005's
     // /settings/diff (ADR-287); 151 with OBS-010's /telemetry/sinks/{name},
-    // /telemetry/sinks/{name}/test, and /system/sinks (T59.3, ADR-292).
-    assert_eq!(paths.len(), 151);
+    // /telemetry/sinks/{name}/test, and /system/sinks (T59.3, ADR-292); 152 with OBS-047's
+    // /anomaly-settings/default (ADR-305).
+    assert_eq!(paths.len(), 152);
     for (path, ops) in paths {
         for (method, op) in ops.as_object().unwrap() {
             // AGT-001: every operation has a summary and a description for agents.
@@ -9421,7 +9424,7 @@ async fn clu_014_a_failover_drill_plan_is_made_and_keeps_the_config_version() {
 // ---- API-002, OPS-005, AGT-009 (ADR-284): the cluster-shared configuration endpoints.
 
 /// The settings only an administrator writes.
-const ADMIN_SETTINGS_PATHS: [&str; 9] = [
+const ADMIN_SETTINGS_PATHS: [&str; 10] = [
     "/api/v1/dnssec/default",
     "/api/v1/access/default",
     "/api/v1/agents-settings/default",
@@ -9431,6 +9434,7 @@ const ADMIN_SETTINGS_PATHS: [&str; 9] = [
     "/api/v1/clients-settings/default",
     "/api/v1/filter-settings/default",
     "/api/v1/kubernetes-settings/default",
+    "/api/v1/anomaly-settings/default",
 ];
 
 /// The settings and zones an operator writes.
@@ -9464,10 +9468,11 @@ fn from_peer(mut req: Request<Body>, ip: [u8; 4]) -> Request<Body> {
     req
 }
 
-/// REQ: API-002, AGT-009 (ADR-284) — the nine settings an administrator alone writes (`[dnssec]`,
-/// `[access]`, `[agents]`, `[updates]`, `[probe]`, `[drill]`, `[clients]`, `[filter]`,
-/// `[kubernetes]`) are refused to a viewer, an operator and an agent token (PUT and DELETE, 403, and
-/// the backend is never asked); an administrator's write reaches the backend. The settings an
+/// REQ: API-002, AGT-009, OBS-047 (ADR-284, ADR-305) — the ten settings an administrator alone writes
+/// (`[dnssec]`, `[access]`, `[agents]`, `[updates]`, `[probe]`, `[drill]`, `[clients]`, `[filter]`,
+/// `[kubernetes]`, and the switches of `[telemetry.anomaly]`) are refused to a viewer, an operator
+/// and an agent token (PUT and DELETE, 403, and the backend is never asked); an administrator's
+/// write reaches the backend. The settings an
 /// operator writes are refused to a viewer and an agent token, and reach the backend from an
 /// operator.
 #[tokio::test]
@@ -9517,6 +9522,29 @@ async fn api_002_the_admin_only_settings_are_refused_below_admin() {
         backend.writes().len(),
         2 * (ADMIN_SETTINGS_PATHS.len() + OPERATOR_SETTINGS_PATHS.len())
     );
+}
+
+/// REQ: OBS-047, API-006 (ADR-305) — an administrator's write and removal of the anomaly detector
+/// settings are in the audit log, by what they change (`anomaly_settings.put` and
+/// `anomaly_settings.delete`), and each carries the name of the settings, not their content.
+#[tokio::test]
+async fn obs_047_the_write_is_audited() {
+    let backend = Arc::new(RemoveBackend::new());
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let path = "/api/v1/anomaly-settings/default";
+    for (method, action) in [
+        ("PUT", "anomaly_settings.put"),
+        ("DELETE", "anomaly_settings.delete"),
+    ] {
+        let (s, _, v) = send(&app, write_as(&app.bearer, method, path)).await;
+        assert_eq!(s, StatusCode::OK, "{method}: {v}");
+        let audit = app
+            .auth
+            .state()
+            .audit_page(None, 10, Some(action), None)
+            .unwrap();
+        assert_eq!(audit.len(), 1, "{action}: {audit:?}");
+    }
 }
 
 /// A backend that answers every managed write the way a cluster whose configuration comes from Git

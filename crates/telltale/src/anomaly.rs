@@ -469,6 +469,70 @@ mod tests {
         assert_eq!(a.findings_with_rhythm().len(), 2);
     }
 
+    /// A finding as the API lists it, of `kind`.
+    fn listed(kind: &str) -> telltale_api::model::AnomalyFinding {
+        telltale_api::model::AnomalyFinding {
+            id: kind.into(),
+            kind: kind.into(),
+            client: "192.0.2.9".into(),
+            client_name: None,
+            domain: None,
+            window_start: "2026-10-17T03:00:00.000Z".into(),
+            window_seconds: 3600,
+            observed: 40.0,
+            baseline: 1.0,
+            spread: 1.0,
+            threshold: 10.0,
+            detail: String::new(),
+            nodes: Vec::new(),
+            acknowledged: None,
+            rhythm: None,
+            informational: false,
+            muted_by: None,
+            storm_mute: None,
+            kind_disabled: false,
+        }
+    }
+
+    /// REQ: OBS-047 (ADR-305) — open findings of a switched-off kind stay listed and are marked
+    /// `kindDisabled`; the mark follows the answering node's settings, so a finding another node
+    /// carried as disabled (or not) is set again here, and switching the kind back on clears it.
+    #[test]
+    fn obs_047_open_findings_of_a_switched_off_kind_stay_listed_and_are_marked() {
+        use crate::api_backend::mark_kind_disabled;
+        let (_dir, a) = started(&Config::default());
+        storm(&a, 1_790_000_000 / 86_400 * 86_400 + 600);
+        let mut items = vec![listed("nxdomain_storm"), listed("drift")];
+        mark_kind_disabled(&mut items, Some(&a));
+        assert_eq!(
+            items.iter().map(|f| f.kind_disabled).collect::<Vec<_>>(),
+            [false, false]
+        );
+        a.reconfigure(&with_off(&[AnomalyKind::NxdomainStorm], 0));
+        assert_eq!(a.findings_with_rhythm().len(), 1, "it stays listed");
+        // One carried a stale `true` from another node: the answering node's settings win, both ways.
+        items[1].kind_disabled = true;
+        mark_kind_disabled(&mut items, Some(&a));
+        assert_eq!(
+            items.iter().map(|f| f.kind_disabled).collect::<Vec<_>>(),
+            [true, false]
+        );
+        // Back on: the mark is gone.
+        a.reconfigure(&Config::default());
+        mark_kind_disabled(&mut items, Some(&a));
+        assert!(items.iter().all(|f| !f.kind_disabled));
+        // No engine on this node (detection is off): nothing is marked.
+        items[0].kind_disabled = true;
+        mark_kind_disabled(&mut items, None);
+        assert!(items.iter().all(|f| !f.kind_disabled));
+        // The flag is left out of the JSON when false (a client that does not know it sees no change).
+        let v = serde_json::to_value(&items[0]).unwrap();
+        assert!(v.get("kindDisabled").is_none(), "{v}");
+        items[0].kind_disabled = true;
+        let v = serde_json::to_value(&items[0]).unwrap();
+        assert_eq!(v["kindDisabled"], true, "{v}");
+    }
+
     /// REQ: OBS-047 (ADR-305) — state saved by a run with a kind off carries no setting, so a start
     /// takes the switch from the configuration, not from the file: off at the first start, on at
     /// the second.
