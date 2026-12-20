@@ -6006,6 +6006,17 @@ async fn obs_047_put_anomaly_settings_validates_and_plans() {
         assert_eq!(e.status, 422, "{body}: {e:?}");
         assert!(e.detail.contains(key), "{body}: {}", e.detail);
     }
+    // A negative, fractional or text floor is refused too (the body is typed).
+    for body in [
+        json!({ "volume_floor": -1 }),
+        json!({ "volume_floor": 2.5 }),
+        json!({ "volume_floor": "500" }),
+    ] {
+        let e = anomaly_write(&n, Some(body.clone()), true)
+            .await
+            .unwrap_err();
+        assert_eq!(e.status, 422, "{body}: {e:?}");
+    }
     let ok = anomaly_write(
         &n,
         Some(json!({ "disabled_kinds": ["drift"], "volume_floor": 500 })),

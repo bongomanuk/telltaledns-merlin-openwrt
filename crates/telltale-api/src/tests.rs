@@ -9526,7 +9526,8 @@ async fn api_002_the_admin_only_settings_are_refused_below_admin() {
 
 /// REQ: OBS-047, API-006 (ADR-305) — an administrator's write and removal of the anomaly detector
 /// settings are in the audit log, by what they change (`anomaly_settings.put` and
-/// `anomaly_settings.delete`), and each carries the name of the settings, not their content.
+/// `anomaly_settings.delete`), on the target `default`, with the answer's before and after (as for
+/// every other setting) in the detail.
 #[tokio::test]
 async fn obs_047_the_write_is_audited() {
     let backend = Arc::new(RemoveBackend::new());
@@ -9544,6 +9545,11 @@ async fn obs_047_the_write_is_audited() {
             .audit_page(None, 10, Some(action), None)
             .unwrap();
         assert_eq!(audit.len(), 1, "{action}: {audit:?}");
+        assert_eq!(audit[0].target, "default", "{action}: {audit:?}");
+        assert!(
+            audit[0].detail.contains("\"before\"") && audit[0].detail.contains("\"after\""),
+            "{action}: {audit:?}"
+        );
     }
 }
 

@@ -3128,6 +3128,7 @@ pub struct AnomalyConfig {
     /// REQ: OBS-047 (ADR-305) — queries in an hour below which a `rate_spike` or `domain_volume`
     /// finding is not raised, whatever the device's baseline says (0 to 65535). It can only raise
     /// the built-in minimums of 300 and 200; 0 leaves them as they are.
+    #[schemars(range(max = 65535))]
     pub volume_floor: u32,
 }
 

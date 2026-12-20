@@ -10971,6 +10971,22 @@ mod keep_in_git_tests {
         let gone = keep_in_git(ManagedKind::AnomalySettings, "default", None, Some(&body));
         assert!(gone.contains("Nothing to change in Git"), "{gone}");
     }
+
+    /// REQ: DNS-014, OBS-047 — the text for staged-rollout settings names the nested table
+    /// `[cluster.rollout]` (it named a table called `"cluster.rollout"`, which no configuration
+    /// reads, before the nested sections were written as nested tables).
+    #[test]
+    fn dns_014_the_git_text_for_rollout_names_cluster_rollout() {
+        let body = serde_json::json!({ "bake_secs": 120 });
+        let text = keep_in_git(ManagedKind::Rollout, "default", Some(&body), Some(&body));
+        let doc: toml::Table = text.parse().unwrap();
+        assert_eq!(doc.len(), 1, "{text}");
+        assert_eq!(
+            doc["cluster"]["rollout"]["bake_secs"].as_integer(),
+            Some(120),
+            "{text}"
+        );
+    }
 }
 
 #[cfg(test)]
