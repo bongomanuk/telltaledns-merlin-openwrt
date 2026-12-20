@@ -244,6 +244,15 @@ pub(crate) fn build_candidate(cfg: &Config) -> Result<(Arc<Router>, Policy), Vec
 
 /// REQ: DNS-018 (T7.22) — `[[zone]]`: each zone's file and records, most specific first.
 pub(crate) fn load_zones(cfg: &Config) -> Result<Vec<crate::pipeline::Zone>, Vec<String>> {
+    load_zones_in(cfg, telltale_policy::cluster_names())
+}
+
+/// [`load_zones`] over `names`, the registry the zones that take names from Kubernetes register
+/// in (the process's own, but for a test's).
+pub(crate) fn load_zones_in(
+    cfg: &Config,
+    names: &telltale_policy::ClusterNames,
+) -> Result<Vec<crate::pipeline::Zone>, Vec<String>> {
     let mut zones = Vec::new();
     let mut errors = Vec::new();
     for (i, z) in cfg.zone.iter().enumerate() {
@@ -281,6 +290,26 @@ pub(crate) fn load_zones(cfg: &Config) -> Result<Vec<crate::pipeline::Zone>, Vec
         }
         info!(zone = %z.name.as_str(), records = data.len(), "zone loaded");
         let (soa, ns) = apex_soa_ns(&apex, &apex_records, z.negative_ttl);
+        // REQ: DNS-023 (ADR-306) — a zone that takes names from Kubernetes answers from a slot of
+        // the process's registry: its own records, and the names of the last table (kept across
+        // a reload), merged away from the query path.
+        let live = z.kubernetes.as_ref().map(|k| {
+            let key = telltale_policy::ZoneKey::new(
+                z.name.as_str(),
+                z.groups.iter().map(telltale_config::SafeString::as_str),
+            );
+            let slot = names.register(key, k.ttl, data.clone());
+            let v = slot.view();
+            if v.hidden > 0 {
+                info!(
+                    zone = %z.name.as_str(),
+                    hidden = v.hidden,
+                    "names from Kubernetes are hidden by the zone's own records"
+                );
+            }
+            drop(v);
+            slot
+        });
         zones.push(crate::pipeline::Zone {
             apex,
             data,
@@ -289,6 +318,7 @@ pub(crate) fn load_zones(cfg: &Config) -> Result<Vec<crate::pipeline::Zone>, Vec
             soa,
             ns,
             ttl,
+            live,
         });
     }
     if !errors.is_empty() {

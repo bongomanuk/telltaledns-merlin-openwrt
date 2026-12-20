@@ -1309,17 +1309,24 @@ pub(crate) fn answered_early(
             }
             // REQ: DNS-018 — an authoritative zone this client's groups see answers before
             // any filtering (the pipeline's `zone_hit`).
-            if let Some(z) = policy.zones.iter().find(|z| {
-                q.qname.is_subdomain_of(&z.apex)
-                    && (z.groups.is_empty() || z.groups.iter().any(|g| groups.contains(g)))
-            }) {
-                return Err((
-                    Outcome::Local,
-                    format!(
+            if let Some(z) = policy.zone_for(&q.qname, groups) {
+                // REQ: DNS-023 (ADR-306) — fixed sentences, no object names.
+                let state = z.state(&q.qname);
+                let text = match (state, &z.live) {
+                    (crate::pipeline::ZoneState::NotReady, _) => format!(
+                        "the authoritative zone {} has not received its Kubernetes names yet: a name it does not hold gets SERVFAIL",
+                        z.apex.display()
+                    ),
+                    (_, Some(slot)) if slot.is_cluster_name(&q.qname) => format!(
+                        "answered from the authoritative zone {}: a name taken from Kubernetes routes (local data, never filtered)",
+                        z.apex.display()
+                    ),
+                    _ => format!(
                         "answered from the authoritative zone {} (local data, never filtered)",
                         z.apex.display()
                     ),
-                ));
+                };
+                return Err((Outcome::Local, text));
             }
             return Ok(special);
         }

@@ -8,7 +8,7 @@ use telltale_filter::parse::ListOptions;
 use telltale_filter::snapshot::Snapshot;
 use telltale_net::{QueryHandler, RequestMeta, Response, Transport};
 use telltale_policy::LocalData;
-use telltale_proto::{EdnsOut, rtype};
+use telltale_proto::{EdnsOut, rcode, rtype, summarize};
 use telltale_upstream::Router;
 
 use super::*;
@@ -669,6 +669,92 @@ value = "10.10.0.5"
         ask(&p, &sources, "intranet.corp.example", "10.0.0.9").outcome,
         Outcome::Resolved
     );
+}
+
+/// REQ: DNS-023 (ADR-306) — Explain says what the pipeline does with a zone that takes names from
+/// Kubernetes: before its first table a name it does not hold is SERVFAIL (a fixed sentence),
+/// after it a cluster name is answered from Kubernetes routes and a missing name is NXDOMAIN, and
+/// the pipeline's answer is the one Explain describes each time.
+#[test]
+fn dns_023_explain_and_the_pipeline_agree() {
+    let extra = "[kubernetes.gateway_api]\nenabled = true\n\
+        [[zone]]\nname = \"k.example\"\n[zone.kubernetes]\ngateway_classes = [\"lan\"]\n\
+        [[zone.record]]\nname = \"static.k.example\"\ntype = \"A\"\nvalue = \"192.0.2.99\"\n";
+    let cfg = telltale_config::Loader::new()
+        .toml_str("t.toml", format!("{CONFIG}{extra}"))
+        .env(Vec::<(String, String)>::new())
+        .load()
+        .unwrap()
+        .config;
+    let reg = telltale_policy::ClusterNames::new();
+    let (local, _) = LocalData::from_config(&cfg);
+    let mut policy = Policy::from_config(&cfg, local);
+    policy.zones = Arc::new(crate::server::load_zones_in(&cfg, &reg).unwrap());
+    let p = Pipeline::new(
+        Settings::default(),
+        Arc::new(Cache::new(CachePolicy::default())),
+        Arc::new(Router::from_config(&cfg).unwrap()),
+        policy,
+    );
+    let sources = HashMap::new();
+    let client = "10.0.4.5";
+    let rcode_of = |name: &str| {
+        summarize(&served(&p, name, client).expect("answered at once"))
+            .unwrap()
+            .rcode
+    };
+    // Before the first table.
+    let e = ask(&p, &sources, "app.k.example", client);
+    assert_eq!(e.outcome, Outcome::Local, "{}", e.summary);
+    assert!(
+        e.summary.contains("has not received its Kubernetes names"),
+        "{}",
+        e.summary
+    );
+    assert!(e.summary.contains("SERVFAIL"), "{}", e.summary);
+    assert_eq!(rcode_of("app.k.example"), rcode::SERVFAIL);
+    let e = ask(&p, &sources, "static.k.example", client);
+    assert!(!e.summary.contains("Kubernetes"), "{}", e.summary);
+    assert_eq!(rcode_of("static.k.example"), rcode::NOERROR);
+    // After it.
+    reg.set(
+        vec![(
+            telltale_policy::ZoneKey::new("k.example", Vec::<String>::new()),
+            vec![telltale_policy::ClusterName {
+                name: "app.k.example".into(),
+                target: telltale_policy::ClusterTarget::Addrs(vec!["192.0.2.10".parse().unwrap()]),
+            }],
+        )],
+        true,
+    );
+    let e = ask(&p, &sources, "app.k.example", client);
+    assert!(
+        e.summary.contains("taken from Kubernetes routes"),
+        "{}",
+        e.summary
+    );
+    assert!(contains(
+        &served(&p, "app.k.example", client).unwrap(),
+        &[192, 0, 2, 10]
+    ));
+    let e = ask(&p, &sources, "static.k.example", client);
+    assert!(
+        !e.summary.contains("taken from Kubernetes"),
+        "{}",
+        e.summary
+    );
+    let e = ask(&p, &sources, "nope.k.example", client);
+    assert_eq!(e.outcome, Outcome::Local, "{}", e.summary);
+    assert_eq!(rcode_of("nope.k.example"), rcode::NXDOMAIN);
+    // No fixed sentence carries a name from the cluster.
+    for name in ["app.k.example", "nope.k.example"] {
+        assert!(
+            !ask(&p, &sources, name, client)
+                .summary
+                .contains("192.0.2.10"),
+            "{name}"
+        );
+    }
 }
 
 /// REQ: FLT-013, FLT-014, FLT-011 — list `$dnsrewrite` rules (which win over blocking), the
