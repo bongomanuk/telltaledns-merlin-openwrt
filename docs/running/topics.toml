@@ -45,12 +45,14 @@ heading = "Error responses"
 [[page]]
 file = "install-and-operate"
 title = "Installing and operating"
-description = "The container image, Raspberry Pi and Linux, moving in from Pi-hole or Technitium, updates, backups, the support package, reload and stop."
+description = "The container image, Raspberry Pi and Linux, Unraid and OpenWrt, moving in from Pi-hole or Technitium, updates, backups, the support package, reload and stop."
 order = 1
-moved = false
+moved = true
 sections = [
   "Container image",
   "Raspberry Pi and Linux",
+  "Unraid",
+  "OpenWrt",
   "Seeing real client IPs",
   "Moving from Pi-hole",
   "Moving from Technitium",
@@ -76,7 +78,7 @@ file = "encrypted-dns-and-upstreams"
 title = "Encrypted DNS, upstreams and DNSSEC"
 description = "Encrypted DNS for your devices, upstream servers and presets, recursive resolution, routing and DNSSEC validation."
 order = 3
-moved = false
+moved = true
 sections = [
   "Upstream presets",
   "Encrypted DNS for your devices (DoT, DoH, and DoQ)",
@@ -139,7 +141,7 @@ file = "cluster"
 title = "Running a cluster"
 description = "Clusters, failover and upgrading a cluster."
 order = 8
-moved = false
+moved = true
 sections = ["Clusters", "Upgrading from the cluster"]
 
 [[page]]
