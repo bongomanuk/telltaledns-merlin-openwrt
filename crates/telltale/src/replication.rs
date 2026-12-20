@@ -441,7 +441,35 @@ fn merged(file: &Config, m: &ClusterManifest) -> Result<Config, String> {
         data_dir(file),
         &telltale_config::shared::dropped_local_sinks(file, &shared),
     );
+    warn_anomaly_replaced_once(
+        data_dir(file),
+        &telltale_config::shared::replaced_local_anomaly(file, &shared),
+    );
     Ok(out)
+}
+
+/// REQ: OBS-047, CLU-003 (ADR-305) — says, once per set of keys, which of this node's own
+/// `[telemetry.anomaly]` keys (`disabled_kinds`, `volume_floor`) the primary's replaced. An empty
+/// set says nothing, but is remembered.
+fn warn_anomaly_replaced_once(dir: &Path, replaced: &[&'static str]) {
+    static LAST: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, Vec<&'static str>>>> =
+        std::sync::LazyLock::new(std::sync::Mutex::default);
+    {
+        let mut last = LAST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.get(dir).is_some_and(|l| l == replaced) {
+            return;
+        }
+        last.insert(dir.to_path_buf(), replaced.to_vec());
+    }
+    if replaced.is_empty() {
+        return;
+    }
+    warn!(
+        keys = ?replaced,
+        "this node's configuration file sets [telemetry.anomaly] keys that the cluster's primary shares, so the primary's values are used here"
+    );
 }
 
 /// REQ: OBS-010, CLU-006 (ADR-292) — says, once per set of names, which of this node's own
@@ -3277,5 +3305,23 @@ mod tests {
             plugins_news(a.path(), (1, 10), &out),
             "named again after a version without"
         );
+    }
+
+    /// REQ: OBS-047, CLU-003 (ADR-305) — the replica says once, per set of keys, that the primary's
+    /// `[telemetry.anomaly]` keys replaced values of its own file; the same set again, or none, says
+    /// nothing.
+    #[test]
+    fn obs_047_a_replica_says_once_that_the_primary_replaced_its_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = |keys: &[&'static str]| {
+            crate::test_log::said(|| warn_anomaly_replaced_once(dir.path(), keys)).1
+        };
+        let first = said(&["disabled_kinds"]);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0].0, tracing::Level::WARN);
+        assert!(first[0].1.contains("disabled_kinds"), "{}", first[0].1);
+        assert!(said(&["disabled_kinds"]).is_empty(), "the same set again");
+        assert!(said(&[]).is_empty(), "none says nothing");
+        assert_eq!(said(&["disabled_kinds", "volume_floor"]).len(), 1);
     }
 }
