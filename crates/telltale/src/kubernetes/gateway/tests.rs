@@ -88,7 +88,7 @@ fn lan(addrs: &[(&str, &str)]) -> Object {
 
 fn ips(t: &Target) -> Vec<String> {
     match t {
-        Target::Ips(v) => v.iter().map(ToString::to_string).collect(),
+        Target::Addrs(v) => v.iter().map(ToString::to_string).collect(),
         Target::Cname(c) => vec![format!("CNAME {c}")],
     }
 }
@@ -564,4 +564,643 @@ fn dns_023_the_rebuild_work_is_bounded() {
     let built = build(&model(vec![big], routes), &all, None);
     assert_eq!(skipped(&built, Skip::Dropped), 1);
     assert_eq!(built.names.len(), 16);
+}
+
+// REQ: DNS-023 — a Gateway that reports no address keeps answering with its last addresses for ten
+// minutes (counted), then its names go (counted as no address); a Gateway that has addresses
+// again, or is deleted, holds nothing.
+#[test]
+fn dns_023_a_gateway_that_reports_no_address_holds_its_names_for_ten_minutes() {
+    let t0 = 1_000_000;
+    let host = [("h", "*.home.example", 443)];
+    let on = || vec![parent("gw", "g", "h")];
+    let mut m = Model::default();
+    m.apply_at(
+        Kind::Gateway,
+        gw("gw", "g", "c", &host, &[("", "192.0.2.7")]),
+        false,
+        t0,
+    );
+    m.apply_at(
+        Kind::Http,
+        route("r", &["x.home.example"], on(), on()),
+        false,
+        t0,
+    );
+    // The address list is emptied at t0 + 100.
+    m.apply_at(
+        Kind::Gateway,
+        gw("gw", "g", "c", &host, &[]),
+        false,
+        t0 + 100,
+    );
+    let at = |t: u64| build_at(&m, &all, None, t);
+    let held = at(t0 + 200);
+    assert_eq!(ips(&held.names["x.home.example"]), ["192.0.2.7"]);
+    assert_eq!(skipped(&held, Skip::AddressHeld), 1);
+    assert_eq!(
+        skipped(&at(t0 + 700), Skip::AddressHeld),
+        1,
+        "ten minutes in"
+    );
+    let gone = at(t0 + 701);
+    assert!(gone.names.is_empty());
+    assert_eq!(skipped(&gone, Skip::NoAddress), 1);
+    assert_eq!(skipped(&gone, Skip::AddressHeld), 0);
+    // The hold is dropped by the watcher's pass, which says names must be built again.
+    assert!(m.expire(t0 + 701));
+    assert!(!m.expire(t0 + 702));
+    // Addresses again: the new ones, nothing held.
+    m.apply_at(
+        Kind::Gateway,
+        gw("gw", "g", "c", &host, &[("", "192.0.2.8")]),
+        false,
+        t0 + 800,
+    );
+    let back = build_at(&m, &all, None, t0 + 801);
+    assert_eq!(ips(&back.names["x.home.example"]), ["192.0.2.8"]);
+    assert_eq!(skipped(&back, Skip::AddressHeld), 0);
+    // A deleted Gateway holds nothing, and a new one with no address starts with nothing.
+    m.apply_at(
+        Kind::Gateway,
+        gw("gw", "g", "c", &host, &[]),
+        false,
+        t0 + 900,
+    );
+    m.apply_at(
+        Kind::Gateway,
+        gw("gw", "g", "c", &host, &[]),
+        true,
+        t0 + 901,
+    );
+    m.apply_at(
+        Kind::Gateway,
+        gw("gw", "g", "c", &host, &[]),
+        false,
+        t0 + 902,
+    );
+    assert!(build_at(&m, &all, None, t0 + 903).names.is_empty());
+    // A list replaces the Gateways and the holds of those it no longer has.
+    m.apply_at(
+        Kind::Gateway,
+        gw("gw", "g", "c", &host, &[("", "192.0.2.9")]),
+        false,
+        t0 + 910,
+    );
+    m.replace_at(Kind::Gateway, vec![], t0 + 920);
+    assert!(m.held.is_empty());
+}
+
+fn json_object(text: &str) -> Object {
+    serde_json::from_str(text).unwrap()
+}
+
+/// The reporter's shape: a LAN Gateway with one `IPAddress`, the VPN Gateway with a `Hostname`
+/// first and then an `IPAddress` (the IP has to win), and another controller's public Gateway.
+fn reporter_gateways() -> Vec<Object> {
+    let listeners = |extra: &str| {
+        format!(
+            r#""listeners":[{{"name":"http","port":80}},{{"name":"https","hostname":"*.home.example","port":443}},
+            {{"name":"https-apex","hostname":"home.example","port":443}}{extra}]"#
+        )
+    };
+    vec![
+        json_object(&format!(
+            r#"{{"metadata":{{"name":"lan-site-a","namespace":"gateways"}},"spec":{{"gatewayClassName":"lan-site-a",{}}},
+            "status":{{"addresses":[{{"type":"IPAddress","value":"192.168.1.10"}}]}}}}"#,
+            listeners("")
+        )),
+        json_object(&format!(
+            r#"{{"metadata":{{"name":"vpn","namespace":"gateways"}},"spec":{{"gatewayClassName":"vpn",{}}},
+            "status":{{"addresses":[{{"type":"Hostname","value":"vpn-gateway.tailnet.example"}},{{"type":"IPAddress","value":"100.64.0.10"}}]}}}}"#,
+            listeners(r#",{"name":"https-other-domain","hostname":"*.other.example","port":443}"#)
+        )),
+        json_object(&format!(
+            r#"{{"metadata":{{"name":"public","namespace":"gateways"}},"spec":{{"gatewayClassName":"public",{}}},
+            "status":{{"addresses":[{{"type":"IPAddress","value":"203.0.113.9"}}]}}}}"#,
+            listeners("")
+        )),
+    ]
+}
+
+/// A route attached to the three Gateways at `section`, each accepted by its own controller (the
+/// status entries as the reporter's cluster writes them, `controllerName` and all).
+fn reporter_route(name: &str, host: &str, section: &str) -> Object {
+    let refs = ["lan-site-a", "vpn", "public"];
+    let spec: Vec<String> = refs
+        .iter()
+        .map(|g| {
+            format!(
+                r#"{{"group":"gateway.networking.k8s.io","kind":"Gateway","name":"{g}","namespace":"gateways","sectionName":"{section}"}}"#
+            )
+        })
+        .collect();
+    let status: Vec<String> = refs
+        .iter()
+        .map(|g| {
+            let controller = if *g == "public" {
+                "gateway.envoyproxy.io/gatewayclass-controller"
+            } else {
+                "io.cilium/gateway-controller"
+            };
+            format!(
+                r#"{{"controllerName":"{controller}","parentRef":{{"group":"gateway.networking.k8s.io","kind":"Gateway","name":"{g}","namespace":"gateways","sectionName":"{section}"}},
+                "conditions":[{{"type":"Accepted","status":"True","reason":"Accepted"}},{{"type":"ResolvedRefs","status":"True"}}]}}"#
+            )
+        })
+        .collect();
+    json_object(&format!(
+        r#"{{"metadata":{{"name":"{name}","namespace":"apps"}},"spec":{{"hostnames":["{host}"],"parentRefs":[{}]}},"status":{{"parents":[{}]}}}}"#,
+        spec.join(","),
+        status.join(",")
+    ))
+}
+
+fn sel(apex: &str, groups: &[&str], classes: &[&str], gateways: &[&str]) -> ZoneSel {
+    ZoneSel {
+        key: telltale_policy::ZoneKey::new(apex, groups.iter().copied()),
+        classes: classes.iter().map(|s| (*s).to_owned()).collect(),
+        gateways: gateways.iter().map(|s| (*s).to_owned()).collect(),
+    }
+}
+
+// REQ: DNS-023 — one table per zone from the reporter's shapes: the same name answers with each
+// zone's own Gateway (the VPN's IP wins over its hostname), the apex answers beside the zone's
+// SOA and NS, the `http` redirect route adds nothing new, another controller's Gateway is not
+// read for a zone that does not select it, and a zone with nothing still has an (empty) entry.
+#[test]
+fn dns_023_each_zone_gets_its_own_gateways_names() {
+    let mut m = Model::default();
+    for g in reporter_gateways() {
+        m.apply(Kind::Gateway, g, false);
+    }
+    for r in [
+        reporter_route("app-https", "app.home.example", "https"),
+        reporter_route("app-redirect", "app.home.example", "http"),
+        reporter_route("apex", "home.example", "https-apex"),
+    ] {
+        m.apply(Kind::Http, r, false);
+    }
+    let zones = [
+        sel("home.example", &["lan"], &["lan-site-a"], &[]),
+        sel("home.example", &["vpn"], &[], &["gateways/vpn"]),
+        sel("other.example", &[], &["lan-site-a"], &[]),
+    ];
+    let t = zone_tables(&m, &zones, 1);
+    assert_eq!(t.tables.len(), 3);
+    let table = |i: usize| -> BTreeMap<String, Vec<String>> {
+        t.tables[i]
+            .1
+            .iter()
+            .map(|n| (n.name.clone(), ips(&n.target)))
+            .collect()
+    };
+    let lan = table(0);
+    assert_eq!(lan["app.home.example"], ["192.168.1.10"]);
+    assert_eq!(lan["home.example"], ["192.168.1.10"], "the apex answers");
+    assert_eq!(lan.len(), 2, "{lan:?}");
+    let vpn = table(1);
+    assert_eq!(vpn["app.home.example"], ["100.64.0.10"], "the IP wins");
+    assert_eq!(vpn["home.example"], ["100.64.0.10"]);
+    assert!(table(2).is_empty(), "nothing is under other.example");
+    assert!(t.skipped[Skip::OutsideZone as usize] > 0);
+    assert_eq!(t.skipped[Skip::NotAccepted as usize], 0);
+    // The `public` Gateway is accepted but never selected: its address is nowhere.
+    assert!(
+        t.tables
+            .iter()
+            .flat_map(|(_, v)| v)
+            .all(|n| !ips(&n.target).contains(&"203.0.113.9".to_owned()))
+    );
+}
+
+// REQ: DNS-023 — all zones together keep at most 2,000 names; the rest are dropped and counted.
+#[test]
+fn dns_023_names_in_all_zones_are_capped() {
+    let g = gw(
+        "gw",
+        "g",
+        "c",
+        &[("h", "*.z.example", 443)],
+        &[("", "192.0.2.1")],
+    );
+    let mut m = Model::default();
+    m.apply(Kind::Gateway, g, false);
+    for n in 0..150 {
+        let hosts: Vec<String> = (0..16).map(|k| format!("h{n}-{k}.z.example")).collect();
+        let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
+        let one = || vec![parent("gw", "g", "h")];
+        m.apply(
+            Kind::Http,
+            route(&format!("r{n}"), &hosts, one(), one()),
+            false,
+        );
+    }
+    let zones = [
+        sel("z.example", &[], &["c"], &[]),
+        sel("y.example", &[], &["c"], &[]),
+    ];
+    let t = zone_tables(&m, &zones, 1);
+    assert_eq!(t.tables[0].1.len(), MAX_NAMES);
+    assert_eq!(t.tables[1].1.len(), 0);
+    assert_eq!(t.skipped[Skip::Dropped as usize], 2_400 - MAX_NAMES as u64);
+}
+
+// REQ: DNS-023 — the Gateway API's own limits: a route lists at most 16 hostnames and 32 parent
+// references, a reference listed twice counts once; the rest are dropped and counted.
+#[test]
+fn dns_023_the_gateway_api_limits_are_kept() {
+    let g = gw(
+        "gw",
+        "g",
+        "c",
+        &[("h", "*.z.example", 443)],
+        &[("", "192.0.2.1")],
+    );
+    let hosts: Vec<String> = (0..20).map(|k| format!("h{k}.z.example")).collect();
+    let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
+    let one = || vec![parent("gw", "g", "h")];
+    let mut twice = one();
+    twice.extend(one());
+    let m = model(
+        vec![g.clone()],
+        vec![route("r", &hosts, twice.clone(), twice)],
+    );
+    let b = build(&m, &all, None);
+    assert_eq!(b.names.len(), 16);
+    assert_eq!(
+        skipped(&b, Skip::Dropped),
+        1,
+        "one route with too many hostnames"
+    );
+    // 40 parent references that differ in their section name: the first 32 count.
+    let many: Vec<Parent> = (0..40)
+        .map(|n| parent("gw", "g", &format!("s{n}")))
+        .collect();
+    let m = model(
+        vec![gw(
+            "gw",
+            "g",
+            "c",
+            &[("s0", "a.z.example", 443)],
+            &[("", "192.0.2.1")],
+        )],
+        vec![route("r", &["a.z.example"], many.clone(), many)],
+    );
+    let b = build(&m, &all, None);
+    assert_eq!(skipped(&b, Skip::Dropped), 1);
+}
+
+// ---- The passes of the watcher ----
+
+fn zone_a() -> ZoneSel {
+    sel("home.example", &[], &["lan-a"], &[])
+}
+
+fn lan_model(listed: &[Kind]) -> Model {
+    let mut m = Model::default();
+    m.apply(
+        Kind::Gateway,
+        gw(
+            "gateways",
+            "lan",
+            "lan-a",
+            &[("https", "*.home.example", 443)],
+            &[("IPAddress", "192.168.1.10")],
+        ),
+        false,
+    );
+    m.apply(
+        Kind::Http,
+        route(
+            "app",
+            &["app.home.example"],
+            vec![parent("gateways", "lan", "https")],
+            vec![parent("gateways", "lan", "https")],
+        ),
+        false,
+    );
+    for k in listed {
+        m.listed[*k as usize] = true;
+    }
+    m
+}
+
+// REQ: DNS-023 — a pass puts a table in use only once every kind asked for has been listed (a
+// 404 counts: the CRD is not installed), is skipped while nothing changed, follows a change of
+// the zones, and turns a held address list into a rebuild when its time is up.
+#[test]
+fn dns_023_a_pass_applies_a_table_only_from_complete_lists() {
+    let names = telltale_policy::ClusterNames::new();
+    let kube = Kube::default();
+    let zone = zone_a();
+    let slot = names.register(zone.key.clone(), 60, telltale_policy::LocalData::default());
+    let kinds = [Kind::Gateway, Kind::Http, Kind::Grpc];
+    let zones = [zone.clone()];
+    let mut applied = Applied::default();
+    // Gateways and HTTP routes listed, the gRPC list not yet: counted, nothing in use.
+    let model = Mutex::new(lan_model(&[Kind::Gateway, Kind::Http]));
+    refresh(&model, &kube, &names, &zones, &kinds, &mut applied, 100);
+    assert!(!names.is_ready(&zone.key));
+    assert!(!slot.view().ready);
+    let st = kube.gateway.lock().unwrap().clone();
+    assert!(st.enabled);
+    assert_eq!((st.gateways, st.routes, st.names), (1, 1, 1));
+    // The 404 of the gRPC kind completes it.
+    model
+        .lock()
+        .unwrap()
+        .replace_at(Kind::Grpc, Vec::new(), 101);
+    refresh(&model, &kube, &names, &zones, &kinds, &mut applied, 101);
+    assert!(names.is_ready(&zone.key));
+    let v = slot.view();
+    assert!(v.ready);
+    assert_eq!(v.names, 1);
+    drop(v);
+    // Nothing changed: the pass does not build (a changed table would show in the registry).
+    names.clear();
+    refresh(&model, &kube, &names, &zones, &kinds, &mut applied, 102);
+    assert!(!names.is_ready(&zone.key), "skipped, not built again");
+    // A zone that selects other classes is a change.
+    let other = [sel("home.example", &[], &["vpn"], &[])];
+    refresh(&model, &kube, &names, &other, &kinds, &mut applied, 103);
+    assert_eq!(names.names_for(&other[0].key), 0);
+    assert!(names.is_ready(&other[0].key));
+    // A Gateway that lost its addresses is held, and its hold running out is a change.
+    {
+        let mut m = model.lock().unwrap();
+        let g = gw(
+            "gateways",
+            "lan",
+            "lan-a",
+            &[("https", "*.home.example", 443)],
+            &[],
+        );
+        m.apply_at(Kind::Gateway, g, false, 200);
+    }
+    refresh(&model, &kube, &names, &zones, &kinds, &mut applied, 201);
+    assert_eq!(names.names_for(&zone.key), 1, "held");
+    assert_eq!(
+        kube.gateway.lock().unwrap().skipped[Skip::AddressHeld as usize],
+        1
+    );
+    refresh(
+        &model,
+        &kube,
+        &names,
+        &zones,
+        &kinds,
+        &mut applied,
+        200 + HOLD_S + 1,
+    );
+    assert_eq!(names.names_for(&zone.key), 0, "the hold ran out");
+}
+
+// REQ: DNS-023 — a change of the kinds read forgets what a kind no longer read held, and the
+// feature turned off forgets everything, including the names in use.
+#[test]
+fn dns_023_narrowing_and_turning_off_forget_what_was_read() {
+    let names = telltale_policy::ClusterNames::new();
+    let kube = Kube::default();
+    let zone = zone_a();
+    let kinds = [Kind::Gateway, Kind::Http];
+    let mut applied = Applied::default();
+    let model = Mutex::new(lan_model(&kinds));
+    refresh(
+        &model,
+        &kube,
+        &names,
+        std::slice::from_ref(&zone),
+        &kinds,
+        &mut applied,
+        100,
+    );
+    assert_eq!(names.names_for(&zone.key), 1);
+    // The routes are no longer read: the route kind's items go; the Gateways stay.
+    narrow(&model, &[Kind::Gateway]);
+    {
+        let m = model.lock().unwrap();
+        assert_eq!(m.routes().count(), 0);
+        assert_eq!(m.items[Kind::Gateway as usize].len(), 1);
+        assert!(!m.listed[Kind::Http as usize]);
+    }
+    reset(&model, &kube, &names, &mut applied);
+    assert!(!names.is_ready(&zone.key));
+    assert_eq!(names.names_for(&zone.key), 0);
+    assert!(!kube.gateway.lock().unwrap().enabled);
+    assert_eq!(model.lock().unwrap().items[Kind::Gateway as usize].len(), 0);
+}
+
+// REQ: DNS-023 — each switch alone: `[kubernetes.gateway_api]` makes a node watch (or take the
+// names from its peers) without `[kubernetes]`, and without a workload table; `[kubernetes]`
+// alone is the pod watcher it was.
+#[test]
+fn dns_023_the_two_switches_are_independent() {
+    use super::super::{Role, decide, wanted};
+    let mut cfg = telltale_config::Config::default();
+    assert_eq!(decide(&cfg), Role::Off);
+    assert!(!wanted(&cfg));
+    cfg.kubernetes.gateway_api.enabled = true;
+    assert_ne!(decide(&cfg), Role::Off, "the reader needs a watcher");
+    assert!(!wanted(&cfg), "and no workload table");
+    cfg.kubernetes.enabled = true;
+    assert!(wanted(&cfg));
+    cfg.kubernetes.gateway_api.enabled = false;
+    assert_ne!(decide(&cfg), Role::Off);
+    assert!(wanted(&cfg));
+}
+
+// ---- Against a fake API server ----
+
+/// Serves the three Gateway API lists from `answers` (resource name → status, body) and holds
+/// every watch open.
+async fn fake_gateway_api(
+    answers: Arc<Mutex<BTreeMap<&'static str, (u16, String)>>>,
+) -> std::net::SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
+            let answers = Arc::clone(&answers);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut b = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut b).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&b[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).to_string();
+                let path = head.split(' ').nth(1).unwrap_or("").to_owned();
+                if path.contains("watch=1") {
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n")
+                        .await;
+                    tokio::time::sleep(Duration::from_secs(120)).await;
+                    return;
+                }
+                let found = answers
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(res, _)| path.contains(&format!("/v1/{res}")))
+                    .map(|(_, a)| a.clone());
+                let (code, body) = found.unwrap_or((404, String::new()));
+                let reason = match code {
+                    200 => "OK",
+                    403 => "Forbidden",
+                    _ => "Not Found",
+                };
+                let _ = s
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {code} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+fn list_of(items: &[&str]) -> (u16, String) {
+    (
+        200,
+        format!(
+            r#"{{"metadata":{{"resourceVersion":"7"}},"items":[{}]}}"#,
+            items.join(",")
+        ),
+    )
+}
+
+const LAN_JSON: &str = r#"{"metadata":{"name":"lan","namespace":"gateways"},"spec":{"gatewayClassName":"lan-a","listeners":[{"name":"https","hostname":"*.home.example","port":443}]},"status":{"addresses":[{"type":"IPAddress","value":"192.168.1.10"}]}}"#;
+const APP_JSON: &str = r#"{"metadata":{"name":"app","namespace":"apps"},"spec":{"hostnames":["app.home.example"],"parentRefs":[{"name":"lan","namespace":"gateways","sectionName":"https"}]},"status":{"parents":[{"parentRef":{"name":"lan","namespace":"gateways","sectionName":"https"},"conditions":[{"type":"Accepted","status":"True"}]}]}}"#;
+
+fn api_at(addr: std::net::SocketAddr) -> (Arc<Api>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("token");
+    std::fs::write(&token, "t\n").unwrap();
+    let client =
+        telltale_filter::fetch::Client::new(Arc::new(telltale_filter::fetch::SystemResolver), &[])
+            .unwrap();
+    let api = Arc::new(Api::new(
+        format!("http://{addr}"),
+        token,
+        Duration::ZERO,
+        client,
+    ));
+    (api, dir)
+}
+
+async fn wait_for(what: &str, f: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+// REQ: DNS-023, CLU-004 — against a fake API server: the lists arrive, a route kind whose CRD is
+// not installed (404) counts as listed, and the zone's table is in use and ready.
+#[tokio::test]
+async fn dns_023_the_reader_lists_and_a_missing_crd_counts_as_listed() {
+    let answers = Arc::new(Mutex::new(BTreeMap::from([
+        ("gateways", list_of(&[LAN_JSON])),
+        ("httproutes", list_of(&[APP_JSON])),
+    ])));
+    let addr = fake_gateway_api(Arc::clone(&answers)).await;
+    let (api, _dir) = api_at(addr);
+    let shared = Shared {
+        model: Arc::new(Mutex::new(Model::default())),
+        kube: Arc::new(Kube::default()),
+        changed: Arc::new(tokio::sync::Notify::new()),
+    };
+    let kinds = kinds_of(&["HTTPRoute".to_owned(), "GRPCRoute".to_owned()]);
+    let tasks = spawn(&api, &kinds, &shared);
+    wait_for("the lists", || {
+        shared.model.lock().unwrap().complete(&kinds)
+    })
+    .await;
+    assert!(shared.model.lock().unwrap().missing[Kind::Grpc as usize]);
+    let names = telltale_policy::ClusterNames::new();
+    let zone = zone_a();
+    let slot = names.register(zone.key.clone(), 60, telltale_policy::LocalData::default());
+    let mut applied = Applied::default();
+    refresh(
+        &shared.model,
+        &shared.kube,
+        &names,
+        std::slice::from_ref(&zone),
+        &kinds,
+        &mut applied,
+        now_s(),
+    );
+    assert!(slot.view().ready);
+    assert_eq!(slot.view().names, 1);
+    let st = shared.kube.gateway.lock().unwrap().clone();
+    assert!(st.crds_missing);
+    assert_eq!((st.gateways, st.routes, st.names), (1, 1, 1));
+    for t in tasks {
+        t.abort();
+    }
+}
+
+// REQ: DNS-023, CLU-004 — a refused list (the service account lacks the role) is an error with
+// what the account needs, counted, and no zone turns ready from it.
+#[tokio::test]
+async fn dns_023_a_refused_list_leaves_the_zone_unready() {
+    let answers = Arc::new(Mutex::new(BTreeMap::from([
+        ("gateways", (403, String::new())),
+        ("httproutes", list_of(&[APP_JSON])),
+    ])));
+    let addr = fake_gateway_api(answers).await;
+    let (api, _dir) = api_at(addr);
+    let shared = Shared {
+        model: Arc::new(Mutex::new(Model::default())),
+        kube: Arc::new(Kube::default()),
+        changed: Arc::new(tokio::sync::Notify::new()),
+    };
+    let kinds = kinds_of(&["HTTPRoute".to_owned()]);
+    let tasks = spawn(&api, &kinds, &shared);
+    wait_for("the refusal", || {
+        shared.kube.sync_failed.load(Ordering::Relaxed) >= 1
+    })
+    .await;
+    wait_for("the route list", || {
+        shared.model.lock().unwrap().listed[Kind::Http as usize]
+    })
+    .await;
+    assert!(shared.kube.watch_errors.load(Ordering::Relaxed) >= 1);
+    // What the status says about a refusal: what the service account needs.
+    let text = denied(&ApiError::Denied("403".into()));
+    assert!(
+        text.contains("not allowed") && text.contains("gateways"),
+        "{text}"
+    );
+    let names = telltale_policy::ClusterNames::new();
+    let zone = zone_a();
+    let mut applied = Applied::default();
+    refresh(
+        &shared.model,
+        &shared.kube,
+        &names,
+        std::slice::from_ref(&zone),
+        &kinds,
+        &mut applied,
+        now_s(),
+    );
+    assert!(!names.is_ready(&zone.key), "the Gateways were never listed");
+    for t in tasks {
+        t.abort();
+    }
 }

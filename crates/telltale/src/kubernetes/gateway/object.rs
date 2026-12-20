@@ -8,7 +8,7 @@ use serde::Deserialize;
 /// The group of a parent reference that names a Gateway (its default).
 const GROUP: &str = "gateway.networking.k8s.io";
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct Object {
     pub(super) metadata: Meta,
@@ -20,7 +20,7 @@ pub(super) struct Object {
     pub(super) code: u16,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct Meta {
     pub(super) name: String,
@@ -48,7 +48,7 @@ fn status_or_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Status, D::E
 }
 
 /// One line of a watch: the event type and its object.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct Event {
     #[serde(rename = "type")]
@@ -56,7 +56,7 @@ pub(super) struct Event {
     pub(super) object: Object,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct Spec {
     /// Gateway: `spec.gatewayClassName`, what a zone selects by.
@@ -68,7 +68,7 @@ pub(super) struct Spec {
     pub(super) parent_refs: Vec<Parent>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct Listener {
     pub(super) name: String,
@@ -77,7 +77,7 @@ pub(super) struct Listener {
     pub(super) port: u16,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct Status {
     /// Gateway: `status.addresses`.
@@ -86,7 +86,7 @@ pub(super) struct Status {
     pub(super) parents: Vec<ParentStatus>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct Address {
     /// `""` or `IPAddress`, `Hostname`, `NamedAddress`.
@@ -97,7 +97,7 @@ pub(super) struct Address {
 
 /// A reference to a Gateway: a route's `spec.parentRefs` entry, or the `parentRef` of a
 /// `status.parents` entry.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct Parent {
     pub(super) group: String,
@@ -110,14 +110,14 @@ pub(super) struct Parent {
     pub(super) port: u16,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct ParentStatus {
     pub(super) parent_ref: Parent,
     pub(super) conditions: Vec<Condition>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct Condition {
     #[serde(rename = "type")]
