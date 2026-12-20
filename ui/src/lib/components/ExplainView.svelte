@@ -50,6 +50,11 @@
     resolved: t('no rule applies'),
     not_checked: t('not checked'),
   };
+  // REQ: OBS-048 (ADR-308) — the quick rule that decides the asked name is the starred row, above the lists it overrides.
+  const q = $derived(x.decidingRule);
+  const qWho = $derived(q ? (q.targets.length ? q.targets.join(', ') : t('everyone')) : '');
+  const qEnds = $derived(q?.expires ? dateTime(Date.parse(q.expires) / 1000) : t('never'));
+  const qMade = $derived(q?.created ? dateTime(Date.parse(q.created) / 1000) : '–');
   const chainBlocked = $derived(x.chain?.some((h) => h.outcome === 'blocked') ?? false);
   const showChain = $derived(!!x.chain?.length || (!!x.chainNote && (x.outcome === 'resolved' || x.outcome === 'allowed')));
 
@@ -93,7 +98,7 @@
   </div>
 
   <section class="card" data-testid="explain-flow">
-    <FlowDiagram highlight={path} device={x.client.device ?? x.client.ip} name={x.name} {detail} own={ownServers} />
+    <FlowDiagram highlight={path} device={x.client.device ?? x.client.ip} name={x.name} {detail} own={ownServers} group={path === 'upstream' && x.route && !ownServers ? x.route.group : ''} />
   </section>
 
   <section class="card">
@@ -125,6 +130,19 @@
 
   <section class="card">
     <h3>{t('Matching rules')}</h3>
+    {#if q}
+      <ul class="rules" data-testid="explain-deciding-rule">
+        <li class="winner">
+          <div class="row">
+            <span class="mark">★</span>
+            <span class="badge {q.action === 'allow' ? 'ok' : 'bad'}">{own(tierLabel, q.action) ?? q.action}</span>
+            <strong>{q.note || q.domain}</strong>
+            <a href="#/rules">{t('Quick rules')}</a>
+          </div>
+          <div class="muted small">{t('quick rule for {who}, made {made}, ends {ends}', { who: qWho, made: qMade, ends: qEnds })}</div>
+        </li>
+      </ul>
+    {/if}
     {#if !x.filter && ['local', 'special', 'refused'].includes(x.outcome)}
       <p class="muted">{t('Not checked: this query is answered before filtering.')}</p>
     {:else if !x.filter}
@@ -135,9 +153,10 @@
       <p class="muted small">{t("Snapshot {snapshot}, in precedence order. ★ decides; dimmed lists aren't used by this client.", { snapshot: x.filter.snapshot ?? '–' })}</p>
       <ul class="rules">
         {#each x.filter.rules as r, i (i)}
-          <li class:winner={r.winner} class:off={!r.enabled}>
+          <li class:winner={r.winner && !r.overridden} class:off={!r.enabled || r.overridden}>
             <div class="row">
-              <span class="mark">{r.winner ? '★' : ''}</span>
+              <span class="mark">{r.winner && !r.overridden ? '★' : ''}</span>
+              {#if r.overridden}<span class="badge info" title={x.summary} data-testid="explain-overridden">{t('overridden')}</span>{/if}
               <span class="badge {r.tier.includes('allow') ? 'ok' : 'bad'}">{own(tierLabel, r.tier) ?? r.tier}</span>
               <strong>{r.list}</strong>
               <!-- REQ: OBS-018 — a shadow list's rule is counted, never enforced. -->

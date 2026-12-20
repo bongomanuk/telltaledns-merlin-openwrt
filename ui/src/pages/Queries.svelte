@@ -691,6 +691,22 @@
 {#if why}
   <Drawer title={t('Explain & rule: {name}', { name: why.name })} onclose={() => (why = null)}>
     <ErrorNote error={whyError} />
+    <!-- REQ: OBS-048 (ADR-308) — what the log has for this row, before what is worked out now. A name read from the current
+         settings, not from the log, is marked. -->
+    <section class="card" data-testid="why-recorded">
+      <h3>{t('Recorded')}</h3>
+      <dl class="rec">
+        <dt>{t('Time')}</dt><dd>{logDateTimeTz(why.time, displayTz.value)}</dd>
+        {#if why.node}<dt>{t('Answered by')}</dt><dd translate="no">{why.node}</dd>{/if}
+        <dt>{t('Name')}</dt><dd translate="no">{why.name} {why.qtype}</dd>
+        <dt>{t('Client')}</dt>
+        <dd translate="no">{unknownClient(why) ? t('not recorded') : why.clientName && !why.byClientId ? `${why.clientName} (${why.client})` : why.client}{#if why.clientName && !why.byClientId} <span class="muted small" translate="yes">{t('(named now)')}</span>{/if}</dd>
+        {#if why.group}<dt>{t('Group')}</dt><dd translate="no">{why.group} <span class="muted small" translate="yes">{t('(named now)')}</span></dd>{/if}
+        <dt>{t('Status')}</dt><dd translate="no">{why.status}</dd>
+        {#if why.list}<dt>{t('Rule')}</dt><dd translate="no">{why.list}{why.rule ? ` · ${why.rule}` : ''} <span class="muted small" translate="yes">{t('(named now)')}</span></dd>{/if}
+        {#if why.upstream}<dt>{t('Upstream')}</dt><dd translate="no">{why.upstream} <span class="muted small" translate="yes">{t('(named now)')}</span></dd>{/if}
+      </dl>
+    </section>
     {#if why.byClientId}
       <!-- REQ: FLT-005, OBS-001 (ADR-231) — no explanation (the address may be a proxy's: the row says the device has a
            client ID, not how the query was recognized): what the row is, and the quick rule form for the device, by its name. -->
@@ -703,9 +719,14 @@
         />
       </p>
     {:else if explained}
-      <p class="muted small">
-        <T ctx="queries" msg={'Explains how this query would be handled now; lists or settings may have changed since {time}. Logged as <strong>{status}</strong>.'} params={{ time: logDateTimeTz(why.time, displayTz.value), status: why.status }} {strong} />
-      </p>
+      <h3>{t('Decision now')}</h3>
+      <p class="muted small">{t('The same question asked now, with today’s lists, rules and settings; the log row above is what was recorded.')}</p>
+      {#if explained.evaluatedOn}
+        <p class="muted small" data-testid="explain-evaluated-on">
+          {t('Worked out on {node}.', { node: explained.evaluatedOn.node })}
+          {#if why.node && why.node !== explained.evaluatedOn.node && why.node !== explained.evaluatedOn.site}{t('This row comes from {node}: its lists may differ.', { node: why.node })}{/if}
+        </p>
+      {/if}
       {#if lag}<p class="muted small" role="status" data-testid="explain-lag">{lag === 'checking' ? t('Saved. This node has not applied it yet; checking again.') : t('Saved on the primary. Other nodes can take longer.')}</p>{/if}
       <div class:dim={lag === 'checking'}><ExplainView x={explained} onallow={canAllow ? allowName : undefined} /></div>
     {:else if !whyError && !noExplain(why)}
@@ -732,6 +753,20 @@
 
 <style>
   /* REQ: OBS-039 — the mark and the name on one line; a long name wraps beside the mark. */
+  .rec {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    gap: 4px 14px;
+    margin: 0;
+  }
+  .rec dt {
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+  .rec dd {
+    margin: 0;
+    word-break: break-all;
+  }
   .nmi {
     display: inline-flex;
     align-items: center;

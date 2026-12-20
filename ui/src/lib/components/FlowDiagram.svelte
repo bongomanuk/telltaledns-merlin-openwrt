@@ -15,15 +15,16 @@
     name = t('a name'),
     detail = '',
     own = false,
-  }: { highlight: FlowPath; device?: string; name?: string; detail?: string; own?: boolean } = $props();
+    group = '',
+  }: { highlight: FlowPath; device?: string; name?: string; detail?: string; own?: boolean; group?: string } = $props();
 
-  const outs: { id: FlowPath; label: string; sub: string }[] = [
+  const outs = $derived<{ id: FlowPath; label: string; sub: string }[]>([
     { id: 'cache', label: t('From memory'), sub: t('cache') },
     { id: 'local', label: t('Your names'), sub: t('local records') },
     { id: 'blocked', label: t('Blocked'), sub: t('filter lists') },
     { id: 'route', label: t('Another server'), sub: t('routes') },
-    { id: 'upstream', label: t('Public DNS'), sub: t('upstreams') },
-  ];
+    { id: 'upstream', label: group ? t('Upstream group') : t('Public DNS'), sub: group || t('upstreams') },
+  ]);
 
   /** REQ: API-012 — the sentence of each path, whole, with and without the caller's detail. */
   function say(h: FlowPath, p: { device: string; name: string; detail: string }, ownServers: boolean): string {
@@ -41,6 +42,8 @@
     if (h === 'blocked') return d ? t('{device} asks for {name}; TelltaleDNS blocks it, so it never loads ({detail}).', p) : t('{device} asks for {name}; TelltaleDNS blocks it, so it never loads.', p);
     if (h === 'route')
       return d ? t('{device} asks for {name}; TelltaleDNS asks the server you chose for that domain ({detail}).', p) : t('{device} asks for {name}; TelltaleDNS asks the server you chose for that domain.', p);
+    // REQ: OBS-048 (ADR-308) — the group's servers, by the group's name, where the explanation has it.
+    if (h === 'upstream' && group) return t('{device} asks for {name}; TelltaleDNS asks the servers of upstream group {group} and remembers the answer.', { ...p, group });
     if (h === 'upstream')
       return d
         ? t('{device} asks for {name}; TelltaleDNS asks a public DNS server and remembers the answer ({detail}).', p)
@@ -76,7 +79,7 @@
       />
       <rect x="464" y={y(i)} width="168" height="36" rx="8" class="flow-box" class:flow-pick={o.id === highlight} class:flow-blocked={o.id === 'blocked' && highlight === 'blocked'} />
       <text x="476" y={y(i) + 16} class="flow-text">{o.label}</text>
-      <text x="476" y={y(i) + 30} class="flow-sub">{o.sub}</text>
+      <text x="476" y={y(i) + 30} class="flow-sub" translate={o.id === 'upstream' && group ? 'no' : undefined}>{o.sub}</text>
     {/each}
   </svg>
   <figcaption>{text}</figcaption>
