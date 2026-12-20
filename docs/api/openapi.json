@@ -20095,6 +20095,51 @@
         },
         "additionalProperties": false
       },
+      "GatewayApiStatus": {
+        "type": "object",
+        "description": "REQ: DNS-023 — what the Gateway API reader has read and made of it.",
+        "required": [
+          "gateways",
+          "routes",
+          "names",
+          "skipped",
+          "crdsMissing"
+        ],
+        "properties": {
+          "crdsMissing": {
+            "type": "boolean",
+            "description": "A route kind the API server does not know: the Gateway API CRDs are not installed."
+          },
+          "gateways": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "names": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Names given to the zones that take them (before a zone's own records hide any).",
+            "minimum": 0
+          },
+          "routes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "skipped": {
+            "type": "object",
+            "description": "Routes and names left out, by reason (`not_accepted`, `outside_zone`, `no_address`, ...).",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "GroupInfo": {
         "type": "object",
         "description": "A client group.",
@@ -23504,6 +23549,17 @@
                   },
                   "description": "Groups that see it (split horizon); empty: everyone."
                 },
+                "kubernetes": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/ZoneKubernetesInfo",
+                      "description": "REQ: DNS-023 — set when the zone takes names from Kubernetes Gateway API routes."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "name": {
                   "type": "string",
                   "description": "The apex.",
@@ -23555,6 +23611,17 @@
           "enabled": {
             "type": "boolean",
             "description": "`[kubernetes] enabled` (the chart's `kubernetes.enabled`)."
+          },
+          "gatewayApi": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GatewayApiStatus",
+                "description": "REQ: DNS-023 — the Gateway API reader, when `[kubernetes.gateway_api]` is on."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "lastError": {
             "type": [
@@ -30354,6 +30421,17 @@
             },
             "description": "Groups that see it (split horizon); empty: everyone."
           },
+          "kubernetes": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ZoneKubernetesInfo",
+                "description": "REQ: DNS-023 — set when the zone takes names from Kubernetes Gateway API routes."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "name": {
             "type": "string",
             "description": "The apex.",
@@ -30369,6 +30447,42 @@
             "type": "integer",
             "format": "int64",
             "description": "Records loaded (from the file and inline).",
+            "minimum": 0
+          }
+        }
+      },
+      "ZoneKubernetesInfo": {
+        "type": "object",
+        "description": "REQ: DNS-023 — what a zone that takes names from Kubernetes Gateway API routes holds now.",
+        "required": [
+          "names",
+          "hidden",
+          "ready"
+        ],
+        "properties": {
+          "hidden": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Names the zone's own records hide.",
+            "minimum": 0
+          },
+          "names": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Names taken from the routes and in use (those a record of the zone hides are not here).",
+            "minimum": 0
+          },
+          "ready": {
+            "type": "boolean",
+            "description": "The zone has received its first table: until then a name its own records do not hold\nanswers SERVFAIL."
+          },
+          "updatedSecondsAgo": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Seconds since the table was last confirmed (watcher) or received (peer).",
             "minimum": 0
           }
         }

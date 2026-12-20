@@ -6196,6 +6196,74 @@ async fn obs_047_a_gitops_cluster_refuses_it() {
     assert_eq!(n.version(), version);
 }
 
+/// A node whose config files define a zone that takes its names from Kubernetes.
+const WITH_A_KUBERNETES_ZONE: &str = r#"
+[kubernetes.gateway_api]
+enabled = true
+
+[[zone]]
+name = "home.example"
+
+[zone.kubernetes]
+gateway_classes = ["lan"]
+"#;
+
+/// REQ: DNS-023, API-002 (ADR-284) — the zone write API refuses to carry a `kubernetes` table and
+/// to replace or hide a configuration-file zone that has one (422, a dry run too); a plain zone is
+/// still written.
+#[tokio::test]
+async fn dns_023_the_api_refuses_to_replace_a_zone_with_a_kubernetes_table() {
+    let n = Node::standalone(config(WITH_A_KUBERNETES_ZONE));
+    let version = n.version();
+    let table = json!({ "kubernetes": { "gateway_classes": ["lan"] } });
+    let record = json!({ "record": [
+        { "name": "nas.home.example", "type": "A", "value": "192.0.2.10" }
+    ] });
+    for (what, name, body) in [
+        (
+            "a body with the table",
+            "other.example",
+            Some(table.clone()),
+        ),
+        (
+            "a replacement of the file's zone",
+            "home.example",
+            Some(record.clone()),
+        ),
+        ("a hide of the file's zone", "home.example", None),
+    ] {
+        let e = n.write(ManagedKind::Zone, name, body).await.unwrap_err();
+        assert_eq!(e.status, 422, "{what}: {e:?}");
+        assert!(e.detail.contains("Kubernetes"), "{what}: {}", e.detail);
+        assert_eq!(n.version(), version, "{what}: nothing is stored");
+    }
+    let other = json!({ "record": [
+        { "name": "nas.other.example", "type": "A", "value": "192.0.2.10" }
+    ] });
+    n.write(ManagedKind::Zone, "other.example", Some(other))
+        .await
+        .unwrap();
+    assert_eq!(n.stored(crate::managed::ZONE), ["other.example"]);
+}
+
+/// REQ: DNS-023, API-002 (ADR-284) — a managed write of `[kubernetes]` keeps the file-only
+/// `gateway_api` table.
+#[tokio::test]
+async fn dns_023_a_managed_kubernetes_write_keeps_gateway_api() {
+    let n = Node::standalone(config(WITH_A_KUBERNETES_ZONE));
+    n.write(
+        ManagedKind::KubernetesSettings,
+        "default",
+        Some(json!({ "namespaces": ["media"] })),
+    )
+    .await
+    .unwrap();
+    let run = n.running();
+    assert_eq!(run.kubernetes.namespaces.len(), 1);
+    assert!(run.kubernetes.gateway_api.enabled);
+    assert!(run.zone[0].kubernetes.is_some());
+}
+
 /// REQ: API-002, OPS-005 (ADR-284) — a dry run of a settings write reports and stores nothing, and
 /// a DELETE of a section nothing was written for is a 404; `configSource` (`file` or `gitops`) is
 /// what the node's own configuration says.
@@ -6234,4 +6302,52 @@ async fn api_002_a_settings_dry_run_stores_nothing_and_config_source_is_reported
         git.api.system_info().config_source.as_deref(),
         Some("gitops")
     );
+}
+
+/// REQ: DNS-023, API-002 — the zone list says which zones take names from Gateway API routes and
+/// what they hold (counts only, never an object's name), and the Kubernetes status carries the
+/// reader's counts while `[kubernetes.gateway_api]` is on and nothing when it is off.
+#[tokio::test]
+async fn dns_023_the_zone_list_and_the_status_show_the_gateway_api_reader() {
+    let n = Node::standalone(config(WITH_A_KUBERNETES_ZONE));
+    // The harness builds its pipeline from the default configuration: load the zones of the
+    // configuration in effect, into a registry of their own.
+    let names = telltale_policy::ClusterNames::new();
+    let router = telltale_upstream::Router::from_config(&n.running()).unwrap();
+    n.src.pipeline.reload(
+        Arc::new(router),
+        crate::pipeline::Policy {
+            zones: Arc::new(crate::server::load_zones_in(&n.running(), &names).unwrap()),
+            ..crate::pipeline::Policy::default()
+        },
+    );
+    let zones = n.api.zones();
+    let z = zones
+        .iter()
+        .find(|z| z.name == "home.example")
+        .expect("the zone is listed");
+    let info = z.kubernetes.as_ref().expect("the zone takes names");
+    assert_eq!(info.hidden, 0);
+    let shown = serde_json::to_value(z).unwrap();
+    assert!(shown["kubernetes"]["names"].is_u64(), "{shown}");
+    let status = n.api.kubernetes_status();
+    let g = status.gateway_api.expect("the reader is on");
+    assert!(!g.crds_missing);
+    assert_eq!(
+        g.skipped.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "address_held",
+            "cname_at_apex",
+            "dropped",
+            "matches_every_name",
+            "no_address",
+            "not_accepted",
+            "outside_zone"
+        ]
+    );
+    assert!(g.skipped.values().all(|v| *v == 0));
+
+    let off = Node::standalone(config(OWN));
+    assert!(off.api.zones().iter().all(|z| z.kubernetes.is_none()));
+    assert!(off.api.kubernetes_status().gateway_api.is_none());
 }

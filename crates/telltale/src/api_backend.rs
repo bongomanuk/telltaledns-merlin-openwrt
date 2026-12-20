@@ -400,6 +400,28 @@ fn csv(v: Option<&String>) -> Vec<String> {
 }
 
 impl ApiBackend {
+    // REQ: DNS-023 — what the Gateway API reader counts, while `[kubernetes.gateway_api]` is on.
+    fn gateway_api_status(&self) -> Option<telltale_api::model::GatewayApiStatus> {
+        if !self.src.config.load().kubernetes.gateway_api.enabled {
+            return None;
+        }
+        let g = self
+            .src
+            .pipeline
+            .kube
+            .gateway
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Some(telltale_api::model::GatewayApiStatus {
+            gateways: g.gateways as u64,
+            routes: g.routes as u64,
+            names: g.names as u64,
+            skipped: crate::kubernetes::gateway_skipped(&g),
+            crds_missing: g.crds_missing,
+        })
+    }
+
     /// The latency keys `by` breaks down into, with their names.
     fn latency_keys(&self, by: LatencyBy) -> Vec<(String, LatencyKey)> {
         match by {
@@ -1783,15 +1805,11 @@ impl ApiBackend {
                 if let Some(len) = cur.policy.local.answer(&q, &mut out, None) {
                     return crate::records::decode_answers(&out[..len], 0);
                 }
-                if let Some(z) = cur.policy.zones.iter().find(|z| {
-                    q.qname.is_subdomain_of(&z.apex)
-                        && (z.groups.is_empty()
-                            || z.groups
-                                .iter()
-                                .any(|g| groups.iter().any(|cg| cg == g.as_ref())))
-                }) && let Some(len) = z.data.answer(&q, &mut out, None)
+                // REQ: DNS-023 — the same zone choice and the same records as the pipeline.
+                if let Some(z) = cur.policy.zone_for(&q.qname, groups)
+                    && let Some(hit) = z.answer(&q, &mut out, None)
                 {
-                    return crate::records::decode_answers(&out[..len], 0);
+                    return crate::records::decode_answers(&out[..hit.len()], 0);
                 }
                 Vec::new()
             }
@@ -3418,9 +3436,8 @@ impl Backend for ApiBackend {
     }
 
     fn kubernetes_workloads(&self) -> Result<Vec<telltale_api::model::WorkloadInfo>, Problem> {
-        let kube = &self.src.pipeline.kube;
         let t = self.src.pipeline.workloads.snapshot();
-        if kube.state().role == crate::kubernetes::Role::Off && t.workloads().is_empty() {
+        if !crate::kubernetes::wanted(&self.src.config.load()) && t.workloads().is_empty() {
             return Err(telltale_api::kubernetes_api::disabled());
         }
         let now = crate::kubernetes::now_s();
@@ -3524,6 +3541,7 @@ impl Backend for ApiBackend {
             last_error: st.last_error,
             source: st.source,
             addresses_dropped: kube.dropped.load(std::sync::atomic::Ordering::Relaxed),
+            gateway_api: self.gateway_api_status(),
         }
     }
 
@@ -4601,6 +4619,20 @@ impl Backend for ApiBackend {
                     records: z.data.len() as u64,
                     file,
                     negative_ttl_seconds: z.negative_ttl,
+                    // REQ: DNS-023 — a zone that takes names: what it holds now.
+                    kubernetes: z.live.as_ref().map(|slot| {
+                        let v = slot.view();
+                        telltale_api::model::ZoneKubernetesInfo {
+                            names: v.names as u64,
+                            hidden: v.hidden as u64,
+                            ready: v.ready,
+                            updated_seconds_ago: self
+                                .src
+                                .pipeline
+                                .kube
+                                .age_s(crate::kubernetes::now_s()),
+                        }
+                    }),
                     name,
                 }
             })
@@ -9302,6 +9334,24 @@ fn plan_override(
                     Code::InvalidConfig,
                     "zone `file` can only be set in the configuration file",
                 ));
+            }
+            // REQ: DNS-023, API-002 — a zone that takes names from Kubernetes is set in the
+            // configuration file: a write would replace the whole zone and drop that table.
+            let in_file = file
+                .zone
+                .iter()
+                .any(|u| u.name() == name && u.kubernetes.is_some());
+            let overridden = entries.zones.iter().any(|(n, _)| *n == name);
+            if w.body
+                .as_ref()
+                .is_some_and(|b| b.get("kubernetes").is_some_and(|v| !v.is_null()))
+                || (in_file && (w.body.is_some() || !overridden))
+            {
+                return Err(Problem::new(
+                    Code::InvalidConfig,
+                    "this zone takes names from Kubernetes and is set in the configuration file",
+                )
+                .hint("Edit the `[[zone]]` and its `[zone.kubernetes]` table in the file."));
             }
             override_step(
                 &name,

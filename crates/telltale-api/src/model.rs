@@ -1019,6 +1019,25 @@ pub struct ZoneInfo {
     pub file: Option<String>,
     /// TTL of its NXDOMAIN and no-data answers.
     pub negative_ttl_seconds: u32,
+    /// REQ: DNS-023 — set when the zone takes names from Kubernetes Gateway API routes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kubernetes: Option<ZoneKubernetesInfo>,
+}
+
+/// REQ: DNS-023 — what a zone that takes names from Kubernetes Gateway API routes holds now.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ZoneKubernetesInfo {
+    /// Names taken from the routes and in use (those a record of the zone hides are not here).
+    pub names: u64,
+    /// Names the zone's own records hide.
+    pub hidden: u64,
+    /// The zone has received its first table: until then a name its own records do not hold
+    /// answers SERVFAIL.
+    pub ready: bool,
+    /// Seconds since the table was last confirmed (watcher) or received (peer).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_seconds_ago: Option<u64>,
 }
 
 /// REQ: FLT-012 (T7.9) — a blockable service.
@@ -4624,6 +4643,23 @@ pub struct KubernetesStatus {
     pub source: Option<String>,
     /// Pod addresses left out past the table's cap (20,000).
     pub addresses_dropped: u64,
+    /// REQ: DNS-023 — the Gateway API reader, when `[kubernetes.gateway_api]` is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_api: Option<GatewayApiStatus>,
+}
+
+/// REQ: DNS-023 — what the Gateway API reader has read and made of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayApiStatus {
+    pub gateways: u64,
+    pub routes: u64,
+    /// Names given to the zones that take them (before a zone's own records hide any).
+    pub names: u64,
+    /// Routes and names left out, by reason (`not_accepted`, `outside_zone`, `no_address`, ...).
+    pub skipped: BTreeMap<String, u64>,
+    /// A route kind the API server does not know: the Gateway API CRDs are not installed.
+    pub crds_missing: bool,
 }
 
 /// REQ: API-014 (ADR-268) — what `GET /api/v1/settings/export` answers with: the file, and the

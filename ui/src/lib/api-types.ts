@@ -6720,6 +6720,24 @@ export interface components {
              */
             stub?: boolean;
         };
+        /** @description REQ: DNS-023 — what the Gateway API reader has read and made of it. */
+        GatewayApiStatus: {
+            /** @description A route kind the API server does not know: the Gateway API CRDs are not installed. */
+            crdsMissing: boolean;
+            /** Format: int64 */
+            gateways: number;
+            /**
+             * Format: int64
+             * @description Names given to the zones that take them (before a zone's own records hide any).
+             */
+            names: number;
+            /** Format: int64 */
+            routes: number;
+            /** @description Routes and names left out, by reason (`not_accepted`, `outside_zone`, `no_address`, ...). */
+            skipped: {
+                [key: string]: number;
+            };
+        };
         /** @description A client group. */
         GroupInfo: {
             blockAnswerIps: string[];
@@ -8124,6 +8142,7 @@ export interface components {
                 file?: string | null;
                 /** @description Groups that see it (split horizon); empty: everyone. */
                 groups: string[];
+                kubernetes?: components["schemas"]["ZoneKubernetesInfo"] | null;
                 /**
                  * @description The apex.
                  * @example home.example.com
@@ -8155,6 +8174,7 @@ export interface components {
             addressesDropped: number;
             /** @description `[kubernetes] enabled` (the chart's `kubernetes.enabled`). */
             enabled: boolean;
+            gatewayApi?: components["schemas"]["GatewayApiStatus"] | null;
             /** @description The last error, until the next success. */
             lastError?: string | null;
             /**
@@ -11338,6 +11358,7 @@ export interface components {
             file?: string | null;
             /** @description Groups that see it (split horizon); empty: everyone. */
             groups: string[];
+            kubernetes?: components["schemas"]["ZoneKubernetesInfo"] | null;
             /**
              * @description The apex.
              * @example home.example.com
@@ -11353,6 +11374,29 @@ export interface components {
              * @description Records loaded (from the file and inline).
              */
             records: number;
+        };
+        /** @description REQ: DNS-023 — what a zone that takes names from Kubernetes Gateway API routes holds now. */
+        ZoneKubernetesInfo: {
+            /**
+             * Format: int64
+             * @description Names the zone's own records hide.
+             */
+            hidden: number;
+            /**
+             * Format: int64
+             * @description Names taken from the routes and in use (those a record of the zone hides are not here).
+             */
+            names: number;
+            /**
+             * @description The zone has received its first table: until then a name its own records do not hold
+             *     answers SERVFAIL.
+             */
+            ready: boolean;
+            /**
+             * Format: int64
+             * @description Seconds since the table was last confirmed (watcher) or received (peer).
+             */
+            updatedSecondsAgo?: number | null;
         };
     };
     responses: never;

@@ -10041,6 +10041,7 @@ async fn api_002_the_zone_list_shows_a_files_path_to_admins_only() {
         records: 12,
         file: Some("/data/example.zone".into()),
         negative_ttl_seconds: 300,
+        kubernetes: None,
     }];
     let app = app_over(Arc::clone(&backend) as Shared);
     let viewer = bearer_for(&app, "vic", auth::Role::Viewer, "read");
