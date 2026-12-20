@@ -6401,6 +6401,7 @@ REQ: API-002, API-005, OPS-005.
 - About 0.18 MiB (16.25 less 16.07) is left on amd64, the tightest architecture: less than one feature.
 - The next change of that size needs E first, or another decision.
 - *Amended by ADR-289 (Accepted):* the MAC vendor table's new layout gives back about 0.10 MiB of that room on amd64 (the size proxy: 108,518 B).
+- *Amended by ADR-304 (Proposed):* the gate rises from 16.25 to 16.40 MiB per architecture, for the features of T62.6, T63.1 and T63.2.
 
 REQ: NFR-001, OPS-001.
 
@@ -6887,3 +6888,26 @@ REQ: CLU-007, CLU-002, AGT-011, OBS-028.
 **Not done here:** the same ordered steps and cursor for `scope=node:` and for the cluster scope (a follow-up task); a marker for nodes that left before this change.
 
 REQ: CLU-007, CLU-002, AGT-011, OBS-028.
+
+## ADR-304 — The image size cap rises from 16.25 MiB to 16.40 MiB per architecture (Proposed)
+
+**Context:** NFR-001, OPS-001, ADR-285, ADR-300, ADR-301, ADR-303. ADR-285 set the compressed image cap to 16.25 MiB per architecture. The `image` workflow's size gate on `main` at `783ea537` measured 16.23 MiB on amd64, 15.44 on arm64 and 15.70 on armv7, so amd64, the tightest architecture, had 0.02 MiB left. Three features of 0.14.0 are merged on one branch, and each adds code and text to the one static binary: the search of the query log by a device's name (T63.2, ADR-301), the last time each device was seen (T63.1, ADR-300) and the read of a site's delivered query logs (T62.6, ADR-303). Each was measured on its own with the size proxy of the gate (the stripped release binary, gzip -9, UI built first): +11.3 KB, +17.9 KB and +13.7 KB (different hosts). The merged gate measured both trees in one job on one host (the second build VM): `783ea537` 16,557,609 B and the branch tip `e1994fa8` 16,602,558 B, a difference of 44,949 B (0.043 MiB); the stripped binary grew from 39,361,584 B to 39,473,712 B. The proxy of `783ea537` was 16,557,621 B on the same host in an earlier run and the real amd64 image was 16.23 MiB, so the image is the proxy (in MiB) plus a fixed part of 0.44 MiB (the other layers). That puts the tip at 16.23 + 0.043 = 16.27 MiB on amd64 (0.02 MiB over the cap), 15.48 on arm64 and 15.74 on armv7, each with an error of about 0.01 MiB, since an image size is read to two decimals and the other architectures compress a little differently. A red size gate stops the `image` job's edge push, the chart and any release. The owner accepted a larger image size budget for these features.
+
+**Decision:**
+1. **The cap is 16.40 MiB per architecture.** The expected image of the worst architecture, amd64, is 16.27 MiB. Rounded up to the next 0.05 MiB that is 16.30 MiB, and 0.10 MiB of headroom is added: 16.30 + 0.10 = 16.40 MiB. About 0.13 MiB (16.40 less 16.27) is left on amd64, the room of about three features of this size.
+2. **The number is in one gate and in the documents that state it.** `LIMIT` in `deploy/image/size.py` becomes `16 * 1024 * 1024 + 410 * 1024` (16.4004 MiB; the `image` workflow's gate step and `make image-all` run it), and the name of that step in `.github/workflows/image.yml` says 16.40. The rule in `AGENTS.md` and `CONTRIBUTING.md`, the budget table in `spec/00`, the v1 gate table (`docs/v1-gate.md`), the two sentences about the image in `README.md` and `docs/running.md`, the comment in the `Makefile` and the site pages that state the cap say 16.40 (listed below). ADR-285 carries a cross-reference.
+3. **Nothing else changes.** The cap is a gate: a build over it still fails. No code, test or dependency changes with this decision.
+
+**Alternatives:**
+- **Keep 16.25 MiB and cut 0.03 MiB or more from the three features:** possible, but not taken: the owner accepted a larger budget in place of cutting what the features offer.
+- **E of ADR-269, the cold modules of the `telltale` binary crate in a size-optimized crate of their own:** still open, estimated at -0.5 to -1.0 MiB; it remains the lasting way to win room back, and a later decision may lower the cap again.
+- **A cap of 16.30 MiB (no headroom):** not taken; it would be over again with the next small change.
+- **A cap of 16.50 MiB or 17 MiB:** not taken; the rise asked for is the size of these three features and a little room.
+
+**Consequences:**
+- Every place that states 16.25 MiB as the cap changes in the same commit: `deploy/image/size.py` (docstring and `LIMIT`), `.github/workflows/image.yml` (the step name), `Makefile` (a comment), `AGENTS.md` (rule 8), `CONTRIBUTING.md`, `spec/00-overview.md` (the budget table), `docs/v1-gate.md` (the gate table), `README.md` and `docs/running.md` (the image sentence), and the site pages `site/dev-budgets.html` (the description, the contents list, the sentence on new dependencies, the heading, the gate bullet, a new "Why 16.40" bullet and the margin sentence), `site/dev-gates.html`, `site/dev-icons.html`, `site/developers.html`, `site/index.html`, `site/start.html`, `site/performance.html` (the target column) and `site/data/architecture.json`.
+- Places that give 16.25 MiB as a past fact stay as they are: ADR-285 and the ADRs that quote it, the 0.12.0 release notes, the roadmap entries of T59.5 and T60.5, `docs/design/` notes, the measured figures on the performance and budget pages, and `docs/openwrt.md` (a measured size).
+- The next `image` run on `main` reads the real sizes; if amd64 reads more than 16.30 MiB the arithmetic above is wrong and this decision is revisited before the limit is used.
+- *Amends ADR-285 (Accepted):* the number in its decision 1 is 16.40 once this ADR is accepted.
+
+REQ: NFR-001, OPS-001.
