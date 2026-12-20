@@ -1095,7 +1095,7 @@
       <LogShippingSinks />
       <section class="card">
         <ConfigEditor kind="anomaly_settings" path="anomaly-settings" layout="row" singleton role="admin" title={t('Anomaly detectors')} noun={t('anomaly detector settings')} help="anomalies" fields={anomalyFields}
-          summary={(d) => Array.isArray(d.disabled_kinds) && d.disabled_kinds.length ? t('off: {kinds}', { kinds: d.disabled_kinds.join(', ') }) : t('all on')} />
+          summary={(d) => [Array.isArray(d.disabled_kinds) && d.disabled_kinds.length ? t('off: {kinds}', { kinds: d.disabled_kinds.join(', ') }) : t('all on'), d.volume_floor ? t('floor {n}', { n: String(d.volume_floor) }) : ''].filter(Boolean).join(' · ')} />
       </section>
     {/if}
   {:else if tab === 'cluster' && can('admin')}

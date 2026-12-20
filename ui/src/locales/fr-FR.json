@@ -2998,6 +2998,7 @@
     ["every node at site {site}","tous les nœuds du site {site}"],
     ["every {secs} s · cert warn {days} d","toutes les {secs} s · alerte certificat {days} j avant expiration"],
     ["exclusions","exclusions"],
+    ["floor {n}","seuil {n}"],
     ["for {names}","pour {names}"],
     ["list refreshes","actualisations des listes"],
     ["listening interfaces","interfaces d’écoute"],
