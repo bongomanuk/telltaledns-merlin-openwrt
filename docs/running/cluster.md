@@ -200,7 +200,7 @@ what was added in its UI or API. Each node keeps its own `[node]`, `[[listen]]`,
 `[api]`, `[auth]`, `[telemetry]`, and `[cache]` from its own config file. So:
 - **Change configuration in any node's UI or API.** On a replica, a change to devices, local
   names, or forwarded domains is passed to the primary:
-  - the primary applies it, and it reaches every node within seconds;
+  - the primary applies it, and it reaches every node within seconds (unless staged rollouts hold it back); a quick rule's end is fixed once, by the primary;
   - the answer you get is the primary's;
   - the primary's audit log shows who made it and where, e.g. `alice via pi`, and the
     replica's audit log shows it too.

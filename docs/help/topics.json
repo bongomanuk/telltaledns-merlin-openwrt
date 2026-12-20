@@ -100,7 +100,7 @@
       "summary": "Shows the exact path a question would take for one device: which group it's in, every rule that matches with its list and line, and where the answer comes from.",
       "when": "Something is blocked that shouldn't be, or the other way round.",
       "example": "Explain ads.example.com for 192.168.1.20: blocked by hagezi-pro line 7102, because the device is in the kids group.",
-      "caution": "It explains how the query would be handled now; lists may have changed since a logged query. It also lists the names the answer points to (CNAME), from the answer this server still has cached.",
+      "caution": "The log row shows what was recorded; Decision now is how the query would be handled today, so lists may have changed since. A quick rule that decides is the starred row. It also lists the names the answer points to (CNAME), from the answer this server still has cached.",
       "diagram": "blocked",
       "docs": "blocking#why-was-it-blocked-explain"
     },
