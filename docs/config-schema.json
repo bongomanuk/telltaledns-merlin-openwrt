@@ -4759,6 +4759,17 @@
             "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
           }
         },
+        "kubernetes": {
+          "description": "REQ: DNS-023 — names taken from the Gateway API routes of chosen Gateways (needs\n`[kubernetes.gateway_api] enabled`). Set in the configuration file only.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ZoneKubernetes"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "name": {
           "description": "The zone's apex (`home.example.com`).",
           "type": "string",
@@ -4783,6 +4794,36 @@
       "required": [
         "name"
       ]
+    },
+    "ZoneKubernetes": {
+      "description": "REQ: DNS-023 — which Gateways a zone takes names from: a Gateway is chosen when its class\nis in `gateway_classes` or its `namespace/name` is in `gateways` (either list may be empty,\nnot both).",
+      "type": "object",
+      "properties": {
+        "gateway_classes": {
+          "description": "`Gateway.spec.gatewayClassName` values.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+          }
+        },
+        "gateways": {
+          "description": "`namespace/name` of a Gateway.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+          }
+        },
+        "ttl": {
+          "description": "TTL of the answers, in seconds (1 to 86400).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 60,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
     }
   }
 }

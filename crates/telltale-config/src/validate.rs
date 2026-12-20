@@ -159,8 +159,14 @@ fn zones(cfg: &Config, r: &mut Report<'_>) {
                 "the same zone twice for the same groups",
             );
         }
-        if z.file.is_none() && z.record.is_empty() {
-            r.err(format!("zone[{i}]"), "give a file or records");
+        if z.file.is_none() && z.record.is_empty() && z.kubernetes.is_none() {
+            r.err(
+                format!("zone[{i}]"),
+                "give a file, records, or a `[zone.kubernetes]` table",
+            );
+        }
+        if let Some(k) = &z.kubernetes {
+            zone_kubernetes(cfg, i, z, k, r);
         }
         for (j, g) in z.groups.iter().enumerate() {
             if g.as_str() != "default" && !cfg.group.iter().any(|x| x.name == *g) {
@@ -700,6 +706,73 @@ fn kubernetes(cfg: &Config, r: &mut Report<'_>) {
         }
     }
     gateway_api(&k.gateway_api, r);
+}
+
+// REQ: DNS-023 — `[zone.kubernetes]`: which Gateways, a TTL, and the switch it needs.
+fn zone_kubernetes(
+    cfg: &Config,
+    idx: usize,
+    zone: &crate::schema::ZoneConfig,
+    kube: &crate::schema::ZoneKubernetes,
+    rep: &mut Report<'_>,
+) {
+    let at = format!("zone[{idx}].kubernetes");
+    if kube.gateway_classes.is_empty() && kube.gateways.is_empty() {
+        rep.err(&at, "give `gateway_classes` or `gateways` (or both)");
+    }
+    // A DNS-1123 subdomain: lowercase letters, digits, `-` and `.`, each label starting and
+    // ending with a letter or digit.
+    let dns_name = |s: &str, max: usize| {
+        !s.is_empty()
+            && s.len() <= max
+            && s.split('.').all(|l| {
+                !l.is_empty()
+                    && l.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    && !l.starts_with('-')
+                    && !l.ends_with('-')
+            })
+    };
+    if kube.gateway_classes.len() > 16 {
+        rep.err(format!("{at}.gateway_classes"), "at most 16");
+    }
+    for (j, c) in kube.gateway_classes.iter().enumerate() {
+        if !dns_name(c, 253) {
+            rep.err(
+                format!("{at}.gateway_classes[{j}]"),
+                "a GatewayClass name (lowercase letters, digits, dashes and dots)",
+            );
+        }
+    }
+    if kube.gateways.len() > 16 {
+        rep.err(format!("{at}.gateways"), "at most 16");
+    }
+    for (j, g) in kube.gateways.iter().enumerate() {
+        let ok = g
+            .split_once('/')
+            .is_some_and(|(ns, name)| dns_name(ns, 63) && !ns.contains('.') && dns_name(name, 253));
+        if !ok {
+            rep.err(
+                format!("{at}.gateways[{j}]"),
+                "`namespace/name` of a Gateway",
+            );
+        }
+    }
+    if !(1..=86_400).contains(&kube.ttl) {
+        rep.err(format!("{at}.ttl"), "from 1 to 86400 seconds");
+    }
+    if !cfg.kubernetes.gateway_api.enabled {
+        rep.err(
+            &at,
+            "needs `[kubernetes.gateway_api]` with `enabled = true`",
+        );
+    }
+    // A wildcard in the zone's own records hides the cluster names under it (ADR-306).
+    if zone.record.iter().any(|rec| rec.name.starts_with("*.")) {
+        rep.warn(format!(
+            "zone[{idx}] takes names from Kubernetes and also has a wildcard record: the wildcard hides every cluster name under it (a static record wins)"
+        ));
+    }
 }
 
 // REQ: DNS-023 — the route kinds read: `HTTPRoute`, and `GRPCRoute` when listed.

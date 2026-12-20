@@ -1886,6 +1886,109 @@ fn dns_023_gateway_api_config() {
     assert!(load_str("[kubernetes.gateway_api]\nnope = 1\n").is_err());
 }
 
+// REQ: DNS-023 — `[zone.kubernetes]`: it needs a selector, valid names, a TTL in range and the
+// switch; a zone with it needs no file or records; a wildcard record beside it is warned about; a
+// zone without it is written as before.
+#[test]
+fn dns_023_config_validation() {
+    let on = "[kubernetes.gateway_api]\nenabled = true\n";
+    let zone = |body: &str| format!("{on}[[zone]]\nname = \"home.example\"\n{body}");
+    let ok = load_str(&zone(
+        "[zone.kubernetes]\ngateway_classes = [\"lan-a\"]\ngateways = [\"gateways/lan-b\"]\nttl = 30\n",
+    ))
+    .unwrap();
+    let k = ok.config.zone[0].kubernetes.as_ref().unwrap();
+    assert_eq!(k.gateway_classes.len(), 1);
+    assert_eq!(k.gateways[0].as_str(), "gateways/lan-b");
+    assert_eq!(k.ttl, 30);
+    assert!(
+        !ok.warnings.iter().any(|m| m.contains("zone[0]")),
+        "{:?}",
+        ok.warnings
+    );
+    let printed = toml::to_string(&ok.config).unwrap();
+    assert_eq!(
+        load_str(&printed).unwrap().config.zone,
+        ok.config.zone,
+        "{printed}"
+    );
+    // The default TTL; a plain zone is written without the table.
+    let d = load_str(&zone("[zone.kubernetes]\ngateway_classes = [\"x\"]\n"))
+        .unwrap()
+        .config;
+    assert_eq!(d.zone[0].kubernetes.as_ref().unwrap().ttl, 60);
+    let plain = load_str(
+        "[[zone]]\nname = \"a.example\"\n[[zone.record]]\nname = \"a.example\"\ntype = \"A\"\nvalue = \"192.0.2.1\"\n",
+    )
+    .unwrap()
+    .config;
+    assert!(
+        !serde_json::to_string(&plain.zone)
+            .unwrap()
+            .contains("kubernetes")
+    );
+
+    // Each refusal names its path.
+    for (body, path) in [
+        ("[zone.kubernetes]\n", "zone[0].kubernetes"),
+        (
+            "[zone.kubernetes]\ngateway_classes = [\"Not_Valid\"]\n",
+            "zone[0].kubernetes.gateway_classes[0]",
+        ),
+        (
+            "[zone.kubernetes]\ngateways = [\"no-slash\"]\n",
+            "zone[0].kubernetes.gateways[0]",
+        ),
+        (
+            "[zone.kubernetes]\ngateways = [\"a.b/name\"]\n",
+            "zone[0].kubernetes.gateways[0]",
+        ),
+        (
+            "[zone.kubernetes]\ngateway_classes = [\"a\"]\nttl = 0\n",
+            "zone[0].kubernetes.ttl",
+        ),
+        (
+            "[zone.kubernetes]\ngateway_classes = [\"a\"]\nttl = 86401\n",
+            "zone[0].kubernetes.ttl",
+        ),
+    ] {
+        let errs = load_str(&zone(body)).unwrap_err();
+        assert_eq!(paths(&errs), [path], "{body}");
+    }
+    let many = (0..17)
+        .map(|n| format!("\"c{n}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let errs = load_str(&zone(&format!(
+        "[zone.kubernetes]\ngateway_classes = [{many}]\n"
+    )))
+    .unwrap_err();
+    assert_eq!(paths(&errs), ["zone[0].kubernetes.gateway_classes"]);
+    // Without the switch the table is an error that says what to add.
+    let errs = load_str(
+        "[[zone]]\nname = \"home.example\"\n[zone.kubernetes]\ngateway_classes = [\"a\"]\n",
+    )
+    .unwrap_err();
+    assert_eq!(paths(&errs), ["zone[0].kubernetes"]);
+    assert!(errs[0].message.contains("gateway_api"), "{errs:?}");
+    // A wildcard record beside the table is a warning, not an error.
+    let w = load_str(&zone(
+        "[zone.kubernetes]\ngateway_classes = [\"a\"]\n[[zone.record]]\nname = \"*.home.example\"\ntype = \"A\"\nvalue = \"192.0.2.9\"\n",
+    ))
+    .unwrap();
+    assert!(
+        w.warnings.iter().any(|m| m.contains("wildcard")),
+        "{:?}",
+        w.warnings
+    );
+    assert!(
+        load_str(&zone(
+            "[zone.kubernetes]\ngateway_classes = [\"a\"]\nnope = 1\n"
+        ))
+        .is_err()
+    );
+}
+
 // REQ: FLT-017 (T15.1) — `[kubernetes]`: map rules name known groups and kinds; the section is
 // shared but left out of the shared part while at its defaults (older replicas).
 #[test]

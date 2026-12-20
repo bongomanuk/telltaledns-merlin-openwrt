@@ -1426,10 +1426,35 @@ pub struct ZoneConfig {
     /// TTL of negative answers (NXDOMAIN, no data), in seconds.
     #[serde(default = "default_zone_negative_ttl")]
     pub negative_ttl: u32,
+    /// REQ: DNS-023 — names taken from the Gateway API routes of chosen Gateways (needs
+    /// `[kubernetes.gateway_api] enabled`). Set in the configuration file only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubernetes: Option<ZoneKubernetes>,
 }
 
 const fn default_zone_negative_ttl() -> u32 {
     300
+}
+
+/// REQ: DNS-023 — which Gateways a zone takes names from: a Gateway is chosen when its class
+/// is in `gateway_classes` or its `namespace/name` is in `gateways` (either list may be empty,
+/// not both).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ZoneKubernetes {
+    /// `Gateway.spec.gatewayClassName` values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateway_classes: Vec<SafeString>,
+    /// `namespace/name` of a Gateway.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateways: Vec<SafeString>,
+    /// TTL of the answers, in seconds (1 to 86400).
+    #[serde(default = "default_zone_kubernetes_ttl")]
+    pub ttl: u32,
+}
+
+const fn default_zone_kubernetes_ttl() -> u32 {
+    60
 }
 
 /// REQ: T8.2 — a router whose DHCP clients name devices.
