@@ -69,6 +69,8 @@ until_status() { # name status seconds
 }
 
 echo "== 1. the CRDs are missing"
+k get crd gateways.gateway.networking.k8s.io >/dev/null 2>&1 \
+  && fail "the Gateway API CRDs are installed already: step 1 needs a cluster without them"
 helm --kube-context "$ctx" upgrade telltale deploy/helm/telltale -n "$ns" --reuse-values \
   --set kubernetes.gatewayApi.enabled=true \
   --set-string config='[[record]]

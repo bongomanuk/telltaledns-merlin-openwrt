@@ -2,7 +2,7 @@
 # REQ: FLT-017 (T15.1, ADR-150), DNS-023 (ADR-306) — the controller (or allInOne pod) reads the
 # Kubernetes API, read-only: pods and namespaces to name pod addresses by their workload
 # (kubernetes.enabled), and Gateways and routes to answer the hostnames of accepted routes
-# (kubernetes.gatewayApi.enabled), each in a ClusterRole of its own. Resolver pods get no token
+# (kubernetes.gatewayApi.enabled), each in a ClusterRole of its own. Resolver pods get no credentials
 # (ADR-120).
 apiVersion: v1
 kind: ServiceAccount

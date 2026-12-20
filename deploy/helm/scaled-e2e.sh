@@ -490,7 +490,7 @@ EOF
   [[ "$(k get clusterrole t-telltale-gateway-api -o jsonpath='{.rules[0].resources}')" == '["gateways","httproutes"]' ]] \
     || fail "the Gateway API ClusterRole: $(k get clusterrole t-telltale-gateway-api -o jsonpath='{.rules}')"
   [[ "$(k get pod -l app.kubernetes.io/component=resolver -o jsonpath='{.items[0].spec.automountServiceAccountToken}')" != true ]] \
-    || fail "a resolver pod has a service-account token"
+    || fail "a resolver pod has service-account credentials"
   cat <<'EOF' | kubectl apply -f - >/dev/null || fail "creating the Gateways and the route"
 apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass

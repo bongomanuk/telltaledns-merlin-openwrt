@@ -21,12 +21,12 @@ scaled=(--set mode=scaled --set cluster.bootstrapSecret.existingSecret=join)
 on=(--set kubernetes.gatewayApi.enabled=true)
 pods=(--set kubernetes.enabled=true --set kubernetes.clusterDns=10.43.0.10)
 
-# 1. Off by default: nothing about Gateways, no ClusterRole, no token on the pod.
+# 1. Off by default: nothing about Gateways, no ClusterRole, no credentials on the pod.
 render > "$tmp/default.yaml"
 lacks "default: no Gateway API role" "$tmp/default.yaml" 'gateway.networking.k8s.io'
 lacks "default: no ClusterRole" "$tmp/default.yaml" 'kind: ClusterRole'
 lacks "default: no gateway_api table in the config" "$tmp/default.yaml" 'kubernetes.gateway_api'
-has "default: no token mounted" "$tmp/default.yaml" 'automountServiceAccountToken: false'
+has "default: no credentials mounted" "$tmp/default.yaml" 'automountServiceAccountToken: false'
 
 # 2. Gateway API alone: one ClusterRole (and its binding), read-only, gateways and HTTPRoute.
 render "${on[@]}" > "$tmp/gw.yaml"
@@ -60,7 +60,7 @@ lacks "pods only: no Gateway API role" "$tmp/pods.yaml" 'gateway.networking.k8s.
 
 # 5. Scaled: resolver pods get no credentials either way.
 render "${scaled[@]}" "${on[@]}" --show-only templates/resolvers.yaml > "$tmp/res.yaml"
-lacks "scaled: resolver pods mount no token" "$tmp/res.yaml" 'automountServiceAccountToken: true'
+lacks "scaled: resolver pods mount no credentials" "$tmp/res.yaml" 'automountServiceAccountToken: true'
 
 # 6. The schema refuses another route kind and an unknown key.
 if render "${on[@]}" --set 'kubernetes.gatewayApi.routes={TLSRoute}' > /dev/null 2> "$tmp/err"; then
