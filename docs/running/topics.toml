@@ -93,7 +93,7 @@ file = "how-queries-are-answered"
 title = "How queries are answered"
 description = "The path of a query, special names, who can query, the cache and what clients get when a query fails."
 order = 4
-moved = false
+moved = true
 sections = [
   "How a query is answered",
   "Special names",
@@ -108,7 +108,7 @@ file = "blocking"
 title = "Blocking and allowing"
 description = "Filter lists, quick rules, and finding out why a name was blocked."
 order = 5
-moved = false
+moved = true
 sections = ["Filter lists", "Quick rules", "Why was it blocked? (explain)"]
 
 [[page]]
@@ -149,7 +149,7 @@ file = "safe-changes"
 title = "Changing things safely"
 description = "Trying a change against past traffic, staged rollouts, pinning a version, maintenance and failover drills."
 order = 9
-moved = false
+moved = true
 sections = [
   "Trying a change against yesterday's traffic",
   "Rolling a change out in stages",
