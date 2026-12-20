@@ -3678,7 +3678,15 @@ impl Backend for ApiBackend {
                         changed,
                         unknown: Vec::new(),
                     })
-                    .map_err(|e| Problem::internal(format!("acknowledgements not saved: {e}")))
+                    .map_err(|e| {
+                        // REQ: AGT-001 (ADR-298) — a full or unwritable data directory is its own
+                        // problem; any other error keeps the text it had.
+                        if e.storage_fault().is_some() {
+                            Problem::from(e)
+                        } else {
+                            Problem::internal(format!("acknowledgements not saved: {e}"))
+                        }
+                    })
             })
             .await
             .map_err(|e| Problem::internal(format!("acknowledge worker failed: {e}")))?
@@ -3781,6 +3789,8 @@ impl Backend for ApiBackend {
                 &self.src.pipeline.current().router,
             ),
             stored_refused: stored_refused.as_deref(),
+            // REQ: OBS-015, OBS-003 (ADR-297) — its query log can't be written.
+            query_log: self.src.qlog.as_ref().and_then(|q| q.failing_now()),
         });
         // REQ: FLT-005, CLU-002 (ADR-220) — its groups follow another site than `[cluster] site` says.
         reasons.extend(crate::site_scope::reasons(
@@ -5349,9 +5359,7 @@ impl Backend for ApiBackend {
             let (plan, current) = {
                 let (src, state, w) = (Arc::clone(&src), Arc::clone(&state), w.clone());
                 tokio::task::spawn_blocking(move || {
-                    let current = state
-                        .config_version()
-                        .map_err(|e| Problem::internal(e.to_string()))?;
+                    let current = state.config_version().map_err(Problem::from)?;
                     plan_client(&src, &state, &w).map(|p| (p, current))
                 })
                 .await
@@ -5455,7 +5463,7 @@ impl Backend for ApiBackend {
             let version = stored.map_err(|e| match e {
                 ManagedError::VersionConflict { current } => version_conflict(current),
                 ManagedError::NotFound { .. } => Problem::not_found(e.to_string()),
-                ManagedError::State(e) => Problem::internal(e.to_string()),
+                ManagedError::State(e) => Problem::from(e),
             })?;
             // Apply: the main loop re-reads the files and state.db, validates, and swaps.
             provenance(&w.by, version);
@@ -6282,7 +6290,7 @@ fn plan_client(
 ) -> Result<ClientPlan, Problem> {
     let rows = state
         .managed(crate::managed::CLIENT)
-        .map_err(|e| Problem::internal(e.to_string()))?;
+        .map_err(Problem::from)?;
     let managed: Vec<String> = rows
         .iter()
         .filter(|m| !is_hidden_body(&m.body))
@@ -9914,9 +9922,7 @@ async fn run_managed_write(
             // files' paths; a key file the body names is refused unless it's the
             // router's own (against what the write is planned on, below).
             let secrets = crate::router_secrets::prepare(&src, &state, &mut w)?;
-            let current = state
-                .config_version()
-                .map_err(|e| Problem::internal(e.to_string()))?;
+            let current = state.config_version().map_err(Problem::from)?;
             plan_managed(&src, &state, &w).map(|p| (p, current, secrets, w))
         })
         .await
@@ -10044,7 +10050,7 @@ async fn run_managed_write(
     let version = stored.map_err(|e| match e {
         ManagedError::VersionConflict { current } => version_conflict(current),
         ManagedError::NotFound { .. } => Problem::not_found(e.to_string()),
-        ManagedError::State(e) => Problem::internal(e.to_string()),
+        ManagedError::State(e) => Problem::from(e),
     })?;
     provenance(&w.by, version);
     let (tx, rx) = tokio::sync::oneshot::channel();

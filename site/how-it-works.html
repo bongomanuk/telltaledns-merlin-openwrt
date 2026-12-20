@@ -150,7 +150,7 @@
       <p class="eyebrow">Upstreams</p>
       <h2>Hedged, not hopeful</h2>
       <p class="muted">If an upstream hasn't answered within about 3× its usual time, the next one is asked <i>in parallel</i>. The first good answer wins. A server that fails three times in a row is benched (up to <code>max_backoff_secs</code>, 10 to 300 s), then probed again later, and probes never make a client wait. Backup upstreams (<code>backup = [...]</code>) stay quiet until every regular member is benched, and an administrator can run a live failover test to verify they answer.</p>
-      <p class="muted">With one of two upstreams completely dead: <b>0 failed queries</b>, and p99 within 1.04–1.15× of normal.</p>
+      <p class="muted">With one of two upstreams completely dead, in an in-process test with fake upstreams (October 2026): <b>0 failed queries</b>, and p99 within 1.04–1.15× of normal.</p>
     </div>
     <figure class="figure">
       <svg viewBox="0 0 460 230" role="img">
@@ -197,7 +197,7 @@
     <div>
       <p class="eyebrow">Blocking</p>
       <h2>Blocking you can explain</h2>
-      <p class="muted">Hosts files, AdBlock-style lists, and Pi-hole regexes are compiled in the background into one compact snapshot: about 9 bytes per blocked name, and a lookup takes under a microsecond. A new snapshot replaces the old one atomically, without pausing a query, and a recompile under load left p99 latency unchanged in our tests.</p>
+      <p class="muted">Hosts files, AdBlock-style lists, and Pi-hole regexes are compiled in the background into one compact snapshot: about 9 bytes per blocked name, and a lookup takes under a microsecond. A new snapshot replaces the old one atomically, without pausing a query, and a recompile under load raised p99 latency by about 12 to 33 % (for example 44 to 49.5 µs) in our VM tests, a harness we call noisy; it is not yet measured on a Raspberry Pi 4 (see <a href="performance.html">Performance</a>).</p>
       <p class="muted">Every decision names its rule. <code>telltale explain</code> shows who a device is, its groups, every rule in every list that matches (with its line number), and which one decides.</p>
     </div>
   </div>

@@ -186,4 +186,16 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- /* REQ: OPS-002, CLU-009 (ADR-295) — a Deployment's pods prefer different nodes; a DaemonSet has one per node. */}}
+      {{- with .Values.resolvers.spread }}
+      {{- if and .enabled (not $daemonSet) }}
+      topologySpreadConstraints:
+        - maxSkew: {{ .maxSkew }}
+          topologyKey: {{ .topologyKey }}
+          whenUnsatisfiable: {{ .whenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              {{- include "telltale.resolverLabels" $ | nindent 14 }}
+      {{- end }}
+      {{- end }}
 {{- end }}

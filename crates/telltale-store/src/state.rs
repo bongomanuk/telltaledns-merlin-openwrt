@@ -218,6 +218,35 @@ pub enum StateError {
     Duplicate(String),
 }
 
+/// REQ: AGT-001, API-002 (ADR-298) — why the state database refused a write for want of room or
+/// of rights: the API answers these with its own problem code instead of an opaque error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageFault {
+    /// SQLite's `SQLITE_FULL`: the volume (or the database's page limit) has no room left.
+    Full,
+    /// `SQLITE_READONLY`, `SQLITE_PERM` or `SQLITE_CANTOPEN`: the file or its directory can't be
+    /// written or opened (a runtime remount of the volume read-only comes back as an I/O error and
+    /// is not recognised here).
+    ReadOnly,
+}
+
+impl StateError {
+    /// REQ: AGT-001, API-002 (ADR-298) — whether this is a write refused for lack of room or
+    /// rights, by SQLite's result code and never by the message text.
+    pub fn storage_fault(&self) -> Option<StorageFault> {
+        match self {
+            Self::Db(rusqlite::Error::SqliteFailure(e, _)) => match e.code {
+                rusqlite::ErrorCode::DiskFull => Some(StorageFault::Full),
+                rusqlite::ErrorCode::ReadOnly
+                | rusqlite::ErrorCode::PermissionDenied
+                | rusqlite::ErrorCode::CannotOpen => Some(StorageFault::ReadOnly),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, StateError>;
 
 /// The node's `state.db`.
@@ -875,6 +904,75 @@ mod tests {
             .query_row("PRAGMA temp_store", [], |x| x.get(0))
             .unwrap();
         assert_eq!(store, 2, "temp_store = MEMORY");
+    }
+
+    // REQ: API-002, AGT-001 (ADR-298) — a write that SQLite refuses for want of room is told apart
+    // by its result code. `max_page_count` set to the current size makes the next write that needs
+    // a new page fail with SQLITE_FULL; the body is larger than a page, or an update that fits the
+    // free pages would succeed and the test would prove nothing.
+    #[test]
+    fn api_002_a_write_to_a_full_database_is_classified_full() {
+        let s = State::in_memory().unwrap();
+        {
+            let conn = s.lock();
+            let pages: i64 = conn
+                .query_row("PRAGMA page_count", [], |r| r.get(0))
+                .unwrap();
+            conn.pragma_update(None, "max_page_count", pages).unwrap();
+        }
+        let body = "x".repeat(64 * 1024);
+        let err = s
+            .put_managed("client", "big", &body, None, None, 1, "test")
+            .unwrap_err();
+        let ManagedError::State(e) = err else {
+            panic!("a database error was expected: {err:?}");
+        };
+        assert_eq!(e.storage_fault(), Some(StorageFault::Full), "{e:?}");
+    }
+
+    // REQ: API-002, AGT-001 (ADR-298) — a database that can't be written (`query_only`, which SQLite
+    // answers with SQLITE_READONLY as it does for a file opened read-only) is `ReadOnly`. A volume
+    // remounted read-only under a running node comes back as an I/O error, and stays unclassified.
+    #[test]
+    fn api_002_a_write_to_a_read_only_database_is_classified_read_only() {
+        let s = State::in_memory().unwrap();
+        s.lock().pragma_update(None, "query_only", true).unwrap();
+        let err = s
+            .put_managed("client", "tv", "{}", None, None, 1, "test")
+            .unwrap_err();
+        let ManagedError::State(e) = err else {
+            panic!("a database error was expected: {err:?}");
+        };
+        assert_eq!(e.storage_fault(), Some(StorageFault::ReadOnly), "{e:?}");
+    }
+
+    // REQ: API-002, AGT-001 (ADR-298) — everything else stays unclassified: a constraint, an I/O
+    // error, a missing row, a duplicate user.
+    #[test]
+    fn api_002_other_state_errors_are_not_storage_faults() {
+        let sqlite = |code: i32| {
+            StateError::Db(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                None,
+            ))
+        };
+        assert_eq!(
+            sqlite(rusqlite::ffi::SQLITE_FULL).storage_fault(),
+            Some(StorageFault::Full)
+        );
+        for code in [
+            rusqlite::ffi::SQLITE_CONSTRAINT,
+            rusqlite::ffi::SQLITE_IOERR,
+            rusqlite::ffi::SQLITE_BUSY,
+            rusqlite::ffi::SQLITE_CORRUPT,
+        ] {
+            assert_eq!(sqlite(code).storage_fault(), None, "code {code}");
+        }
+        assert_eq!(
+            StateError::Db(rusqlite::Error::QueryReturnedNoRows).storage_fault(),
+            None
+        );
+        assert_eq!(StateError::Duplicate("x".into()).storage_fault(), None);
     }
 
     /// The schema version `init` recorded in `meta`.

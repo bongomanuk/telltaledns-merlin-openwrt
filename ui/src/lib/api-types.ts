@@ -5566,7 +5566,7 @@ export interface components {
          * @description Stable error codes.
          * @enum {string}
          */
-        Code: "invalid_parameter" | "not_found" | "unsupported_scope" | "unavailable" | "internal" | "unauthorized" | "totp_required" | "forbidden" | "csrf_rejected" | "conflict" | "version_conflict" | "invalid_config" | "rate_limited" | "gitops_managed" | "maintenance_too_long" | "maintenance_invalid" | "node_unreachable" | "node_unknown" | "simulation_busy" | "simulation_window" | "cluster_pinned" | "no_rollout" | "version_unknown" | "version_blobs_missing" | "annotation_text" | "annotation_time" | "method_not_allowed" | "heatmap_window" | "privacy_level" | "kubernetes_disabled" | "drill_refused" | "drill_active" | "drill_targets" | "failover_test_active" | "failover_test_refused" | "failover_test_request" | "node_is_primary" | "node_is_up" | "change_in_progress" | "update_unsupported" | "update_not_enabled" | "update_downgrade" | "update_invalid" | "update_channel" | "update_in_progress" | "update_failed_recently" | "client_id_given" | "client_id_device_unsupported";
+        Code: "invalid_parameter" | "not_found" | "unsupported_scope" | "unavailable" | "internal" | "unauthorized" | "totp_required" | "forbidden" | "csrf_rejected" | "conflict" | "version_conflict" | "invalid_config" | "rate_limited" | "gitops_managed" | "maintenance_too_long" | "maintenance_invalid" | "node_unreachable" | "node_unknown" | "simulation_busy" | "simulation_window" | "cluster_pinned" | "no_rollout" | "version_unknown" | "version_blobs_missing" | "annotation_text" | "annotation_time" | "method_not_allowed" | "heatmap_window" | "privacy_level" | "kubernetes_disabled" | "drill_refused" | "drill_active" | "drill_targets" | "failover_test_active" | "failover_test_refused" | "failover_test_request" | "node_is_primary" | "node_is_up" | "change_in_progress" | "update_unsupported" | "update_not_enabled" | "update_downgrade" | "update_invalid" | "update_channel" | "update_in_progress" | "update_failed_recently" | "client_id_given" | "client_id_device_unsupported" | "storage_unwritable";
         /**
          * @description A sentence as a stable code with its parameters, for the web UI to put in the reader's
          *     language, and the same sentence in English (`text`) for agents and logs.
@@ -6845,7 +6845,8 @@ export interface components {
              *     ready without the cluster's workload table), `history_unavailable` (a node's history store fails:
              *     degraded, never severe), `site_differs` (a node's groups follow the site it announced, not
              *     the one `[cluster] site` says now), `site_empty` (`TELLTALE_CLUSTER_SITE` is empty, or unset
-             *     where a site is required: the node uses its `[cluster] site`).
+             *     where a site is required: the node uses its `[cluster] site`), `query_log_failing` (a node's
+             *     query log can't be written: degraded, never severe).
              * @example upstream_down
              */
             code: string;

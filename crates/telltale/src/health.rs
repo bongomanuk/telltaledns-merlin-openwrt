@@ -97,6 +97,8 @@ pub(crate) struct Local<'a> {
     /// REQ: OBS-015 (ADR-280) — the merge of the config files with the settings saved from the web
     /// UI or API was refused, so the node runs without them (`None`: applied, or nothing saved).
     pub(crate) stored_refused: Option<&'a crate::managed::Refused>,
+    /// REQ: OBS-015, OBS-003 (ADR-297) — its query log can't be written (`None`: it works).
+    pub(crate) query_log: Option<telltale_store::qlog::Failing>,
 }
 
 /// REQ: UPS-007, OBS-015 (ADR-273) — whether `router` has upstream groups and no upstream for the
@@ -376,7 +378,37 @@ pub(crate) fn local_reasons(l: &Local<'_>) -> Vec<HealthReason> {
     if let Some(u) = &l.history {
         out.push(crate::rollup_errors::reason(u));
     }
+    // REQ: OBS-015, OBS-003 (ADR-297) — its query log can't be written: degraded, never severe
+    // (DNS answers without it, and `/readyz` doesn't look).
+    if let Some(f) = &l.query_log {
+        out.push(query_log_reason(f));
+    }
     out
+}
+
+/// REQ: OBS-015, OBS-003 (ADR-297) — the reason `query_log_failing`: the writer failed two blocks
+/// in a row (or two within five minutes); it clears a minute after the last failure, once a block
+/// has been written again.
+pub(crate) fn query_log_reason(f: &telltale_store::qlog::Failing) -> HealthReason {
+    use telltale_store::qlog::Cause;
+    let why = match f.cause {
+        Cause::Full => "the data volume is full",
+        Cause::ReadOnly => "the data volume is read-only",
+        Cause::Permission => "permission denied",
+        Cause::Other => "a write error",
+    };
+    with(
+        reason(
+            DEGRADED,
+            "query_log_failing",
+            format!("its query log can't be written ({why}): new rows are dropped; DNS answers"),
+            "#/settings?tab=system",
+        ),
+        [
+            ("cause", f.cause.label().into()),
+            ("failures", f.failures.into()),
+        ],
+    )
 }
 
 /// One group's two tiers, as the health reasons see them (REQ: UPS-013, ADR-264).
@@ -783,7 +815,41 @@ mod tests {
             history: None,
             unrouted_without_upstream: false,
             stored_refused: None,
+            query_log: None,
         }
+    }
+
+    // REQ: OBS-015, OBS-003 (ADR-297) — a node whose query log can't be written says so in its own
+    // reasons: degraded, never severe, with the cause and the failed blocks, in words that name the
+    // cause; a node whose log works says nothing, and the rest of its reasons are unchanged.
+    #[test]
+    fn obs_015_query_log_failing_is_a_degraded_node_reason() {
+        use telltale_store::qlog::{Cause, Failing};
+        let ups = [up("quad9", &["default"], "closed")];
+        let mut l = local(&ups, &[]);
+        assert_eq!(local_reasons(&l), vec![]);
+        for (cause, word, what) in [
+            (Cause::Full, "full", "the data volume is full"),
+            (Cause::ReadOnly, "read_only", "the data volume is read-only"),
+            (Cause::Permission, "permission", "permission denied"),
+            (Cause::Other, "other", "a write error"),
+        ] {
+            l.query_log = Some(Failing { cause, failures: 4 });
+            let r = local_reasons(&l);
+            assert_eq!(r.len(), 1);
+            assert_eq!(
+                (r[0].level.as_str(), r[0].code.as_str()),
+                (DEGRADED, "query_log_failing")
+            );
+            assert_eq!(r[0].params.get("cause"), Some(&CodedParam::from(word)));
+            assert_eq!(r[0].params.get("failures"), Some(&CodedParam::from(4_u64)));
+            assert!(r[0].summary.contains(what), "{}", r[0].summary);
+            assert!(r[0].summary.ends_with("DNS answers"));
+            assert_eq!(r[0].link.as_deref(), Some("#/settings?tab=system"));
+        }
+        // A node with it and nothing else wrong still serves: only the one degraded reason.
+        let h = summarize(local_reasons(&l), vec![], String::new());
+        assert_eq!(codes(&h), vec![("degraded", "query_log_failing")]);
     }
 
     // REQ: OBS-015 (ADR-280) — a node that runs without the settings saved from the web UI or API
@@ -911,6 +977,11 @@ mod tests {
         l.unrouted_without_upstream = true;
         // REQ: OBS-015 (ADR-280) — the settings saved from the web UI or API aren't applied.
         l.stored_refused = Some(&refused);
+        // REQ: OBS-015, OBS-003 (ADR-297) — the query log can't be written.
+        l.query_log = Some(telltale_store::qlog::Failing {
+            cause: telltale_store::qlog::Cause::Full,
+            failures: 3,
+        });
         let mut all = local_reasons(&l);
         // The cluster's own: a node down, one behind, a pin, a stuck rollout.
         let node = |id: &str, connected: bool, lag: u64| ClusterNode {
@@ -1091,7 +1162,7 @@ mod tests {
     }
 
     // REQ: OBS-040, OBS-015, DOC-006 (ADR-225) — the page's author finds every reason's parameters
-    // in one place: `docs/running/web-ui-api-and-agents.md` has a row for each of the 24 codes that
+    // in one place: `docs/running/web-ui-api-and-agents.md` has a row for each of the 25 codes that
     // names each of its parameters (the ones the code really sets, from the fixtures of the other
     // tests).
     #[test]
@@ -1147,7 +1218,7 @@ mod tests {
         let mut codes: Vec<&str> = all.iter().map(|r| r.code.as_str()).collect();
         codes.sort_unstable();
         codes.dedup();
-        assert_eq!(codes.len(), 24, "every code of OBS-015: {codes:?}");
+        assert_eq!(codes.len(), 25, "every code of OBS-015: {codes:?}");
         for code in codes {
             let row = docs
                 .lines()

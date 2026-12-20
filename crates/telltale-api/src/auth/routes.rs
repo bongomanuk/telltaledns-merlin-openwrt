@@ -72,6 +72,10 @@ pub(crate) fn body<T>(b: Result<Json<T>, JsonRejection>) -> Result<T, Problem> {
 /// balancer that writes ports, say) must not fill the log.
 const PROXY_HINT_EVERY_MS: u64 = 10 * 60 * 1000;
 
+/// REQ: API-003 (ADR-298) — how often a refused first-admin setup attempt is logged: at most once in
+/// this long, however many attempts there are (the route is open until the first admin exists).
+const SETUP_REFUSED_EVERY_MS: u64 = 60 * 1000;
+
 /// REQ: API-004 (issue #63, ADR-175) — remembers when the hint about a same-host reverse proxy was
 /// last logged, so a busy proxy doesn't fill the log (the same shape as the federated reads' refusal
 /// line: one `AtomicU64`, no lock, no new dependency). The hint about a walk that stopped at an
@@ -84,6 +88,10 @@ pub(crate) struct ProxyHint {
     last: AtomicU64,
     /// The same for the walk's hint (ADR-034).
     walk_last: AtomicU64,
+    /// REQ: API-003 (ADR-298) — the same for the refused first-admin setup line, and how many
+    /// attempts were refused since the last line.
+    setup_last: AtomicU64,
+    setup_refused: AtomicU64,
     /// The clock's origin: monotonic, from when this was made.
     #[cfg_attr(test, allow(dead_code))]
     since: Instant,
@@ -98,6 +106,8 @@ impl ProxyHint {
         Self {
             last: AtomicU64::new(0),
             walk_last: AtomicU64::new(0),
+            setup_last: AtomicU64::new(0),
+            setup_refused: AtomicU64::new(0),
             since: Instant::now(),
             #[cfg(test)]
             skew_ms: AtomicU64::new(0),
@@ -124,6 +134,14 @@ impl ProxyHint {
     /// The same for the walk's hint, on a stamp of its own.
     fn walk_due(&self, now_ms: u64) -> bool {
         once_in(&self.walk_last, now_ms, PROXY_HINT_EVERY_MS)
+    }
+
+    /// REQ: API-003 (ADR-298) — counts a refused first-admin setup attempt; `Some(n)` when the line
+    /// is due: `n` attempts were refused since the last one (this included).
+    fn setup_refused(&self, now_ms: u64) -> Option<u64> {
+        self.setup_refused.fetch_add(1, Ordering::AcqRel);
+        once_in(&self.setup_last, now_ms, SETUP_REFUSED_EVERY_MS)
+            .then(|| self.setup_refused.swap(0, Ordering::AcqRel))
     }
 
     /// Moves the clock on (tests).
@@ -926,7 +944,7 @@ fn me(auth: &Auth, u: &User, p: Option<&Principal>) -> Result<Me, Problem> {
         recovery_codes_left: auth
             .state()
             .recovery_codes_left(u.id)
-            .map_err(|e| Problem::internal(e.to_string()))?,
+            .map_err(Problem::from)?,
         via: match p.map(|p| &p.via) {
             Some(Via::Token { .. }) => "token",
             Some(Via::Basic) => "basic",
@@ -958,11 +976,6 @@ fn token_info(t: &telltale_store::state::Token) -> TokenInfo {
         created_unix_seconds: t.created,
         last_used_unix_seconds: t.last_used,
     }
-}
-
-#[allow(clippy::needless_pass_by_value)] // used as `map_err(db)`
-fn db(e: telltale_store::state::StateError) -> Problem {
-    Problem::internal(e.to_string())
 }
 
 // ---- routers
@@ -1133,7 +1146,7 @@ pub(crate) async fn audit_log(
         let rows = auth
             .state()
             .audit_page(before, limit, q.action.as_deref(), q.actor.as_deref())
-            .map_err(db)?;
+            .map_err(Problem::from)?;
         let next_cursor = (rows.len() == limit)
             .then(|| rows.last().map(|e| e.seq.to_string()))
             .flatten()
@@ -1157,7 +1170,7 @@ pub(crate) async fn audit_verify(
     State(auth): State<AuthState>,
 ) -> Result<Json<AuditVerify>, Problem> {
     blocking(move || {
-        let v = auth.state().audit_verify().map_err(db)?;
+        let v = auth.state().audit_verify().map_err(Problem::from)?;
         Ok(Json(AuditVerify {
             entries: v.entries,
             ok: v.first_bad.is_none(),
@@ -1196,7 +1209,7 @@ pub(crate) async fn status(
         let who = auth.authenticate(&p, now()).ok().flatten();
         let (user, csrf) = match &who {
             Some(p) => {
-                let u = auth.state().user(p.user_id).map_err(db)?;
+                let u = auth.state().user(p.user_id).map_err(Problem::from)?;
                 let csrf = match &p.via {
                     Via::Session { csrf, .. } => Some(csrf.clone()),
                     _ => None,
@@ -1337,13 +1350,29 @@ pub(crate) async fn setup(
     let ip = remote(&auth, &req_ext, &headers);
     let https = is_https(&auth, &req_ext, &headers);
     let ttl = auth.settings().session_ttl_secs;
-    let (user, sess, info) = blocking(move || {
+    let worker = Arc::clone(&auth);
+    let done = blocking(move || {
+        let auth = worker;
         let user = auth.setup(&r.setup_token, &r.username, &r.password, now())?;
         let sess = auth.start_session(&user, ip, now())?;
         let info = me(&auth, &user, None)?;
         Ok((user, sess, info))
     })
-    .await?;
+    .await;
+    // REQ: API-003 (ADR-298) — a refused attempt is logged, at most
+    // once a minute, with how many there were and the address of the last: an install that was never
+    // set up is open to whoever reaches the port, and this is how its operator would hear of someone
+    // trying. Never what was sent, nor its length. Not an audit row: that would be an
+    // unthrottled write on an open route.
+    if let Err(p) = &done
+        && p.code == Code::Unauthorized
+        && let Some(n) = auth.proxy_hint.setup_refused(auth.proxy_hint.now_ms())
+    {
+        tracing::warn!(
+            "a first-admin setup attempt was refused; {n} attempt(s) since the last line, last from {ip}"
+        );
+    }
+    let (user, sess, info) = done?;
     let _ = user;
     Ok((
         StatusCode::CREATED,
@@ -1550,7 +1579,7 @@ pub(crate) async fn list_displays(
     State(auth): State<AuthState>,
 ) -> Result<Json<Listed<DisplayInfo>>, Problem> {
     blocking(move || {
-        let items = auth.state().display_tokens().map_err(db)?;
+        let items = auth.state().display_tokens().map_err(Problem::from)?;
         Ok(Json(Listed {
             items: items.iter().map(|t| display_info(&auth, t)).collect(),
         }))
@@ -1601,7 +1630,7 @@ pub(crate) async fn create_display(
                 expires,
                 now,
             )
-            .map_err(db)?;
+            .map_err(Problem::from)?;
         let joined = networks.join(" ");
         // T10.7 — never leave a half-made token behind (its secret is never shown).
         if let Err(e) = auth
@@ -1609,12 +1638,12 @@ pub(crate) async fn create_display(
             .set_token_display(&id, (!joined.is_empty()).then_some(joined.as_str()))
         {
             let _ = auth.state().delete_token(&id, p.user_id);
-            return Err(db(e));
+            return Err(Problem::from(e));
         }
         let t = auth
             .state()
             .token(&id)
-            .map_err(db)?
+            .map_err(Problem::from)?
             .ok_or_else(|| Problem::internal("display vanished"))?;
         auth.record(
             &auth.actor(&p, ip, why),
@@ -1657,11 +1686,22 @@ pub(crate) async fn revoke_display(
     // are still refused by the auth middleware.
     let (ip, why) = (remote(&auth, &req_ext, &headers), reason(&headers));
     blocking(move || {
-        let name = auth.state().token(&id).map_err(db)?.map(|t| t.name);
-        if !auth.state().delete_display_token(&id).map_err(db)? {
+        let name = auth
+            .state()
+            .token(&id)
+            .map_err(Problem::from)?
+            .map(|t| t.name);
+        if !auth
+            .state()
+            .delete_display_token(&id)
+            .map_err(Problem::from)?
+        {
             return Err(Problem::not_found(format!("no wall display `{id}`")));
         }
-        let ended = auth.state().delete_display_sessions(&id).map_err(db)?;
+        let ended = auth
+            .state()
+            .delete_display_sessions(&id)
+            .map_err(Problem::from)?;
         auth.record(
             &auth.actor(&p, ip, why),
             "display.revoke",
@@ -1693,7 +1733,7 @@ pub(crate) async fn logout(
         let provider = auth
             .state()
             .session(&id_hash)
-            .map_err(db)?
+            .map_err(Problem::from)?
             .and_then(|s| s.oidc_provider);
         auth.end_session(&id_hash)?;
         Ok(provider.and_then(|id| auth.oidc()?.logout_url(&id)))
@@ -1823,7 +1863,7 @@ pub(crate) async fn oidc_callback(
         let sess = auth.start_session(&user, ip, now())?;
         auth.state()
             .set_session_provider(&crypto::secret_hash(&sess.cookie), &pid)
-            .map_err(db)?;
+            .map_err(Problem::from)?;
         Ok(sess)
     })
     .await;
@@ -1895,12 +1935,16 @@ pub(crate) async fn change_password(
                 _ => e,
             })?;
         let hash = crypto::hash_password(&r.new_password).map_err(Problem::internal)?;
-        auth.state().set_password(u.id, &hash, now()).map_err(db)?;
+        auth.state()
+            .set_password(u.id, &hash, now())
+            .map_err(Problem::from)?;
         let keep = match &p.via {
             Via::Session { id_hash, .. } => Some(id_hash.as_slice()),
             _ => None,
         };
-        auth.state().delete_user_sessions(u.id, keep).map_err(db)?;
+        auth.state()
+            .delete_user_sessions(u.id, keep)
+            .map_err(Problem::from)?;
         auth.forget_basic(u.id);
         auth.record(
             &auth.actor(&p, ip, why),
@@ -1946,7 +1990,7 @@ pub(crate) async fn totp_setup(
         let secret = crypto::new_totp_secret();
         auth.state()
             .set_totp(u.id, Some(&secret), false)
-            .map_err(db)?;
+            .map_err(Problem::from)?;
         Ok(Json(TotpSetup {
             secret_base32: crypto::base32(&secret),
             otpauth_url: crypto::otpauth_url(ISSUER, &u.username, &secret),
@@ -1993,10 +2037,14 @@ pub(crate) async fn totp_enable(
         };
         auth.state()
             .set_totp(u.id, Some(secret), true)
-            .map_err(db)?;
-        auth.state().advance_totp_step(u.id, step).map_err(db)?;
+            .map_err(Problem::from)?;
+        auth.state()
+            .advance_totp_step(u.id, step)
+            .map_err(Problem::from)?;
         let (codes, hashes) = crypto::recovery_codes();
-        auth.state().set_recovery_codes(u.id, &hashes).map_err(db)?;
+        auth.state()
+            .set_recovery_codes(u.id, &hashes)
+            .map_err(Problem::from)?;
         auth.forget_basic(u.id);
         auth.record(
             &auth.actor(&p, ip, why),
@@ -2039,8 +2087,12 @@ pub(crate) async fn totp_disable(
             "Turn it off at your sign-in provider; an administrator can reset it.",
         )?;
         auth.check_own_password(&u, &r.password, now())?;
-        auth.state().set_totp(u.id, None, false).map_err(db)?;
-        auth.state().set_recovery_codes(u.id, &[]).map_err(db)?;
+        auth.state()
+            .set_totp(u.id, None, false)
+            .map_err(Problem::from)?;
+        auth.state()
+            .set_recovery_codes(u.id, &[])
+            .map_err(Problem::from)?;
         auth.record(
             &auth.actor(&p, ip, why),
             "user.totp.disable",
@@ -2063,7 +2115,7 @@ pub(crate) async fn list_tokens(
 ) -> Result<Json<Listed<TokenInfo>>, Problem> {
     let p = principal(&req_ext)?;
     blocking(move || {
-        let items = auth.state().tokens_for(p.user_id).map_err(db)?;
+        let items = auth.state().tokens_for(p.user_id).map_err(Problem::from)?;
         // REQ: OBS-035 (T14.13) — display tokens are listed under Wall displays.
         Ok(Json(Listed {
             items: items
@@ -2166,7 +2218,7 @@ pub(crate) async fn create_token(
                 expires,
                 now,
             )
-            .map_err(db)?;
+            .map_err(Problem::from)?;
         if let Some((scopes, _)) = &agent {
             let list: Vec<&str> = scopes.iter().map(String::as_str).collect();
             // T10.7 — never leave a half-made token behind (its secret is never shown).
@@ -2177,13 +2229,13 @@ pub(crate) async fn create_token(
                 r.rate_per_minute,
             ) {
                 let _ = auth.state().delete_token(&id, p.user_id);
-                return Err(db(e));
+                return Err(Problem::from(e));
             }
         }
         let t = auth
             .state()
             .token(&id)
-            .map_err(db)?
+            .map_err(Problem::from)?
             .ok_or_else(|| Problem::internal("token vanished"))?;
         auth.record(
             &auth.actor(&p, ip, why),
@@ -2272,8 +2324,16 @@ pub(crate) async fn delete_token(
     let (ip, why) = (remote(&auth, &req_ext, &headers), reason(&headers));
     blocking(move || {
         let who = auth.actor(&p, ip, why);
-        let name = auth.state().token(&id).map_err(db)?.map(|t| t.name);
-        if auth.state().delete_token(&id, p.user_id).map_err(db)? {
+        let name = auth
+            .state()
+            .token(&id)
+            .map_err(Problem::from)?
+            .map(|t| t.name);
+        if auth
+            .state()
+            .delete_token(&id, p.user_id)
+            .map_err(Problem::from)?
+        {
             auth.record(
                 &who,
                 "token.revoke",
@@ -2302,10 +2362,10 @@ pub(crate) async fn user_tokens(
     Path(id): Path<i64>,
 ) -> Result<Json<Listed<TokenInfo>>, Problem> {
     blocking(move || {
-        if auth.state().user(id).map_err(db)?.is_none() {
+        if auth.state().user(id).map_err(Problem::from)?.is_none() {
             return Err(Problem::not_found(format!("no user {id}")));
         }
-        let items = auth.state().tokens_for(id).map_err(db)?;
+        let items = auth.state().tokens_for(id).map_err(Problem::from)?;
         Ok(Json(Listed {
             items: items.iter().map(token_info).collect(),
         }))
@@ -2337,11 +2397,19 @@ pub(crate) async fn revoke_user_token(
     let (ip, why) = (remote(&auth, &req_ext, &headers), reason(&headers));
     blocking(move || {
         let who = auth.actor(&p, ip, why);
-        let Some(owner) = auth.state().user(id).map_err(db)? else {
+        let Some(owner) = auth.state().user(id).map_err(Problem::from)? else {
             return Err(Problem::not_found(format!("no user {id}")));
         };
-        let name = auth.state().token(&token).map_err(db)?.map(|t| t.name);
-        if auth.state().delete_token(&token, id).map_err(db)? {
+        let name = auth
+            .state()
+            .token(&token)
+            .map_err(Problem::from)?
+            .map(|t| t.name);
+        if auth
+            .state()
+            .delete_token(&token, id)
+            .map_err(Problem::from)?
+        {
             auth.record(
                 &who,
                 "token.revoke",
@@ -2373,7 +2441,7 @@ pub(crate) async fn list_users(State(auth): State<AuthState>) -> Result<Json<Use
             items: auth
                 .state()
                 .users()
-                .map_err(db)?
+                .map_err(Problem::from)?
                 .iter()
                 .map(user_info)
                 .collect(),
@@ -2450,7 +2518,7 @@ pub(crate) async fn update_user(
         let st = auth.state();
         let u = st
             .user(id)
-            .map_err(db)?
+            .map_err(Problem::from)?
             .ok_or_else(|| Problem::not_found(format!("no user {id}")))?;
         // REQ: API-004, API-003 (ADR-034) — a provider account has no local password: none is set
         // here and HTTP Basic (which needs one) is not turned on. Before anything is changed.
@@ -2471,29 +2539,29 @@ pub(crate) async fn update_user(
         let was_admin = u.role == "admin" && !u.disabled;
         let stays_admin = r.role.map_or(u.role == "admin", |x| x == Role::Admin)
             && !r.disabled.unwrap_or(u.disabled);
-        if was_admin && !stays_admin && st.admin_count().map_err(db)? <= 1 {
+        if was_admin && !stays_admin && st.admin_count().map_err(Problem::from)? <= 1 {
             return Err(Problem::new(Code::Conflict, "this is the last admin")
                 .hint("Make another user an admin first."));
         }
         if let Some(pw) = &r.password {
             super::valid_password(pw)?;
             let hash = crypto::hash_password(pw).map_err(Problem::internal)?;
-            st.set_password(id, &hash, now()).map_err(db)?;
-            st.delete_user_sessions(id, None).map_err(db)?;
+            st.set_password(id, &hash, now()).map_err(Problem::from)?;
+            st.delete_user_sessions(id, None).map_err(Problem::from)?;
         }
         if r.reset_totp == Some(true) {
-            st.set_totp(id, None, false).map_err(db)?;
-            st.set_recovery_codes(id, &[]).map_err(db)?;
+            st.set_totp(id, None, false).map_err(Problem::from)?;
+            st.set_recovery_codes(id, &[]).map_err(Problem::from)?;
         }
         st.update_user(id, r.role.map(Role::as_str), r.disabled, r.allow_basic_api)
-            .map_err(db)?;
+            .map_err(Problem::from)?;
         if r.disabled == Some(true) {
-            st.delete_user_sessions(id, None).map_err(db)?;
+            st.delete_user_sessions(id, None).map_err(Problem::from)?;
         }
         auth.forget_basic(id);
         let after = st
             .user(id)
-            .map_err(db)?
+            .map_err(Problem::from)?
             .ok_or_else(|| Problem::not_found(format!("no user {id}")))?;
         // What changed, as {field: {from, to}} (passwords and secrets only as "changed").
         let mut changes = serde_json::Map::new();
@@ -2551,13 +2619,13 @@ pub(crate) async fn delete_user(
         let st = auth.state();
         let u = st
             .user(id)
-            .map_err(db)?
+            .map_err(Problem::from)?
             .ok_or_else(|| Problem::not_found(format!("no user {id}")))?;
-        if u.role == "admin" && !u.disabled && st.admin_count().map_err(db)? <= 1 {
+        if u.role == "admin" && !u.disabled && st.admin_count().map_err(Problem::from)? <= 1 {
             return Err(Problem::new(Code::Conflict, "this is the last admin")
                 .hint("Make another user an admin first."));
         }
-        st.delete_user(id).map_err(db)?;
+        st.delete_user(id).map_err(Problem::from)?;
         auth.forget_basic(id);
         auth.record(
             &auth.actor(&p, ip, why),

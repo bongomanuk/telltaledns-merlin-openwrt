@@ -2959,6 +2959,7 @@ mod tests {
             history: None,
             unrouted_without_upstream: false,
             stored_refused: None,
+            query_log: None,
         };
         crate::health::local_reasons(&l)
             .into_iter()
@@ -3813,6 +3814,11 @@ mod tests {
         ),
         ("site_differs", None, "wanted later: a rule of its own"),
         ("site_empty", None, "wanted later: a rule of its own"),
+        (
+            "query_log_failing",
+            None,
+            "never severe; the gauge `telltale_qlog_writer_failing` shows it, and the chart can alert on that",
+        ),
     ];
 
     /// REQ: OBS-010, OBS-015 (ADR-278) — every Health reason has an alert kind or a reason why it
@@ -3839,7 +3845,7 @@ mod tests {
             "every reason code is in REASON_ALERTS (an alert kind, or the reason it has none)"
         );
         let covered = REASON_ALERTS.iter().filter(|(_, k, _)| k.is_some()).count();
-        assert_eq!((covered, REASON_ALERTS.len() - covered), (14, 10));
+        assert_eq!((covered, REASON_ALERTS.len() - covered), (14, 11));
         for (code, kind, why) in REASON_ALERTS {
             match kind {
                 Some(k) if kind_code(*k) == *code => {}

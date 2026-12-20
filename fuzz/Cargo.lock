@@ -2195,6 +2195,7 @@ dependencies = [
  "serde",
  "telltale-telemetry",
  "thiserror",
+ "tracing",
  "xxhash-rust",
  "zstd",
 ]

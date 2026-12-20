@@ -8132,6 +8132,8 @@ struct RemoveBackend {
     file_access: Mutex<Option<telltale_config::AccessConfig>>,
     /// The rows `GET /api/v1/system/sinks` lists.
     sinks: Mutex<Vec<crate::model::SystemSinkRow>>,
+    /// What an apply (not a dry run) is refused with, when set (a full data volume, say).
+    apply_refuse: Mutex<Option<Problem>>,
 }
 
 impl RemoveBackend {
@@ -8148,6 +8150,7 @@ impl RemoveBackend {
             zones: Mutex::new(Vec::new()),
             file_access: Mutex::new(None),
             sinks: Mutex::new(Vec::new()),
+            apply_refuse: Mutex::new(None),
         }
     }
 
@@ -8209,7 +8212,12 @@ impl Backend for RemoveBackend {
             .unwrap()
             .clone()
             .filter(|_| w.dry_run)
-            .map(|(code, detail)| Problem::new(code, detail));
+            .map(|(code, detail)| Problem::new(code, detail))
+            .or_else(|| {
+                (!w.dry_run)
+                    .then(|| self.apply_refuse.lock().unwrap().clone())
+                    .flatten()
+            });
         let stale = !w.dry_run && self.stale.load(std::sync::atomic::Ordering::SeqCst);
         let applied = !w.dry_run;
         let name = w.name;
@@ -9823,6 +9831,208 @@ async fn obs_010_the_sink_status_needs_the_operator_role_and_shows_no_places() {
     }
     let (s, _, v) = get(&app, "/api/v1/system/sinks").await;
     assert_eq!(s, StatusCode::OK, "{v}");
+}
+
+/// An API token restricted to the group `kids`, with these permissions; its bearer.
+async fn group_restricted_token(app: &TestApp, scopes: &[&str]) -> String {
+    let body = serde_json::json!({"name": "kids-helper", "kind": "agent", "group": "kids",
+        "scopes": scopes});
+    let (s, _, v) = send(app, app.signed_in("POST", "/api/v1/tokens", body)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    v["token"].as_str().unwrap().to_owned()
+}
+
+/// REQ: API-016, AGT-004, OBS-010, OPS-005 (ADR-298) — the `sink_status` and `settings_diff` tools
+/// call their routes as the caller, so the routes' rules stand: an API token with `config:read`
+/// alone has the viewer role and gets 403 (the answer says so), `config:read` with `ops:annotate`
+/// (the least that gives the operator role) is let in, an API token restricted to a group is refused, the
+/// kill switch refuses both, and what the routes refuse comes back as the error of the tool.
+#[tokio::test]
+async fn api_016_the_two_tools_follow_the_routes_roles() {
+    // The sink status (its own app: the comparison's fake backend is the next one).
+    sink_status_roles().await;
+    comparison_roles().await;
+}
+
+async fn sink_status_roles() {
+    let backend = Arc::new(RemoveBackend::new());
+    backend.sinks.lock().unwrap().push(crate::model::SystemSinkRow {
+        name: "splunk".into(),
+        kind: "webhook".into(),
+        last_error: Some(
+            "connect 10.1.2.3:6514 failed; tls_ca /run/secrets/ca.pem: bad (https://u:pw@siem.internal/x?tok=abc)"
+                .into(),
+        ),
+        ..Default::default()
+    });
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let default_tok = agent_token(&app, "ag", &["analytics:read", "config:read"]).await;
+    let recipe = agent_token(&app, "ag-op", &["config:read", "ops:annotate"]).await;
+    let restricted = group_restricted_token(&app, &["config:read", "ops:annotate"]).await;
+    let v = mcp_call(&app, &default_tok, "sink_status", serde_json::json!({})).await;
+    assert_eq!(v["result"]["isError"], true, "{v}");
+    assert_eq!(
+        v["result"]["structuredContent"]["sinks"]["error"]["status"], 403,
+        "{v}"
+    );
+    assert!(
+        v.to_string().contains("operator"),
+        "the answer says why: {v}"
+    );
+    let v = mcp_call(&app, &restricted, "sink_status", serde_json::json!({})).await;
+    assert_eq!(v["result"]["isError"], true, "{v}");
+    assert_eq!(
+        v["result"]["structuredContent"]["sinks"]["error"]["status"], 403,
+        "{v}"
+    );
+    let v = mcp_call(&app, &recipe, "sink_status", serde_json::json!({})).await;
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    let sinks = &v["result"]["structuredContent"]["sinks"];
+    assert_eq!(sinks["items"][0]["name"], "splunk", "{v}");
+    let text = v.to_string();
+    for place in [
+        "10.1.2.3",
+        "6514",
+        "/run/secrets",
+        "siem.internal",
+        "pw",
+        "abc",
+    ] {
+        assert!(!text.contains(place), "{place}: {text}");
+    }
+    assert!(text.contains("failed"), "{text}");
+    app.auth.agents().set(false, 120);
+    let v = mcp_call(&app, &recipe, "sink_status", serde_json::json!({})).await;
+    assert!(
+        v["result"]["structuredContent"]["sinks"]["items"].is_null(),
+        "the kill switch refuses it: {v}"
+    );
+    app.auth.agents().set(true, 120);
+}
+
+async fn comparison_roles() {
+    let (app, fake) = app();
+    let default_tok = agent_token(&app, "ag", &["analytics:read", "config:read"]).await;
+    let recipe = agent_token(&app, "ag-op", &["config:read", "ops:annotate"]).await;
+    let restricted = group_restricted_token(&app, &["config:read", "ops:annotate"]).await;
+    for tok in [&default_tok, &restricted] {
+        let v = mcp_call(&app, tok, "settings_diff", serde_json::json!({})).await;
+        assert_eq!(v["result"]["isError"], true, "{v}");
+        assert_eq!(
+            v["result"]["structuredContent"]["comparison"]["error"]["status"], 403,
+            "{v}"
+        );
+    }
+    assert!(
+        diff_calls(&fake).is_empty(),
+        "a refused call never reaches the backend"
+    );
+    let v = mcp_call(&app, &recipe, "settings_diff", serde_json::json!({})).await;
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    let cmp = &v["result"]["structuredContent"]["comparison"];
+    assert_eq!(cmp["applied"], true, "{v}");
+    assert_eq!(cmp["entries"][0]["name"], "tv", "{v}");
+    assert_eq!(cmp["counts"]["client"]["same"], 2, "{v}");
+    assert_eq!(diff_calls(&fake).len(), 1);
+    // `kinds` reaches the route (and so the backend) as a list; `includeSame` does not.
+    let v = mcp_call(
+        &app,
+        &recipe,
+        "settings_diff",
+        serde_json::json!({"kinds": "client, record", "includeSame": true}),
+    )
+    .await;
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    assert_eq!(
+        diff_calls(&fake).last().map(String::as_str),
+        Some("settings_diff client|record admin=false")
+    );
+    // What the route refuses is the tool's error: a replica names the primary, a bad kind is a 400.
+    let v = mcp_call(
+        &app,
+        &recipe,
+        "settings_diff",
+        serde_json::json!({"kinds": "replica"}),
+    )
+    .await;
+    assert_eq!(v["result"]["isError"], true, "{v}");
+    let err = &v["result"]["structuredContent"]["comparison"]["error"];
+    assert_eq!(
+        (err["status"].as_u64(), err["code"].as_str()),
+        (Some(409), Some("conflict")),
+        "{v}"
+    );
+    assert!(
+        err["hint"].as_str().is_some_and(|h| h.contains("primary")),
+        "{v}"
+    );
+    let v = mcp_call(
+        &app,
+        &recipe,
+        "settings_diff",
+        serde_json::json!({"kinds": "bad"}),
+    )
+    .await;
+    assert_eq!(
+        v["result"]["structuredContent"]["comparison"]["error"]["status"], 400,
+        "{v}"
+    );
+    let before = diff_calls(&fake).len();
+    app.auth.agents().set(false, 120);
+    let v = mcp_call(&app, &recipe, "settings_diff", serde_json::json!({})).await;
+    assert!(
+        v["result"]["structuredContent"]["comparison"]["applied"].is_null(),
+        "the kill switch refuses it: {v}"
+    );
+    assert_eq!(diff_calls(&fake).len(), before);
+    app.auth.agents().set(true, 120);
+}
+
+/// REQ: AGT-001, AGT-007 (ADR-298) — a plan applied while the data volume is full ends `failed`
+/// with the 507 `storage_unwritable` problem and its hint in its result: `apply_plan` puts a plan
+/// back to `ready` only for "busy" answers (503, `change_in_progress`), and a full volume is not
+/// that, so the same plan isn't applied again (a new plan is needed once there is room).
+#[tokio::test]
+async fn agt_001_a_plan_that_meets_a_full_volume_ends_failed_with_the_507_and_is_not_retried() {
+    let backend = Arc::new(RemoveBackend::new());
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let agent = agent_token(&app, "tidy", &["config:write:lists"]).await;
+    let made = mcp_call(&app, &agent, "plan_remove_list", remove_args("name", "ads")).await;
+    assert_eq!(
+        made["result"]["structuredContent"]["state"], "ready",
+        "{made}"
+    );
+    let id = made["result"]["structuredContent"]["planId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    *backend.apply_refuse.lock().unwrap() =
+        Some(Problem::storage(telltale_store::state::StorageFault::Full));
+    let apply = || {
+        mcp_call(
+            &app,
+            &agent,
+            "apply_plan",
+            serde_json::json!({ "planId": id }),
+        )
+    };
+    let v = apply().await;
+    assert_eq!(v["result"]["isError"], true, "{v}");
+    let r = &v["result"]["structuredContent"];
+    assert_eq!(r["state"], "failed", "{v}");
+    assert_eq!(r["result"]["code"], "storage_unwritable", "{v}");
+    assert_eq!(r["result"]["status"], 507, "{v}");
+    assert!(
+        r["result"]["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("Free space")),
+        "{v}"
+    );
+    let writes = backend.writes().len();
+    // The plan is spent: asked again, it is refused and the backend isn't written to.
+    let v = apply().await;
+    assert_eq!(v["result"]["isError"], true, "{v}");
+    assert_eq!(backend.writes().len(), writes, "{v}");
 }
 
 /// REQ: OBS-010, API-002, OPS-005 (T59.3, ADR-292) — `/api/v1/telemetry/sinks/{name}` (PUT/DELETE)

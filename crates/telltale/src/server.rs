@@ -2064,6 +2064,13 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
             http_stopped.clone(),
         ));
     }
+    // REQ: OBS-003, CLU-007 (ADR-299) — shipped query logs expire and stay within one byte limit:
+    // a sweep on a blocking thread, off the DNS path. Always spawned: a node may hold shipped
+    // logs after a change of mode, and a node with none costs one failed `read_dir` an hour.
+    tokio::spawn(crate::ship::run_sweeper(
+        Arc::clone(&sources),
+        http_stopped.clone(),
+    ));
     // REQ: CLU-007 — ship mode delivers the query log to another node (ADR-055).
     if let Some(c) = &sources.cluster
         && cfg.telemetry.mode == telltale_config::TelemetryMode::Ship
@@ -2074,6 +2081,12 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
             std::path::Path::new(cfg.node.data_dir.as_str()).join("qlog"),
             cfg.telemetry.ship.to.as_ref().map(ToString::to_string),
             Arc::clone(&sources.ship),
+            // REQ: CLU-007 — the part the writer has open is not shipped; with none open, every
+            // part on disk is finished (an idle node's last part goes out on the next check).
+            {
+                let qlog = sources.qlog.clone();
+                move || crate::ship::writer_state(qlog.as_deref())
+            },
             http_stopped.clone(),
         ));
     }

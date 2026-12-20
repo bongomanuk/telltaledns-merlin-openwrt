@@ -75,6 +75,13 @@ data:
 
     [telemetry.metrics]
     listen = "0.0.0.0:{{ .Values.service.metrics.port }}"
+    {{- /* REQ: OBS-003, OPS-002 (ADR-295) — only when there is a cap to write: a big volume renders what it always did. */}}
+    {{- with include "telltale.qlogRetentionBytes" . }}
+
+    # The query log shares the volume with lists, snapshots and state.db (values: qlog, persistence).
+    [telemetry.qlog]
+    retention_bytes = {{ . }}
+    {{- end }}
 
     [api]
     listen = "0.0.0.0:{{ .Values.service.api.port }}"
@@ -87,6 +94,13 @@ data:
   # From values.config (later files override earlier ones).
   10-values.toml: |
     {{- .Values.config | nindent 4 }}
+    {{- with include "telltale.defaultUpstreams" . }}
+
+    # REQ: UPS-004, OPS-002 (ADR-295) — set by the chart (defaultUpstreams.set): `config` names no
+    # upstream, so names this release does not answer itself go to the installer's default set. In
+    # this file, so the Kubernetes entries below add to it. Opt out with defaultUpstreams.set: "".
+    {{- . | nindent 4 }}
+    {{- end }}
     {{- with .Values.kubernetes }}
     {{- if .enabled }}
     {{- $zones := list .clusterDomain }}
@@ -177,4 +191,10 @@ data:
     # The query log goes to the controller's volume (CLU-007).
     [telemetry]
     mode = "ship"
+    {{- /* REQ: CLU-007, OPS-002 (ADR-295) — only when set: the default writes nothing (the node's 300 s). */}}
+    {{- with .Values.resolvers.shipIntervalSeconds }}
+
+    [telemetry.ship]
+    interval_secs = {{ int . }}
+    {{- end }}
   {{- end }}

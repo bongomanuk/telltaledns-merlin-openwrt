@@ -5,6 +5,7 @@
 //! dropped block). See [`format`] for the layout, [`writer`] for the write path, and
 //! [`search`] for queries.
 
+pub mod failing;
 pub mod format;
 pub mod reader;
 pub mod retention;
@@ -14,6 +15,7 @@ pub mod writer;
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub use failing::{Cause, Failing};
 pub use search::{
     Cursor, Estimate, Filter, NameMatch, Not, Options, Page, Row, SearchStats, estimate, search,
     search_with,
@@ -96,30 +98,54 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// The years a segment folder can be named for.
+pub(crate) const YEARS: std::ops::RangeInclusive<i64> = 1970..=9999;
+
 /// Every segment under `dir`, unsorted. A missing directory is empty; unrecognized files
 /// are ignored.
 pub fn list_segments(dir: &Path) -> io::Result<Vec<(SegmentId, PathBuf)>> {
+    list(dir, true)
+}
+
+/// REQ: OBS-003 (ADR-299) — [`list_segments`] over real folders and regular files only: a link
+/// in the year, month or day level, or in place of a file, is not followed (the retention sweep
+/// deletes what this lists).
+pub(crate) fn list_segments_unlinked(dir: &Path) -> io::Result<Vec<(SegmentId, PathBuf)>> {
+    list(dir, false)
+}
+
+fn list(dir: &Path, follow_links: bool) -> io::Result<Vec<(SegmentId, PathBuf)>> {
     let mut out = Vec::new();
-    let read = |p: &Path| -> io::Result<Vec<(String, PathBuf)>> {
+    // `dirs`: the entries wanted are folders, else files. Without `follow_links` an entry
+    // counts only by its own type (`DirEntry::file_type` does not look through a link).
+    let read = |p: &Path, dirs: bool| -> io::Result<Vec<(String, PathBuf)>> {
         match std::fs::read_dir(p) {
             Ok(rd) => Ok(rd
                 .filter_map(Result::ok)
+                .filter(|e| {
+                    follow_links
+                        || e.file_type()
+                            .is_ok_and(|t| if dirs { t.is_dir() } else { t.is_file() })
+                })
                 .filter_map(|e| Some((e.file_name().to_str()?.to_owned(), e.path())))
                 .collect()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(e),
         }
     };
-    for (y, yp) in read(dir)? {
-        let Ok(y) = y.parse::<i64>() else { continue };
-        for (m, mp) in read(&yp)? {
+    for (y, yp) in read(dir, true)? {
+        // A year no segment can be in (and a number the date arithmetic would overflow on).
+        let Some(y) = y.parse::<i64>().ok().filter(|y| YEARS.contains(y)) else {
+            continue;
+        };
+        for (m, mp) in read(&yp, true)? {
             let Ok(m) = m.parse::<u32>() else { continue };
-            for (d, dp) in read(&mp)? {
+            for (d, dp) in read(&mp, true)? {
                 let Ok(d) = d.parse::<u32>() else { continue };
                 let Ok(days) = u64::try_from(days_from_civil(y, m, d)) else {
                     continue;
                 };
-                for (f, fp) in read(&dp)? {
+                for (f, fp) in read(&dp, false)? {
                     if let Some(id) = parse_id(days * 24, &f) {
                         out.push((id, fp));
                     }
@@ -130,5 +156,7 @@ pub fn list_segments(dir: &Path) -> io::Result<Vec<(SegmentId, PathBuf)>> {
     Ok(out)
 }
 
+#[cfg(test)]
+mod sweep_tests;
 #[cfg(test)]
 mod tests;

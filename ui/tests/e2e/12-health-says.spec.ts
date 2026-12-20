@@ -51,6 +51,10 @@ const REASONS: [string, Record<string, number | string>, string][] = [
   ['history_unavailable', { op: 'open', failures: 1 }, "The history store couldn't be opened"],
   ['history_unavailable', { op: 'write', failures: 3 }, 'The history store failed 3 writes in a row'],
   ['history_unavailable', { op: 'read', failures: 1 }, "The history store couldn't be read"],
+  ['query_log_failing', { cause: 'full', failures: 2 }, "The query log can't be written (the data volume is full): new rows are dropped"],
+  ['query_log_failing', { cause: 'read_only', failures: 2 }, "The query log can't be written (the data volume is read-only): new rows are dropped"],
+  ['query_log_failing', { cause: 'permission', failures: 2 }, "The query log can't be written (permission denied): new rows are dropped"],
+  ['query_log_failing', { cause: 'other', failures: 2 }, "The query log can't be written (a write error): new rows are dropped"],
   ['site_empty', { site: 'k8s', required: 'false' }, "Its site variable is empty: it uses site k8s and that site's groups"],
   ['site_empty', { site: 'k8s', required: 'true' }, 'It has no site of its own and one is required: not ready'],
 ];
@@ -366,6 +370,7 @@ const VARIANTS: Record<string, string | number>[] = [
   { state: 'half_open' },
   { cause: 'not_bound' },
   { cause: 'probes_fail' },
+  { cause: 'full' },
   { kind: 'listener' },
   { kind: 'web_ui' },
   { kind: 'target' },
@@ -400,6 +405,7 @@ test('obs_040 the table of the running guide is read as it is written (a changed
   expect(rows.get('not_serving')).toEqual(['cause', 'listeners']);
   expect(rows.get('slo_burn')).toEqual(['objective', 'alert']);
   expect(rows.get('history_unavailable')).toEqual(['op', 'failures']);
+  expect(rows.get('query_log_failing')).toEqual(['cause', 'failures']);
   expect(rows.get('stored_settings_not_applied')).toEqual(['path']);
   expect(rows.get('cluster_pinned')).toEqual(['version', 'since', 'by', 'reason']);
 });

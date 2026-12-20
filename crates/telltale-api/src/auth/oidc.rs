@@ -1055,7 +1055,7 @@ fn username_for(auth: &Auth, provider: &str, wanted: &str) -> Result<String, Pro
         if auth
             .state()
             .user_by_name(&candidate)
-            .map_err(super::db)?
+            .map_err(Problem::from)?
             .is_none()
         {
             return Ok(candidate);
@@ -1089,7 +1089,7 @@ impl Auth {
         let user = self
             .state()
             .user_by_oidc(&provider, sub)
-            .map_err(super::db)?
+            .map_err(Problem::from)?
             .filter(|_| !sub.is_empty())
             .ok_or_else(|| {
                 Problem::new(
@@ -1184,7 +1184,7 @@ impl Auth {
         let existing = self
             .state()
             .user_by_oidc(id, &who.subject)
-            .map_err(super::db)?;
+            .map_err(Problem::from)?;
         let user = if let Some(u) = existing {
             {
                 if u.disabled {
@@ -1197,7 +1197,7 @@ impl Auth {
                 if was != role {
                     self.state()
                         .update_user(u.id, Some(role.as_str()), None, None)
-                        .map_err(super::db)?;
+                        .map_err(Problem::from)?;
                     self.forget_basic(u.id);
                     self.record(
                         &actor(&u),
@@ -1206,7 +1206,7 @@ impl Auth {
                         &serde_json::json!({ "role": { "from": was.as_str(), "to": role.as_str() }, "via": "oidc", "provider": id }),
                     );
                 }
-                self.state().user(u.id).map_err(super::db)?.unwrap_or(u)
+                self.state().user(u.id).map_err(Problem::from)?.unwrap_or(u)
             }
         } else {
             {
@@ -1214,7 +1214,7 @@ impl Auth {
                 let u = self
                     .state()
                     .create_oidc_user(&name, role.as_str(), id, &who.subject, now)
-                    .map_err(super::db)?;
+                    .map_err(Problem::from)?;
                 self.record(
                     &actor(&u),
                     "user.create",

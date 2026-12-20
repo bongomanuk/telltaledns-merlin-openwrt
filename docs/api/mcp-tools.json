@@ -619,6 +619,45 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
+    "description": "Read-only. Are the log and SIEM sinks delivering? Per sink and node: type, format, streams, whether it is on, events sent, dropped and failed since start, bytes waiting on disk, the last successful delivery (Unix time) and the last error (shown without addresses, URLs, file paths or credentials). Use it for 'is my collector getting events?'. Needs config:read and a permission that gives the operator role: config:read with ops:annotate is the least that works (an API token with config:read alone gets 403). Not for an API token restricted to a group.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "name": "sink_status"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Read-only. How do the settings saved through the web UI or API differ from the config files? One row per stored setting that differs, by kind and name: added (the files have no such entry), override (the files have one and the stored one wins; `fields` names the fields that differ, never their values), hidden, stale_hidden or shadowed (the files win, so the stored row is not in effect); rows that are the same are left out unless includeSame (counts says how many there are). Also whether the node applies stored settings at all (`applied: false` means the comparison says nothing about what is in effect), reloadPending (the files changed since the node read them), notCompared and leftOut. At most 200 rows (entriesTruncated says when some were cut; counts is complete). Runs on a standalone node or the cluster's primary (a replica answers 409 naming the primary); one comparison at a time per node (503, try again). Needs config:read and a permission that gives the operator role: config:read with ops:annotate is the least that works. Not for an API token restricted to a group.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "includeSame": {
+          "description": "Also list the rows that are the same as the files, after the differences (default false: counts has their number).",
+          "type": "boolean"
+        },
+        "kinds": {
+          "description": "Only these kinds of setting, comma separated (client, record, forward, rule, upstream, upstream_group, list, group, schedule, ...); default all. A kind that can't be compared is a 400 that names the valid ones.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "settings_diff"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
     "description": "Read-only. What changed, and when: change markers from every node, newest first. Configuration versions applied (seq, source: ui, api, agent, gitops, file, or cluster on a replica; actor when known), new builds, restarts (uncleanShutdown), list refreshes that changed the rules, rollout stages, maintenance, blocking paused or resumed, cache flushes, upstream circuit breakers, and the notes people and agents left (annotate). One change applied on four nodes is four markers with the same seq. Use it to line up a change with a graph ('did SERVFAILs start after the rollout?').",
     "inputSchema": {
       "additionalProperties": false,

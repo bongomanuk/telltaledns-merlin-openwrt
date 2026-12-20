@@ -28,14 +28,15 @@
     <thead><tr><th>What</th><th>Target</th><th>Measured</th></tr></thead>
     <tbody>
       <tr><td>Time to answer from the cache or the blocklists, at half the maximum load sent from another machine</td><td>p99 ≤ 250 µs</td><td><b>99.999 %</b> of answers sent within 250 µs (p99 within 50 µs), with no queries lost</td></tr>
-      <tr><td>Memory at idle, no lists</td><td>≤ 20 MiB</td><td><b>13.7 MiB</b></td></tr>
-      <tr><td>Memory with a million blocked names, 100,000 cached answers, and telemetry</td><td>≤ 64 MiB</td><td><b>60 MiB</b></td></tr>
+      <tr><td>Memory at idle, no lists</td><td>≤ 20 MiB</td><td><b>13.7 MiB</b> 40 seconds after start and <b>16.1 MiB</b> after 3 minutes (October 2026, the shipped build, not measured again since). A December 2026 comparison run on the gate VM (build not recorded, probably a bench build; not a benchmark host) read 21.0 and 23.4 MiB at 30 seconds</td></tr>
+      <tr><td>Memory with a million blocked names, 100,000 cached answers, and telemetry</td><td>≤ 64 MiB</td><td><b>60 MiB</b> (October 2026)</td></tr>
       <tr><td>Raspberry Pi 4: new rules answering after a 2-million-name list changes</td><td>≤ 8 s</td><td><b>4.7 s</b> (the rest of the compile finishes in the background)</td></tr>
+      <tr><td>Recompile of a 2-million-name list: change in p99 latency while it runs</td><td>≤ 10 %</td><td>Not met in our VM tests: <b>+12.5 %</b> (44 to 49.5 µs, one thread), <b>+19 %</b> (44.5 to 53 µs, a later run) and <b>+33 %</b> (40.5 to 54 µs, two threads), on a 4-core VM with a harness we call noisy. A Raspberry Pi 4 was not measured</td></tr>
       <tr><td>Start to serving, with the filter on disk</td><td>≤ 500 ms</td><td><b>52 ms</b> with a million names</td></tr>
-      <tr><td>Compressed container image</td><td>≤ 16.25 MiB</td><td>16.07 MiB on amd64, 15.29 on arm64 and 15.52 on armv7 (the <code>image</code> run of <code>main</code> on 15 December 2026, with the settings editors); 15.94, 15.16 and 15.39 just before them</td></tr>
+      <tr><td>Compressed container image</td><td>≤ 16.25 MiB</td><td>16.21 MiB on amd64, 15.42 on arm64 and 15.68 on armv7 (the size gate on <code>main</code> at <code>ba4df567</code>, 18 December 2026; v0.13.0 differs from it in docs only). On <code>main</code> at <code>50e00eed</code>, the same day: 16.22, 15.42 and 15.67 (read from the <code>image</code> workflow's log of that run). On 15 December: 16.07, 15.29 and 15.52</td></tr>
     </tbody>
   </table></div>
-  <p class="muted">The image sizes quoted are from the 15 December 2026 build of <code>main</code> (after the crypto library move and the settings editors); the other rows are from October 2026. Still open before 1.0: throughput on a Raspberry Pi 4 that isn't serving a home network, and how fast a change reaches every node, measured over more changes.</p>
+  <p class="muted">The image sizes quoted are from the 18 December 2026 builds of <code>main</code>; the other rows are from October 2026, and the idle-memory row is not yet measured again on the shipped build. Still open before 1.0: throughput on a Raspberry Pi 4 that isn't serving a home network, and how fast a change reaches every node, measured over more changes.</p>
 </section>
 
 <section>

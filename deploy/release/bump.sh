@@ -26,6 +26,19 @@ sed -i -E "s/^version: .*/version: $new/" deploy/helm/telltale/Chart.yaml
 # code's, api_001_committed_openapi). It's the document's first "version" key.
 sed -i "0,/^    \"version\": \"$old\"/s//    \"version\": \"$new\"/" docs/api/openapi.json
 grep -q "^    \"version\": \"$new\"" docs/api/openapi.json || { echo "bump.sh: openapi.json info.version not updated" >&2; exit 1; }
+# The project site's release badge (site/index.html) names the release that was just made: $old,
+# whose notes file exists only once it was released. It is the one line with class="badge" and a
+# releases/tag/vX.Y.Z link; a version that was never released (a by-hand bump) leaves it alone.
+# REQ: DOC-006 (nothing else updates this static text; deploy/release/bump-test.sh covers it)
+if [ -s "deploy/release/notes/v$old.md" ]; then
+  badge_sed='/class="badge" href="https:\/\/github\.com\/[^"\/]+\/[^"\/]+\/releases\/tag\/v[0-9]+\.[0-9]+\.[0-9]+"><span class="dot"><\/span> v[0-9]+\.[0-9]+\.[0-9]+ — /'
+  badge_sed="$badge_sed s#(/releases/tag/)v[0-9]+\.[0-9]+\.[0-9]+(\"><span class=\"dot\"></span> )v[0-9]+\.[0-9]+\.[0-9]+( — )#\1v$old\2v$old\3#"
+  sed -i -E "$badge_sed" site/index.html
+  grep -q "class=\"badge\" href=\"[^\"]*/releases/tag/v$old\"><span class=\"dot\"></span> v$old — " site/index.html \
+    || { echo "bump.sh: site/index.html's release badge not found or not updated to v$old" >&2; exit 1; }
+else
+  echo "bump.sh: no deploy/release/notes/v$old.md ($old was not released): the site badge is left as it is"
+fi
 # Workspace members only; nothing else in the lock file changes.
 cargo update --workspace --offline 2>/dev/null || cargo update --workspace
 # The fuzz crate is a workspace of its own, with its own lock file that lists the workspace crates

@@ -4,6 +4,7 @@
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
+use telltale_store::state::{StateError, StorageFault};
 use utoipa::ToSchema;
 
 /// Stable error codes.
@@ -126,6 +127,10 @@ pub enum Code {
     /// client ID: the query log can't be read by such a device's name yet (its rows show the name, and
     /// the address each query came from).
     ClientIdDeviceUnsupported,
+    /// REQ: AGT-001, API-002 (ADR-298) — a write to the node's state database was refused because
+    /// the volume that holds the data directory is full, or the directory can't be written (507).
+    /// Nothing was saved; repeat the request when there is room.
+    StorageUnwritable,
 }
 
 impl Code {
@@ -181,6 +186,7 @@ impl Code {
             Self::ClientIdDeviceUnsupported => {
                 "https://telltaledns.dev/problems/client_id_device_unsupported"
             }
+            Self::StorageUnwritable => "https://telltaledns.dev/problems/storage_unwritable",
         }
     }
 
@@ -234,6 +240,7 @@ impl Code {
             Self::UpdateFailedRecently => "This version didn't come up on the node in the last day",
             Self::ClientIdGiven => "A client ID doesn't name a device",
             Self::ClientIdDeviceUnsupported => "Not available for a device recognized by client ID",
+            Self::StorageUnwritable => "The data directory can't be written",
         }
     }
 
@@ -281,6 +288,9 @@ impl Code {
             | Self::ClientIdGiven
             | Self::ClientIdDeviceUnsupported => StatusCode::UNPROCESSABLE_ENTITY,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            // REQ: AGT-001 (ADR-298) — not 503: `apply_plan` retries a 503 as "busy", and a full
+            // volume is not that.
+            Self::StorageUnwritable => StatusCode::INSUFFICIENT_STORAGE,
         }
     }
 }
@@ -394,6 +404,53 @@ impl Problem {
 
     pub fn internal(detail: impl Into<String>) -> Self {
         Self::new(Code::Internal, detail)
+    }
+
+    /// REQ: AGT-001, API-002 (ADR-298) — a state-database write refused for want of room or rights.
+    /// No path and no SQLite text. The words fit a change and a sign-in alike (the same database
+    /// keeps both): nothing was changed. True of a read that met the same fault as of a write.
+    pub fn storage(fault: StorageFault) -> Self {
+        match fault {
+            StorageFault::Full => Self::new(
+                Code::StorageUnwritable,
+                "nothing was changed: the volume that holds the node's data directory is full",
+            )
+            .hint(
+                "Free space on that volume, or enlarge it (on Kubernetes, the persistent volume \
+                 claim), then repeat the request. A plan that ended `failed` with this code needs \
+                 a new plan. DNS keeps answering.",
+            ),
+            StorageFault::ReadOnly => Self::new(
+                Code::StorageUnwritable,
+                "nothing was changed: the node can't open or write its data directory",
+            )
+            .hint(
+                "Check that the data directory is there, is writable by the user the node runs as \
+                 and is not mounted read-only, and that the node has not run out of open files, then \
+                 repeat the request. DNS keeps answering.",
+            ),
+        }
+    }
+}
+
+/// REQ: AGT-001, API-002 (ADR-298) — the one place a state-database error becomes a problem: a
+/// write refused for want of room or rights is `storage_unwritable` (507), anything else is the
+/// opaque `internal` it always was. Every route turns a `StateError` (or a managed write's
+/// `ManagedError::State`) into a problem through this, and a test
+/// (`api_002_no_state_error_becomes_a_problem_by_hand`, in the `telltale` crate) fails if a new
+/// site builds `Problem::internal` from one by hand.
+impl From<&StateError> for Problem {
+    // Called from about a hundred sites: one copy, not one per site.
+    #[inline(never)]
+    fn from(e: &StateError) -> Self {
+        e.storage_fault()
+            .map_or_else(|| Self::internal(e.to_string()), Self::storage)
+    }
+}
+
+impl From<StateError> for Problem {
+    fn from(e: StateError) -> Self {
+        Self::from(&e)
     }
 }
 

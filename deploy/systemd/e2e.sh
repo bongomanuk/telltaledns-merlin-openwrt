@@ -225,6 +225,8 @@ grep -q 'retention_days = 3' /etc/telltale/telltale.toml || { cat /etc/telltale/
 grep -q '\[\[list\]\]' /etc/telltale/telltale.toml && { fail "lists written for 'none'"; }
 [ -f /etc/systemd/system/telltale.service.d/10-first-admin.conf ] && { fail "the first-admin drop-in is still there"; }
 grep -q 'sign in as alice' "$WORK/guided.out" || { cat "$WORK/guided.out"; fail "closing message"; }
+# REQ: API-003, OPS-004 — the closing text says the web UI and API are plain HTTP by default.
+grep -q 'plain HTTP by default' "$WORK/guided.out" || { cat "$WORK/guided.out"; fail "ops_004_the_installer_notes_the_plain_http_default: the closing text doesn't say the web UI is plain HTTP"; }
 code=$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' \
   -d '{"username":"alice","password":"e2e-guided-pass-1"}' http://127.0.0.1:8053/api/v1/auth/login)
 [ "$code" = 200 ] || { fail "alice can't sign in ($code)"; }

@@ -67,7 +67,7 @@ A custom, append-only columnar segment format optimized for "filter by time, cli
   - then zstd level 3 per column chunk
   - **block index** (min/max ts, per-column min/max, a 1 KiB bloom filter over qname_id and client_ref)
   - **segment dictionary** (qname strings, client keys) + footer
-- **Write path:** the aggregator builds the current block in memory and flushes when it has 8192 rows or is 10 s old. An fsync on each flush is configurable. **SD-card friendly:** ~1 write per 10 s, sequential. The in-progress block is not durable; a crash loses ≤ 10 s of *detail* (rollups are flushed every minute). This is a documented trade-off.
+- **Write path:** the aggregator builds the current block in memory and flushes when it has 8192 rows or is 10 s old. An fsync on each flush is configurable. **SD-card friendly:** ~1 write per 10 s, sequential. The in-progress block is not durable; a crash loses ≤ 10 s of *detail* (rollups are flushed every minute). This is a documented trade-off. (ADR-297) A block the writer thread can't write (at any step: the footer of the part before it, creating the file, encoding, appending, syncing) ends its part: the file is cut back to its last good block and closed (deleted if it holds none), the block's rows and the blocks of that part still queued are counted as dropped, and the builder starts a new part on its next tick, because a dictionary entry's ID is its place in the part and a lost block would shift every later ID. The failure is logged (the first at once, then at most once a minute), counted, and, after two failed blocks in a row or two within 5 minutes, shown as the degraded health reason `query_log_failing` and the gauge `telltale_qlog_writer_failing` until a block has been written again for a minute. In ship mode a part is also closed when `interval_secs` has passed since it opened, with no query needed, and the shipper sends every part except the one the writer has open.
 - **Search:**
   1. Select segments by time.
   2. Resolve predicates against the **dictionary first**. A domain substring/glob/regex is evaluated against unique names (orders of magnitude fewer than rows) to produce an ID set.
@@ -76,6 +76,7 @@ A custom, append-only columnar segment format optimized for "filter by time, cli
   5. Parallelize segments across a small thread pool (1 thread on Pi by default).
   6. **Negation (ADR-171):** name, client, status, type, and response code can each be turned around ("everything except"). The dictionary's ID set is flipped, the blooms are not used for a negated name or client (they only say "maybe present"), and a block is pruned for a negated status or response code only when every value in it is excluded.
 - **Retention (OBS-003):** by days (default 30) **and** by bytes (default 2 GiB; oldest segments deleted first). Expected compressed size is ~10–20 bytes/row, so 50M rows ≈ 0.5–1 GiB.
+  Logs shipped by other nodes (`qlog-nodes/*`) expire by the same days, and share one byte limit across all senders, oldest first (ADR-299).
 - **Privacy levels** (Pi-hole parity): `0` full; `1` hide domains (stored as hash); `2` hide domains + clients; `3` anonymous (no per-query log, aggregates only). Configurable per group.
 - **Escape hatch:** `telltale ctl qlog export --from --to --format parquet|csv|jsonl` for offline analysis (Parquet behind a feature flag).
 

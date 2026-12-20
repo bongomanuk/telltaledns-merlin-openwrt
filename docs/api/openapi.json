@@ -17531,7 +17531,8 @@
           "update_in_progress",
           "update_failed_recently",
           "client_id_given",
-          "client_id_device_unsupported"
+          "client_id_device_unsupported",
+          "storage_unwritable"
         ]
       },
       "Coded": {
@@ -20240,7 +20241,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "Stable: `upstream_down`, `upstream_group_down`, `group_on_backup` (every regular member of\na group is benched and a backup answers: degraded), `no_default_upstream` (no upstream for\nthe queries no route matches: no group `default` and no route that applies to every query;\nsevere), `stored_settings_not_applied` (the merge of the config files with the settings saved\nfrom the web UI or API was refused, so the node runs without them: degraded; its `path`\nparameter is the key path of the first error),\n`not_serving`, `node_down`,\n`sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,\n`slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,\n`rollout_stuck`, `kubernetes_stale`, `kubernetes_table_missing` (a resolver pod turned\nready without the cluster's workload table), `history_unavailable` (a node's history store fails:\ndegraded, never severe), `site_differs` (a node's groups follow the site it announced, not\nthe one `[cluster] site` says now), `site_empty` (`TELLTALE_CLUSTER_SITE` is empty, or unset\nwhere a site is required: the node uses its `[cluster] site`).",
+            "description": "Stable: `upstream_down`, `upstream_group_down`, `group_on_backup` (every regular member of\na group is benched and a backup answers: degraded), `no_default_upstream` (no upstream for\nthe queries no route matches: no group `default` and no route that applies to every query;\nsevere), `stored_settings_not_applied` (the merge of the config files with the settings saved\nfrom the web UI or API was refused, so the node runs without them: degraded; its `path`\nparameter is the key path of the first error),\n`not_serving`, `node_down`,\n`sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,\n`slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,\n`rollout_stuck`, `kubernetes_stale`, `kubernetes_table_missing` (a resolver pod turned\nready without the cluster's workload table), `history_unavailable` (a node's history store fails:\ndegraded, never severe), `site_differs` (a node's groups follow the site it announced, not\nthe one `[cluster] site` says now), `site_empty` (`TELLTALE_CLUSTER_SITE` is empty, or unset\nwhere a site is required: the node uses its `[cluster] site`), `query_log_failing` (a node's\nquery log can't be written: degraded, never severe).",
             "example": "upstream_down"
           },
           "level": {

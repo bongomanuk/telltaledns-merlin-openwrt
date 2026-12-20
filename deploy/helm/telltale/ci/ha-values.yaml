@@ -1,0 +1,14 @@
+# chart-testing: mode scaled with two resolver pods, their PodDisruptionBudget and spread (ADR-295).
+image:
+  tag: edge
+  pullPolicy: Always
+mode: scaled
+resolvers:
+  replicas: 2
+  podDisruptionBudget:
+    enabled: true
+service:
+  dns:
+    type: ClusterIP
+persistence:
+  enabled: false

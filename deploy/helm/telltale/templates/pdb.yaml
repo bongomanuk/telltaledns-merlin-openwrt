@@ -1,0 +1,48 @@
+{{- /* REQ: OPS-002, CLU-009 (ADR-295) — the resolver pods' PodDisruptionBudget. Decided from the values
+alone, with no read of the cluster, so `helm template`, Argo CD, Flux and `helm upgrade` render the same. */}}
+{{- if include "telltale.resolverPdb" . }}
+{{- $b := .Values.resolvers.podDisruptionBudget | default dict }}
+{{- $max := include "telltale.pdbNumber" $b.maxUnavailable }}
+{{- $min := include "telltale.pdbNumber" $b.minAvailable }}
+{{- if and $max $min }}
+{{- fail "resolvers.podDisruptionBudget: set maxUnavailable or minAvailable, not both" }}
+{{- end }}
+# REQ: OPS-002, CLU-009 (ADR-295) — keeps the resolver pods up one node drain at a time.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "telltale.fullname" . }}-resolver
+  labels:
+    {{- include "telltale.labels" . | nindent 4 }}
+spec:
+  {{- if $min }}
+  minAvailable: {{ $min }}
+  {{- else }}
+  maxUnavailable: {{ $max | default 1 }}
+  {{- end }}
+  {{- /* Alpha (gate off) in 1.26: left out there. */}}
+  {{- if and $b.unhealthyPodEvictionPolicy (semverCompare ">=1.27.0-0" .Capabilities.KubeVersion.Version) }}
+  unhealthyPodEvictionPolicy: {{ $b.unhealthyPodEvictionPolicy }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "telltale.resolverLabels" . | nindent 6 }}
+---
+{{- end }}
+{{- /* REQ: OPS-002 (ADR-295) — the controller (the StatefulSet's one pod): only when asked for. */}}
+{{- with .Values.podDisruptionBudget }}
+{{- if .enabled }}
+# REQ: OPS-002 (ADR-295) — opt-in: with one replica, minAvailable 1 refuses every eviction.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "telltale.fullname" $ }}
+  labels:
+    {{- include "telltale.labels" $ | nindent 4 }}
+spec:
+  minAvailable: {{ include "telltale.pdbNumber" .minAvailable | default 1 }}
+  selector:
+    matchLabels:
+      {{- include "telltale.selectorLabels" $ | nindent 6 }}
+{{- end }}
+{{- end }}

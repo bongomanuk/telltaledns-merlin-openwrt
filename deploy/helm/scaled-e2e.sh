@@ -2,6 +2,7 @@
 # REQ: CLU-009 — T5.10 acceptance on kind with this build's binary: `mode: scaled`.
 #   1. the controller creates the cluster; resolver pods join it with the generated Secret and
 #      turn ready only once synced (so `helm install --wait` passing proves join + sync);
+#   1a. (ADR-295) the resolver Deployment's PodDisruptionBudget and soft spread (none with a DaemonSet).
 #   2. DNS answers through a resolver pod;
 #   3. a node outside Kubernetes (like a Pi) joins through the cluster port with a token from
 #      the controller, and both sides see each other;
@@ -182,6 +183,28 @@ if [[ "$KIND" == DaemonSet ]]; then
   echo "ok ($n resolver pods joined, one on each node)"
 else
   echo "ok (2 resolver pods joined)"
+fi
+
+# REQ: OPS-002, CLU-009 (ADR-295) — the resolver pods' PodDisruptionBudget and soft spread. Not asserted:
+# where the scheduler put the pods (a soft spread on a one-node cluster has nowhere to go).
+if [[ "$KIND" == Deployment ]]; then
+  echo "== 1a. the resolver PodDisruptionBudget (two pods) and the spread"
+  st=""
+  for _ in $(seq 30); do
+    st=$(k get pdb t-telltale-resolver -o jsonpath='{.status.expectedPods}/{.status.disruptionsAllowed}/{.spec.maxUnavailable}/{.spec.unhealthyPodEvictionPolicy}' 2>/dev/null) || st=""
+    [[ "$st" == 2/1/1/AlwaysAllow ]] && break; sleep 1
+  done
+  [[ "$st" == 2/1/1/AlwaysAllow ]] || fail "the resolver PodDisruptionBudget: expectedPods/disruptionsAllowed/maxUnavailable/policy is '$st', not 2/1/1/AlwaysAllow"
+  [[ "$(k get pdb -o name | tr '\n' ' ')" == "poddisruptionbudget.policy/t-telltale-resolver " ]] \
+    || fail "more than the resolver budget: $(k get pdb -o name | tr '\n' ' ') (the controller has none by default)"
+  [[ "$(k get "$obj" -o jsonpath='{.spec.template.spec.topologySpreadConstraints[0].topologyKey}/{.spec.template.spec.topologySpreadConstraints[0].whenUnsatisfiable}/{.spec.template.spec.topologySpreadConstraints[0].labelSelector.matchLabels.app\.kubernetes\.io/component}')" == kubernetes.io/hostname/ScheduleAnyway/resolver ]] \
+    || fail "the resolver Deployment has no soft hostname spread over the resolver pods"
+  echo "ok (budget: 2 pods, 1 disruption allowed; soft hostname spread)"
+else
+  echo "== 1a. a DaemonSet has neither a PodDisruptionBudget nor a spread"
+  [[ -z "$(k get pdb -o name)" ]] || fail "a PodDisruptionBudget next to the DaemonSet: $(k get pdb -o name | tr '\n' ' ')"
+  [[ -z "$(k get "$obj" -o jsonpath='{.spec.template.spec.topologySpreadConstraints}')" ]] || fail "the DaemonSet has a spread"
+  echo "ok"
 fi
 
 echo "== 2. DNS through a resolver pod"
@@ -407,7 +430,9 @@ if [[ "$KIND" == DaemonSet ]]; then
   # Two pods and the outside node: the DaemonSet's pods left as they shut down.
   for _ in $(seq 60); do up=$(metric http://127.0.0.1:19153 telltale_cluster_peers 'state="up"'); [[ "$up" == 3 ]] && break; sleep 1; done
   [[ "$up" == 3 ]] || fail "the controller sees $up peers up after the switch, not 3"
-  echo "ok (a Deployment with 2 pods, joined)"
+  # REQ: OPS-002 (ADR-295) — with a Deployment of two pods the budget appears (helm created it).
+  k get pdb t-telltale-resolver >/dev/null 2>&1 || fail "no PodDisruptionBudget after switching to the Deployment"
+  echo "ok (a Deployment with 2 pods, joined, with its PodDisruptionBudget)"
 
   echo "== 8. and back: resolvers.kind DaemonSet on a release that runs the Deployment"
   # REQ: OPS-002 (ADR-239).
@@ -419,6 +444,7 @@ if [[ "$KIND" == DaemonSet ]]; then
   api_names_every_pod || fail "after the switch the cluster API doesn't place each pod on its node: pods $(tr '\n' ';' < "$E/pods.txt")"
   for _ in $(seq 60); do up=$(metric http://127.0.0.1:19153 telltale_cluster_peers 'state="up"'); [[ "$up" == $((n + 1)) ]] && break; sleep 1; done
   [[ "$up" == $((n + 1)) ]] || fail "the controller sees $up peers up after the switch back, not $((n + 1))"
-  echo "ok ($n pods, one on each node, joined)"
+  [[ -z "$(k get pdb -o name)" ]] || fail "the Deployment's PodDisruptionBudget is still there after the switch back: $(k get pdb -o name | tr '\n' ' ')"
+  echo "ok ($n pods, one on each node, joined, no PodDisruptionBudget)"
 fi
 echo PASS

@@ -461,11 +461,6 @@ impl Drop for PasswordCheck<'_> {
     }
 }
 
-#[allow(clippy::needless_pass_by_value)] // used as `map_err(db)`
-fn db(e: StateError) -> Problem {
-    Problem::internal(format!("{e}"))
-}
-
 /// Rejects names that are empty, too long, or not printable ASCII-ish.
 pub fn valid_username(name: &str) -> Result<(), Problem> {
     let ok = (1..=64).contains(&name.len())
@@ -650,7 +645,7 @@ impl Auth {
 
     /// True while no user exists (the UI shows the setup screen).
     pub fn setup_required(&self) -> Result<bool, Problem> {
-        Ok(self.state.user_count().map_err(db)? == 0)
+        Ok(self.state.user_count().map_err(Problem::from)? == 0)
     }
 
     /// Creates (once) and returns the first-run setup token, if setup is still required.
@@ -697,7 +692,7 @@ impl Auth {
                 crypto::check_phc(hash)?;
                 self.state
                     .create_user(username, hash.trim(), Role::Admin.as_str(), false, now)
-                    .map_err(db)?
+                    .map_err(Problem::from)?
             }
             (Some(pw), None) => self.create_user(username, pw, Role::Admin, false, now)?,
             (None, None) => {
@@ -730,7 +725,7 @@ impl Auth {
     pub fn purge_sessions(&self, now: u64) -> Result<u64, Problem> {
         self.state
             .purge_sessions(now, now.saturating_sub(self.settings.session_idle_secs))
-            .map_err(db)
+            .map_err(Problem::from)
     }
 
     /// Creates a user (validates, hashes the password). Blocking.
@@ -751,7 +746,7 @@ impl Auth {
                 StateError::Duplicate(n) => {
                     Problem::new(Code::Conflict, format!("a user named `{n}` already exists"))
                 }
-                e @ StateError::Db(_) => db(e),
+                e @ StateError::Db(_) => Problem::from(e),
             })
     }
 
@@ -877,7 +872,7 @@ impl Auth {
                 format!("too many failed sign-ins; try again in {wait} s"),
             ));
         }
-        let user = self.state.user_by_name(username).map_err(db)?;
+        let user = self.state.user_by_name(username).map_err(Problem::from)?;
         let ok = {
             let _slot = self.password_check()?;
             match &user {
@@ -932,7 +927,7 @@ impl Auth {
             return if self
                 .state
                 .use_recovery_code(user.id, &crypto::recovery_hash(code))
-                .map_err(db)?
+                .map_err(Problem::from)?
             {
                 Ok(())
             } else {
@@ -954,7 +949,14 @@ impl Auth {
         let secret = user.totp_secret.as_deref().unwrap_or_default();
         match crypto::totp_step(secret, code, now) {
             // A code is accepted once: its step must be newer than the last one used.
-            Some(step) if self.state.advance_totp_step(user.id, step).map_err(db)? => Ok(()),
+            Some(step)
+                if self
+                    .state
+                    .advance_totp_step(user.id, step)
+                    .map_err(Problem::from)? =>
+            {
+                Ok(())
+            }
             _ => Err(Problem::new(Code::Unauthorized, "wrong or reused code")),
         }
     }
@@ -1090,7 +1092,7 @@ impl Auth {
                 expires,
                 Some(&remote.to_string()),
             )
-            .map_err(db)?;
+            .map_err(Problem::from)?;
         let _ = self
             .state
             .purge_sessions(now, now.saturating_sub(self.settings.session_idle_secs));
@@ -1102,7 +1104,7 @@ impl Auth {
     }
 
     pub fn end_session(&self, id_hash: &[u8]) -> Result<(), Problem> {
-        self.state.delete_session(id_hash).map_err(db)
+        self.state.delete_session(id_hash).map_err(Problem::from)
     }
 
     /// Who presented these credentials (`None`: no credentials at all). Bearer and Basic
@@ -1132,7 +1134,7 @@ impl Auth {
     fn active_user(&self, id: i64) -> Result<User, Problem> {
         self.state
             .user(id)
-            .map_err(db)?
+            .map_err(Problem::from)?
             .filter(|u| !u.disabled)
             .ok_or_else(|| Problem::new(Code::Unauthorized, "this account is disabled or gone"))
     }
@@ -1144,7 +1146,7 @@ impl Auth {
         remote: Option<IpAddr>,
     ) -> Result<Option<Principal>, Problem> {
         let id_hash = crypto::secret_hash(cookie);
-        let Some(s) = self.state.session(&id_hash).map_err(db)? else {
+        let Some(s) = self.state.session(&id_hash).map_err(Problem::from)? else {
             return Ok(None); // a stale cookie is just "not signed in"
         };
         // REQ: OBS-035 (T14.13) — a display session has no idle limit (a wall is unattended).
@@ -1188,7 +1190,7 @@ impl Auth {
         let token = self
             .state
             .token(token_id)
-            .map_err(db)?
+            .map_err(Problem::from)?
             .filter(|t| t.is_display() && t.expires.is_none_or(|e| e > now));
         let Some(token) = token else {
             let _ = self.state.delete_session(&id_hash);
@@ -1254,7 +1256,7 @@ impl Auth {
         let Some(secret) = secret.strip_prefix('_') else {
             return Err(bad(self));
         };
-        let token = self.state.token(id).map_err(db)?;
+        let token = self.state.token(id).map_err(Problem::from)?;
         let Some(token) = token.filter(|t| {
             t.is_display()
                 && crypto::ct_eq(&crypto::secret_hash(secret), &t.secret_hash)
@@ -1286,10 +1288,10 @@ impl Auth {
                 expires,
                 Some(&remote.to_string()),
             )
-            .map_err(db)?;
+            .map_err(Problem::from)?;
         self.state
             .set_session_display(&hash, &token.id)
-            .map_err(db)?;
+            .map_err(Problem::from)?;
         let _ = self.state.touch_token(&token.id, now);
         Ok((
             NewSession {
@@ -1309,7 +1311,11 @@ impl Auth {
         let rest = presented.trim().strip_prefix("tt_").ok_or_else(bad)?;
         let (id, secret) = rest.split_at_checked(16).ok_or_else(bad)?;
         let secret = secret.strip_prefix('_').ok_or_else(bad)?;
-        let token = self.state.token(id).map_err(db)?.ok_or_else(bad)?;
+        let token = self
+            .state
+            .token(id)
+            .map_err(Problem::from)?
+            .ok_or_else(bad)?;
         if !crypto::ct_eq(&crypto::secret_hash(secret), &token.secret_hash)
             || token.expires.is_some_and(|e| e <= now)
         {
@@ -1399,7 +1405,7 @@ impl Auth {
                     format!("too many failed sign-ins; try again in {wait} s"),
                 ));
             }
-            let u = self.state.user_by_name(username).map_err(db)?;
+            let u = self.state.user_by_name(username).map_err(Problem::from)?;
             let ok = {
                 let _slot = self.password_check()?;
                 match &u {

@@ -230,6 +230,15 @@ fn files_under(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// REQ: OBS-003 (ADR-299) — adds one query-log file. A file the retention sweep removed since the
+/// walk isn't part of the backup (nothing of it was written: `open` is what failed).
+fn add_qlog_file<W: Write>(tar: &mut TarWriter<W>, name: &str, f: &Path) -> Result<(), String> {
+    match tar.file(name, f) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        r => r.map_err(|e| format!("{}: {e}", f.display())),
+    }
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -343,8 +352,7 @@ fn write_archive(
                     continue;
                 };
                 let rel = rel.to_string_lossy().replace('\\', "/");
-                tar.file(&format!("data/{rel}"), &f)
-                    .map_err(|e| format!("{}: {e}", f.display()))?;
+                add_qlog_file(&mut tar, &format!("data/{rel}"), &f)?;
             }
         }
     }
@@ -877,6 +885,28 @@ mod security_tests {
         }
         let mut w = enc.finish().unwrap();
         w.flush().unwrap();
+    }
+
+    // REQ: OBS-003 (ADR-299) — a query-log file the retention sweep removed between the walk and
+    // the copy is left out of the backup, and writes nothing; any other error still stops it.
+    #[test]
+    fn obs_003_backup_skips_a_qlog_file_removed_after_the_walk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let here = tmp.path().join("07-1-0.seg");
+        fs::write(&here, b"rows").unwrap();
+        let mut tar = TarWriter {
+            out: Vec::new(),
+            entries: Vec::new(),
+        };
+        add_qlog_file(&mut tar, "data/qlog/gone.seg", &tmp.path().join("gone.seg")).unwrap();
+        assert!(
+            tar.out.is_empty() && tar.entries.is_empty(),
+            "nothing written"
+        );
+        add_qlog_file(&mut tar, "data/qlog/07-1-0.seg", &here).unwrap();
+        assert_eq!(tar.entries.len(), 1);
+        // A directory is not a file: a different error is not hidden.
+        assert!(add_qlog_file(&mut tar, "data/qlog/d", tmp.path()).is_err());
     }
 
     // REQ: API-007 — cross-filesystem restore writes a 0o600 sibling temp file and atomically

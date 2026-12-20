@@ -1,0 +1,12 @@
+[[upstream]]
+name = "cloudflare"
+url = "udp://1.1.1.1"
+
+[[upstream]]
+name = "quad9"
+url = "udp://9.9.9.9"
+
+[[upstream_group]]
+name = "default"
+members = ["cloudflare", "quad9"]
+strategy = "fastest"

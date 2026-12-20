@@ -1,4 +1,6 @@
+use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use telltale_telemetry::{Proto, QueryEvent, Rule, RuleKind, Status};
@@ -871,4 +873,543 @@ fn obs_003_segments_written_before_a_zstd_update_read_the_same() {
     let some = all(old.path(), &blocked);
     assert_eq!(some.len(), 50);
     assert_eq!(some, all(now.path(), &blocked));
+}
+
+// ---- The writer thread's failures (OBS-003, OBS-015, ADR-297)
+
+/// A moment far enough ahead that `Builder::tick` flushes the open block (the tests' flush
+/// interval is an hour): a block is sealed when the test says so, never by a clock.
+fn far() -> std::time::Instant {
+    std::time::Instant::now() + Duration::from_hours(2)
+}
+
+/// Polls `cond` for up to 10 seconds (the writer is another thread).
+fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while !cond() {
+        assert!(
+            std::time::Instant::now() < end,
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn count(c: &std::sync::atomic::AtomicU64) -> u64 {
+    c.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What a test pushed: time, name, client (the last octet of its address).
+type Want = (u64, String, u8);
+
+fn put(b: &mut Builder, want: &mut Vec<Want>, hour: u64, i: u64, name: &str, client: u8) {
+    let ts = hour * HOUR_US + i;
+    b.push(&ev(ts, client, Status::Forwarded, 100), &wire(name));
+    want.push((ts, name.to_owned(), client));
+}
+
+/// Every row on disk as (time, name, client), oldest first.
+fn on_disk(dir: &Path) -> Vec<Want> {
+    let mut rows: Vec<Want> = all(dir, &Filter::default())
+        .into_iter()
+        .map(|r| (r.ts_us, r.name, r.client_ip[15]))
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// Runs the writer through one failed block at `step` (with the error `kind`) between good
+/// ones: block 1 (`a`) is written; block 2 (`b`) fails; after the builder has had a tick to
+/// notice, block 3 holds `b` again and a new name `c`. Returns the directory and the stats once
+/// the builder is dropped. Rows must read back with their own names and clients.
+///
+/// A failure that happens while a part is rotated (`Step::Footer`) is shown with a block that
+/// opens the next hour; one at `Step::Create` has no block before it.
+fn failed_block(
+    step: super::writer::Step,
+    kind: io::ErrorKind,
+    fsync: bool,
+) -> (tempfile::TempDir, Arc<Stats>, Vec<Want>) {
+    use super::writer::Step;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = settings(tmp.path(), 0);
+    s.fsync = fsync;
+    let mut b = Builder::spawn(s).unwrap();
+    let stats = b.stats();
+    let h = base_hour();
+    let later = u64::from(step == Step::Footer);
+    let mut want = Vec::new();
+    let mut lost = 0;
+    if step != Step::Create {
+        put(&mut b, &mut want, h, 1, "a.example", 1);
+        b.tick(far());
+        wait_until("block 1", || count(&stats.blocks_written) == 1);
+        lost = 1;
+    }
+    stats.inject.lock().unwrap().push((step, kind));
+    put(&mut b, &mut want, h + later, 2, "b.example", 2);
+    b.tick(far());
+    wait_until("the failure", || count(&stats.write_errors) == 1);
+    // The builder learns of it on a tick.
+    b.tick(far());
+    put(&mut b, &mut want, h + later, 3, "b.example", 2);
+    put(&mut b, &mut want, h + later, 4, "c.example", 3);
+    b.tick(far());
+    wait_until("block 3", || count(&stats.blocks_written) == lost + 1);
+    drop(b);
+    // The failed block's row is the one that is missing.
+    let at = usize::from(step != Step::Create);
+    want.remove(at);
+    (tmp, stats, want)
+}
+
+/// REQ: OBS-003 (ADR-297) — a block that couldn't be written takes its dictionary entries with
+/// it, and later blocks of the same part counted on them (an entry's ID is its place in the
+/// part): after the failure the rows read back with the wrong names. Whatever step failed, a
+/// later row shows its own name and client, the lost block's rows are counted as dropped, no
+/// file is left without a block, and a part closed after the failure has its footer.
+fn failed_block_keeps_names(step: super::writer::Step, kind: io::ErrorKind, fsync: bool) {
+    let (tmp, stats, want) = failed_block(step, kind, fsync);
+    assert_eq!(
+        on_disk(tmp.path()),
+        want,
+        "{step:?}: every row shows its own name"
+    );
+    assert_eq!(
+        count(&stats.rows_dropped),
+        1,
+        "{step:?}: the lost block's row"
+    );
+    assert_eq!(count(&stats.rows_written), want.len() as u64);
+    for (_, path) in list_segments(tmp.path()).unwrap() {
+        let seg = reader::Segment::open(&path).unwrap();
+        assert!(!seg.blocks.is_empty(), "{step:?}: {path:?} holds no block");
+    }
+}
+
+#[test]
+fn obs_003_failed_append_does_not_shift_later_names() {
+    failed_block_keeps_names(
+        super::writer::Step::Append,
+        io::ErrorKind::StorageFull,
+        false,
+    );
+}
+
+#[test]
+fn obs_003_failed_encode_does_not_shift_later_names() {
+    failed_block_keeps_names(super::writer::Step::Encode, io::ErrorKind::Other, false);
+}
+
+#[test]
+fn obs_003_failed_sync_does_not_shift_later_names() {
+    failed_block_keeps_names(super::writer::Step::Sync, io::ErrorKind::Other, true);
+}
+
+#[test]
+fn obs_003_failed_footer_of_the_part_before_does_not_shift_later_names() {
+    failed_block_keeps_names(
+        super::writer::Step::Footer,
+        io::ErrorKind::StorageFull,
+        false,
+    );
+}
+
+#[test]
+fn obs_003_failed_create_does_not_shift_later_names() {
+    failed_block_keeps_names(
+        super::writer::Step::Create,
+        io::ErrorKind::PermissionDenied,
+        false,
+    );
+}
+
+/// REQ: OBS-003 (ADR-297) — a block that was half written (what a full volume does) is cut off
+/// again: the part keeps the blocks before it, its footer index is right, and it reads back as a
+/// finished part (`read_footer` takes it), not as one walked up to the garbage.
+#[test]
+fn obs_003_a_half_written_block_is_cut_off() {
+    let (tmp, _stats, want) = failed_block(
+        super::writer::Step::AppendHalf,
+        io::ErrorKind::StorageFull,
+        false,
+    );
+    assert_eq!(on_disk(tmp.path()), want);
+    let segs = list_segments(tmp.path()).unwrap();
+    assert_eq!(
+        segs.len(),
+        2,
+        "the part with the failure ends; a new one starts"
+    );
+    for (_, path) in segs {
+        let seg = reader::Segment::open(&path).unwrap();
+        assert!(seg.names.is_some(), "{path:?} has a footer");
+        let last = seg.blocks.last().unwrap();
+        let end = last.0 + BLOCK_HEADER as u64 + u64::from(last.1.body_len);
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert!(len > end, "a footer follows the last block");
+        // The footer starts where the last block ends: nothing of the half block is between.
+        let bytes = std::fs::read(&path).unwrap();
+        let trailer = format::read_trailer(&bytes[bytes.len() - format::TRAILER..]).unwrap();
+        assert_eq!(
+            trailer.0, end,
+            "the index starts at the end of the last block"
+        );
+    }
+}
+
+/// REQ: OBS-003 (ADR-297) — blocks of the failed part that were already queued are dropped (they
+/// may use the names the lost block introduced), counted with it, and the part after reads back
+/// with its own names.
+#[test]
+fn obs_003_blocks_queued_behind_a_failed_one_are_dropped() {
+    use super::writer::Step;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut b = Builder::spawn(settings(tmp.path(), 0)).unwrap();
+    let stats = b.stats();
+    let h = base_hour();
+    let mut want = Vec::new();
+    put(&mut b, &mut want, h, 1, "a.example", 1);
+    b.tick(far());
+    wait_until("block 1", || count(&stats.blocks_written) == 1);
+    stats
+        .inject
+        .lock()
+        .unwrap()
+        .push((Step::Append, io::ErrorKind::StorageFull));
+    // Block 2 fails, and block 3 follows it before the builder has noticed.
+    put(&mut b, &mut want, h, 2, "b.example", 2);
+    b.tick(far());
+    put(&mut b, &mut want, h, 3, "b.example", 2);
+    b.tick(far());
+    wait_until("both dropped", || count(&stats.rows_dropped) == 2);
+    b.tick(far());
+    put(&mut b, &mut want, h, 4, "c.example", 3);
+    b.tick(far());
+    wait_until("block 4", || count(&stats.blocks_written) == 2);
+    drop(b);
+    want.drain(1..3);
+    assert_eq!(on_disk(tmp.path()), want);
+    assert_eq!(
+        count(&stats.write_errors),
+        1,
+        "one failure, not one per dropped block"
+    );
+}
+
+/// REQ: OBS-003 (ADR-297) — a part whose footer fails when it is closed
+/// is still read (its blocks are walked), and a footer is not a failed block: the query log is
+/// not "failing", and the builder isn't made to start over.
+#[test]
+fn obs_003_a_footer_that_fails_on_close_is_not_a_failed_block() {
+    use super::writer::Step;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut b = Builder::spawn(settings(tmp.path(), 0)).unwrap();
+    let stats = b.stats();
+    let mut want = Vec::new();
+    put(&mut b, &mut want, base_hour(), 1, "a.example", 1);
+    b.tick(far());
+    wait_until("block 1", || count(&stats.blocks_written) == 1);
+    stats
+        .inject
+        .lock()
+        .unwrap()
+        .push((Step::Footer, io::ErrorKind::StorageFull));
+    drop(b);
+    assert_eq!(count(&stats.write_errors), 1);
+    assert_eq!(stats.failing_now(), None);
+    assert_eq!(count(&stats.rows_dropped), 0);
+    assert_eq!(
+        on_disk(tmp.path()),
+        want,
+        "the part is read without its footer"
+    );
+}
+
+/// REQ: OBS-015 (ADR-297) — what the writer reports: one failed block is no failure of the
+/// query log, two in a row are (with the cause of the last), the state stays while a block
+/// works again for less than a minute and clears after it; a footer isn't a block.
+#[test]
+fn obs_015_the_writer_reports_failing_after_two_blocks_in_a_row() {
+    use super::writer::Step;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut b = Builder::spawn(settings(tmp.path(), 0)).unwrap();
+    let stats = b.stats();
+    let h = base_hour();
+    let mut want = Vec::new();
+    let inject = |kind| {
+        stats.inject.lock().unwrap().push((Step::Append, kind));
+    };
+    inject(io::ErrorKind::StorageFull);
+    put(&mut b, &mut want, h, 1, "a.example", 1);
+    b.tick(far());
+    wait_until("failure 1", || count(&stats.write_errors) == 1);
+    assert_eq!(
+        stats.failing_now(),
+        None,
+        "one failed block alone is nothing"
+    );
+    b.tick(far());
+    inject(io::ErrorKind::StorageFull);
+    put(&mut b, &mut want, h, 2, "b.example", 2);
+    b.tick(far());
+    wait_until("failure 2", || count(&stats.write_errors) == 2);
+    let f = stats.failing_now().unwrap();
+    assert_eq!((f.cause, f.failures), (Cause::Full, 2));
+    b.tick(far());
+    put(&mut b, &mut want, h, 3, "c.example", 3);
+    b.tick(far());
+    wait_until("a block works again", || count(&stats.blocks_written) == 1);
+    assert!(
+        stats.failing_now().is_some(),
+        "less than a minute since the last failure"
+    );
+    let later = failing::now_ms() + 61_000;
+    assert_eq!(
+        stats.failing(later),
+        None,
+        "a minute after it, with a block written since"
+    );
+    assert_eq!(count(&stats.rows_dropped), 2);
+    drop(b);
+    assert_eq!(on_disk(tmp.path()), vec![want[2].clone()]);
+}
+
+use super::failing::{self, Cause, FailState, LogLimit};
+
+fn io_err(kind: io::ErrorKind) -> io::Error {
+    io::Error::from(kind)
+}
+
+/// REQ: OBS-015 (ADR-297) — the causes an operator can act on come from the error's kind.
+#[test]
+fn obs_015_a_failed_write_names_its_cause() {
+    assert_eq!(Cause::of(&io_err(io::ErrorKind::StorageFull)), Cause::Full);
+    assert_eq!(
+        Cause::of(&io_err(io::ErrorKind::QuotaExceeded)),
+        Cause::Full
+    );
+    assert_eq!(
+        Cause::of(&io_err(io::ErrorKind::ReadOnlyFilesystem)),
+        Cause::ReadOnly
+    );
+    assert_eq!(
+        Cause::of(&io_err(io::ErrorKind::PermissionDenied)),
+        Cause::Permission
+    );
+    assert_eq!(Cause::of(&io_err(io::ErrorKind::NotFound)), Cause::Other);
+    assert_eq!(Cause::of(&io::Error::other("x")), Cause::Other);
+    assert!(crate::is_storage_full(&io_err(io::ErrorKind::StorageFull)));
+    assert!(!crate::is_storage_full(&io_err(io::ErrorKind::Other)));
+    let labels = [
+        Cause::Full,
+        Cause::ReadOnly,
+        Cause::Permission,
+        Cause::Other,
+    ]
+    .map(Cause::label);
+    assert_eq!(labels, ["full", "read_only", "permission", "other"]);
+}
+
+/// REQ: OBS-015 (ADR-297) — the rules of the state: two in a row raise it; so do two within five
+/// minutes with a good block between (a volume that fails every other block still drops half the
+/// rows); it clears a minute after the last failure once a block has been written since, and not
+/// before; a transient failure is logged as recovered once and never raises.
+#[test]
+fn obs_015_failing_state_rises_and_clears_by_its_rules() {
+    const S: u64 = 1_000;
+    let t0 = 1_000_000_000;
+    // Two in a row.
+    let mut f = FailState::default();
+    assert_eq!(f.failed(t0, Cause::Full), 1);
+    assert_eq!(f.failing(t0), None);
+    assert_eq!(f.failed(t0 + 10 * S, Cause::Full), 2);
+    let on = f.failing(t0 + 10 * S).unwrap();
+    assert_eq!((on.cause, on.failures), (Cause::Full, 2));
+    // A success inside the minute clears nothing and says nothing (it may flap).
+    assert_eq!(f.succeeded(t0 + 20 * S), None);
+    assert!(f.failing(t0 + 20 * S).is_some());
+    assert!(f.failing(t0 + 69 * S).is_some());
+    // A minute after the last failure, with a block written since: clear.
+    assert_eq!(f.failing(t0 + 70 * S), None);
+    // The next success says it once, with the count; then nothing more.
+    assert_eq!(f.succeeded(t0 + 80 * S), Some(2));
+    assert_eq!(f.succeeded(t0 + 90 * S), None);
+    // After a long quiet time a failure starts a new episode: alone, it raises nothing.
+    assert_eq!(f.failed(t0 + 3_600 * S, Cause::Other), 1);
+    assert_eq!(f.failing(t0 + 3_600 * S), None);
+
+    // F S F S: no two in a row, but two within five minutes.
+    let mut f = FailState::default();
+    f.failed(t0, Cause::Full);
+    assert_eq!(
+        f.succeeded(t0 + 10 * S),
+        Some(1),
+        "a transient failure is said once"
+    );
+    assert_eq!(f.failing(t0 + 10 * S), None);
+    f.failed(t0 + 20 * S, Cause::Full);
+    assert!(f.failing(t0 + 20 * S).is_some());
+    assert_eq!(f.succeeded(t0 + 30 * S), None);
+    f.failed(t0 + 40 * S, Cause::Full);
+    assert!(
+        f.failing(t0 + 45 * S).is_some(),
+        "it flaps no more than the volume does"
+    );
+
+    // Two failures further apart than five minutes, with a good block between, don't raise it.
+    let mut f = FailState::default();
+    f.failed(t0, Cause::Full);
+    f.succeeded(t0 + 10 * S);
+    f.failed(t0 + 400 * S, Cause::Full);
+    assert_eq!(f.failing(t0 + 400 * S), None);
+
+    // An idle node writes no block: a failing log stays failing (no block shows otherwise).
+    let mut f = FailState::default();
+    f.failed(t0, Cause::Permission);
+    f.failed(t0 + S, Cause::Permission);
+    assert!(f.failing(t0 + 24 * 3_600 * S).is_some());
+}
+
+/// REQ: OBS-003 (ADR-297) — the failure line comes at once, then at most once a minute, and says
+/// how many it held back.
+#[test]
+fn obs_003_failure_log_is_rate_limited() {
+    let mut l = LogLimit::default();
+    let t = std::time::Instant::now();
+    assert_eq!(l.due(t), Some(0));
+    assert_eq!(l.due(t + Duration::from_secs(1)), None);
+    assert_eq!(l.due(t + Duration::from_secs(59)), None);
+    assert_eq!(l.due(t + Duration::from_secs(60)), Some(2));
+    assert_eq!(l.due(t + Duration::from_secs(61)), None);
+    assert_eq!(l.due(t + Duration::from_secs(120)), Some(1));
+}
+
+// ---- Idle rotation (CLU-007)
+
+/// A ship-mode builder: blocks are flushed after a second, parts rotate after ten.
+fn ship_settings(dir: &Path) -> Settings {
+    let mut s = settings(dir, 0);
+    s.flush_interval = Duration::from_secs(1);
+    s.rotate_after = Some(Duration::from_secs(10));
+    s
+}
+
+/// A moment `secs` seconds from now (the builder's own clock is `Instant::now()`).
+fn after(secs: u64) -> std::time::Instant {
+    std::time::Instant::now() + Duration::from_secs(secs)
+}
+
+/// REQ: OBS-003, CLU-007 (ADR-297) — a ship-mode part is closed when `rotate_after` has passed
+/// since it opened, whether or not a query came: its footer is written, the writer marks no part
+/// open, and the next query starts the next number of the same hour (not number 0 again).
+#[test]
+fn obs_003_idle_part_is_finished_on_tick() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut b = Builder::spawn(ship_settings(tmp.path())).unwrap();
+    let stats = b.stats();
+    let h = base_hour();
+    let mut want = Vec::new();
+    put(&mut b, &mut want, h, 1, "a.example", 1);
+    // The block is flushed after a second; the part stays open (younger than `rotate_after`).
+    b.tick(after(2));
+    wait_until("block 1", || count(&stats.blocks_written) == 1);
+    assert_eq!(
+        stats.open_part(),
+        Some(SegmentId {
+            hour: h,
+            node: 7,
+            part: 0
+        })
+    );
+    // Past `rotate_after` with no query: the part is finished.
+    b.tick(after(11));
+    wait_until("the part is finished", || stats.open_part().is_none());
+    let segs = list_segments(tmp.path()).unwrap();
+    assert_eq!(segs.len(), 1);
+    assert!(
+        reader::Segment::open(&segs[0].1).unwrap().names.is_some(),
+        "the footer is there"
+    );
+    // The next query opens the next part of the hour, with a dictionary of its own.
+    put(&mut b, &mut want, h, 2, "b.example", 2);
+    b.tick(after(2));
+    wait_until("block 2", || count(&stats.blocks_written) == 2);
+    assert_eq!(
+        stats.open_part(),
+        Some(SegmentId {
+            hour: h,
+            node: 7,
+            part: 1
+        }),
+        "it's marked open while it is being written"
+    );
+    drop(b);
+    assert!(stats.open_part().is_none());
+    let mut parts: Vec<u32> = list_segments(tmp.path())
+        .unwrap()
+        .iter()
+        .map(|(id, _)| id.part)
+        .collect();
+    parts.sort_unstable();
+    assert_eq!(parts, [0, 1]);
+    assert_eq!(on_disk(tmp.path()), want);
+}
+
+/// REQ: OBS-003, CLU-007 (ADR-297) — a node that isn't in ship mode keeps its part open between
+/// queries (readers walk it), and one with no rows has nothing to close.
+#[test]
+fn obs_003_no_idle_finish_without_ship_mode_or_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut b = Builder::spawn(settings(tmp.path(), 0)).unwrap();
+    let stats = b.stats();
+    let mut want = Vec::new();
+    put(&mut b, &mut want, base_hour(), 1, "a.example", 1);
+    b.tick(far());
+    wait_until("block 1", || count(&stats.blocks_written) == 1);
+    b.tick(far() + Duration::from_hours(24));
+    assert!(stats.open_part().is_some(), "still open: no `rotate_after`");
+    drop(b);
+
+    let idle = tempfile::tempdir().unwrap();
+    let mut b = Builder::spawn(ship_settings(idle.path())).unwrap();
+    let stats = b.stats();
+    b.tick(far());
+    drop(b);
+    assert!(
+        list_segments(idle.path()).unwrap().is_empty(),
+        "no empty part"
+    );
+    assert_eq!(stats.open_part(), None);
+}
+
+/// REQ: CLU-007 (ADR-297) — in ship mode the shipper deletes a delivered part and then the empty
+/// date directories above it; when that lands between the writer making the directories and
+/// creating the file, the writer makes them again and goes on. A directory that keeps vanishing
+/// is an error, once retried.
+#[test]
+fn clu_007_a_part_is_created_even_if_its_directory_is_pruned_in_between() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = segment_path(tmp.path(), base_hour(), 7, 0);
+    let mut pruned = 0;
+    let file = super::writer::create_new(&path, &mut |attempt| {
+        if attempt == 0 {
+            std::fs::remove_dir(path.parent().unwrap()).unwrap();
+            pruned += 1;
+        }
+    });
+    assert!(file.is_ok(), "{file:?}");
+    assert!(path.exists());
+    assert_eq!(pruned, 1);
+
+    let other = segment_path(tmp.path(), base_hour() + 24, 7, 0);
+    let e = super::writer::create_new(&other, &mut |_| {
+        std::fs::remove_dir(other.parent().unwrap()).unwrap();
+    })
+    .unwrap_err();
+    assert_eq!(
+        e.kind(),
+        io::ErrorKind::NotFound,
+        "retried once, then reported"
+    );
 }

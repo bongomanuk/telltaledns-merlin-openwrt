@@ -119,6 +119,20 @@ const REASONS: Table = {
     if (p.op === 'read') return t("The history store couldn't be read");
     return undefined;
   },
+  // REQ: OBS-015, OBS-003 (ADR-297) — the query log's writer failed two blocks in a row: new rows are dropped, DNS answers.
+  query_log_failing: (p) => {
+    const why =
+      p.cause === 'full'
+        ? t('the data volume is full')
+        : p.cause === 'read_only'
+          ? t('the data volume is read-only')
+          : p.cause === 'permission'
+            ? t('permission denied')
+            : p.cause === 'other'
+              ? t('a write error')
+              : undefined;
+    return why ? t("The query log can't be written ({why}): new rows are dropped", { why }) : undefined;
+  },
   // REQ: FLT-005, OBS-040 (ADR-220, ADR-225) — a node whose groups follow the site it announced, not the one `[cluster] site` says now.
   site_differs: (p) =>
     has(p, 'announced', 'configured')

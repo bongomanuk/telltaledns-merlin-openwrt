@@ -28,7 +28,10 @@ render "${scaled[@]}" > "$tmp/scaled.yaml"
 render "${scaled[@]}" --set resolvers.kind=Deployment > "$tmp/scaled-deploy.yaml"
 same "kind: Deployment is the default, byte for byte" "$tmp/scaled.yaml" "$tmp/scaled-deploy.yaml"
 grep -q '^kind: DaemonSet$' "$tmp/scaled.yaml" && bad "the default renders a DaemonSet" || ok "the default renders no DaemonSet"
-resolvers "${scaled[@]}" > "$tmp/deploy.yaml"
+# REQ: OPS-002, CLU-009 (ADR-295) — the Deployment alone gets a soft spread and a PodDisruptionBudget: the
+# comparisons with the DaemonSet's pod template and objects switch them off (ha-defaults-test.sh has their own).
+plain=(--set resolvers.spread.enabled=false --set resolvers.podDisruptionBudget.enabled=false)
+resolvers "${scaled[@]}" "${plain[@]}" > "$tmp/deploy.yaml"
 cat > "$tmp/deploy-head.want" <<'EOF'
 ---
 # Source: telltale/templates/resolvers.yaml
@@ -62,6 +65,11 @@ head_of "$tmp/deploy.yaml" | sed -E -e 's|^(    helm.sh/chart: ).*|\1CHART|' \
 same "the Deployment above its pod template: replicas, selector and strategy" "$tmp/deploy-head.want" "$tmp/deploy-head.got"
 
 resolvers "${ds[@]}" > "$tmp/ds.yaml"
+# The DaemonSet runs one pod per node: neither the spread nor a budget, switched on or not.
+render "${ds[@]}" --set resolvers.spread.enabled=true --set resolvers.podDisruptionBudget.enabled=true > "$tmp/ds-on.yaml"
+{ ! grep -q 'topologySpreadConstraints' "$tmp/ds-on.yaml" && ! grep -q '^kind: PodDisruptionBudget$' "$tmp/ds-on.yaml"; } \
+  && ok "kind: DaemonSet renders no spread and no PodDisruptionBudget, even switched on" || bad "kind: DaemonSet renders a spread or a PodDisruptionBudget"
+same "the DaemonSet's resolvers.yaml is the same with the budget and the spread on or off" "$tmp/ds.yaml" <(resolvers "${ds[@]}" "${plain[@]}")
 grep -q '^kind: DaemonSet$' "$tmp/ds.yaml" && ! grep -q '^kind: Deployment$' "$tmp/ds.yaml" \
   && ok "kind: DaemonSet renders a DaemonSet and no Deployment" || bad "kind: $(grep '^kind:' "$tmp/ds.yaml")"
 grep -q '^  name: rk-telltale-resolver$' "$tmp/ds.yaml" && ok "named like the Deployment" || bad "name: $(grep -m1 '^  name:' "$tmp/ds.yaml")"
@@ -89,7 +97,7 @@ resolvers:
           - matchExpressions:
               - { key: kubernetes.io/arch, operator: In, values: [arm64] }
 EOF
-resolvers "${scaled[@]}" -f "$tmp/sched.yaml" | template_of /dev/stdin > "$tmp/deploy-sched.yaml"
+resolvers "${scaled[@]}" "${plain[@]}" -f "$tmp/sched.yaml" | template_of /dev/stdin > "$tmp/deploy-sched.yaml"
 resolvers "${ds[@]}" -f "$tmp/sched.yaml" | template_of /dev/stdin > "$tmp/ds-sched.yaml"
 same "nodeSelector, tolerations and affinity are the same in both kinds" "$tmp/deploy-sched.yaml" "$tmp/ds-sched.yaml"
 grep -q 'telltaledns.io/site: paris' "$tmp/ds-sched.yaml" && grep -q 'node-role.kubernetes.io/control-plane' "$tmp/ds-sched.yaml" \
@@ -99,7 +107,7 @@ grep -q 'telltaledns.io/site: paris' "$tmp/ds-sched.yaml" && grep -q 'node-role.
 all=(--set networkPolicy.enabled=true --set serviceMonitor.enabled=true --set prometheusRule.enabled=true
   --set grafanaDashboard.enabled=true --set upgradeHook.enabled=true --set upgradeHook.tokenSecret.name=tt-upgrade
   --set kubernetes.enabled=true --set kubernetes.clusterDns=10.96.0.10)
-render "${scaled[@]}" "${all[@]}" > "$tmp/rest-deploy.yaml"
+render "${scaled[@]}" "${all[@]}" --set resolvers.podDisruptionBudget.enabled=false > "$tmp/rest-deploy.yaml"
 render "${ds[@]}" "${all[@]}" > "$tmp/rest-ds.yaml"
 rest() { awk '/^# Source: /{skip = ($3 == "telltale/templates/resolvers.yaml")} !skip' "$1"; }
 rest "$tmp/rest-deploy.yaml" > "$tmp/rest-deploy.cut"

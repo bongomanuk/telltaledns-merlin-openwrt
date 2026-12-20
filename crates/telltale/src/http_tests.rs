@@ -2373,3 +2373,27 @@ async fn nfr_001_f03_plain_http_caps_connections_and_times_out_slow_headers() {
         "expected EOF/reset: {closed:?}"
     );
 }
+
+// REQ: NFR-007, OBS-015 (ADR-297) — the gauge of the query-log writer is there and 0 while the
+// log works, and the dropped-rows counter says it also counts the rows of a block that couldn't
+// be written.
+#[test]
+fn nfr_007_qlog_writer_failing_gauge_is_zero_while_the_log_works() {
+    let stats = telltale_store::qlog::Stats::default();
+    let mut w = PromWriter::new();
+    render_qlog(&mut w, &stats);
+    let text = w.finish();
+    assert_eq!(
+        sample_value(&text, "telltale_qlog_writer_failing"),
+        Some(0),
+        "{text}"
+    );
+    assert!(
+        text.contains("# TYPE telltale_qlog_writer_failing gauge"),
+        "{text}"
+    );
+    assert!(
+        text.contains("the block they were in could not be written"),
+        "{text}"
+    );
+}

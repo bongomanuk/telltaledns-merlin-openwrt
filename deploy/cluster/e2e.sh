@@ -350,10 +350,39 @@ echo "ok (pushed in ${pushed} s; a new replica pulled it in ${pulled} s; a stopp
 
 # REQ: AGT-011, CLU-002 (T7.3) — a read scoped to a site or a node reads only those nodes.
 echo "== scoped reads (AGT-011)"
+# REQ: AGT-011, CLU-007 (ADR-302) — the replica ships its query log (ship mode), and a node that was
+# stopped and started again sends the file it closed on the way down right after the start (docs:
+# "Keeping a node's query log on another node"), so fed1.r.test, asked before the restart above, soon
+# lives on the primary, under the replica's ID. A read scoped to the node finds it there (ADR-219); a
+# read scoped to the site reads the site's nodes only, not what they delivered (ADR-302), and finds
+# only what the replica holds itself. So the query that both scopes must find is one asked now: it is
+# in the part the replica has open, which is not shipped while it is open. Here that part closes after
+# interval_secs = 10 and rows show after the 1 s flush, so a row can be read for about 8 s; the poll
+# below takes about 1 s, and if the window did end, the step asks again under a new name.
+scoped_has() { # scope name: whether a read scoped to `scope` finds a row of `name` (waits up to 10 s)
+  local n=0 _
+  for _ in $(seq 40); do
+    n=$(get "/api/v1/queries?name=$2&scope=$1" | field 'len(d["items"])') || n=0
+    [ "$n" -ge 1 ] && return 0
+    sleep 0.25
+  done
+  return 1
+}
+scoped_name=scope1.r.test
+q 25302 "$scoped_name" >/dev/null || fail "the replica didn't answer $scoped_name"
 for s in site:r node:r; do
-  [ "$(get "/api/v1/queries?name=fed1.r.test&scope=$s" | field 'len(d["items"])')" -ge 1 ] \
-    || fail "scope=$s missed the replica's query"
+  if ! scoped_has "$s" "$scoped_name"; then
+    # The part the query is in may have closed and been delivered while a slow runner waited (above):
+    # a node scope still finds it; ask once more, in a part that is open now.
+    scoped_name=scope2.r.test
+    q 25302 "$scoped_name" >/dev/null || fail "the replica didn't answer $scoped_name"
+    scoped_has "$s" "$scoped_name" \
+      || fail "scope=$s missed the replica's query (answer: $(get "/api/v1/queries?name=$scoped_name&scope=$s" | head -c 300))"
+  fi
 done
+# The history of a node is wherever it is kept, before the restart's delivery and after it.
+scoped_has node:r fed1.r.test \
+  || fail "scope=node:r missed what the replica asked before it restarted (answer: $(get '/api/v1/queries?name=fed1.r.test&scope=node:r' | head -c 300))"
 # The replica restarted above: its own totals start over, and with Kubernetes on (FLT-017) its
 # analytics take a query from an address no workload holds up to 2 s late.
 for _ in $(seq 20); do

@@ -1424,7 +1424,11 @@ pub(crate) async fn run(
             telltale_store::state::ManagedError::VersionConflict { current } => {
                 super::version_conflict(current)
             }
-            other => Problem::internal(other.to_string()),
+            // REQ: AGT-001 (ADR-298) — a full or unwritable data directory is its own problem.
+            telltale_store::state::ManagedError::State(e) => Problem::from(e),
+            other @ telltale_store::state::ManagedError::NotFound { .. } => {
+                Problem::internal(other.to_string())
+            }
         })?
     };
     provenance(&req.by, version);

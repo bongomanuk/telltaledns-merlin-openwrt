@@ -1396,7 +1396,7 @@ fn render_qlog(w: &mut PromWriter, q: &telltale_store::qlog::Stats) {
         ),
         (
             "telltale_qlog_rows_dropped_total",
-            "Query-log rows dropped because the writer fell behind.",
+            "Query-log rows dropped: the writer fell behind, or the block they were in could not be written.",
             &q.rows_dropped,
         ),
         (
@@ -1439,6 +1439,19 @@ fn render_qlog(w: &mut PromWriter, q: &telltale_store::qlog::Stats) {
         "Query-log segment files on disk.",
     )
     .sample("telltale_qlog_segments", &[], q.segments.load(Relaxed));
+    // REQ: OBS-015, NFR-007 (ADR-297) — 1 while the query log counts as failing (the health
+    // reason `query_log_failing`): two blocks failed in a row (or two within five minutes), until a block
+    // has been written and a minute has passed since the last failure.
+    w.family(
+        "telltale_qlog_writer_failing",
+        "gauge",
+        "1 while the query log cannot be written (the health reason query_log_failing), else 0.",
+    )
+    .sample(
+        "telltale_qlog_writer_failing",
+        &[],
+        u64::from(q.failing_now().is_some()),
+    );
 }
 
 /// REQ: FLT-006, OBS-005 (ADR-183) — the MAC table by source: the kernel's neighbor table, and
@@ -1620,7 +1633,7 @@ fn render_question_cache(w: &mut PromWriter, s: &telltale_upstream::dnssec::Stat
 }
 
 /// REQ: CLU-007 — query-log ship mode, sending and receiving.
-fn render_ship(w: &mut PromWriter, s: &crate::ship::Stats) {
+pub(crate) fn render_ship(w: &mut PromWriter, s: &crate::ship::Stats) {
     use std::sync::atomic::Ordering::Relaxed;
     for (name, kind, help, v) in [
         (
@@ -1653,10 +1666,69 @@ fn render_ship(w: &mut PromWriter, s: &crate::ship::Stats) {
             "Query-log parts received from nodes in ship mode.",
             &s.segments_received,
         ),
+        (
+            "telltale_qlog_received_bytes",
+            "gauge",
+            "Bytes of query-log parts shipped here that this node holds, as of the last sweep and the parts received since.",
+            &s.held_bytes,
+        ),
+        (
+            "telltale_qlog_received_last_sweep_timestamp_seconds",
+            "gauge",
+            "When the last sweep of the shipped query logs finished (Unix time); 0 before the first.",
+            &s.last_sweep_s,
+        ),
     ] {
         w.family(name, kind, help)
             .sample(name, &[], v.load(Relaxed));
     }
+    for (name, help, by_reason) in [
+        (
+            "telltale_qlog_received_removed_segments_total",
+            "Shipped query-log parts removed by a sweep.",
+            [&s.expired_segments, &s.budget_segments],
+        ),
+        (
+            "telltale_qlog_received_removed_bytes_total",
+            "Bytes of shipped query-log parts removed by a sweep.",
+            [&s.expired_bytes, &s.budget_bytes],
+        ),
+    ] {
+        w.family(name, "counter", help);
+        for (reason, v) in ["expired", "budget"].into_iter().zip(by_reason) {
+            w.sample(name, &[("reason", reason)], v.load(Relaxed));
+        }
+    }
+    w.family(
+        "telltale_qlog_received_dropped_total",
+        "counter",
+        "Shipped query-log parts acknowledged and dropped: dated past retention, or more than a day ahead of this node's clock.",
+    );
+    for (reason, v) in [("old", &s.dropped_old), ("ahead", &s.dropped_ahead)] {
+        w.sample(
+            "telltale_qlog_received_dropped_total",
+            &[("reason", reason)],
+            v.load(Relaxed),
+        );
+    }
+    let oldest = s.oldest_pending_hour.load(Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    w.family(
+        "telltale_qlog_ship_oldest_pending_age_seconds",
+        "gauge",
+        "Age of the oldest closed query-log part still waiting for the ship target, from the start of its hour; 0 when none waits.",
+    )
+    .sample(
+        "telltale_qlog_ship_oldest_pending_age_seconds",
+        &[],
+        if oldest == 0 {
+            0
+        } else {
+            now.saturating_sub(oldest.saturating_mul(3600))
+        },
+    );
 }
 
 /// Answers peers over the cluster channel (CLU-002, CLU-007): federated reads, forwarded

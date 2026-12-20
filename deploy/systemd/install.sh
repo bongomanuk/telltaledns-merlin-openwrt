@@ -286,6 +286,8 @@ msg_en() {
     err_not_ready) printf '%s' "the service didn't become ready (journalctl -u telltale)" ;;
     footer_web) printf '  Web UI:      http://%s:8053/' "$2" ;;
     footer_first) printf '  First admin: %s' "$2" ;;
+    footer_http) printf '  Note:        the web UI and API use plain HTTP by default. Before using them beyond a network you trust, turn on HTTPS:' ;;
+    footer_http_how) printf '               add  tls = { self_signed = true }  under [api] in /etc/telltale/telltale.toml, then: sudo systemctl restart telltale' ;;
     footer_test) printf '  Test:        dig @%s example.com' "$2" ;;
     footer_updates) printf '  Updates:     %s' "$2" ;;
     footer_updates_cluster) printf '               or from the cluster: sudo sh install.sh %s' "$2" ;;
@@ -471,6 +473,9 @@ msg_zh_hans() {
     err_not_ready) printf '%s' '服务未能就绪（journalctl -u telltale）' ;;
     footer_web) printf '  Web 界面：    http://%s:8053/' "$2" ;;
     footer_first) printf '  第一个管理员：%s' "$2" ;;
+    # footer_http, footer_http_how: a draft, not yet read by a reader of Chinese.
+    footer_http)printf '  注意：        Web 界面和 API 默认使用明文 HTTP。在可信网络之外使用之前，请先启用 HTTPS：' ;;
+    footer_http_how) printf '                在 /etc/telltale/telltale.toml 的 [api] 下加入  tls = { self_signed = true }  然后执行：sudo systemctl restart telltale' ;;
     footer_test) printf '  测试：        dig @%s example.com' "$2" ;;
     footer_updates) printf '  更新：        %s' "$2" ;;
     footer_updates_cluster) printf '                或从集群更新：sudo sh install.sh %s' "$2" ;;
@@ -1503,6 +1508,9 @@ if [ "$START" = yes ]; then
   echo
   msg footer_web "$_display_ip"
   msg footer_first "$first"
+  # REQ: API-003, OPS-004 — the web UI and API are plain HTTP by default: say so, and how to change it.
+  msg footer_http
+  msg footer_http_how
   msg footer_test "${ip:-127.0.0.1}"
   msg footer_updates "$by_hand"
   msg footer_updates_cluster "$again"

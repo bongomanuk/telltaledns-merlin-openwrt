@@ -7,6 +7,8 @@
 //   4. a tool that needs a scope the token lacks reports an error, not data;
 //   4b. AGT-010 (T7.2): resources (cluster status, the configuration, the daily summary) read
 //      through the REST routes, and prompts fill in their arguments;
+//   4c. API-016 (ADR-298): sink_status and settings_diff are refused (403) for an API token with
+//      config:read alone and answer for config:read with ops:annotate;
 //   5. AGT-007 (T7.1): with [agents] require_approval, a writer agent plans a block, can't
 //      apply it until an admin approves, then applies it (the name is blocked); a plan made
 //      before another change comes back stale; the audit log names the agent, its owner, and
@@ -18,7 +20,7 @@
 // Usage: node check.mjs <api url> <telltale binary> <catalog json>
 // Env: AGENT_TOKEN (analytics, config, query log), NARROW_TOKEN (analytics only),
 //      WRITER_TOKEN (config:write:rules, analytics), SIM_TOKEN (the writer's scopes plus
-//      querylog:read), ADMIN_PASSWORD (user `admin`).
+//      querylog:read), DIFF_TOKEN (config:read, ops:annotate), ADMIN_PASSWORD (user `admin`).
 import { readFileSync } from 'node:fs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -127,6 +129,29 @@ const deniedVq = await n.callTool({ name: 'vqlog', arguments: { query: 'top 5 na
 if (!deniedVq.isError) fail('vqlog worked without querylog:read');
 console.log('ok: scopes apply to tools');
 await n.close();
+
+// 4c. API-016 (ADR-298): sink_status and settings_diff follow their routes' rules. An API token with
+// config:read alone has the viewer role and gets the routes' 403; config:read with ops:annotate
+// (the least that gives the operator role) reads both. No sinks are configured here, and no
+// setting is stored, so the sinks are empty and the comparison is applied with no rows.
+const d = await connect(http(process.env.DIFF_TOKEN));
+const viewer = await connect(http(process.env.AGENT_TOKEN));
+for (const [name, key] of [['sink_status', 'sinks'], ['settings_diff', 'comparison']]) {
+  const refused = await viewer.callTool({ name, arguments: {} });
+  if (!refused.isError || data(refused)[key]?.error?.status !== 403) fail(`${name} for config:read alone: ${JSON.stringify(refused).slice(0, 300)}`);
+}
+await viewer.close();
+const sinks = await d.callTool({ name: 'sink_status', arguments: {} });
+if (sinks.isError || JSON.stringify(data(sinks).sinks?.items) !== '[]') fail(`sink_status: ${JSON.stringify(sinks).slice(0, 300)}`);
+const diff = await d.callTool({ name: 'settings_diff', arguments: {} });
+const cmp = data(diff).comparison;
+if (diff.isError || cmp?.applied !== true || !Array.isArray(cmp.entries) || cmp.entriesTruncated) fail(`settings_diff: ${JSON.stringify(diff).slice(0, 400)}`);
+const diffAll = await d.callTool({ name: 'settings_diff', arguments: { includeSame: true, kinds: 'client' } });
+if (diffAll.isError || data(diffAll).comparison?.applied !== true) fail(`settings_diff includeSame: ${JSON.stringify(diffAll).slice(0, 400)}`);
+const diffBad = await d.callTool({ name: 'settings_diff', arguments: { kinds: 'nonsense' } });
+if (!diffBad.isError || data(diffBad).comparison?.error?.status !== 400) fail(`settings_diff with a bad kind: ${JSON.stringify(diffBad).slice(0, 300)}`);
+console.log('ok: sink_status and settings_diff (403 for config:read alone, readable with ops:annotate)');
+await d.close();
 
 // 5. Plans (AGT-007): approval, apply, stale, audit.
 const login = await fetch(`${api}/api/v1/auth/login`, {

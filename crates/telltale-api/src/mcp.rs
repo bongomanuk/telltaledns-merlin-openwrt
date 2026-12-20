@@ -545,6 +545,31 @@ pub fn tools() -> Vec<Tool> {
             input_schema: || json!({"type": "object", "properties": {}, "additionalProperties": false}),
             calls: |_| Ok(vec![("probes".into(), "/api/v1/system/probes".into())]),
         },
+        // REQ: OBS-010, API-016 (ADR-298, supersedes the "no MCP tool" sentence of ADR-292)
+        Tool {
+            name: "sink_status",
+            description: "Read-only. Are the log and SIEM sinks delivering? Per sink and node: type, format, streams, whether it is on, events sent, dropped and failed since start, bytes waiting on disk, the last successful delivery (Unix time) and the last error (shown without addresses, URLs, file paths or credentials). Use it for 'is my collector getting events?'. Needs config:read and a permission that gives the operator role: config:read with ops:annotate is the least that works (an API token with config:read alone gets 403). Not for an API token restricted to a group.",
+            input_schema: || json!({"type": "object", "properties": {}, "additionalProperties": false}),
+            calls: |_| Ok(vec![("sinks".into(), "/api/v1/system/sinks".into())]),
+        },
+        // REQ: OPS-005, API-014, API-016 (ADR-298, supersedes the "No MCP tool yet" item of ADR-287;
+        // named `settings_diff`, as the route, the CLI and the audit entry are, not `config_drift`)
+        Tool {
+            name: "settings_diff",
+            description: "Read-only. How do the settings saved through the web UI or API differ from the config files? One row per stored setting that differs, by kind and name: added (the files have no such entry), override (the files have one and the stored one wins; `fields` names the fields that differ, never their values), hidden, stale_hidden or shadowed (the files win, so the stored row is not in effect); rows that are the same are left out unless includeSame (counts says how many there are). Also whether the node applies stored settings at all (`applied: false` means the comparison says nothing about what is in effect), reloadPending (the files changed since the node read them), notCompared and leftOut. At most 200 rows (entriesTruncated says when some were cut; counts is complete). Runs on a standalone node or the cluster's primary (a replica answers 409 naming the primary); one comparison at a time per node (503, try again). Needs config:read and a permission that gives the operator role: config:read with ops:annotate is the least that works. Not for an API token restricted to a group.",
+            input_schema: || {
+                json!({"type": "object", "properties": {
+                "kinds": {"type": "string", "description": "Only these kinds of setting, comma separated (client, record, forward, rule, upstream, upstream_group, list, group, schedule, ...); default all. A kind that can't be compared is a 400 that names the valid ones."},
+                "includeSame": {"type": "boolean", "description": "Also list the rows that are the same as the files, after the differences (default false: counts has their number)."}
+            }, "additionalProperties": false})
+            },
+            calls: |a| {
+                Ok(vec![(
+                    "comparison".into(),
+                    query("/api/v1/settings/diff", a, &[("kinds", "kinds")]),
+                )])
+            },
+        },
         // REQ: OBS-033 (ADR-133)
         Tool {
             name: "list_annotations",
@@ -879,6 +904,92 @@ fn cap_entries(rows: Value) -> (Value, Option<usize>) {
             (Value::Array(all), Some(total))
         }
         other => (other, None),
+    }
+}
+
+/// REQ: API-016, AGT-009 (ADR-298) — what `settings_diff` keeps free in the answer's 32 KiB for what
+/// the fold adds around the comparison (the tool's key, `missingNodes`, `entriesTruncated`,
+/// `entriesTotal`).
+const DIFF_RESERVE: usize = 1024;
+
+/// REQ: API-016, AGT-009 (ADR-298) — folds the comparison a `settings_diff` call read so that the
+/// answer is never cut: the rows that are the same leave (unless `include_same`, when they come
+/// after the differences), and rows are kept, in order, while the whole answer fits in
+/// [`MAX_BYTES`] (and at most [`MAX_ROWS`]). The answer's JSON text is cut at [`MAX_BYTES`] by
+/// [`capped`], and its keys are sorted, so what comes after `entries` (`truncated`, `reloadPending`,
+/// `notCompared`, `leftOut`) is what a cut would lose first: the room is measured with those in,
+/// and rows are left out instead (`entriesTruncated`, `entriesTotal`). A very long `leftOut` gives
+/// way too (`leftOutTotal`), so the rest of the answer can't fill it. An answer without `entries`
+/// (a refusal) is left as it is.
+fn fold_settings_diff(comparison: &mut Value, include_same: bool) {
+    let Some(map) = comparison.as_object_mut() else {
+        return;
+    };
+    let Some(Value::Array(rows)) = map.remove("entries") else {
+        return;
+    };
+    let (mut rows, same): (Vec<Value>, Vec<Value>) = rows
+        .into_iter()
+        .partition(|r| r.get("state").and_then(Value::as_str) != Some("same"));
+    if include_same {
+        rows.extend(same);
+    }
+    let total = rows.len();
+    map.insert("entries".into(), Value::Array(Vec::new()));
+    // What the answer says besides the rows is bounded too: `leftOut` (one row per stored entry the
+    // merge leaves out) gives way, from its end, until the rest takes at most half the answer. One
+    // pass: the answer without those rows is measured once, then each row once.
+    let size = |v: &Value| serde_json::to_string(v).map_or(0, |t| t.len());
+    let left_out = comparison
+        .get_mut("leftOut")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take);
+    let mut left_out_cut = None;
+    if let Some(mut listed) = left_out {
+        let mut used = size(comparison);
+        let total = listed.len();
+        let mut keep = 0;
+        for r in &listed {
+            // The row's text and the comma before it.
+            let need = size(r).saturating_add(1);
+            if used.saturating_add(need) > MAX_BYTES / 2 {
+                break;
+            }
+            used += need;
+            keep += 1;
+        }
+        listed.truncate(keep);
+        if keep < total {
+            left_out_cut = Some(total);
+        }
+        if let Some(Value::Array(l)) = comparison.get_mut("leftOut") {
+            *l = listed;
+        }
+    }
+    let mut room = MAX_BYTES
+        .saturating_sub(DIFF_RESERVE)
+        .saturating_sub(size(comparison));
+    let cap = usize::try_from(MAX_ROWS).unwrap_or(usize::MAX);
+    let mut kept = Vec::new();
+    for row in rows {
+        // The row's text and the comma before it.
+        let need = serde_json::to_string(&row).map_or(usize::MAX, |t| t.len().saturating_add(1));
+        if kept.len() >= cap || need > room {
+            break;
+        }
+        room -= need;
+        kept.push(row);
+    }
+    let cut = kept.len() < total;
+    if let Some(map) = comparison.as_object_mut() {
+        map.insert("entries".into(), Value::Array(kept));
+        if cut {
+            map.insert("entriesTruncated".into(), json!(true));
+            map.insert("entriesTotal".into(), json!(total));
+        }
+        if let Some(n) = left_out_cut {
+            map.insert("leftOutTotal".into(), json!(n));
+        }
     }
 }
 
@@ -3126,6 +3237,13 @@ impl Mcp {
                 }
             }
         }
+        // REQ: API-016 (ADR-298) — the comparison's rows: differences first, never cut mid-answer.
+        if name == "settings_diff"
+            && let Some(c) = out.get_mut("comparison")
+        {
+            let include_same = s(&args, "includeSame").as_deref() == Some("true");
+            fold_settings_diff(c, include_same);
+        }
         // REQ: FLT-017 — a workload's profile: the workload out of the list.
         if name == "get_workload"
             && let Some(c) = s(&args, "name")
@@ -4254,6 +4372,272 @@ mod tests {
             "{}",
             tool.description
         );
+    }
+
+    // REQ: API-016, OBS-010, OPS-005 (ADR-298) — the sink status and the settings comparison are
+    // read tools over their routes; the comparison's `kinds` is encoded and `includeSame` is not
+    // sent to the route (the fold uses it); both descriptions name the lowest way in.
+    #[test]
+    fn api_016_sink_status_and_settings_diff_are_read_tools() {
+        let t = tools();
+        let find = |n: &str| {
+            t.iter()
+                .find(|x| x.name == n)
+                .unwrap_or_else(|| panic!("no {n}"))
+        };
+        let (sink, diff) = (find("sink_status"), find("settings_diff"));
+        for tool in [sink, diff] {
+            assert!(tool.description.starts_with("Read-only."), "{}", tool.name);
+            assert!(
+                tool.description.contains("config:read")
+                    && tool.description.contains("ops:annotate")
+                    && tool.description.contains("restricted to a group"),
+                "{}: {}",
+                tool.name,
+                tool.description
+            );
+        }
+        assert_eq!(
+            (sink.calls)(&json!({})).unwrap(),
+            vec![("sinks".to_owned(), "/api/v1/system/sinks".to_owned())]
+        );
+        let path = |a: Value| (diff.calls)(&a).unwrap()[0].1.clone();
+        assert_eq!(path(json!({})), "/api/v1/settings/diff");
+        assert_eq!(
+            path(json!({"kinds": "client, record"})),
+            "/api/v1/settings/diff?kinds=client%2C%20record"
+        );
+        assert_eq!(
+            path(json!({"includeSame": true})),
+            "/api/v1/settings/diff",
+            "includeSame is the fold's, not the route's"
+        );
+        assert_eq!(
+            (diff.input_schema)()["properties"]["includeSame"]["type"],
+            "boolean"
+        );
+        assert!(
+            diff.description.contains("409")
+                && diff.description.contains("one comparison at a time")
+        );
+        for n in ["sink_status", "settings_diff"] {
+            let c = catalog();
+            let row = c
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["name"] == n)
+                .unwrap();
+            assert_eq!(row["annotations"]["readOnlyHint"], true, "{n}");
+        }
+    }
+
+    /// A comparison as the route sends it (and the tool reads it: keys sorted), with `rows` entries.
+    fn diff_body(rows: Vec<(&str, String, &str)>) -> Value {
+        use crate::model::{SettingsDiff, SettingsDiffEntry, SettingsDiffLeftOut};
+        serde_json::to_value(SettingsDiff {
+            node: "n1".into(),
+            against: "file".into(),
+            applied: true,
+            reload_pending: true,
+            config_version: 9,
+            counts: std::collections::BTreeMap::from([(
+                "client".to_owned(),
+                std::collections::BTreeMap::from([("added".to_owned(), 1), ("same".to_owned(), 2)]),
+            )]),
+            entries: rows
+                .into_iter()
+                .map(|(kind, name, state)| SettingsDiffEntry {
+                    kind: kind.into(),
+                    name,
+                    state: state.into(),
+                    against: None,
+                    fields: vec!["servers".into(), "enabled".into(), "description".into()],
+                    expired: false,
+                    case_only: false,
+                })
+                .collect(),
+            not_compared: vec![crate::model::SettingsDiffNotCompared {
+                kind: "route".into(),
+                reason: "a route has no name to compare by".into(),
+            }],
+            left_out: vec![SettingsDiffLeftOut {
+                kind: "upstream".into(),
+                name: "sock".into(),
+                reason: "plugin".into(),
+            }],
+            truncated: true,
+            ..SettingsDiff::default()
+        })
+        .unwrap()
+    }
+
+    fn names(body: &Value) -> Vec<String> {
+        body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                format!(
+                    "{}:{}",
+                    r["state"].as_str().unwrap(),
+                    r["name"].as_str().unwrap()
+                )
+            })
+            .collect()
+    }
+
+    // REQ: API-016 (ADR-298) — the rows that are the same leave by default; asked for, they come
+    // after the differences, so the 200-row cap never hides a difference behind rows that are the
+    // same; counts and `applied` pass through untouched.
+    #[test]
+    fn api_016_settings_diff_fold_drops_same_rows_and_orders_differences_first() {
+        let rows = |n_diff: usize, n_same: usize| {
+            let mut v = Vec::new();
+            for i in 0..n_same {
+                v.push(("client", format!("a-same-{i:03}"), "same"));
+            }
+            for i in 0..n_diff {
+                v.push(("client", format!("z-diff-{i:03}"), "override"));
+            }
+            v
+        };
+        // Few rows: by default the differences only; asked for, the same rows last.
+        let mut few = diff_body(rows(3, 2));
+        fold_settings_diff(&mut few, false);
+        assert_eq!(
+            names(&few),
+            [
+                "override:z-diff-000",
+                "override:z-diff-001",
+                "override:z-diff-002"
+            ]
+        );
+        assert!(few.get("entriesTruncated").is_none(), "{few}");
+        let mut few = diff_body(rows(3, 2));
+        fold_settings_diff(&mut few, true);
+        assert_eq!(
+            names(&few),
+            [
+                "override:z-diff-000",
+                "override:z-diff-001",
+                "override:z-diff-002",
+                "same:a-same-000",
+                "same:a-same-001",
+            ]
+        );
+        assert_eq!(few["applied"], true);
+        assert_eq!(
+            few["counts"]["client"]["same"], 2,
+            "counts are the route's: {few}"
+        );
+
+        // Many: the cap is 200 rows, and the differences come first even when the same rows sort first.
+        for include_same in [false, true] {
+            let mut many = diff_body(rows(230, 40));
+            fold_settings_diff(&mut many, include_same);
+            let got = names(&many);
+            assert_eq!(got.len(), 200, "{include_same}");
+            assert!(
+                got.iter().all(|r| r.starts_with("override:")),
+                "{include_same}: {got:?}"
+            );
+            assert_eq!(many["entriesTruncated"], true);
+            assert_eq!(many["entriesTotal"], if include_same { 270 } else { 230 });
+        }
+        // An answer without rows (a refusal) is left as it is.
+        let mut refusal = json!({"error": {"code": "conflict"}});
+        fold_settings_diff(&mut refusal, false);
+        assert_eq!(refusal, json!({"error": {"code": "conflict"}}));
+    }
+
+    // REQ: API-016, AGT-009 (ADR-298, review condition 1) — 200 rows with long names are more than
+    // the 32 KiB an answer holds, and the keys that sort after `entries` (`truncated`,
+    // `reloadPending`, `notCompared`, `leftOut`) are what a cut would lose: the fold leaves rows out
+    // instead, and says so, so the answer is whole (`structuredContent` stays).
+    #[test]
+    fn api_016_settings_diff_fold_keeps_the_answer_whole_when_the_names_are_long() {
+        let long = |i: usize| format!("{i:03}-{}", "n".repeat(120));
+        let rows = || {
+            (0..200)
+                .map(|i| ("record", long(i), "added"))
+                .collect::<Vec<_>>()
+        };
+        let raw = diff_body(rows());
+        assert!(
+            capped(&raw).1,
+            "the unfolded answer is cut: {}",
+            serde_json::to_string(&raw).unwrap().len()
+        );
+        let mut out = serde_json::Map::new();
+        let mut cmp = raw;
+        fold_settings_diff(&mut cmp, false);
+        out.insert("comparison".into(), cmp.clone());
+        add_missing_nodes(&mut out);
+        let (text, cut) = capped(&Value::Object(out));
+        assert!(!cut, "{} bytes", text.len());
+        assert!(text.len() <= MAX_BYTES);
+        for key in [
+            "truncated",
+            "reloadPending",
+            "notCompared",
+            "leftOut",
+            "node",
+        ] {
+            assert!(cmp.get(key).is_some(), "`{key}` is in the answer: {cmp}");
+        }
+        assert_eq!(cmp["entriesTruncated"], true);
+        assert_eq!(cmp["entriesTotal"], 200);
+        let kept = cmp["entries"].as_array().unwrap().len();
+        assert!((1..200).contains(&kept), "{kept}");
+        // The rows kept are the first ones, in order.
+        assert_eq!(cmp["entries"][0]["name"], long(0));
+
+        // A long list of rows left out by the merge gives way too, and its length is said.
+        let mut big = diff_body(rows());
+        let left_out: Vec<Value> = (0..400)
+            .map(|i| json!({"kind": "upstream", "name": long(i), "reason": "plugin"}))
+            .collect();
+        big["leftOut"] = Value::Array(left_out);
+        fold_settings_diff(&mut big, false);
+        assert!(!capped(&json!({"comparison": big.clone(), "missingNodes": []})).1);
+        assert_eq!(big["leftOutTotal"], 400);
+        assert!(big["leftOut"].as_array().unwrap().len() < 400);
+        assert!(big.get("truncated").is_some() && big.get("notCompared").is_some());
+    }
+
+    // REQ: API-016, AGT-009 (ADR-298, review condition 1) — the fold counts bytes of the text as
+    // sent: a name of multibyte characters (more bytes than characters) and one of characters that
+    // are escaped (a quote, a backslash, a newline: two bytes each) are cut by bytes, never inside
+    // a row, and the trailing keys stay.
+    #[test]
+    fn api_016_settings_diff_fold_counts_multibyte_and_escaped_names_in_bytes() {
+        let name = |i: usize| format!("{i:03}-{}", "é\"\\\n".repeat(30));
+        let raw = diff_body(
+            (0..200)
+                .map(|i| ("record", name(i), "added"))
+                .collect::<Vec<_>>(),
+        );
+        // Few characters, many bytes: 200 rows of 124 characters are over the answer's room.
+        assert!(capped(&raw).1, "the unfolded answer is cut");
+        let mut cmp = raw;
+        fold_settings_diff(&mut cmp, false);
+        let mut out = serde_json::Map::new();
+        out.insert("comparison".into(), cmp.clone());
+        add_missing_nodes(&mut out);
+        let (text, cut) = capped(&Value::Object(out));
+        assert!(!cut && text.len() <= MAX_BYTES, "{} bytes", text.len());
+        for key in ["truncated", "reloadPending", "notCompared", "leftOut"] {
+            assert!(cmp.get(key).is_some(), "`{key}` is in the answer");
+        }
+        assert_eq!(cmp["entriesTruncated"], true);
+        assert_eq!(cmp["entriesTotal"], 200);
+        let kept = cmp["entries"].as_array().unwrap();
+        assert!((1..200).contains(&kept.len()), "{}", kept.len());
+        // Whole rows, in order: each name is read back as it was written.
+        for (i, row) in kept.iter().enumerate() {
+            assert_eq!(row["name"], name(i));
+        }
     }
 
     // REQ: API-016 (ADR-271) — the prompt that sent an agent to `get_config section upstreams` for

@@ -5,6 +5,8 @@ docker compose up -d
 docker compose exec telltale telltale auth setup-token   # then open http://<host>:8053/
 ```
 
+The web UI and API use plain HTTP by default. Before using them beyond a network you trust, turn on HTTPS with `[api] tls = { self_signed = true }` (see [Users, roles and sign-in](../../docs/running/users-and-sign-in.md), "HTTPS without a proxy").
+
 - `compose.yaml`: host networking (real client IPs and MAC addresses), read-only root
   filesystem, only `NET_BIND_SERVICE`, a healthcheck, and `./data` for lists, the query log, and users.
 - `telltale.toml`: a starter config (DNS over TLS to Cloudflare and Quad9, one balanced

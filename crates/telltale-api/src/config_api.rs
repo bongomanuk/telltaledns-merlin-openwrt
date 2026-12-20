@@ -4089,7 +4089,7 @@ pub(crate) fn claim_key(
             ));
         }
         Ok(None) => {}
-        Err(e) => return Err(Box::new(Problem::internal(e.to_string()).into_response())),
+        Err(e) => return Err(Box::new(Problem::from(e).into_response())),
     }
     if !running.insert(key.to_owned()) {
         return Err(Box::new(

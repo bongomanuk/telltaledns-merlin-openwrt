@@ -15,10 +15,39 @@ addresses, so per-device blocking, the query log, and client statistics can't te
 apart. Use Local (the default) or hostNetwork: true.
 TelltaleDNS also checks at runtime and shows a "client IPs appear masked" banner in the UI.
 {{- end }}
+{{- /* REQ: OPS-002 (ADR-295, R3) — a DNS Service on a load balancer can be reachable from outside the home. */}}
+{{- if and (not .Values.hostNetwork) (eq .Values.service.dns.type "LoadBalancer") (not .Values.networkPolicy.dnsFrom) }}
+
+On a cloud cluster the DNS address may be reachable from the internet. Clients outside private
+networks are refused by [access] allowed_networks; add networkPolicy.dnsFrom or your load
+balancer's source ranges to narrow it.
+{{- end }}
+{{- /* REQ: UPS-004, OPS-002 (ADR-295, R7) — what answers names this release does not hold itself. */}}
+{{- if include "telltale.defaultUpstreams" . }}
+
+Forwarding: names this release does not answer itself go to Cloudflare and Quad9
+({{ if eq (include "telltale.defaultUpstreamSet" .) "cloudflare-quad9-plain" }}plain DNS on port 53{{ else }}DNS over TLS on port 853{{ end }}), the installer's default. Change them under Upstreams in the web UI or in
+`config`; set defaultUpstreams.set to "" to keep none.
+{{- else if and (not (include "telltale.defaultUpstreamSet" .)) (not (include "telltale.configNamesUpstream" .)) }}
+
+No upstream is configured: names that are not local, blocked or cached are refused. Add an
+[[upstream]] and an upstream group `default` under `config`, or use Upstreams, Suggested upstreams
+in the web UI. (The configuration may also come from Git or the web UI, so this is a note, not an
+error.)
+{{- end }}
+
+Before pointing clients or DHCP at it, check that it answers:
+  dig @{{ if .Values.hostNetwork }}<the node's address>{{ else if eq .Values.service.dns.type "LoadBalancer" }}<EXTERNAL-IP>{{ else }}<the DNS Service's address>{{ end }} example.com
 
 Web UI and API:
-{{- if .Values.ingress.enabled }}
+{{- if and .Values.ingress.enabled .Values.ingress.tls.secretName }}
   https://{{ .Values.ingress.host }}/
+{{- else if .Values.ingress.enabled }}
+  http://{{ .Values.ingress.host }}/
+  No ingress.tls.secretName, so the Ingress has no tls block and serves plain HTTP unless your
+  ingress controller supplies a certificate (then use https://). The first admin's password
+  crosses the network as you reach it: set ingress.tls.secretName (with your issuer's annotation)
+  before creating the first admin.
 {{- else if eq .Values.service.api.type "LoadBalancer" }}
   kubectl -n {{ .Release.Namespace }} get svc {{ include "telltale.fullname" . }}-api   # http://EXTERNAL-IP:{{ .Values.service.api.port }}/
 {{- else }}
@@ -32,6 +61,23 @@ First admin:
 {{- else }}
   kubectl -n {{ .Release.Namespace }} exec {{ include "telltale.fullname" . }}-0 -- /usr/local/bin/telltale auth setup-token -c /etc/telltale/00-chart.toml -c /etc/telltale/10-values.toml
 {{- end }}
+The web UI is plain HTTP unless an Ingress or `[api] tls` provides HTTPS (docs/running/users-and-sign-in.md).
+{{- /* REQ: OPS-002 (ADR-295) — the controller's budget is opt-in, and says what it does to a drain. */}}
+{{- with .Values.podDisruptionBudget }}
+{{- if .enabled }}
+
+PodDisruptionBudget of the controller (podDisruptionBudget.enabled): with one controller pod, a
+minAvailable of 1 refuses every eviction, so a node drain stops at the pod until you move it by hand.
+{{- end }}
+{{- end }}
+{{- /* REQ: OPS-002 (ADR-295, M2) — the chart ships no autoscaling key: read it only when it is a map. */}}
+{{- if kindIs "map" .Values.autoscaling }}
+{{- if .Values.autoscaling.enabled }}
+
+autoscaling.enabled is set, and not used by this chart: it has no HorizontalPodAutoscaler (ADR-295).
+Run your own, and keep Helm's replicas from fighting it (Argo CD: ignoreDifferences on /spec/replicas).
+{{- end }}
+{{- end }}
 
 Maintenance: a pod in maintenance (Cluster page, or `telltale ctl maintenance start`) reports
 not ready, so it leaves every Service that selects it, and keeps answering what still arrives.
@@ -44,7 +90,19 @@ Resolver pods (mode: scaled, resolvers.kind: DaemonSet): one on every node that
 resolvers.nodeSelector, resolvers.affinity and resolvers.tolerations allow. resolvers.replicas
 is not used. A rollout starts a node's new pod before it stops the old one, so the node
 needs room for two resolver pods for some seconds.
+resolvers.podDisruptionBudget and resolvers.spread are not used either: it runs one pod per node.
   kubectl -n {{ .Release.Namespace }} get daemonset {{ include "telltale.fullname" . }}-resolver
+{{- /* REQ: OPS-002, CLU-009 (ADR-295) — the resolver pods' budget and spread, decided from the values alone. */}}
+{{- else if include "telltale.resolverPdb" . }}
+
+Resolver pods: a PodDisruptionBudget keeps them up while nodes are drained (resolvers.podDisruptionBudget),
+and a soft spread prefers different nodes (resolvers.spread). On a single-node cluster, kubectl
+drain then waits for a replacement pod that cannot be scheduled:
+set resolvers.podDisruptionBudget.enabled: false there (also under Argo CD or Flux).
+{{- else if and (.Values.resolvers.podDisruptionBudget | default dict).enabled (lt (int .Values.resolvers.replicas) 2) }}
+
+Resolver pods: no PodDisruptionBudget, because resolvers.replicas is under 2 (a budget on one pod
+only blocks node drains).
 {{- end }}
 {{- /* REQ: OPS-002, OPS-003, CLU-009 (ADR-241). DNS Service targets resolver pods only. */}}
 {{- if not .Values.service.dns.includeController }}

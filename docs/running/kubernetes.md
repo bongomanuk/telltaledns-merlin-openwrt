@@ -13,7 +13,9 @@ helm install telltale oci://ghcr.io/paimonsoror/charts/telltale --version <versi
   -n telltale --create-namespace \
   --set service.dns.annotations."metallb\.universe\.tf/loadBalancerIPs"=192.168.1.53
 kubectl -n telltale get svc telltale-dns          # EXTERNAL-IP: point clients (DHCP) here
+dig @<EXTERNAL-IP> example.com                    # check it answers before you point DHCP at it
 ```
+A fresh install forwards the names it doesn't answer itself (see **Forwarding out of the box** below), so that `dig` answers.
 **Every option** is in the chart's commented values file:
 `helm show values oci://ghcr.io/paimonsoror/charts/telltale --version <version> > values.yaml`
 (or [`deploy/helm/telltale/values.yaml`](../../deploy/helm/telltale/values.yaml); the site's
@@ -22,9 +24,11 @@ with its default). Keep only what you change in your own file and install with `
 the chart's schema rejects a mistyped value with its path.
 - **One LoadBalancer Service, UDP and TCP 53**, with `externalTrafficPolicy: Local` so the query log and per-device rules see real client addresses (verified in CI: a query through the LoadBalancer is logged with the sender's address). `Cluster` hides clients behind node addresses, and the install notes warn about it. Use your LB's annotation for a fixed IP: MetalLB `metallb.universe.tf/loadBalancerIPs`, Cilium `io.cilium/lb-ipam-ips`, kube-vip `kube-vip.io/loadbalancerIPs`.
 - **`hostNetwork: true`** answers on port 53 of the node itself (no LoadBalancer, MAC addresses visible). Binding 53 there needs root with only `NET_BIND_SERVICE` kept; on Ubuntu nodes turn off systemd-resolved's stub listener first. k3s's CoreDNS doesn't conflict.
-- **The UI and API**: `service.api.type: LoadBalancer`, or `ingress.enabled` with `ingress.host` (set `[api] trusted_proxies` in `config` to your ingress's network; with `disable_local_login`, read **Break-glass sign-in** under Users and sign-in first: where the ingress hides the client address, address checks can't be trusted).
+- **The UI and API**: `service.api.type: LoadBalancer`, or `ingress.enabled` with `ingress.host` (set `[api] trusted_proxies` in `config` to your ingress's network; with `disable_local_login`, read **Break-glass sign-in** under Users and sign-in first: where the ingress hides the client address, address checks can't be trusted). Without `ingress.tls.secretName` the Ingress has no `tls` block and serves plain HTTP unless your ingress controller supplies a certificate: set it (with your issuer's annotation) before you create the first admin, whose password crosses the network as you reach it. The install notes say so as well.
 - **Configuration**: `config:` is merged after the chart's own settings (listeners, data directory, ports): upstreams, lists, groups, `[auth.oidc]`, everything in `docs/configuration.md`.
+- **Forwarding out of the box**: `defaultUpstreams.set` (default `cloudflare-quad9-tls`, the guided installer's first choice: `cloudflare` and `quad9` over DNS over TLS, group `default`, whichever answers faster) is added after `config` in the same file when `config` has no `[[upstream]]` and no `[[upstream_group]]` of its own. Only the array forms count (`[[upstream]]`, `[[ upstream ]]`, `upstream = [`): a route's `upstream_group = "x"` and a commented-out entry don't. Names the release doesn't answer itself, block or find in its cache then go from the release's address to Cloudflare and Quad9, which see them under their own privacy terms; the transport is encrypted, so the network between can't read them, and each query goes to whichever of the two answers faster, so both may see some. It needs outbound TCP 853: on a network that blocks it use `cloudflare-quad9-plain` (plain DNS on port 53). `defaultUpstreams.set: ""` keeps none, and a name that is not local, blocked or cached is then refused (the node still reports healthy). A `config` that names an upstream or a group gets no default set: its `10-values.toml` is your `config`, verbatim. The check reads the array forms with plain keys, so a quoted key (`[["upstream"]]`) is not read: the defaults are then added next to it, and a name used twice stops the node with "duplicate upstream name" (set `defaultUpstreams.set: ""` if you write it that way); and `[[upstream]]` at the start of a line inside a multi-line string counts, so the defaults stay out. Upstreams made in the web UI under other names work as before (the two defaults then show as extra "config file" upstreams), and a group `default` made there overrides the file's. Check with `dig @<EXTERNAL-IP> example.com` before you hand the address to DHCP.
 - **Configuration from Git**: `configSource: gitops` (or `file`) writes `[cluster] config_source` in the chart's own settings file, so every pod says it; the default is empty, which writes nothing (the pods say `file`) and renders what the chart always rendered. With `gitops`, a change made in the web UI or the API shows the TOML to add to Git ([Keep it in Git](web-ui-api-and-agents.md#changing-the-configuration-in-the-ui)), and in a cluster whose configuration authority is `gitops` a node that doesn't say `gitops` only coordinates when it is elected. A `config_source` under `config:` wins over the value, since `config:` is read after the chart's own settings. The schema refuses any value but empty, `file` and `gitops`.
+- **Volume size and the query log**: the volume (`persistence.size`, 2Gi by default) holds the filter snapshots, downloaded lists, `state.db`, the rollups and the query log, which is 15 to 25 bytes per logged query on disk on a busy node (a quiet resolver pod ships small parts, which cost several times more per query). So the log's days of history are about `retention bytes ÷ (queries a day × bytes per query)`, and the chart caps `[telemetry.qlog] retention_bytes` on a chart-created volume when the cap is under the node's default of 2 GiB (never under 64 MiB): half of the volume in `mode: allInOne`, a third in `mode: scaled` (the controller's own log and the logs its resolver pods ship share the volume). A 2Gi volume gets 1 GiB (715827882 bytes in `mode: scaled`); the cap applies up to a volume of under 4Gi (under 6Gi in `mode: scaled`). A larger volume, an `existingClaim` (the chart doesn't know its size) and `persistence.enabled: false` get no line, so the node's 2 GiB default and 30 days apply. Set `qlog.retentionBytes` (`512MiB`, or bytes) to write another size; a `[telemetry.qlog]` in `config` wins. The cap bounds each directory of the log (the controller's own and one per resolver pod that ships its log), not their sum, so in `mode: scaled` size the volume for the controller's log plus a share per pod. `resolvers.shipIntervalSeconds` (empty: the node's 300 seconds) sets how often a resolver pod ships its log: a shorter interval loses less when a pod is replaced and makes more, smaller parts.
 - **Secrets**: `auth.bootstrapAdmin.existingSecret` creates the first admin (keys `username` and `password` or `password-hash`); `secretMounts` mounts Secrets at `/etc/telltale-secrets/<name>` (for example an OIDC `client_secret_file`).
 - **Monitoring**: `serviceMonitor.enabled`, `prometheusRule.enabled` (down, all upstreams down, SERVFAIL rate, lists whose last good copy is over 48 hours old and whose latest refresh failed, lists that have never loaded, dropped telemetry, masked client IPs, device anomalies), and `grafanaDashboard.enabled` (a ConfigMap for the Grafana sidecar).
 - **`networkPolicy.enabled`** limits who may query (`dnsFrom`), reach the UI (`apiFrom`), scrape (`metricsFrom`), and — in `mode: scaled` — join the cluster port (`clusterFrom`, on top of this release's own pods).
@@ -61,6 +65,10 @@ the chart's schema rejects a mistyped value with its path.
     host or pod, and since when). The lock is released when the process exits, even after a
     crash. Use `mode: scaled` for more pods. With your own manifests, give a single-volume
     Deployment `strategy: Recreate`, or the new pod can't start until the old one stops.
+- **Upgrading to 0.14 from 0.13 or earlier.**
+  - A release whose `config` has no upstream starts forwarding to Cloudflare and Quad9 over TLS (see **Forwarding out of the box**); `defaultUpstreams.set: ""` keeps none. A release whose `config` names an upstream or a group gets no default set; its ConfigMap differs from 0.13's only by the query-log cap below (a volume of the size that gets no cap, an `existingClaim` and `persistence.enabled: false` render it byte for byte as before).
+  - In `mode: scaled`, the resolver Deployment gains the soft spread (its pods roll once) and a PodDisruptionBudget `<release>-resolver` appears. On a single-node cluster set `resolvers.podDisruptionBudget.enabled: false` in the same change as the chart bump, or `kubectl drain` of that node will wait. `mode: allInOne` renders every object as before, apart from the query-log cap below.
+  - A chart-created volume gets a query-log cap: half of it in `mode: allInOne` when that is under 2 GiB (a volume of 2Gi to under 4Gi), a third in `mode: scaled` (a volume of 2Gi to under 6Gi, so a scaled 2Gi volume gets 715827882 bytes). If the log is larger than the new cap, the oldest segments go once, on the first retention pass after the upgrade. An `existingClaim`, `persistence.enabled: false` and larger volumes are unchanged.
 
 ### Scaling in Kubernetes
 - **`allInOne` or `scaled`.** `allInOne` is one pod with one volume. It's simple, and it's
@@ -77,11 +85,31 @@ the chart's schema rejects a mistyped value with its path.
   rate limits apply per pod, so a client spread over three pods can send up to three times the
   limit.
 - **Spread the pods.** With `externalTrafficPolicy: Local` (needed to see real client
-  addresses), each Kubernetes node sends queries only to its own pods. Use
-  `resolvers.affinity` (for example podAntiAffinity on `app.kubernetes.io/component: resolver`)
-  to put them on different nodes, or run one on every node with `resolvers.kind: DaemonSet`
-  (next). The Cluster page's **Load balance** check flags a pod that takes more than twice its
-  fair share of its site's queries.
+  addresses), each Kubernetes node sends queries only to its own pods. A Deployment's pods
+  carry a soft topology spread by default (`resolvers.spread`: `kubernetes.io/hostname`,
+  `maxSkew: 1`, `ScheduleAnyway`), so the scheduler prefers different nodes and still places
+  them on a cluster too small for it. Use `resolvers.affinity` (for example podAntiAffinity on
+  `app.kubernetes.io/component: resolver`) to require it, or run one on every node with
+  `resolvers.kind: DaemonSet` (next; it needs no spread). The Cluster page's **Load balance**
+  check flags a pod that takes more than twice its fair share of its site's queries.
+- **Node drains and the resolver PodDisruptionBudget.** A Deployment of two or more resolver pods
+  gets a PodDisruptionBudget (`resolvers.podDisruptionBudget`, on by default): one pod may be
+  down at a time (`maxUnavailable: 1`, or set `minAvailable`), and a pod that is not ready (the
+  controller is down) stays evictable (`unhealthyPodEvictionPolicy: AlwaysAllow`, Kubernetes 1.27
+  and later). On a multi-node cluster `kubectl drain` waits for a replacement pod to be ready on
+  another node before it takes the next. **On a single-node cluster** the replacement can't be
+  scheduled while the node is cordoned, so the drain waits for ever: set
+  `resolvers.podDisruptionBudget.enabled: false` there, also under Argo CD or Flux. The chart
+  decides this from its values alone (it never reads the cluster), so the same values render the
+  same objects under `helm template`. A DaemonSet and a Deployment of fewer than two pods have
+  none. The controller (one pod) has none by default, because `minAvailable: 1` on one pod
+  refuses every eviction; set `podDisruptionBudget.enabled: true` to make automated node
+  upgrades stop and ask.
+- **Autoscaling.** The chart ships no HorizontalPodAutoscaler (ADR-295): resolver pods are
+  ephemeral members with cold caches, joins are limited to 30 a minute, and
+  `externalTrafficPolicy: Local` ties queries to nodes. Use `resolvers.kind: DaemonSet` for one
+  pod per node, or run your own HPA on the resolver Deployment; Helm's `resolvers.replicas` then
+  fights it on every upgrade (Argo CD: `ignoreDifferences` on `/spec/replicas`).
 - **One resolver pod on every node (`resolvers.kind: DaemonSet`).**
   ```yaml
   mode: scaled

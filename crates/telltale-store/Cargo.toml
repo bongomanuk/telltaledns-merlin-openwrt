@@ -23,6 +23,8 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 telltale-telemetry = { version = "0.14.0", path = "../telltale-telemetry" }
 thiserror = "2.0.21"
+# REQ: OBS-003, OBS-015 (ADR-297) - the writer thread logs its own failures (already in the tree).
+tracing = "0.1.44"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zstd = { version = "0.14.0", default-features = false }
 

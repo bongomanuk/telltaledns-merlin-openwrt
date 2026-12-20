@@ -673,3 +673,96 @@ fn api_004_the_hint_is_due_once_per_ten_minutes_whatever_the_number_of_threads()
     });
     assert_eq!(told, 1);
 }
+
+/// One attempt at the first-admin setup, as a request from `203.0.113.9`.
+fn setup_attempt(
+    rt: &tokio::runtime::Runtime,
+    a: &Arc<Auth>,
+    token: &str,
+) -> Result<axum::response::Response, crate::problem::Problem> {
+    use super::{Json, SetupRequest, State};
+    rt.block_on(super::setup(
+        State(Arc::clone(a)),
+        HeaderMap::new(),
+        from("203.0.113.9"),
+        Ok(Json(SetupRequest {
+            setup_token: token.to_owned(),
+            username: "admin".into(),
+            password: "a long enough password".into(),
+        })),
+    ))
+}
+
+/// REQ: API-003 (ADR-298) — a refused first-admin setup attempt is logged at
+/// most once a minute, with how many attempts there were since the last line and the address of the
+/// last one; the line never holds what was sent (nor its length); the right credential logs nothing, and
+/// neither does an attempt after setup is done (the route answers 409 before the check).
+#[test]
+fn api_003_a_refused_setup_logs_once_a_minute_and_never_the_token_sent() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let right = "the-right-code-0123456789";
+    let new_auth = || {
+        let a = Arc::new(auth(&[]));
+        a.set_setup_token(right.to_owned());
+        a
+    };
+    // Reach the log site once first (another `Auth`, so its minute is its own): see
+    // `api_004_a_walk_stopped_at_a_non_address_entry_logs_one_hint_in_ten_minutes`.
+    let _ = said(|| setup_attempt(&rt, &new_auth(), "x"));
+    let a = new_auth();
+    let (answers, lines) = said(|| {
+        (0..40)
+            .map(|i| setup_attempt(&rt, &a, &format!("wrong-attempt-{i:02}-token")))
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        answers.iter().all(|r| r
+            .as_ref()
+            .is_err_and(|p| p.code == crate::problem::Code::Unauthorized)),
+        "every one is still a 401"
+    );
+    assert_eq!(lines.len(), 1, "one line for forty attempts: {lines:?}");
+    let (level, text) = &lines[0];
+    assert_eq!(*level, tracing::Level::WARN);
+    for want in [
+        "first-admin setup attempt was refused",
+        "1 attempt(s) since the last line",
+        "last from 203.0.113.9",
+    ] {
+        assert!(text.contains(want), "no `{want}` in: {text}");
+    }
+    for never in ["wrong-attempt", right, "a long enough password"] {
+        assert!(!text.contains(never), "`{never}` is in: {text}");
+    }
+
+    // Under a minute on: quiet. Past it: one line, counting every attempt since.
+    a.proxy_hint.advance(Duration::from_millis(59_998));
+    let ((), lines) = said(|| {
+        for _ in 0..5 {
+            let _ = setup_attempt(&rt, &a, "wrong-again");
+        }
+    });
+    assert!(lines.is_empty(), "{lines:?}");
+    a.proxy_hint.advance(Duration::from_millis(2));
+    let (_, lines) = said(|| setup_attempt(&rt, &a, "wrong-again"));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    // 39 more from the first burst, 5, and this one.
+    assert!(
+        lines[0].1.contains("45 attempt(s) since the last line"),
+        "{lines:?}"
+    );
+
+    // The right credential: no line; and once the admin exists, a late attempt is a 409 with no line.
+    let (done, lines) = said(|| setup_attempt(&rt, &a, right));
+    assert!(done.is_ok(), "{:?}", done.err());
+    assert!(lines.is_empty(), "{lines:?}");
+    a.proxy_hint.advance(Duration::from_secs(120));
+    let (late, lines) = said(|| setup_attempt(&rt, &a, "wrong-late"));
+    assert!(
+        late.is_err_and(|p| p.code == crate::problem::Code::Conflict),
+        "setup is done"
+    );
+    assert!(lines.is_empty(), "{lines:?}");
+}

@@ -26,6 +26,7 @@
     <li><a href="#export">Export the settings you made by hand</a></li>
     <li><a href="#restore">Restore on a new machine</a></li>
     <li><a href="#movein">Move in from Pi-hole or Technitium</a></li>
+    <li><a href="#going-back">Going back, and what stays compatible</a></li>
     <li><a href="#trouble">Troubleshooting</a></li>
   </ul>
   <div class="callout"><p><b>Read the release notes first.</b> Releases before 1.0 can still change configuration keys and APIs, and each release's notes call out every such change. They're on the <a href="https://github.com/paimonsoror/telltaledns/releases">releases page</a>.</p></div>
@@ -260,6 +261,12 @@ telltale ctl import-settings settings.toml --kind client --kind group</code></pr
   <p><b>Zone files from any DNS server</b> (Technitium's <b>Zones → Export Zone</b>, BIND, PowerDNS) become <code>[[record]]</code> entries for your config:</p>
 <pre><code>telltale import zone exported.zone &gt; records.toml</code></pre>
   <p class="muted">The header lists anything with no local equivalent; SOA and NS aren't needed. Names under the zone that you don't import still resolve normally, so a split-horizon domain keeps working. Keep your old server running until TelltaleDNS answers the way you expect, then point your router at TelltaleDNS.</p>
+</section>
+
+<section id="going-back">
+  <h2>Going back, and what stays compatible</h2>
+  <p>Before an upgrade, make a backup (<a href="#backup">above</a>) and read the release notes. To return to an earlier version on a native install, <code>sudo telltale self-update --to &lt;version&gt; --restart</code> installs it from its own release page and keeps the binary it replaced as <code>telltale.old</code>; with the Compose bundle, set <code>TELLTALE_TAG</code> to the earlier version. Take out any setting the earlier version does not know first: the notes and each feature's "Going back" note name them.</p>
+  <p class="muted">Two short pages in the repository say more: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/stability.md">Stability and compatibility</a> (what has stayed compatible so far, with the evidence) and <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/recovery.md">Recovery and rollback</a> (a checklist, and where each recovery step is documented). Rolling back a cluster and a Helm install are not yet written up there, because they have not been tried.</p>
 </section>
 
 <section id="trouble">

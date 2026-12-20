@@ -83,6 +83,21 @@ type = "A"
 value = "192.0.2.53"' \
   --wait --timeout 300s
 
+# REQ: OPS-002, UPS-004, UPS-007 (ADR-295) — this config names no upstream, so the chart adds the
+# installer's default set. Asserted from the pod's own effective configuration: the runner is not
+# asked to reach Cloudflare or Quad9.
+k -n "$ns" exec telltale-0 -- /usr/local/bin/telltale config check --no-env --print \
+    /etc/telltale/00-chart.toml /etc/telltale/10-values.toml \
+  | python3 -c 'import sys, tomllib
+t = tomllib.loads(sys.stdin.read())
+ups = {u["name"]: u for u in t.get("upstream", [])}
+assert ups["cloudflare"]["url"] == "tls://1.1.1.1:853" and ups["cloudflare"]["tls_server_name"] == "cloudflare-dns.com", ups
+assert ups["quad9"]["url"] == "tls://9.9.9.9:853" and ups["quad9"]["tls_server_name"] == "dns.quad9.net", ups
+(g,) = [g for g in t.get("upstream_group", []) if g["name"] == "default"]
+assert g["members"] == ["cloudflare", "quad9"] and g["strategy"] == "fastest", g' \
+  || { echo "FAIL: the default upstreams are not in the pod's configuration"; exit 1; }
+echo "default upstreams: OK (cloudflare, quad9, group default, from the pod's own configuration)"
+
 lb=""
 for _ in $(seq 60); do
   lb=$(k -n "$ns" get svc telltale-dns -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)

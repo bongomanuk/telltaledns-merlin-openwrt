@@ -153,6 +153,7 @@
           <tr><th scope="row"><code>shadow_lists</code>, <code>overblocking_suspects</code></th><td>what a list would block before it does; blocked names someone seems to want</td></tr>
           <tr><th scope="row"><code>upstream_checks</code></th><td>whether upstreams filter, fail DNSSEC, or answer differently from a second opinion</td></tr>
           <tr><th scope="row"><code>probe_status</code></th><td>whether every listener answers its own probe, and when certificates expire</td></tr>
+          <tr><th scope="row"><code>sink_status</code></th><td>whether the log and SIEM sinks are delivering: events sent, dropped and failed, bytes waiting, the last success and error. Needs <code>config:read</code> with a permission that gives the operator role, such as <code>ops:annotate</code></td></tr>
           <tr><th scope="row"><code>list_annotations</code></th><td>what changed and when, on every node: configuration versions and who made them, restarts, list refreshes, rollouts, pauses, and notes (<code>get_overview</code> includes the latest three)</td></tr>
           <tr><th scope="row"><code>cache_advice</code></th><td>whether each node's cache would gain from being bigger, or could be smaller</td></tr>
           <tr><th scope="row"><code>slo_status</code>, <code>slo_attribution</code></th><td>the service-level objectives: error budget left, burn rate, and who spent it</td></tr>
@@ -175,6 +176,7 @@
           <tr><th scope="row"><code>cluster_status</code></th><td>members, roles, sync, versions, health</td></tr>
           <tr><th scope="row"><code>rollout_status</code></th><td>the change baking on the canary nodes, the guard's readings, the pin, and the versions kept</td></tr>
           <tr><th scope="row"><code>get_config</code></th><td>a configuration section, without secrets; for groups, lists, and upstreams also where each entry comes from (<code>file</code>, <code>added</code>, <code>override</code>, <code>hidden</code>)</td></tr>
+          <tr><th scope="row"><code>settings_diff</code></th><td>how the settings saved in the web UI or API differ from the config files, by kind and name (field names, never values); same access as <code>sink_status</code></td></tr>
         </tbody>
       </table></div>
     </div>

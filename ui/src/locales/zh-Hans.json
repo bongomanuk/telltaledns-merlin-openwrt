@@ -2349,6 +2349,13 @@
     ["{all} of all","占全部的 {all}"],
     ["{all} of all · {part} of {name}","占全部的 {all} · 占 {name} 的 {part}"]
   ],
+  "says": [
+    ["The query log can't be written ({why}): new rows are dropped","无法写入查询日志（{why}）：新记录将被丢弃"],
+    ["a write error","写入错误"],
+    ["permission denied","权限被拒绝"],
+    ["the data volume is full","数据卷已满"],
+    ["the data volume is read-only","数据卷为只读"]
+  ],
   "settings": [
     ["(extra target)","（额外目标）"],
     ["(you)","（你）"],

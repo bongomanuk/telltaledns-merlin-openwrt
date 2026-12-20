@@ -308,6 +308,18 @@ if i18n_check "$E/zh-extra.sh" > "$E/zh-extra.out" 2>&1; then
 fi
 grep -qw 'welcome_extra' "$E/zh-extra.out" || { cat "$E/zh-extra.out"; fail "ops_004_missing_translation_is_reported_not_failed: the extra key isn't named"; }
 echo "ok ops_004_missing_translation_is_reported_not_failed"
+# REQ: API-003, OPS-004 — the closing text says the web UI and API are plain HTTP by default (both
+# catalogs have the two lines, and the closing block prints them; deploy/systemd/e2e.sh checks the
+# printed text as root).
+for k in footer_http footer_http_how; do
+  for l in en zh_hans; do
+    i18n_keys deploy/systemd/install.sh "$l" | grep -qx "$k" || fail "ops_004_the_installer_notes_the_plain_http_default: the $l catalog has no $k"
+  done
+  grep -q "^  msg $k\$" deploy/systemd/install.sh || fail "ops_004_the_installer_notes_the_plain_http_default: the closing text doesn't print $k"
+done
+grep -q "^    footer_http) printf '.*plain HTTP by default" deploy/systemd/install.sh \
+  || fail "ops_004_the_installer_notes_the_plain_http_default: the English text changed"
+echo "ok ops_004_the_installer_notes_the_plain_http_default"
 printf '2\n\n\n\n\n\n\n\n\n\ny\n' | sh deploy/systemd/install.sh --lang zh-Hans --interactive --config-only "$E/zh.toml" > "$E/zh.out" 2>&1 \
   || { cat "$E/zh.out"; fail "zh-Hans: install.sh exited non-zero"; }
 [ -f "$E/zh.toml" ] || { cat "$E/zh.out"; fail "zh-Hans: no config written"; }

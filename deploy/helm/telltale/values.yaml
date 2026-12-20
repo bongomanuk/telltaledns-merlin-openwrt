@@ -61,6 +61,11 @@ resolvers:
   replicas: 2
   # Seconds the controller keeps a resolver pod it no longer hears from.
   ephemeralTtlSeconds: 600
+  # REQ: CLU-007, OPS-002 (ADR-295) — how often a resolver pod closes its query-log part and ships it
+  # to the controller (`[telemetry.ship] interval_secs`, at least 10). Empty (the default): nothing is
+  # written and the pods use the node default, 300 seconds. A shorter interval loses less when a
+  # pod is replaced, and makes more, smaller parts for the controller to store and sweep.
+  shipIntervalSeconds: ""
   # REQ: FLT-005, CLU-009 (ADR-234) — the resolver pods' site, for groups with
   # `nodes = ["site:<name>"]`; the controller keeps `cluster.site`. Both empty: `cluster.site`.
   # See docs/running/kubernetes.md.
@@ -88,6 +93,27 @@ resolvers:
   # e.g. spread a Deployment's pods: podAntiAffinity on app.kubernetes.io/component: resolver.
   # Not a required one with a DaemonSet: its rollout's new pod would never be scheduled.
   affinity: {}
+  # REQ: OPS-002, CLU-009 (ADR-295) — a PodDisruptionBudget for the resolver pods, so a node drain
+  # takes them down one at a time. Rendered with `kind: Deployment` and `replicas` of 2 or more
+  # (none with a DaemonSet, one pod per node, or with fewer replicas). Set one of
+  # `maxUnavailable` and `minAvailable` (an integer or a percentage like "50%"); both empty is
+  # `maxUnavailable: 1`, which with 2 replicas keeps one up. Pods that are not ready (the controller
+  # is down) stay evictable (`unhealthyPodEvictionPolicy`, Kubernetes 1.27 and later).
+  # On a SINGLE-NODE cluster `kubectl drain` waits for a replacement pod that cannot be scheduled
+  # while the node is cordoned: set `enabled: false` there (also under Argo CD or Flux).
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: ""
+    minAvailable: ""
+    unhealthyPodEvictionPolicy: AlwaysAllow
+  # REQ: OPS-002, CLU-009 (ADR-295) — a soft topology spread for the Deployment's pods (a DaemonSet
+  # runs one per node already): the scheduler prefers different nodes and still places the pods on
+  # a cluster too small for it (`whenUnsatisfiable: ScheduleAnyway`). Needs no affinity of yours.
+  spread:
+    enabled: true
+    topologyKey: kubernetes.io/hostname
+    maxSkew: 1
+    whenUnsatisfiable: ScheduleAnyway
 
 image:
   repository: ghcr.io/paimonsoror/telltale
@@ -104,6 +130,25 @@ fullnameOverride: ""
 config: |
   [node]
   # workers = 0  # auto: CPU limit or cores
+
+# REQ: UPS-004, OPS-002 (ADR-295) — answers for names on the internet from the first start, as a native
+# install has them. When `config` has no `[[upstream]]` and no `[[upstream_group]]` of its own, the chart
+# adds the installer's default set to the same file, after `config`: the entries that
+# presets/upstreams.toml calls `cloudflare-quad9-tls` (`cloudflare` and `quad9`, group `default`,
+# whichever answers faster). A `config` that names an upstream or a group gets no default set. Only the
+# array forms with plain keys count: a quoted key (`[["upstream"]]`) is not read, so the defaults are then
+# added beside it and a name used twice stops the node ("duplicate upstream name"): use "" if you write it
+# so. `[[upstream]]` at the start of a line in a multi-line string counts, and the defaults stay out.
+# Names this release does not answer itself, block or find in its cache then go from its address to
+# Cloudflare and Quad9, which see them under their own privacy terms; the transport is encrypted, so the
+# network between cannot read them. An upstream or group of the same name made in the web UI overrides
+# the file's, and upstreams made there under other names work as before (these two then show as extra
+# "config file" upstreams). Needs outbound TCP 853.
+#   cloudflare-quad9-tls    DNS over TLS on port 853 (the installer's choice 1)
+#   cloudflare-quad9-plain  plain DNS on port 53, for networks that block port 853 (its choice 7)
+#   ""                      none: with no upstream, a name that is not local, blocked or cached is refused
+defaultUpstreams:
+  set: cloudflare-quad9-tls
 
 # REQ: OPS-005, OPS-002 (ADR-280) — how the pods say their configuration is managed: `file` or
 # `gitops`, written as `[cluster] config_source` in the chart's own settings file, so every pod says
@@ -254,6 +299,20 @@ ingress:
   tls:
     secretName: ""
 
+# REQ: OBS-003, OPS-002 (ADR-295) — the query log shares the volume with lists, snapshots, rollups
+# and state.db. Empty (the default): the chart caps `[telemetry.qlog] retention_bytes` on a volume it
+# creates, at half of `persistence.size` (a third with `mode: scaled`, where resolver pods ship their
+# logs to the volume too) when that is under the node's default of 2 GiB, and never under 64 MiB:
+# a 2Gi volume gets 1 GiB (715827882 bytes with `mode: scaled`). A volume of 4Gi or more (6Gi or more
+# with `mode: scaled`), an `existingClaim` (its size is unknown to the chart) and
+# `persistence.enabled: false` get no line. Or set a size ("512MiB", or bytes) to write that. A
+# `[telemetry.qlog]` in `config` wins. The cap bounds each directory of the query log (the node's
+# own, and one per resolver pod that ships its log), not their sum: with resolver pods, size the
+# volume for the controller's own log plus a share per pod. Upgrade note: a volume of 2Gi to under
+# 4Gi (6Gi with `mode: scaled`) holding more than the new cap loses its oldest segments once.
+qlog:
+  retentionBytes: ""
+
 persistence:
   # Filter snapshots, downloaded lists, the query log, rollups, users (state.db).
   enabled: true
@@ -389,6 +448,14 @@ networkPolicy:
   # REQ: CLU-009 — extra CIDRs allowed to reach the cluster port (9443) in `mode: scaled`
   # (e.g. nodes outside Kubernetes such as a Pi). Empty: only this release's own pods.
   clusterFrom: []
+
+# REQ: OPS-002 (ADR-295) — a PodDisruptionBudget for the controller (the StatefulSet's one pod; in
+# `mode: allInOne` the only pod). Off: with one replica `minAvailable: 1` refuses every eviction, so a
+# node drain stops at it until you move the pod by hand. Turn it on to have automated node upgrades
+# stop and ask. The resolver pods have their own (`resolvers.podDisruptionBudget`).
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
 
 podAnnotations: {}
 podLabels: {}

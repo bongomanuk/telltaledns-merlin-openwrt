@@ -55,7 +55,7 @@ Some topics have a page of their own, listed here; the rest is on this page, bel
 <!-- index:end -->
 
 ## Container image
-`ghcr.io/paimonsoror/telltale:latest` is the newest stable release (also `:X.Y.Z`, `:X.Y`, and `:X`; `:edge` is built from every commit on `main`), for `linux/amd64`, `linux/arm64` (Raspberry Pi 3/4/5 with a 64-bit OS), and `linux/arm/v7` (32-bit Pi OS). It contains one static binary, CA certificates, and time-zone data, about 13 MiB compressed, with no shell. It runs as user `65532:65532`.
+`ghcr.io/paimonsoror/telltale:latest` is the newest stable release (also `:X.Y.Z`, `:X.Y`, and `:X`; `:edge` is built from every commit on `main`), for `linux/amd64`, `linux/arm64` (Raspberry Pi 3/4/5 with a 64-bit OS), and `linux/arm/v7` (32-bit Pi OS). It contains one static binary and time-zone data, about 16 MiB compressed (15.4 to 16.2 MiB by architecture at v0.13.0; the build fails above 16.25 MiB), with no shell and no certificate bundle: TLS clients use the roots compiled into the binary (ADR-168). It runs as user `65532:65532`.
 ```sh
 docker run -d --name telltale --restart unless-stopped \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
@@ -64,6 +64,8 @@ docker run -d --name telltale --restart unless-stopped \
   -v telltale-data:/var/lib/telltale \
   ghcr.io/paimonsoror/telltale:latest
 ```
+The web UI and API use plain HTTP by default. Before using them beyond a network you trust, turn on HTTPS: `[api] tls = { self_signed = true }`.
+
 - The config is read from `/etc/telltale/telltale.toml` when it exists; otherwise the built-in defaults apply. `/var/lib/telltale` is the only path written to.
 - With `-p` (bridge networking), port 53 works with every capability dropped: Docker lets unprivileged users bind low ports inside the container's own network namespace.
 - With `--network host` (useful on a Pi, so the logs show real client addresses), that exception doesn't apply. Let unprivileged users bind port 53 on the host:
@@ -85,6 +87,8 @@ less install.sh                     # read before running as root
 sudo sh install.sh                  # the latest release; --edge: builds from main
 sudo -u telltale /usr/local/bin/telltale auth setup-token -c /etc/telltale/telltale.toml
 ```
+The web UI and API use plain HTTP by default. Before using them beyond a network you trust, turn on HTTPS: `[api] tls = { self_signed = true }`.
+
 **Guided setup.** Run in a terminal on a new machine, the installer asks one question first: press Enter for the recommended settings (the starter config: encrypted upstreams, one balanced blocklist, a 7-day query log), or choose **Walk me through the options**. Each step shows its default in `[brackets]`; Enter or `skip` keeps it:
 1. **Builds:** releases or edge.
 2. **Upstreams:** Cloudflare and Quad9 (encrypted, the default), one provider (Cloudflare, Quad9, Google, AdGuard), plain DNS for networks that block port 853, your own server, or Alibaba and Tencent together (AliDNS as plain DNS, which is how its provider documents the free service, and DNSPod encrypted; whichever is faster). Whichever you choose, each provider sees the names looked up through it, under its own terms, and the free public services have rate limits.
@@ -346,7 +350,7 @@ telltale ctl config-diff --kind client --kind record
 telltale ctl config-diff --json               # the whole answer
 telltale ctl config-diff --exit-zero          # for a script that only wants the text
 ```
-Each row is `added` (no entry of that name in the files), `override` (it replaces the file's entry and differs from it; the names of the fields that differ are shown, never a value), `same` (it equals the file's entry, so it can be removed), `hidden` (it removes a file's entry), `stale_hidden` (it hides a name the files no longer have) or `shadowed` (the merge ignores it because the file's entry wins). Credentials are not compared and never shown, and neither are a zone's file or a router's sign-in name and key files; the answer says so. A stored row the node cannot read is listed as `undecodable`. The files are read when you ask: it says when they differ from the ones the node last read (a reload is pending) or could not be read. The command ends with 0 when nothing differs, 3 when something does, and 1 when it could not compare (an error, a replica, a settings database that cannot be read, or a node that does not apply its saved settings now: the answer then says `applied: false` and why). It needs an operator's or an administrator's API token. The REST route and its fields are in [the API chapter](running/web-ui-api-and-agents.md#api).
+Each row is `added` (no entry of that name in the files), `override` (it replaces the file's entry and differs from it; the names of the fields that differ are shown, never a value), `same` (it equals the file's entry, so it can be removed), `hidden` (it removes a file's entry), `stale_hidden` (it hides a name the files no longer have) or `shadowed` (the merge ignores it because the file's entry wins). Credentials are not compared and never shown, and neither are a zone's file or a router's sign-in name and key files; the answer says so. A stored row the node cannot read is listed as `undecodable`. The files are read when you ask: it says when they differ from the ones the node last read (a reload is pending) or could not be read. The command ends with 0 when nothing differs, 3 when something does, and 1 when it could not compare (an error, a replica, a settings database that cannot be read, or a node that does not apply its saved settings now: the answer then says `applied: false` and why). It needs an operator's or an administrator's API token. The REST route and its fields are in [the API chapter](running/web-ui-api-and-agents.md#api). An assistant with an API token that has `config:read` and `ops:annotate` can read the same comparison with the MCP tool `settings_diff` (and the log sinks' delivery with `sink_status`); see [API and agent tools](running/web-ui-api-and-agents.md#api).
 
 ### Importing settings
 The file `export-settings` wrote can be read back on another install (or on the same one after a clean start). An import is **a preview first, then one change**, and it **cannot be undone**: take a backup first (`telltale backup create`).
@@ -1034,7 +1038,7 @@ Whenever a list's content changes, a list is added or removed, or a list's `kind
 - **Regex rules are capped.** `[filter] max_regexes` (default 1,000) is the most regex rules a snapshot keeps; the ones past it, in list order, are left out, counted per list on the Lists page ("N regex rules left out"), and named in the log (the first 20) and by `telltale lists compile`. Every query that no exact or suffix rule settles is tried against all the regexes, about a microsecond per thousand (200 cost 0.4 µs at the median, 1,000 cost 1.1 µs). The matcher's automaton does not scale past a few thousand patterns that share a prefix: in a synthetic test, 1,500 cost 1.6 µs per query and 41 MiB, but 2,000 grew past 5 GiB of memory within two minutes. Raise the limit only after measuring your own lists (`matcher_bench`), and prefer plain domain rules where a list offers both.
 - **Power cuts.** A snapshot's files and its directory are synced to disk (`fsync`) before it counts as published, so a power cut can't leave a snapshot whose files are short; on an SD card that adds a few hundred milliseconds to a large compile, off the query path. `[filter] fsync = false` skips it. If the newest snapshot can't be opened at a start anyway (a snapshot made with `fsync = false` before a crash, say), it is renamed `<version>.broken`, the next newest is used, and the `.broken` directory is deleted after the next successful compile. Without an older snapshot, the resolver starts unfiltered until lists compile.
 - Memory stays bounded. List entries are sorted within `[filter] compile_memory` (default `"128MiB"`), and anything beyond that spills to temporary files in the snapshot directory. Each list's text is read only while it's being parsed.
-- **Sizing memory limits.** Steady state, the filter costs about 20 bytes per blocked name on top of a ~17 MiB base: 30–35 MiB with HaGeZi Pro + OISD big + StevenBlack (430k names), about 70 MiB with 2.7M names. Compiling needs much more for a few seconds: about 110 MiB peak for those three lists, and about 300 MiB for 2.7M names. If you set a container memory limit, leave room for that peak (at least 256 MiB for list sets over ~1M names), or the process can be killed mid-compile. Limiting compile memory automatically is planned (ADR-025).
+- **Sizing memory limits.** Steady state, the filter costs about 20 bytes per blocked name on top of a 13.7 to 16.1 MiB base: 30–35 MiB with HaGeZi Pro + OISD big + StevenBlack (430k names), about 50 MiB with 2.7M names on a Pi 4 (October 2026, [measurements](v1-gate.md)). Compiling needs much more for a few seconds: about 110 MiB peak for those three lists, and about 300 MiB for 2.7M names. If you set a container memory limit, leave room for that peak (at least 256 MiB for list sets over ~1M names), or the process can be killed mid-compile. Limiting compile memory automatically is planned (ADR-025).
 - Size and speed: about 9 bytes per blocked name. On a Raspberry Pi 4, a recompile of 2 million names on one thread (the default) answers with the new rules after about 4.7 s and finishes writing the snapshot at about 12.8 s. A laptop-class machine makes 2.7M names answer in about 2 s on one thread.
 
 ```sh
@@ -1086,7 +1090,7 @@ When rules disagree, the most important one wins:
 
 Among rules of the same kind, the one reported is an exact-name rule first, then the longest matching domain, then a regex, then the list listed first in the config.
 
-Lookups take well under a microsecond: about 0.3 µs typically and under 1 µs at p99 on an x86 server with 2.6M blocked names. They use an in-memory index built from the snapshot (about 10 bytes per name, on top of the snapshot's 9). A new snapshot is served the moment it's loaded, and the index is swapped in about a second later, without pausing queries. Memory with HaGeZi Pro + TIF + OISD big + StevenBlack + AdGuard (2.7M names): about 85 MiB in total; HaGeZi Pro alone (227k names): about 10 MiB.
+Lookups take well under a microsecond: about 0.3 µs typically and under 1 µs at p99 on an x86 server with 2.6M blocked names. They use an in-memory index built from the snapshot (about 10 bytes per name, on top of the snapshot's 9). A new snapshot is served the moment it's loaded, and the index is swapped in about a second later, without pausing queries. Memory with HaGeZi Pro + TIF + OISD big + StevenBlack + AdGuard (2.7M names): about 50 MiB in total on a Pi 4 with a small cache (October 2026); HaGeZi Pro alone (227k names): about 10 MiB.
 
 Metrics: `telltale_queries_total{status="blocked"}` (including CNAME blocks), `telltale_filter_paused_until_seconds{group}`, `telltale_filter_lookup_index_bytes` (0 while the index is being built), `telltale_filter_snapshot_version`, `telltale_filter_rules`, `telltale_filter_compile_seconds`, `telltale_list_entries{list}`, `telltale_list_source_bytes`, `telltale_list_last_success_timestamp_seconds`, `telltale_list_last_change_timestamp_seconds`, and `telltale_list_fetch_consecutive_failures`, each labeled `{list}`, and `telltale_list_manual_total{op,result}` (Check now and Refresh now run on the node). Inline lists (`rules = [...]`) are never fetched, so they have no `telltale_list_last_success_timestamp_seconds`. A list that is **disabled** (`enabled = false`) isn't exported at all: its fetch state is kept, so enabling it again brings the values back, but nothing alerts for a list nobody is fetching. The Helm chart has two alerts for a list that fails to refresh. `TelltaleDNSListStale` is for a list whose last good copy is over two days old and whose latest refresh failed:
 ```
@@ -2655,8 +2659,21 @@ mode = "ship"
 - The node writes its query log as usual, but keeps at most `buffer_bytes`. At least every
   `interval_secs` it closes the current file and sends it to the target over the cluster
   link. Once the target has checked and stored the whole file, the node deletes its copy.
-- The target keeps shipped logs under `<data_dir>/qlog-nodes/<node-id>/`, with its own
-  retention. Its query-log search includes them, and each row shows the node it came from.
+- The file is closed when `interval_secs` has passed since it opened, whether or not queries
+  keep coming (the first query after a quiet spell opens the next file), and the node sends
+  it at its next check, which runs every 15 seconds. A pod replaced without its data volume (a
+  rollout, for one) loses what its open file held, up to `interval_secs` of rows; a shorter
+  interval narrows that. A node that is stopped and started again with its data folder closes the
+  file on the way down and sends it after the start.
+- The target keeps shipped logs under `<data_dir>/qlog-nodes/<node-id>/`. Its query-log search
+  includes them, and each row shows the node it came from.
+- Shipped logs expire: about two minutes after start and then hourly, the target removes parts
+  older than `retention_days` (also those of a node that is gone for good) and, oldest first
+  across all senders, whatever is over `retention_bytes`, which counts them apart from its own
+  log (`0`: no byte limit for them). The first sweep after an upgrade can remove a lot and logs
+  how much; to keep more, raise `retention_days` or run `telltale backup --include-qlog` first. A
+  different part that arrives under a delivered part's name is kept beside it, up to 64 times.
+  Keep `interval_secs` at 60 or more.
 - A query-log search scoped to one node (`scope=node:<name or ID>`, or `node:local`) reads that
   node's rows wherever they are: its buffer on the node, and what it delivered on the node that
   keeps it (every other node is asked for what the node delivered to it; a node too old to know
@@ -2664,13 +2681,18 @@ mode = "ship"
   may keep part of that node's log). On the target itself, it reads only the target's own rows,
   not the logs others shipped to it. While the target runs an older version (a rolling upgrade),
   it still answers with the logs shipped to it too; those rows keep the node they came from.
+  A search scoped to a site (`scope=site:<name>`) reads what that site's nodes hold
+  themselves, not what they delivered, and what it returns also depends on whether the node that
+  keeps the shipped logs is in that site: read the history of a node in ship mode with
+  `scope=node:` or with no scope.
 - Every row lives in one place at a time: the sender's buffer until it's delivered, then the
   target. So cluster-wide searches never count a row twice, and recent rows are searchable
   from the sender through the cluster until they're delivered.
 - If the target is down, files wait in the buffer and go out when it's back; beyond
-  `buffer_bytes` the oldest are dropped. Metrics: `telltale_qlog_ship_pending_segments`,
-  `telltale_qlog_ship_errors_total`, and on the target
-  `telltale_qlog_received_segments_total`.
+  `buffer_bytes` the oldest are dropped. A part over 256 MiB is never sent (logged once); the
+  parts behind it still go. Metrics: `telltale_qlog_ship_pending_segments`,
+  `telltale_qlog_ship_errors_total`, and on the target `telltale_qlog_received_segments_total`;
+  the others of the shipping and sweep are in [monitoring](running/monitoring.md).
 - Dashboard counts go too: every `interval_secs` (at most a minute) the node sends its last
   30 minutes of per-minute counts to the target, which keeps them for 7 days. While the node
   answers, the dashboard uses its own numbers; once it's gone (a Kubernetes resolver pod

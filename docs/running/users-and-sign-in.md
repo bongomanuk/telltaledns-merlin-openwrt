@@ -13,6 +13,7 @@ curl -s -c jar -H 'content-type: application/json' \
   http://dns.lan:8053/api/v1/auth/setup
 ```
 That creates the first admin and signs them in; the token file is then deleted. Passwords need at least 10 characters.
+The first admin is created over the web UI's plain-HTTP address unless you turn on HTTPS first ("HTTPS without a proxy", below), or from a password hash at start (the next paragraph).
 
 For a deployment that must come up configured (Kubernetes, Ansible), create the first admin from a secret instead. These are read only while no user exists:
 ```sh

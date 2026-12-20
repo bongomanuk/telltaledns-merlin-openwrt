@@ -1143,7 +1143,7 @@ fn checks(i: &Inputs, parts: &[&LabelledPart], reasons: &[HealthReason]) -> Vec<
     }
     out.push(OverviewCheck {
         key: "storage".into(),
-        level: level_of(&["disk_full", "history_unavailable"]),
+        level: level_of(&["disk_full", "history_unavailable", "query_log_failing"]),
         value: storage,
         href: "#/settings?tab=system".into(),
     });
