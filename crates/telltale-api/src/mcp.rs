@@ -3694,8 +3694,8 @@ mod tests {
         assert!(!capped(&json!({"a": 1})).1);
     }
 
-    // REQ: AGT-006, API-010, OBS-003 (ADR-229, ADR-231, ADR-301) — what `search_queries` tells an
-    // agent about `client`: an address, the name of a configured device (searched at every address it
+    // REQ: AGT-006, API-010, OBS-003 (ADR-229, ADR-231, ADR-301) — what `search_queries` tells a
+    // caller about `client`: an address, the name of a configured device (searched at every address it
     // has, up to 64) or a workload; the name of a device recognized by client ID is searched through
     // this node's history (its rows carry that name, `clientName` and `byClientId`, beside the
     // address in `client`), with what such a search does not find, and the one refusal left.
