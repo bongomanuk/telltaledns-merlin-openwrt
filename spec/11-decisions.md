@@ -6934,6 +6934,41 @@ REQ: NFR-001, OPS-001.
 
 REQ: OBS-047, OBS-013, OBS-038, CLU-003.
 
+## ADR-306 — A zone may take its names from Gateway API routes the controller reads; the table is node-local state merged away from the query path; a zone without its first table answers SERVFAIL for names it does not hold (Proposed)
+
+**Context:** DNS-018, DNS-023, FLT-017, ADR-120, ADR-150, ADR-249, ADR-284, ADR-293, ADR-307, CLU-004. GitHub issue #234 asks for what a CoreDNS with `k8s_gateway` does: answer the hostnames of accepted routes with their Gateway's address, per network. The controller already reads the Kubernetes API read-only and sends a table to every node; zones already differ per group. The image has about 0.10 MiB of room under the 16.40 MiB cap of ADR-304; ADR-307 (Proposed) raises the cap to 16.50 MiB for this feature, measured first (below).
+
+**Decision:**
+1. **`[kubernetes.gateway_api]` (`enabled`, `routes`) is a switch independent of `[kubernetes] enabled`.** A route-only install reads no pods and sets no analytics workload keys. `routes` lists `HTTPRoute`, `GRPCRoute` or both; `TLSRoute` is refused for now.
+2. **`[zone.kubernetes]` (`gateway_classes`, `gateways`, `ttl`) selects Gateways.** A route counts for a Gateway through a `spec` parent reference that also has an `Accepted=True` status entry for it; the status entry matches when its `sectionName` and `port` are equal or absent.
+3. **Names are the hostname intersection of the route and the listener** (the Gateway API's own rules). Addresses are the Gateway's `IPAddress` entries (at most 8 per name); a `Hostname` only when no selected Gateway has an address (the smallest, as one CNAME, never at the apex). A Gateway that reports no address keeps its last addresses for 10 minutes.
+4. **The table of finished names is sent with the workload table** (`Wire.names`, at most 256 KiB, 2,000 names, shed before the workloads), makes no configuration version, is saved with the workload table, and its time is clamped to five minutes ahead of the clock.
+5. **Each node merges the table with the zone's static records** into one immutable value (the records, the set of non-terminal names, the ready flag) away from the query path and swaps it in; the query path adds one `ArcSwap::load`, for a zone that has the table only.
+6. **A static record wins by name, and a static wildcard hides the cluster names under it** (counted, logged when the count changes). A name the zone does not have is NXDOMAIN.
+7. **Conservative choice: until a zone key has received its first table, names the zone does not hold get SERVFAIL (extended error 14),** not NXDOMAIN and not a hand-on to normal resolution. "Received" means a table with `built_s > 0` that carries the key, built from complete lists; a 404 on a route kind counts as a complete (empty) list. The names the static data holds, and the zone's apex SOA and NS, answer as usual. One helper, `Policy::zone_for`, picks the zone for the pipeline, Explain, the simulation and the chase.
+8. **The table is file-only.** The zone write API refuses to carry or replace a `kubernetes` table. Fields that can name a cluster object are shown to administrators only. No per-name source is carried in step 1.
+9. **Not decided here:** LoadBalancer Services, TLSRoute, Ingress, a list of the names in the UI, a refusal of a cluster wildcard that equals the zone's own wildcard.
+10. **Size:** measured with the gate's proxy against `935f1cc6`: the first reader +102.6 KB, with one shared loop +79.5 KB (configuration +13.6 KB, reader +53.2 KB, logic and wiring +12.8 KB). The whole feature is budgeted at +130 KB of the proxy, its optional parts shed above +110 KB, the work stopped above +150 KB (ADR-307). The numbers at each stage are recorded here before this ADR is Accepted.
+
+11. **Implementation notes (T65.1).** The names registry is process-wide (`telltale_policy::cluster_names()`), and a zone's slot holds a `Weak` reference to it; `ClusterNames::set` replaces all names at once and keeps the names of keys no zone has yet. A zone key is ready from the first table that was built from complete lists, and stays ready. A node applies the names of a received table only when `built_s > 0` and a zone takes names there; a node that reads the API itself applies them when every configured kind has been listed (so a refused list changes nothing). A gateway-only controller moves the table time itself and reports its table as listed. Names go on the wire only when complete (presence means complete); the section is rejected whole when a limit (512 zones, 16 groups, 2,000 names, 8 addresses, 253 characters, the byte cap) is exceeded. A resolver pod waits for the table when some zone takes names, reusing the `workloads_pending` readiness reason. The zone API refuses to replace or hide a file zone that has a table only when no stored override exists. The per-route cache of the design note was left out: the work cap of 100,000 pairs bounds a rebuild. The hidden-name count is shown per zone in the zone list, not as a separate metric.
+
+**Alternatives:**
+- **Keep `k8s_gateway` in front:** it hides the client and needs one per network.
+- **Static wildcards per group:** every name resolves.
+- **An external-dns provider through `/api/v1/records`:** a write credential and no groups.
+- **Put the names into the configuration and replicate through the log:** a version per route change.
+- **Look the names up in a shared table per query:** against the performance rule.
+- **Hand names on to normal resolution before the first table:** a new exception to DNS-018; a name that is private would reach a public upstream and a public answer could be cached for it.
+- **NXDOMAIN before the first table:** clients keep it for the zone's `negative_ttl`.
+
+**Consequences:**
+- An older node cannot read the new keys; upgrade every node before adding either.
+- A static wildcard in a zone with the table hides every cluster name beneath it.
+- A resolver pod replaced while its controller is down answers SERVFAIL for the names it does not hold, with `kubernetes_table_missing` shown, until a table arrives.
+- *Depends on ADR-307 (Proposed):* the image limit of 16.50 MiB.
+
+REQ: DNS-023, DNS-018, FLT-017, CLU-004, NFR-001.
+
 ## ADR-307 — The image size cap rises from 16.40 MiB to 16.50 MiB per architecture, for zone names from Gateway API routes (Proposed)
 
 **Context:** NFR-001, OPS-001, DNS-023, ADR-269, ADR-285, ADR-304. ADR-304 set the compressed image cap to 16.40 MiB per architecture. The `image` workflow's size gate measured amd64, the tightest architecture, at 16.28 MiB at `db2d6433`, and the one fix of the next batch (#237) adds about 16 KB, so about 0.10 MiB is left. The zone names taken from Gateway API routes (DNS-023, GitHub issue #234) are read by one more list-and-watch of the Kubernetes API, merged into a zone away from the query path, shown in the API, and shipped with a chart role. Their size was measured before the design was final, with the gate's size proxy (the stripped release binary, gzip -9, UI built first), base and tip built in the same job on one host (the second build VM) against `935f1cc6` (16,616,043 B):
