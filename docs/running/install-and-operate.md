@@ -453,7 +453,7 @@ The template prints the process ID only when there is one. For a container that 
 3. Upstream lookups still in flight get up to 3 seconds to complete and reply.
 4. UDP workers stop.
 
-For planned downtime longer than a restart, [put the node in maintenance](../running.md#taking-a-node-down-for-maintenance) first: balancers move away early, and no alert fires while it's off.
+For planned downtime longer than a restart, [put the node in maintenance](safe-changes.md#taking-a-node-down-for-maintenance) first: balancers move away early, and no alert fires while it's off.
 
 In Kubernetes, pair this with a short `preStop` sleep so endpoints are removed before the drain begins (the Helm chart will set this).
 

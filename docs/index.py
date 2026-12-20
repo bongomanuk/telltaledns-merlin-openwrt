@@ -58,8 +58,8 @@ LEGACY = PAGES + "/legacy-anchors.txt"
 BACK = "Back to [running.md](../running.md)."
 MARK = re.compile(r"^<!-- (stubs|index):(begin|end)(?: (.+?))? -->$")
 MOVED_LINE = re.compile(r"^Moved to \[.+\]\(.+\)\.$")
-INDEX_INTRO = ("Some topics have a page of their own, listed here; the rest is on this page, below. "
-               "The headings of a topic that moved stay on this page and point to its new place.")
+INDEX_INTRO = ("Each topic listed here has a page of its own. "
+               "The headings of a topic that moved stay on this page and point to its new place, so older links keep working.")
 
 
 # --- files and topics ---------------------------------------------------------------------------

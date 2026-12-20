@@ -49,7 +49,7 @@ Give everyone who runs a home or small network an honest, real-time view of what
 - **Private by design.** Privacy levels decide how much of each query is kept, from everything to counters only, and every change lands in an audit log.
 - **Ready for agents.** A documented REST API with OpenAPI, `telltale ctl` for the shell, and MCP tools with plans and approval for AI agents.
 - **Small and fast.** One static binary in an image of about 16 MiB compressed, for amd64, arm64, and 32-bit Pi OS (15.4 to 16.2 MiB by architecture; the build fails above 16.40 MiB). In the October 2026 measurements of the shipped build it idled at 13.7 MiB 40 seconds after start and 16.1 MiB after 3 minutes (not measured again on 0.13), held a million blocked names in 60 MiB, and sent 99.999 % of cached and blocked answers within 250 µs of the query arriving, under load from another machine ([measurements and dates](docs/v1-gate.md)).
-- **Verifiable.** Images are signed with cosign, each release binary carries its dependency list and an SBOM, and two builds of the same commit are identical ([how to check](docs/running.md#versions-and-updates)).
+- **Verifiable.** Images are signed with cosign, each release binary carries its dependency list and an SBOM, and two builds of the same commit are identical ([how to check](docs/running/install-and-operate.md#versions-and-updates)).
 
 ## Quick start
 On a Raspberry Pi or any Linux machine with systemd (no Docker needed):
@@ -69,7 +69,7 @@ docker compose exec telltale telltale auth setup-token     # then open http://<h
 ```
 The web UI and API use plain HTTP by default. Before using them beyond a network you trust, turn on HTTPS with `[api] tls = { self_signed = true }` (see [Users, roles and sign-in](docs/running/users-and-sign-in.md), "HTTPS without a proxy").
 
-Check port 53 before the first start: `sudo ss -Hultpn 'sport = :53'` should print nothing. On Ubuntu, systemd-resolved holds the port, and the container then stops at start with "Address in use" and Docker restarts it in a loop. To run beside it, uncomment the `[[listen]]` example in `telltale.toml` and put in this machine's own address ("Port 53 already in use" in [`docs/running.md`](docs/running.md#raspberry-pi-and-linux)).
+Check port 53 before the first start: `sudo ss -Hultpn 'sport = :53'` should print nothing. On Ubuntu, systemd-resolved holds the port, and the container then stops at start with "Address in use" and Docker restarts it in a loop. To run beside it, uncomment the `[[listen]]` example in `telltale.toml` and put in this machine's own address ("Port 53 already in use" in [`docs/running.md`](docs/running/install-and-operate.md#raspberry-pi-and-linux)).
 
 Kubernetes (Helm) is covered in [`docs/running/kubernetes.md`](docs/running/kubernetes.md); clustering, and moving from Pi-hole or Technitium, in [`docs/running.md`](docs/running.md).
 

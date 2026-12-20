@@ -132,7 +132,7 @@ telltale ctl --url https://dns.example.com upgrade --to 0.8.0</code></pre>
     <li><b>The hook's pod is never an endpoint of a Service:</b> its <code>app.kubernetes.io/name</code> is <code>&lt;name&gt;-upgrade-hook</code>, not the chart's own name. Charts 0.8.0 to 0.9.0, and edge charts built before this fix, made it one of the DNS Service in <code>mode: scaled</code>, so a load balancer could announce the DNS address from its node while it ran, without DNS or the cluster port there. With one of those, running <code>telltale ctl upgrade --to &lt;version&gt;</code> before the sync only shortens that window (the hook then finds nothing to do and ends in seconds); to avoid it, keep the hook on the controller's node with a <code>nodeSelector</code> that matches that one node (for example <code>kubernetes.io/hostname</code>), which pins the controller to that node too.</li>
     <li><b>Edge builds</b> can be installed this way only while they are the newest on the edge channel. Under Argo CD, a pin that main has passed blocks the sync while a native node is behind it (<code>upgradeHook.whenUnavailable: fail</code>, the default), or leaves that node on its version (<code>skip</code>). Pin a release to avoid both.</li>
   </ul>
-  <p class="muted">More in <a href="guide-cluster.html#upgrade">Build a cluster</a> and the <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#upgrading-from-the-cluster">running guide</a>.</p>
+  <p class="muted">More in <a href="guide-cluster.html#upgrade">Build a cluster</a> and the <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/cluster.md#upgrading-from-the-cluster">running guide</a>.</p>
 </section>
 
 <section id="backup">
@@ -181,7 +181,7 @@ telltale ctl export-settings --all-kinds -o everything.toml</code></pre>
   </div>
   <div class="callout warn"><p><b>Treat the file like a backup.</b> It holds no user name or password in an address and no query value, fragment or header value (they are taken out, not hidden behind a marker, and the header lists which), but it names your devices with their MAC addresses and client IDs, local names, addresses and notes, and the rest of an address is written as it is (a DNS stamp whole), so a token or profile ID that stands in a web address's path or in a stamp is in it. Keep it private and delete it when it has been used.</p></div>
   <p>To see how the rows saved in the node stand against your config files (added, replacing a file's entry, equal to it, or ignored because the file wins), run <code>telltale ctl config-diff</code>: it changes nothing, never shows a value or a credential, and ends with 3 when something differs.</p>
-  <p class="muted">Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#exporting-settings">Exporting settings</a>.</p>
+  <p class="muted">Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/install-and-operate.md#exporting-settings">Exporting settings</a>.</p>
 </section>
 
 <section id="import">
@@ -204,7 +204,7 @@ telltale ctl import-settings settings.toml --kind client --kind group</code></pr
       <p>An import never replaces an entry, never reads a path on this machine (a list's <code>path</code>, an upstream's certificate files), and never creates a program or socket upstream. It takes only what the file holds: the export never writes a credential, so a file you did not edit brings none. A refused entry stops the whole import: nothing is stored. An agent token cannot import, and there is no MCP tool for it.</p>
     </div>
   </div>
-  <p class="muted">Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#importing-settings">Importing settings</a>.</p>
+  <p class="muted">Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/install-and-operate.md#importing-settings">Importing settings</a>.</p>
 </section>
 
 <section id="restore">
@@ -224,7 +224,7 @@ telltale ctl import-settings settings.toml --kind client --kind group</code></pr
     <li><b>Running it as root is fine:</b> files are given the data directory's owner, so the <code>telltale</code> service user can read them.</li>
     <li><b>A cluster member</b> starts on its own after a restore: run <code>telltale cluster init</code>, or join it again (<a href="guide-cluster.html#create">Build a cluster</a>).</li>
   </ul>
-  <p class="muted">Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#backups-and-moving-to-a-new-machine">Backups and moving to a new machine</a>.</p>
+  <p class="muted">Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/install-and-operate.md#backups-and-moving-to-a-new-machine">Backups and moving to a new machine</a>.</p>
 </section>
 
 <section id="movein">
@@ -246,7 +246,7 @@ telltale ctl import-settings settings.toml --kind client --kind group</code></pr
         <li><b>Into an existing setup</b>, merge it by hand: both files define the <code>default</code> upstream group and group.</li>
         <li><b>An upstream on the Pi-hole machine itself</b> (<code>127.0.0.1#5335</code>, usually unbound) is flagged: keep that resolver running next to TelltaleDNS.</li>
       </ol>
-      <p class="muted">Every row of the mapping: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#moving-from-pi-hole">Moving from Pi-hole</a>.</p>
+      <p class="muted">Every row of the mapping: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/install-and-operate.md#moving-from-pi-hole">Moving from Pi-hole</a>.</p>
     </div>
 
     <div class="panel" id="from-technitium"><h3>From Technitium</h3>
@@ -255,7 +255,7 @@ telltale ctl import-settings settings.toml --kind client --kind group</code></pr
       <p>Pass the token in <code>TECHNITIUM_TOKEN</code> or in a file with <code>--token-file</code>. It's never a command-line argument, so it doesn't show up in <code>ps</code>, and it never appears in the output.</p>
       <p><b>What comes over:</b> forwarders, primary zones as local records, forwarder zones (conditional forwarding), block list URLs and blocked and allowed zones, the blocking type, Advanced Blocking app groups, the blocking bypass list, DHCP reservations as named devices, and the DNSSEC, rate-limit, and cache-saving settings.</p>
       <p><b>What doesn't:</b> the header lists it, including secondary and stub zones, forwarders given only by name, the DHCP server, and encrypted listeners (set those up in <a href="guide-encrypted.html">Encrypted DNS</a>).</p>
-      <p class="muted">Technitium's backup files use a private binary format, so the importer reads the documented API instead. Every row of the mapping: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#moving-from-technitium">Moving from Technitium</a>.</p>
+      <p class="muted">Technitium's backup files use a private binary format, so the importer reads the documented API instead. Every row of the mapping: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/install-and-operate.md#moving-from-technitium">Moving from Technitium</a>.</p>
     </div>
   </div>
   <p><b>Zone files from any DNS server</b> (Technitium's <b>Zones → Export Zone</b>, BIND, PowerDNS) become <code>[[record]]</code> entries for your config:</p>

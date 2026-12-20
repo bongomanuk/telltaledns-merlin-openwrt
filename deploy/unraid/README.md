@@ -40,7 +40,7 @@ a user. If a release breaks it, open an issue.
 | | |
 |---|---|
 | Network | `br0`: the container gets its own LAN address, so every device shows up as itself and port 53 doesn't clash with the Unraid host. Bridge works too (map port 53), but can hide client addresses; host networking needs port 53 free on the server (VMs' `dnsmasq` may hold it). |
-| `/mnt/user/appdata/telltale/config` → `/etc/telltale` (read-only) | `telltale.toml`. Reload after editing by signalling the process from the Unraid terminal: `kill -HUP "$(docker inspect -f '{{with .State.Pid}}{{.}}{{end}}' TelltaleDNS)"`. Not `docker kill -s HUP`: Docker then marks the container as stopped by hand, and with `--restart unless-stopped` it isn't started again after a reboot or a crash (see [Reload in Docker](../../docs/running.md#reload-in-docker)). |
+| `/mnt/user/appdata/telltale/config` → `/etc/telltale` (read-only) | `telltale.toml`. Reload after editing by signalling the process from the Unraid terminal: `kill -HUP "$(docker inspect -f '{{with .State.Pid}}{{.}}{{end}}' TelltaleDNS)"`. Not `docker kill -s HUP`: Docker then marks the container as stopped by hand, and with `--restart unless-stopped` it isn't started again after a reboot or a crash (see [Reload in Docker](../../docs/running/install-and-operate.md#reload-in-docker)). |
 | `/mnt/user/appdata/telltale/data` → `/var/lib/telltale` | Lists, the query log, users, and router keys pasted in the UI (`secrets/`): the only path written to. Back it up with your appdata. |
 | `/mnt/user/appdata/telltale/secrets` → `/run/secrets` (read-only, advanced) | Files for `*_file` settings, such as `password_file = "/run/secrets/smtp-password"`. |
 | Ports | 53 UDP/TCP (DNS), 8053 (web UI and API), 9153 (Prometheus metrics). |

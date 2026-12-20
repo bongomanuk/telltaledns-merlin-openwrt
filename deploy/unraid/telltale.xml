@@ -1,5 +1,5 @@
 <?xml version="1.0"?>
-<!-- TelltaleDNS on Unraid (REQ: OPS-004). Install: see deploy/unraid/README.md or docs/running.md#unraid. -->
+<!-- TelltaleDNS on Unraid (REQ: OPS-004). Install: see deploy/unraid/README.md or docs/running/install-and-operate.md#unraid. -->
 <Container version="2">
   <Name>TelltaleDNS</Name>
   <Repository>ghcr.io/paimonsoror/telltale:latest</Repository>

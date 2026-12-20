@@ -1567,7 +1567,7 @@ test('doc_006 help links name the page that holds the section', async () => {
   const docs = 'https://github.com/paimonsoror/telltaledns/blob/main/docs/';
   await page.goto('/#/lists');
   await page.getByRole('button', { name: 'Help: Block or allow whole categories of sites' }).click();
-  await expect(page.getByRole('link', { name: 'Full documentation' })).toHaveAttribute('href', docs + 'running.md#filter-lists');
+  await expect(page.getByRole('link', { name: 'Full documentation' })).toHaveAttribute('href', docs + 'running/blocking.md#filter-lists');
   await page.keyboard.press('Escape');
   await page.goto('/#/queries');
   await page.getByRole('button', { name: 'Help: See every question your devices ask' }).click();

@@ -36,7 +36,7 @@ default_ttl = 300
   - **A domain only your VPN's resolver knows.** A record that points to such a name used to give the device the CNAME to follow itself. It is now looked up here: add a [`[[route]]`](#different-answers-per-network-split-horizon) for that domain to the server that knows it, or remove the record.
 - Hosts files skip `0.0.0.0`, `::`, and loopback entries (those are blocklists or this machine, not network hosts).
 - `telltale config check` validates record values and reads the hosts files.
-- **In the web UI:** **Names on my network** lists every local name grouped by domain. Operators can add, edit, and remove names (A, AAAA, and CNAME in Simple; every type in Advanced), run **Set up my home domain** (home.arpa by default) for a first device, and **Send a domain to another server** (conditional forwarding). Each change is previewed in a sentence and a diagram before it's saved, and every name has a **Test** link to Explain. Names from the config files are shown read-only. Through the API: `GET /api/v1/records`, `PUT`/`DELETE /api/v1/records/{name}` with `{"records": [{"type": "A", "value": "192.168.1.10"}]}`, and `GET /api/v1/forwards`, `PUT`/`DELETE /api/v1/forwards/{domain}` with `{"servers": ["10.0.0.53"]}` (add `"stub": true` for a [stub zone](../running.md#stub-zones-the-zones-own-servers)); all take `?dryRun=true`, `If-Match`, and `Idempotency-Key` like devices.
+- **In the web UI:** **Names on my network** lists every local name grouped by domain. Operators can add, edit, and remove names (A, AAAA, and CNAME in Simple; every type in Advanced), run **Set up my home domain** (home.arpa by default) for a first device, and **Send a domain to another server** (conditional forwarding). Each change is previewed in a sentence and a diagram before it's saved, and every name has a **Test** link to Explain. Names from the config files are shown read-only. Through the API: `GET /api/v1/records`, `PUT`/`DELETE /api/v1/records/{name}` with `{"records": [{"type": "A", "value": "192.168.1.10"}]}`, and `GET /api/v1/forwards`, `PUT`/`DELETE /api/v1/forwards/{domain}` with `{"servers": ["10.0.0.53"]}` (add `"stub": true` for a [stub zone](encrypted-dns-and-upstreams.md#stub-zones-the-zones-own-servers)); all take `?dryRun=true`, `If-Match`, and `Idempotency-Key` like devices.
 - **Moving from another DNS server:** `telltale import zone exported.zone > records.toml` converts a zone file (Technitium's Zones → Export Zone, BIND, PowerDNS) into `[[record]]` entries for your config. The header lists anything with no local equivalent (SOA and NS aren't needed: TelltaleDNS answers these names itself). Names under the zone that you don't import still resolve normally, so a split-horizon domain keeps working: internal names answer locally, everything else publicly.
 
 ### Local zones
@@ -136,7 +136,7 @@ match = ["10.0.5.0/24"]                  # no groups: its network's group, else 
   - **Give the forwarder's own address the strictest group.** CoreDNS replaces only the first ECS option of a query. A client that sends two is treated as the forwarder, with the forwarder's group.
   - **The forwarder's address still decides** the access list, trust in `add-mac`, and the peer in dnstap. Its clients needn't be in `allowed_networks` themselves: for one that isn't, `explain` gives the answer through the forwarder and notes that the client is refused when it asks directly.
   - **Each client has its own rate limit**, the same one as when it asks directly. The forwarder has one for all the clients it names, ten times `[ratelimit] queries`, so that a new name for every query doesn't escape the limit. With more than about ten busy clients, raise `[ratelimit] queries`. Adding the forwarder to `exempt` lifts the shared limit too, and with it the limit on how fast the forwarder can name new clients; each client keeps its own limit either way.
-  - **`ecs = "client"` sends the client's subnet**, not the forwarder's, and nothing for a client on a private address ([Client subnet](../running.md#client-subnet-ecs)).
+  - **`ecs = "client"` sends the client's subnet**, not the forwarder's, and nothing for a client on a private address ([Client subnet](encrypted-dns-and-upstreams.md#client-subnet-ecs)).
   - **Test it from a device.** Through the forwarder, `dig +subnet=203.0.113.9/32 example.com`: the query log must show the device's own address, not 203.0.113.9, because the forwarder replaces the option.
   - **A client ID and a trusted EDNS MAC still come first.** List a forwarder in both `trust_edns_mac_from` and `trust_edns_ecs_from` only if it replaces both options.
   - The list is shared by the cluster and applied on reload. Set it only after every node is upgraded: an older replica refuses a shared configuration that has it (it keeps serving the last one it had), and an older build won't start with it in its own file. An empty list isn't written into what the primary shares.
@@ -284,7 +284,7 @@ nodes = ["site:home1"]
 Each group can send its questions to its own `[[upstream_group]]` instead of `default`: a
 family-filtering resolver for the kids, a privacy resolver for the trusted network, or the
 ISP's resolver for streaming boxes that care where they're answered from. Make the upstream
-groups first, from [presets](../running.md#upstream-presets) or by hand:
+groups first, from [presets](encrypted-dns-and-upstreams.md#upstream-presets) or by hand:
 ```sh
 telltale presets show cloudflare-family --proto tls --group family >> telltale.toml
 telltale presets show quad9 --proto tls,https --group privacy >> telltale.toml
@@ -317,7 +317,7 @@ upstreams = "privacy"
   devices are answered here, not sent to its upstream servers: those are often a public family
   or privacy resolver, and these names describe your network. Only a `[[route]]` sends them
   somewhere. If the group's servers are your own resolver that knows these names, add a route
-  for the group: see [Special names](../running.md#special-names).
+  for the group: see [Special names](how-queries-are-answered.md#special-names).
 - **Caching is per upstream group.** An answer one group got from its resolver is never served
   to a group that uses another, so a family resolver's answers stay with the family group.
 - **Removing an upstream group** that a group (or a route) still uses is refused; pick other
@@ -369,7 +369,7 @@ block_mode = "nxdomain"
   [Analytics in one query](../running/web-ui-api-and-agents.md#analytics-in-one-query-vqlog)).
 - Devices must reach TelltaleDNS **with their own addresses** for their network to count: route
   the VLANs to it rather than through a forwarder that rewrites them (see
-  [Seeing real client IPs](../running.md#seeing-real-client-ips)).
+  [Seeing real client IPs](install-and-operate.md#seeing-real-client-ips)).
 
 ### Blocked services
 Block a whole service for a group with one setting, without finding its domains:
@@ -447,7 +447,7 @@ value = "0 5 631 printer.lab.example.org"
 - **A rewrite or a zone?** A rewrite answers with an address (A, or AAAA for an IPv6 address) or a CNAME, and leaves every other name to the upstreams. A zone holds any type local records support (A, AAAA, CNAME, PTR, TXT, MX, SRV), and answers "no such name" for names it doesn't have, so the groups that see it never send that domain to a public resolver.
 - **One domain for several networks, as a zone:** one `[[zone]]` with the same `name` per group, each with its own records. A zone without `groups` for the same domain answers everyone else (the groups' own zones are used first); without one, devices outside those groups resolve the domain normally. The same zone twice for the same groups is a configuration error.
 - **What answers first,** for one question: [local records](#local-records) (`[[record]]`, and names added in **Names on my network**), for every device; then the zones the device's groups see; then quick rules and blocking; then the rewrites of the device's highest-priority group. So don't also give a per-network name a local record, which every network would get, and remember that a blocked name isn't rewritten while a name in a zone is answered before blocking. A device in several groups sees the zones of all of them.
-- **Devices must reach TelltaleDNS with their own addresses** for their network to count: a VPN that is routed, not hidden behind one address, and no forwarder that rewrites the sender (see [Seeing real client IPs](../running.md#seeing-real-client-ips)).
+- **Devices must reach TelltaleDNS with their own addresses** for their network to count: a VPN that is routed, not hidden behind one address, and no forwarder that rewrites the sender (see [Seeing real client IPs](install-and-operate.md#seeing-real-client-ips)).
 - **Check it** with `telltale explain nas.internal.example.org --client 10.10.0.5 -c telltale.toml`, or **Explain** in the UI, from an address on each network.
 - **Where they are set:** zones in the configuration file (or Git); rewrites there too, or through `PUT /api/v1/groups/{name}` (its body is the whole group, with the same fields as `[[group]]`, `networks` and `rewrite` included, and it replaces a file's group of that name). In the web UI, **Names on my network** lists the zones and the groups that see them, and **Manage zones** edits them (the **Seen only by groups** field); on the Groups page a group's **Rewrites** field edits its rewrites. File changes apply on reload (`SIGHUP`).
 
@@ -542,7 +542,7 @@ window = [{ days = ["weekdays"], start = "08:00", end = "15:00" }]
 ## When did a device last ask?
 The **Devices** tab of the Clients page has a sortable **Last seen** column: when each device you configured last asked this server, looking back 30 days (the latest over every node of a cluster). It reads like the Workloads tab's column ("1h 4m ago"). The same time is `lastSeen` on each device of `GET /api/v1/clients` (RFC 3339), and the agent tool `get_client_profile` carries it for a caller who may read it. Use it to find the device that went quiet: a TV you moved, a camera someone unplugged, a phone that left the household.
 
-**What is counted.** The queries the statistics count. A device recognized by a client ID (DoT or DoH) is counted under its own key, in a small table kept with the seen table (see [Failover drills](../running.md#failover-drills): `clients-seen.json` in the data directory, saved every hour and at shutdown; only keys and times, no names or IDs). A device with single addresses takes the seen table's time for them. A device named only by its MAC address takes the time of the addresses where that MAC is recognized now. The time shown is the latest of these. A query left out of the statistics is not counted: one an [exclusion](../running/monitoring.md#keeping-names-and-devices-out-of-the-log) leaves out (by name or by client network), a probe, and an event dropped under overload. A device inside an excluded network therefore shows no counted query while it is alive.
+**What is counted.** The queries the statistics count. A device recognized by a client ID (DoT or DoH) is counted under its own key, in a small table kept with the seen table (see [Failover drills](safe-changes.md#failover-drills): `clients-seen.json` in the data directory, saved every hour and at shutdown; only keys and times, no names or IDs). A device with single addresses takes the seen table's time for them. A device named only by its MAC address takes the time of the addresses where that MAC is recognized now. The time shown is the latest of these. A query left out of the statistics is not counted: one an [exclusion](../running/monitoring.md#keeping-names-and-devices-out-of-the-log) leaves out (by name or by client network), a probe, and an event dropped under overload. A device inside an excluded network therefore shows no counted query while it is alive.
 
 **When there is no time.** The column says why, in words, and the API in `lastSeenState` (and `lastSeenSince`):
 - **no query counted in 30 days** (`none_in_30_days`): every node answered, each has been counting for 30 days or more, and none counted a query of this device. It means "none counted", not "none sent": see the limits below.

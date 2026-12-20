@@ -8,7 +8,7 @@
 # previous binary back if the new one isn't healthy.
 [Unit]
 Description=TelltaleDNS update requests from the cluster
-Documentation=https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#upgrading-from-the-cluster
+Documentation=https://github.com/paimonsoror/telltaledns/blob/main/docs/running/cluster.md#upgrading-from-the-cluster
 
 [Path]
 PathExists=/var/lib/telltale/update/request.json

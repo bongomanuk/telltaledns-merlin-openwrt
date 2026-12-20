@@ -26,7 +26,7 @@ A group's `strategy` decides which members a query goes to:
 - `fastest`: the healthy member with the lowest recent response time, plus another one for 5% of queries so its time stays current.
 - `parallel`: the `parallel_fanout` healthy members with the lowest response time at once (2 by default; between 2 and the number of members), and the first good answer wins. The rest start later, like hedges: each after about 3 × the last started member's usual time + 10 ms (at least 20 ms; 100 ms for a member that hasn't been measured yet, and never more than its attempt timeout), or as soon as an attempt fails. To ask every member at once, set `parallel_fanout` to the number of members.
 
-With every strategy, a member that is slow to answer is hedged: the next one is asked as well, and the first good answer wins (see [How a query is answered](../running.md#how-a-query-is-answered)). That holds for `failover` too: when the first member has not answered after its hedge delay (about 3 × its usual response time + 10 ms, never under 20 ms and never more than its attempt timeout; 100 ms for a member that hasn't been measured yet), the second is asked as well, so it sees that name even though the first member is healthy. Any answer other than NOERROR or NXDOMAIN (SERVFAIL, REFUSED, FORMERR, ...) from a member also sends the query on to the next one at once. There is no setting to turn either off.
+With every strategy, a member that is slow to answer is hedged: the next one is asked as well, and the first good answer wins (see [How a query is answered](how-queries-are-answered.md#how-a-query-is-answered)). That holds for `failover` too: when the first member has not answered after its hedge delay (about 3 × its usual response time + 10 ms, never under 20 ms and never more than its attempt timeout; 100 ms for a member that hasn't been measured yet), the second is asked as well, so it sees that name even though the first member is healthy. Any answer other than NOERROR or NXDOMAIN (SERVFAIL, REFUSED, FORMERR, ...) from a member also sends the query on to the next one at once. There is no setting to turn either off.
 
 ### Backup upstreams
 A group's `backup` lists upstreams that are asked only while no regular member of the group has a closed circuit breaker:
@@ -620,7 +620,7 @@ The longest matching suffix wins; routes can also match `match_qtype = ["PTR"]`.
 that answers only its own names (many routers, and a zone's authoritative servers) fails that
 check when it answers that question with FORMERR or REFUSED, or not at all. With every member of
 its upstream group failing, the group shows as down and the health level as severe, which also
-holds back a [failover drill](../running.md#failover-drills). (A server that answers FORMERR or REFUSED is up,
+holds back a [failover drill](safe-changes.md#failover-drills). (A server that answers FORMERR or REFUSED is up,
 so its failed checks count toward "more than half the time" and not toward "3 in a row": on a
 node nobody queries it is benched after ten of them, about ten minutes (after 26 of them, about
 26 minutes, if its last 50 attempts before had all been good), where one that answers nothing is

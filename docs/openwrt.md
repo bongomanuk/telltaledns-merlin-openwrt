@@ -205,8 +205,8 @@ chmod 0755 /etc/init.d/telltale
 Notes on the `procd` unit:
 
 - **Multiple config files:** `telltale run` accepts more than one `-c` flag (later files override earlier ones). To keep static `[[client]]` definitions in a second file such as `/etc/telltale/clients.toml`, pass `-c /etc/telltale/clients.toml` after `-c "$CONF"` and add that path to `procd_set_param file`.
-- **Reloading vs. restarting:** copying a changed file onto the router does not reload anything by itself, even with `procd_set_param file`: run `/etc/init.d/telltale reload` after each change (checked on OpenWrt 25.12.6: the process keeps its PID, logs `reloading configuration` and `configuration reloaded`, and a record added to the file answers afterwards). `/etc/init.d/telltale reload` sends `SIGHUP` to hot-reload upstreams, routes, lists, groups, local records, `[access]`, `[ratelimit]`, and compatible listener changes without dropping queries ([Reload without restarting](running.md#reload-without-restarting)). Changes to `[node]`, `[cache]`, `[telemetry]`, or moving TCP listeners between wildcard and specific addresses require `/etc/init.d/telltale restart`.
-- **Graceful stop and respawn:** `SIGTERM` drains in-flight queries cleanly ([Stop](running.md#stop)). `procd_set_param respawn` restarts the service if the process or the built-in watchdog exits.
+- **Reloading vs. restarting:** copying a changed file onto the router does not reload anything by itself, even with `procd_set_param file`: run `/etc/init.d/telltale reload` after each change (checked on OpenWrt 25.12.6: the process keeps its PID, logs `reloading configuration` and `configuration reloaded`, and a record added to the file answers afterwards). `/etc/init.d/telltale reload` sends `SIGHUP` to hot-reload upstreams, routes, lists, groups, local records, `[access]`, `[ratelimit]`, and compatible listener changes without dropping queries ([Reload without restarting](running/install-and-operate.md#reload-without-restarting)). Changes to `[node]`, `[cache]`, `[telemetry]`, or moving TCP listeners between wildcard and specific addresses require `/etc/init.d/telltale restart`.
+- **Graceful stop and respawn:** `SIGTERM` drains in-flight queries cleanly ([Stop](running/install-and-operate.md#stop)). `procd_set_param respawn` restarts the service if the process or the built-in watchdog exits.
 - **USB storage at boot:** `START=95` starts late in boot, after networking and mounts. Because TelltaleDNS creates `[node] data_dir` if it does not exist, make sure any USB mount is ready before `telltale` starts (for example by checking the mountpoint in `start_service()` before `procd_open_instance`).
 - **Logs:** TelltaleDNS writes logs to stderr (`procd_set_param stderr 1` forwards them to OpenWrt's system log, viewable with `logread -e telltale`). Add `procd_set_param env TELLTALE_LOG=warn` to reduce log volume.
 - **First admin account:** after starting, print the one-time setup token and open `http://192.168.1.1:8053/` from the LAN:
@@ -239,15 +239,15 @@ nslookup example.com 192.168.1.1
 
 **Why this layout is recommended:**
 
-- **Real client addresses and MACs:** LAN devices query TelltaleDNS directly, so per-device statistics, groups, per-client rate limits, and neighbor-table MAC matching work without address masking ([Seeing real client IPs](running.md#seeing-real-client-ips)).
+- **Real client addresses and MACs:** LAN devices query TelltaleDNS directly, so per-device statistics, groups, per-client rate limits, and neighbor-table MAC matching work without address masking ([Seeing real client IPs](running/install-and-operate.md#seeing-real-client-ips)).
 - **The router's own lookups:** OpenWrt's `/etc/resolv.conf` normally points at `127.0.0.1`. Including `127.0.0.1:53` (UDP and TCP) in TelltaleDNS's `[[listen]]` list lets processes on the router itself resolve names through TelltaleDNS. Keep in mind that if TelltaleDNS is stopped, the router loses DNS unless you point `/etc/resolv.conf` elsewhere temporarily.
 
 ### Keeping `.lan` and DHCP host names
 
 With `dnsmasq`'s DNS listener turned off (`port='0'`), `dnsmasq` no longer answers `.lan` (or your configured local domain) names from its DHCP leases. Two ways to keep local name resolution:
 
-1. **Manage static local names in TelltaleDNS** using `[[record]]` entries ([Local records](running.md#local-records)) or the web UI, or import a hosts file with `[local] hosts_files`.
-2. **Keep `dnsmasq` answering DNS on an alternate loopback port** (for example `port='5353'` instead of `'0'`) and forward only your local domain and LAN reverse zone from TelltaleDNS to `dnsmasq` using a `[[route]]` ([Routing (conditional forwarding)](running.md#routing-conditional-forwarding) and [Special names](running.md#special-names)):
+1. **Manage static local names in TelltaleDNS** using `[[record]]` entries ([Local records](running/devices-and-groups.md#local-records)) or the web UI, or import a hosts file with `[local] hosts_files`.
+2. **Keep `dnsmasq` answering DNS on an alternate loopback port** (for example `port='5353'` instead of `'0'`) and forward only your local domain and LAN reverse zone from TelltaleDNS to `dnsmasq` using a `[[route]]` ([Routing (conditional forwarding)](running/encrypted-dns-and-upstreams.md#routing-conditional-forwarding) and [Special names](running/how-queries-are-answered.md#special-names)):
    ```toml
    [[upstream]]
    name = "local-dnsmasq"
@@ -270,7 +270,7 @@ If you prefer to keep `dnsmasq` on port 53 so `.lan` names and DHCP host-name re
 
 Trade-offs of forwarding through `dnsmasq`:
 
-- **Client IPs are masked:** every forwarded query arrives at TelltaleDNS from `127.0.0.1`, triggering the "Client IPs appear masked" warning ([Seeing real client IPs](running.md#seeing-real-client-ips)) and bypassing per-client rate limiting (`127.0.0.0/8` and `::1/128` are in `[ratelimit] exempt` by default).
+- **Client IPs are masked:** every forwarded query arrives at TelltaleDNS from `127.0.0.1`, triggering the "Client IPs appear masked" warning ([Seeing real client IPs](running/install-and-operate.md#seeing-real-client-ips)) and bypassing per-client rate limiting (`127.0.0.0/8` and `::1/128` are in `[ratelimit] exempt` by default).
 - **Workaround for per-device MAC rules:** enable `dnsmasq`'s EDNS MAC option (`add-mac`) and add `trust_edns_mac_from = ["127.0.0.1/32"]` under `[clients]` so TelltaleDNS can still match `[[client]]` entries keyed by MAC address. Repeat queries cached in `dnsmasq` will also not appear in TelltaleDNS unless `dnsmasq`'s cache is disabled (`cachesize='0'`).
 
 ## Closing the WAN side
@@ -333,10 +333,10 @@ If TelltaleDNS replaces another resolver that listened on a different port, look
 
 What TelltaleDNS can use for device names on an OpenWrt router today:
 
-- **Names you give devices:** in the web UI (**Clients → Name this device…**, stored in `<data_dir>/state.db`; [Naming devices in the UI](running.md#naming-devices-in-the-ui)) or in config files via `[[client]]` entries matching by IP, CIDR, MAC address (`aa:bb:cc:dd:ee:ff`), or encrypted-DNS client ID (`id:<name>`).
+- **Names you give devices:** in the web UI (**Clients → Name this device…**, stored in `<data_dir>/state.db`; [Naming devices in the UI](running/routers.md#naming-devices-in-the-ui)) or in config files via `[[client]]` entries matching by IP, CIDR, MAC address (`aa:bb:cc:dd:ee:ff`), or encrypted-DNS client ID (`id:<name>`).
 - **Kernel neighbor table (ARP/NDP):** `[clients] neighbor_table` is on by default (refreshed every 60 seconds). Because TelltaleDNS runs on the router itself, it sees MAC addresses for LAN devices directly; a device named by its MAC in `[[client]]` or the UI keeps its name, groups, and rules if its LAN IP changes.
-- **mDNS (`[clients] mdns = true`):** listens passively on UDP port 5353 for `<name>.local` announcements from phones, speakers, printers, and NAS devices on the LAN ([Names devices announce (mDNS)](running.md#names-devices-announce-mdns); requires a restart when changed). mDNS names label devices in the UI and query log only—they are not served as DNS answers, and host names never identify a device for policy rules.
-- **Built-in `[[router]]` integrations:** today TelltaleDNS supports `unifi`, `opnsense`, `mikrotik`, and `fritzbox` ([Supported routers](running.md#supported-routers)). There is no OpenWrt router integration.
+- **mDNS (`[clients] mdns = true`):** listens passively on UDP port 5353 for `<name>.local` announcements from phones, speakers, printers, and NAS devices on the LAN ([Names devices announce (mDNS)](running/routers.md#names-devices-announce-mdns); requires a restart when changed). mDNS names label devices in the UI and query log only—they are not served as DNS answers, and host names never identify a device for policy rules.
+- **Built-in `[[router]]` integrations:** today TelltaleDNS supports `unifi`, `opnsense`, `mikrotik`, and `fritzbox` ([Supported routers](running/routers.md#supported-routers)). There is no OpenWrt router integration.
 - **`dnsmasq`'s lease file on this router (`[[dnsmasq_leases]]`):** the node reads the file itself, with no token and no script, and names devices from it ([Names from dnsmasq's lease file](#names-from-dnsmasqs-lease-file)).
 
 What is **not** available:
@@ -501,7 +501,7 @@ Things to know:
 
 ## Updating
 
-The web UI does not replace the binary itself: it can only ask a root update service to ([Versions and updates](running.md#versions-and-updates)), and that service is a systemd unit that OpenWrt does not have. It checks the signed `releases.json` for your channel once a day and shows an update badge when a newer build exists (turn this off with `[updates] check = false`; through an egress proxy, set `[outbound] proxy`).
+The web UI does not replace the binary itself: it can only ask a root update service to ([Versions and updates](running/install-and-operate.md#versions-and-updates)), and that service is a systemd unit that OpenWrt does not have. It checks the signed `releases.json` for your channel once a day and shows an update badge when a newer build exists (turn this off with `[updates] check = false`; through an egress proxy, set `[outbound] proxy`).
 
 Because OpenWrt runs the static binary directly, TelltaleDNS detects the install type as `native`, so **Settings → System → Version and updates** displays `sudo telltale self-update --restart` (and may add a line about the update service and an `install.sh` command, for nodes installed with it: ignore that line here). **Do not use `telltale self-update` on OpenWrt:**
 
@@ -511,7 +511,7 @@ Because OpenWrt runs the static binary directly, TelltaleDNS detects the install
 
 To upgrade safely on OpenWrt:
 
-1. Read the [release notes](https://github.com/paimonsoror/telltaledns/releases) for any configuration changes (releases before 1.0 can still change keys) and take a backup if desired (`telltale backup create -c /etc/telltale/telltale.toml -o router.ttbk`; [Backups and moving to a new machine](running.md#backups-and-moving-to-a-new-machine)).
+1. Read the [release notes](https://github.com/paimonsoror/telltaledns/releases) for any configuration changes (releases before 1.0 can still change keys) and take a backup if desired (`telltale backup create -c /etc/telltale/telltale.toml -o router.ttbk`; [Backups and moving to a new machine](running/install-and-operate.md#backups-and-moving-to-a-new-machine)).
 2. Download and verify the new release binary (`SHA256SUMS` and `SHA256SUMS.minisig`) on a workstation as in [Installing the binary](#installing-the-binary).
 3. Copy the new binary to the router alongside the existing one (or onto USB storage if flash is tight):
    ```sh
