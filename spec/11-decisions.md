@@ -6911,3 +6911,23 @@ REQ: CLU-007, CLU-002, AGT-011, OBS-028.
 - *Amends ADR-285 (Accepted):* the number in its decision 1 is 16.40 once this ADR is accepted.
 
 REQ: NFR-001, OPS-001.
+
+## ADR-305 — A switch per kind of device anomaly finding and a floor for volume findings, shared by the cluster (Proposed)
+
+**Context:** OBS-013, OBS-038, ADR-043, ADR-161, ADR-186, ADR-292; GitHub issue #237. The volume detectors compare a device with its own baseline for the hour of the day; a device that is off at night has a near-empty baseline, so its start-up is a finding. The only remedy was a mute (recorded, listed, not counted; per device), and the engine's minimums of 300 and 200 queries per hour were fixed in code. `[telemetry.anomaly]` was node-local and not editable through the API.
+
+**Decision:**
+1. `[telemetry.anomaly] disabled_kinds` (list of kinds, default empty) and `volume_floor` (0 to 65,535, default 0).
+2. A switched-off kind creates no finding (no list entry, no counter, no rhythm strip): six kinds are dropped in `Engine::push`, and beacon and chatty loop (which keep an "already reported" flag and a rhythm strip) are skipped before the finding is made. A `rate_spike` or `domain_volume` with `observed < volume_floor` is dropped in `push`; the effective minimum is the larger of the built-in 300 / 200 and the floor. Baselines and the "explained" accounting are unaffected, so a switch removes that kind's findings and changes no other, and a floor only removes findings; a domain finding the floor drops still explains its rate spike.
+3. The two keys are shared by the cluster as a carve-out of the node-local `[telemetry]` (ADR-292's precedent): both together, only when either is non-default; a primary at defaults sends nothing, so a replica's own file values stay; each node keeps running its own engine.
+4. One singleton, `PUT/DELETE /api/v1/anomaly-settings/default`, administrators only and never for agent tools; a PUT replaces both keys; applied live.
+5. Findings recorded before a switch stay listed, counted and acknowledgeable, marked `kindDisabled` (computed by the answering node).
+6. `telltale_anomaly_kind_enabled{kind}` and `telltale_anomaly_volume_floor`.
+7. A mute stays the narrow tool; there is still no mute for everyone.
+8. Only `enabled` of `[telemetry.anomaly]` is a change that needs a restart; the reload no longer says so for the other keys.
+
+**Alternatives:** per-kind sigma and a baseline floor (no added reach for these baselines: about 2.5 to 3 x B); a per-kind table (`kinds.<kind>.enabled`) (more settings for one bit); a mute for everyone (rejected by ADR-161); skipping evaluation inside each detector (state would diverge, replays and re-enabling get harder); learning floored hours into the baseline (changes "state identical" and a default); a read tool for the entry (the config resource already reads it).
+
+**Consequences:** a 0.13 node refuses a file naming the keys and ignores the shared ones; upgrade every node before setting the keys in files or `config:`; the UI card is last and droppable; a switched-off kind and a quiet kind look alike in the counters, so the gauge and the finding mark tell them apart. Amends ADR-161 (the way to switch a detector off).
+
+REQ: OBS-047, OBS-013, OBS-038, CLU-003.
