@@ -1,0 +1,8 @@
+<svg viewBox="0 0 320 150" role="img" width="320"><title>A time written as a date, a time and an offset, checked against the calendar</title>
+<rect x="10" y="40" width="96" height="30" rx="8" class="svg-box"/><text x="58" y="60" text-anchor="middle" class="svg-mono">2026-12-20</text>
+<rect x="110" y="40" width="30" height="30" rx="8" class="svg-box"/><text x="125" y="60" text-anchor="middle" class="svg-mono">T</text>
+<rect x="144" y="40" width="96" height="30" rx="8" class="svg-box"/><text x="192" y="60" text-anchor="middle" class="svg-mono">07:11:26</text>
+<rect x="244" y="40" width="66" height="30" rx="8" class="svg-ok" opacity=".8"/><text x="277" y="60" text-anchor="middle" fill="#fff" font-size="12" font-weight="700">Z</text>
+<text x="10" y="100" class="svg-sub">a day or offset that does not exist is refused,</text>
+<text x="10" y="118" class="svg-sub">not read as another time</text>
+</svg>

@@ -275,6 +275,18 @@
       ],
       "summary": "A Kubernetes workload counts in the analytics under one key, whichever pods ask: an address inside 100::/64, which is set aside for discarding traffic and never routes, so a key can't be mistaken for a real device. The query log keeps each pod's own address.",
       "diagram": "rfc6666"
+    },
+    {
+      "rfc": "3339",
+      "title": "Date and time on the Internet: timestamps",
+      "status": "supported",
+      "reqs": [
+        "FLT-005",
+        "OBS-033",
+        "OBS-046"
+      ],
+      "summary": "Times in the API and the configuration are written this way: a date, a time and an offset. One reader checks them against the calendar, so a day or an offset that does not exist is refused instead of being read as another time (ADR-272). The last time a device was seen is one of them.",
+      "diagram": "rfc3339"
     }
   ]
 }
