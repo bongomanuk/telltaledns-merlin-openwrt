@@ -727,7 +727,55 @@ pub struct Explanation {
     /// isn't an upstream answer, or no CNAME in the answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_note: Option<String>,
+    /// REQ: OBS-048 (ADR-308) — what decided the filtering step for the asked name: `quick_rule`,
+    /// `schedule`, `list_rewrite`, `list`, `paused` or `none`. Absent when the query is answered
+    /// before filtering (refused, special, local) and for later steps (the group's AAAA filter, a
+    /// rewrite, a route), which `summary` and `route` say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+    /// REQ: OBS-048 (ADR-308) — the quick rule that decides, when `decidedBy` is `quick_rule`.
+    /// A rule that decides a name the answer points to (see `chain`) is not shown here: it
+    /// decides that hop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deciding_rule: Option<ExplainQuickRule>,
+    /// REQ: OBS-048 (ADR-308) — in a cluster, the node (and its site) that worked this answer
+    /// out: the cache, device recognition and site groups are per node. Absent on a standalone
+    /// node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluated_on: Option<ExplainNode>,
     pub notes: Vec<String>,
+}
+
+/// REQ: OBS-048 (ADR-308) — the quick rule that decides an explained name.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainQuickRule {
+    pub id: String,
+    /// `allow` or `block`.
+    pub action: String,
+    pub domain: String,
+    /// Device names, addresses and groups it applies to, as written; empty: everyone.
+    pub targets: Vec<String>,
+    pub note: Option<String>,
+    /// RFC 3339, when it stops applying; absent: never.
+    pub expires: Option<String>,
+    /// Seconds until it stops applying (0 once it has).
+    pub expires_in_seconds: Option<u64>,
+    /// RFC 3339, when it was made.
+    pub created: Option<String>,
+    /// `file` (read-only here) or `api`.
+    pub source: String,
+}
+
+/// REQ: OBS-048 (ADR-308) — where an explanation was worked out.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainNode {
+    /// The node's ID.
+    pub node: String,
+    /// The node's site, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
 }
 
 /// REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — one name a cached answer points to with a
@@ -829,6 +877,7 @@ pub struct ExplainFilter {
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
+#[allow(clippy::struct_excessive_bools)] // independent facts about one rule, as the wire format has them
 pub struct ExplainRule {
     pub list: String,
     /// `important_allow`, `important_block`, `allow`, or `block`.
@@ -847,8 +896,12 @@ pub struct ExplainRule {
     /// counted.
     #[serde(default)]
     pub shadow: bool,
-    /// This rule decides the query.
+    /// This rule decides the query: the first enabled match of the lists. See `overridden`.
     pub winner: bool,
+    /// REQ: OBS-048 (ADR-308) — the rule matches (and is the list's `winner`) but a step before
+    /// the lists, or a pause, supersedes it (`decidedBy`). `winner` is unchanged. Absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overridden: bool,
     /// Where the rule is in the list.
     pub lines: Vec<ExplainLine>,
 }

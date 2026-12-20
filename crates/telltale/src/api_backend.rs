@@ -1943,6 +1943,49 @@ impl ApiBackend {
         sites
     }
 
+    /// REQ: OBS-048 (ADR-308) — the quick rule that decided an explanation, with what the
+    /// configuration says about it now (`created`, `source`, the end as written).
+    fn deciding_rule_info(
+        &self,
+        q: crate::explain::QuickRuleRef,
+    ) -> telltale_api::model::ExplainQuickRule {
+        let now = unix_now_secs();
+        let listed = self.rules().into_iter().find(|r| r.id == q.id);
+        let expires = listed.as_ref().map_or_else(
+            || {
+                q.expires
+                    .and_then(|at| u64::try_from(at).ok())
+                    .map(|at| format_us(at.saturating_mul(1_000_000)))
+            },
+            |r| r.expires.clone(),
+        );
+        let expires_in_seconds = listed.as_ref().map_or_else(
+            || q.expires.map(|at| u64::try_from(at - now).unwrap_or(0)),
+            |r| r.expires_in_seconds,
+        );
+        telltale_api::model::ExplainQuickRule {
+            action: if q.allow { "allow" } else { "block" }.to_owned(),
+            created: listed.as_ref().and_then(|r| r.created.clone()),
+            source: listed
+                .as_ref()
+                .map_or_else(|| "api".to_owned(), |r| r.source.clone()),
+            id: q.id,
+            domain: q.domain,
+            targets: q.targets,
+            note: q.note,
+            expires,
+            expires_in_seconds,
+        }
+    }
+
+    /// REQ: OBS-048 (ADR-308) — in a cluster, the node (and site) that works an explanation out:
+    /// its cluster identity. Absent on a standalone node.
+    fn evaluated_on(&self) -> Option<telltale_api::model::ExplainNode> {
+        let c = self.src.cluster.as_ref()?;
+        let m = &c.identity.meta;
+        Some(explain_node(&m.node_id, &m.site))
+    }
+
     /// This node's own site (else its ID; empty outside a cluster).
     fn own_site(&self) -> String {
         self.src.cluster.as_ref().map_or_else(String::new, |c| {
@@ -1953,6 +1996,14 @@ impl ApiBackend {
                 m.site.clone()
             }
         })
+    }
+}
+
+/// REQ: OBS-048 (ADR-308) — the node and site an explanation names (`site` empty: none).
+fn explain_node(node: &str, site: &str) -> telltale_api::model::ExplainNode {
+    telltale_api::model::ExplainNode {
+        node: node.to_owned(),
+        site: (!site.is_empty()).then(|| site.to_owned()),
     }
 }
 
@@ -2991,6 +3042,10 @@ impl Backend for ApiBackend {
         // REQ: FLT-013 (ADR-246, GitHub issue #152) — live answer records from local data or
         // this node's cache.
         let records = self.explain_records(&e.name, e.qtype, e.outcome, &e.client.groups, e.view);
+        // REQ: OBS-048 (ADR-308) — what decided the filtering step, and the quick rule when one did.
+        let decided = e.decided_by;
+        let deciding_rule = e.deciding_rule.map(|q| self.deciding_rule_info(q));
+        let evaluated_on = self.evaluated_on();
         Ok(Explanation {
             name: e.name,
             qtype: qtype_name(e.qtype),
@@ -3027,6 +3082,9 @@ impl Backend for ApiBackend {
                     .rules
                     .into_iter()
                     .map(|r| ExplainRule {
+                        // REQ: OBS-048 (ADR-308) — a match that an earlier step supersedes; `winner`
+                        // keeps its meaning.
+                        overridden: crate::explain::overridden(decided, &r),
                         // REQ: OBS-018 (T11.5)
                         shadow: cfg.list.iter().any(|l| {
                             l.name.as_str() == r.list && l.mode == telltale_config::ListMode::Shadow
@@ -3070,6 +3128,9 @@ impl Backend for ApiBackend {
                 })
                 .collect(),
             chain_note: e.chain_note,
+            decided_by: decided.map(|d| d.label().to_owned()),
+            deciding_rule,
+            evaluated_on,
             notes: e.notes,
         })
     }
@@ -12164,3 +12225,9 @@ mod credentials_tests;
 #[cfg(test)]
 #[path = "api_backend_failover_test_tests.rs"]
 mod failover_test_tests;
+
+// REQ: FLT-018, OBS-048 (ADR-308) — a short rule from the query log's form is kept or ended by id,
+// and Explain names the quick rule that decides, through the real routes.
+#[cfg(test)]
+#[path = "api_backend_quick_rule_tests.rs"]
+mod quick_rule_tests;

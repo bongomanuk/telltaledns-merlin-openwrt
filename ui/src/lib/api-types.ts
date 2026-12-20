@@ -1871,7 +1871,12 @@ export interface paths {
          * Explain a decision.
          * @description Why `name` is or isn't blocked for a client: how the client is identified, its groups,
          *     every matching rule in every list (with the list line), which rule decides, and where the
-         *     query would be forwarded. Example: `GET /api/v1/explain?name=ads.example.com&client=192.168.1.20`.
+         *     query would be forwarded. The verdict is the one the server would give now, not the one it
+         *     gave when a query was logged. `decidedBy` says what decided the filtering step (a quick rule,
+         *     a schedule, a list rewrite, a list, a pause or nothing); a list rule marked `overridden`
+         *     matches but something earlier decides, and `decidingRule` is the quick rule that does. In a
+         *     cluster `evaluatedOn` names the node (and site) that worked the answer out.
+         *     Example: `GET /api/v1/explain?name=ads.example.com&client=192.168.1.20`.
          */
         get: operations["explain"];
         put?: never;
@@ -6329,6 +6334,34 @@ export interface components {
             line: number;
             text: string;
         };
+        /** @description REQ: OBS-048 (ADR-308) — where an explanation was worked out. */
+        ExplainNode: {
+            /** @description The node's ID. */
+            node: string;
+            /** @description The node's site, when it has one. */
+            site?: string | null;
+        };
+        /** @description REQ: OBS-048 (ADR-308) — the quick rule that decides an explained name. */
+        ExplainQuickRule: {
+            /** @description `allow` or `block`. */
+            action: string;
+            /** @description RFC 3339, when it was made. */
+            created?: string | null;
+            domain: string;
+            /** @description RFC 3339, when it stops applying; absent: never. */
+            expires?: string | null;
+            /**
+             * Format: int64
+             * @description Seconds until it stops applying (0 once it has).
+             */
+            expiresInSeconds?: number | null;
+            id: string;
+            note?: string | null;
+            /** @description `file` (read-only here) or `api`. */
+            source: string;
+            /** @description Device names, addresses and groups it applies to, as written; empty: everyone. */
+            targets: string[];
+        };
         ExplainRoute: {
             /** @description Upstream group. */
             group: string;
@@ -6356,6 +6389,11 @@ export interface components {
             list: string;
             /** @description The listed name that matched. */
             name?: string | null;
+            /**
+             * @description REQ: OBS-048 (ADR-308) — the rule matches (and is the list's `winner`) but a step before
+             *     the lists, or a pause, supersedes it (`decidedBy`). `winner` is unchanged. Absent when false.
+             */
+            overridden?: boolean;
             /** @description `subtree`, `exact`, or `subdomains`. */
             scope?: string | null;
             /**
@@ -6365,7 +6403,7 @@ export interface components {
             shadow?: boolean;
             /** @description `important_allow`, `important_block`, `allow`, or `block`. */
             tier: string;
-            /** @description This rule decides the query. */
+            /** @description This rule decides the query: the first enabled match of the lists. See `overridden`. */
             winner: boolean;
         };
         /** @description REQ: FLT-017 — a pod address's workload in an explanation. */
@@ -6396,6 +6434,15 @@ export interface components {
              */
             chainNote?: string | null;
             client: components["schemas"]["ExplainClient"];
+            /**
+             * @description REQ: OBS-048 (ADR-308) — what decided the filtering step for the asked name: `quick_rule`,
+             *     `schedule`, `list_rewrite`, `list`, `paused` or `none`. Absent when the query is answered
+             *     before filtering (refused, special, local) and for later steps (the group's AAAA filter, a
+             *     rewrite, a route), which `summary` and `route` say.
+             */
+            decidedBy?: string | null;
+            decidingRule?: components["schemas"]["ExplainQuickRule"] | null;
+            evaluatedOn?: components["schemas"]["ExplainNode"] | null;
             filter?: components["schemas"]["ExplainFilter"] | null;
             name: string;
             notes: string[];

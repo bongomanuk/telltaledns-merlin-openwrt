@@ -5499,7 +5499,7 @@
           "queries"
         ],
         "summary": "Explain a decision.",
-        "description": "Why `name` is or isn't blocked for a client: how the client is identified, its groups,\nevery matching rule in every list (with the list line), which rule decides, and where the\nquery would be forwarded. Example: `GET /api/v1/explain?name=ads.example.com&client=192.168.1.20`.",
+        "description": "Why `name` is or isn't blocked for a client: how the client is identified, its groups,\nevery matching rule in every list (with the list line), which rule decides, and where the\nquery would be forwarded. The verdict is the one the server would give now, not the one it\ngave when a query was logged. `decidedBy` says what decided the filtering step (a quick rule,\na schedule, a list rewrite, a list, a pause or nothing); a list rule marked `overridden`\nmatches but something earlier decides, and `decidingRule` is the quick rule that does. In a\ncluster `evaluatedOn` names the node (and site) that worked the answer out.\nExample: `GET /api/v1/explain?name=ads.example.com&client=192.168.1.20`.",
         "operationId": "explain",
         "parameters": [
           {
@@ -19301,6 +19301,89 @@
           }
         }
       },
+      "ExplainNode": {
+        "type": "object",
+        "description": "REQ: OBS-048 (ADR-308) — where an explanation was worked out.",
+        "required": [
+          "node"
+        ],
+        "properties": {
+          "node": {
+            "type": "string",
+            "description": "The node's ID."
+          },
+          "site": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The node's site, when it has one."
+          }
+        }
+      },
+      "ExplainQuickRule": {
+        "type": "object",
+        "description": "REQ: OBS-048 (ADR-308) — the quick rule that decides an explained name.",
+        "required": [
+          "id",
+          "action",
+          "domain",
+          "targets",
+          "source"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "`allow` or `block`."
+          },
+          "created": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "RFC 3339, when it was made."
+          },
+          "domain": {
+            "type": "string"
+          },
+          "expires": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "RFC 3339, when it stops applying; absent: never."
+          },
+          "expiresInSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Seconds until it stops applying (0 once it has).",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "type": "string",
+            "description": "`file` (read-only here) or `api`."
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Device names, addresses and groups it applies to, as written; empty: everyone."
+          }
+        }
+      },
       "ExplainRoute": {
         "type": "object",
         "required": [
@@ -19360,6 +19443,10 @@
             ],
             "description": "The listed name that matched."
           },
+          "overridden": {
+            "type": "boolean",
+            "description": "REQ: OBS-048 (ADR-308) — the rule matches (and is the list's `winner`) but a step before\nthe lists, or a pause, supersedes it (`decidedBy`). `winner` is unchanged. Absent when false."
+          },
           "scope": {
             "type": [
               "string",
@@ -19377,7 +19464,7 @@
           },
           "winner": {
             "type": "boolean",
-            "description": "This rule decides the query."
+            "description": "This rule decides the query: the first enabled match of the lists. See `overridden`."
           }
         }
       },
@@ -19442,6 +19529,35 @@
           },
           "client": {
             "$ref": "#/components/schemas/ExplainClient"
+          },
+          "decidedBy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "REQ: OBS-048 (ADR-308) — what decided the filtering step for the asked name: `quick_rule`,\n`schedule`, `list_rewrite`, `list`, `paused` or `none`. Absent when the query is answered\nbefore filtering (refused, special, local) and for later steps (the group's AAAA filter, a\nrewrite, a route), which `summary` and `route` say."
+          },
+          "decidingRule": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ExplainQuickRule",
+                "description": "REQ: OBS-048 (ADR-308) — the quick rule that decides, when `decidedBy` is `quick_rule`.\nA rule that decides a name the answer points to (see `chain`) is not shown here: it\ndecides that hop."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "evaluatedOn": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ExplainNode",
+                "description": "REQ: OBS-048 (ADR-308) — in a cluster, the node (and its site) that worked this answer\nout: the cache, device recognition and site groups are per node. Absent on a standalone\nnode."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "filter": {
             "oneOf": [

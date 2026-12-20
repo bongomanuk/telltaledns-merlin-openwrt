@@ -666,6 +666,26 @@ for _ in $(seq 50); do [ "$(q 25302 x.qr1.e2e.test)" != 0.0.0.0 ] && break; slee
 [ "$(q 25302 x.qr1.e2e.test)" != 0.0.0.0 ] || fail "the removed quick rule still blocks on the replica"
 echo "ok"
 
+echo "== a 5-minute quick rule made on the replica has one end on both nodes, and ends at once when asked (FLT-018, ADR-308)"
+code=$(curl -s -o "$E/rule5.json" -w '%{http_code}' -b "$E/rjar" -X PUT -H "x-csrf-token: $CSRF" \
+  -H 'content-type: application/json' -d '{"action":"allow","domain":"qr5.e2e.test","forMinutes":5,"note":"cluster e2e short"}' \
+  "$RAPI/api/v1/rules/e2e-short")
+[ "$code" = 200 ] || fail "a 5-minute quick rule on the replica wasn't forwarded ($code: $(cat "$E/rule5.json"))"
+end_of() { curl -sf -b "$2" "$1/api/v1/rules" | field 'next((r.get("expires") or "" for r in d["items"] if r["id"] == "e2e-short"), "")'; }
+pend=""; rend=""
+for _ in $(seq 50); do
+  pend=$(end_of "$API" "$E/jar"); rend=$(end_of "$RAPI" "$E/rjar")
+  [ -n "$pend" ] && [ "$pend" = "$rend" ] && break
+  sleep 0.1
+done
+[ -n "$pend" ] || fail "the 5-minute rule has no end on the primary"
+[ "$pend" = "$rend" ] || fail "the 5-minute rule's end differs between the primary ($pend) and the replica ($rend)"
+code=$(curl -s -o /dev/null -w '%{http_code}' -b "$E/rjar" -X DELETE -H "x-csrf-token: $CSRF" "$RAPI/api/v1/rules/e2e-short")
+[ "$code" = 200 ] || fail "ending the 5-minute rule through the replica answered $code"
+for _ in $(seq 50); do [ -z "$(end_of "$API" "$E/jar")" ] && break; sleep 0.1; done
+[ -z "$(end_of "$API" "$E/jar")" ] || fail "the ended 5-minute rule is still listed on the primary"
+echo "ok"
+
 echo "== the Cache page lists every node's cache (T6.15)"
 # The federated backend once lacked this read: the table came back empty on clustered nodes.
 nodes=$(curl -sf -b "$E/rjar" "$RAPI/api/v1/cache/entries?limit=5" | field 'len([n for n in d["items"] if n.get("makeup") is not None and not n.get("error")])')

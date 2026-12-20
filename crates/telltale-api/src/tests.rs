@@ -411,6 +411,9 @@ impl Backend for Fake {
             records: Vec::new(),
             chain: Vec::new(),
             chain_note: None,
+            decided_by: None,
+            deciding_rule: None,
+            evaluated_on: None,
             notes: Vec::new(),
         })
     }
@@ -10463,4 +10466,51 @@ async fn obs_010_telemetry_sink_routes_enforce_admin_redaction_and_gitops() {
     let (s, _, _) = send(&git_app, test_git).await;
     // Fake backend returns 503 unavailable (proving it was NOT blocked by 403 or 409 gitops_managed).
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// REQ: OBS-048 (ADR-308) — the new explanation fields are additive: a rule that is not overridden,
+/// and an explanation with no deciding rule, deciding step or node, serialize as they did; the new
+/// fields show up (camelCase) only when set.
+#[test]
+fn obs_048_the_new_explain_fields_are_additive() {
+    use crate::model::{ExplainNode, ExplainQuickRule, ExplainRule};
+    let rule = |overridden| ExplainRule {
+        list: "ads".into(),
+        tier: "block".into(),
+        kind: "domain".into(),
+        scope: None,
+        name: None,
+        enabled: true,
+        shadow: false,
+        winner: true,
+        overridden,
+        lines: Vec::new(),
+    };
+    let plain = serde_json::to_value(rule(false)).unwrap();
+    assert!(plain.get("overridden").is_none(), "{plain}");
+    assert_eq!(plain["winner"], true, "{plain}");
+    let marked = serde_json::to_value(rule(true)).unwrap();
+    assert_eq!(marked["overridden"], true, "{marked}");
+    assert_eq!(marked["winner"], true, "winner is not cleared: {marked}");
+
+    let node = serde_json::to_value(ExplainNode {
+        node: "n1".into(),
+        site: None,
+    })
+    .unwrap();
+    assert_eq!(node, serde_json::json!({"node": "n1"}));
+    let q = serde_json::to_value(ExplainQuickRule {
+        id: "r-1".into(),
+        action: "allow".into(),
+        domain: "example.com".into(),
+        targets: vec!["tv".into()],
+        note: None,
+        expires: Some("2030-01-01T00:00:00Z".into()),
+        expires_in_seconds: Some(300),
+        created: None,
+        source: "api".into(),
+    })
+    .unwrap();
+    assert_eq!(q["expiresInSeconds"], 300, "{q}");
+    assert!(q.get("createdBy").is_none(), "{q}");
 }
