@@ -291,6 +291,25 @@ mod tests {
         NameBuf::from_presentation(s).unwrap()
     }
 
+    // REQ: DNS-023 (RFC 4592, RFC 8020) — the parent of a wildcard is an empty non-terminal: it
+    // exists with no data (NODATA, not NXDOMAIN), in the scan and in the precomputed set alike.
+    #[test]
+    fn dns_023_the_parent_of_a_wildcard_is_an_empty_non_terminal() {
+        let mut d = LocalData::default();
+        d.add("*.apps.home.example", "A", "192.0.2.1", 60).unwrap();
+        let set = d.ancestors();
+        for exists in ["apps.home.example", "home.example", "example"] {
+            let q = nb(exists);
+            assert!(d.has_below(&q), "{exists} exists");
+            assert!(set.contains(q.as_wire()), "{exists} is in the set");
+        }
+        for absent in ["other.home.example", "x.apps.home.example"] {
+            let q = nb(absent);
+            assert!(!d.has_below(&q), "{absent} does not");
+            assert!(!set.contains(q.as_wire()), "{absent} is not in the set");
+        }
+    }
+
     // REQ: DNS-023 — the set of ancestors answers exactly what `has_below` finds by scanning.
     #[test]
     fn dns_023_ancestors_equal_has_below() {
@@ -381,6 +400,39 @@ mod tests {
             0,
             "no A answer: NODATA ({len} bytes)"
         );
+    }
+
+    // REQ: DNS-023 — a static record wins by name: a cluster name the zone's own records already
+    // hold (of any type) is not used and is counted; the names beside it stay.
+    #[test]
+    fn dns_023_a_static_record_wins_by_name() {
+        let base = static_data(&[("nas.home.example", "TXT", "mine")]);
+        let names = vec![
+            name("nas.home.example", "192.0.2.1"),
+            name("app.home.example", "192.0.2.2"),
+        ];
+        let v = merge(&base, 60, &names, true);
+        assert_eq!((v.hidden, v.names), (1, 1));
+        let mut buf = [0u8; 512];
+        let n = telltale_proto::build_query(
+            &mut buf,
+            1,
+            &nb("nas.home.example"),
+            telltale_proto::rtype::A,
+            1,
+            false,
+            None,
+        )
+        .unwrap();
+        let q = telltale_proto::parse_query(&buf[..n]).unwrap();
+        let mut out = [0u8; 512];
+        v.data.answer(&q, &mut out, None).unwrap();
+        assert_eq!(
+            u16::from_be_bytes([out[6], out[7]]),
+            0,
+            "NODATA, not the cluster A"
+        );
+        assert!(v.data.holds(&nb("app.home.example")));
     }
 
     // REQ: DNS-023 — a zone key is ready only by a complete table that carries it, and stays so;

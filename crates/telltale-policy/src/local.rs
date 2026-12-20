@@ -372,11 +372,15 @@ impl LocalData {
         false
     }
 
-    /// REQ: DNS-023 — every proper label-boundary suffix of every owner (the root included): the
-    /// names for which [`Self::has_below`] is true, computed once so a query asks a set.
+    /// REQ: DNS-023 — every proper label-boundary suffix of every owner (the root included), and
+    /// the parent of every wildcard (an empty non-terminal, RFC 4592, RFC 8020): the names for
+    /// which [`Self::has_below`] is true, computed once so a query asks a set.
     #[must_use]
     pub fn ancestors(&self) -> std::collections::HashSet<Box<[u8]>> {
         let mut set = std::collections::HashSet::new();
+        for k in self.wildcard.keys() {
+            set.insert(k.clone());
+        }
         for k in self.exact.keys().chain(self.wildcard.keys()) {
             let mut pos = 0;
             while pos < k.len() && k[pos] != 0 {
@@ -391,9 +395,13 @@ impl LocalData {
         set
     }
 
-    /// REQ: DNS-018 — some name below `name` has records (an empty non-terminal exists).
+    /// REQ: DNS-018 — some name below `name` has records (an empty non-terminal exists), and so
+    /// does the parent of a wildcard (`*.W` makes `W` a name, with no data of its own).
     pub fn has_below(&self, name: &NameBuf) -> bool {
         let suffix = name.as_wire();
+        if self.wildcard.contains_key(suffix) {
+            return true;
+        }
         self.exact.keys().chain(self.wildcard.keys()).any(|k| {
             k.len() > suffix.len() && k.ends_with(suffix) && {
                 // `suffix` must start on a label boundary of `k`.
