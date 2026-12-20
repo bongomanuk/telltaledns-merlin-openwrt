@@ -5652,23 +5652,32 @@ test('flt_005 a viewer sees no quick rule form on the Why drawer of a client ID 
   }
 });
 
-// REQ: FLT-005 (ADR-245, GitHub issue #151) — one-click Allow on a blocked query log row creates a
-// global allow rule with inline confirmation and one-click Undo.
-test('flt_005 one-click Allow and Undo on a blocked query log row', async () => {
+// REQ: FLT-018, FLT-005 (ADR-308, ADR-245, GitHub issue #151) — Allow… on a blocked query log row opens the quick rule form in the
+// drawer and writes nothing; Save makes a rule for the one device, for an hour, not for everyone (replaces the one-click Allow and
+// Undo of ADR-245).
+test('flt_018 Allow… on a blocked query log row opens the form and the server stores nothing until Save', async () => {
   await removeRules();
   // Leave /queries first so the drawer left open by the preceding client-ID test unmounts.
   await page.goto('/#/');
   await page.goto('/#/queries?status=blocked&name=ads.e2e.test&match=exact');
   const allowBtn = page.getByTestId('quick-allow').first();
   await expect(allowBtn).toBeVisible();
+  await expect(allowBtn).toHaveText('Allow…');
   await allowBtn.click();
-  await expect(page.getByTestId('quick-allowed').first()).toBeVisible();
-  const notice = page.getByTestId('quick-allow-notice');
-  await expect(notice).toBeVisible();
-  expect((await rulesNow()).some((r) => r.action === 'allow' && r.devices.length === 0 && r.groups.length === 0)).toBe(true);
-  await notice.getByRole('button', { name: 'Undo' }).click();
-  await expect(notice).toBeHidden();
-  expect(await rulesNow()).toEqual([]);
+  const form = page.getByTestId('quick-rule-form');
+  await expect(form).toBeVisible();
+  await expect(page.getByTestId('quick-allow-notice')).toHaveCount(0);
+  await expect(page.getByTestId('quick-allowed')).toHaveCount(0);
+  await page.waitForTimeout(500);
+  expect(await rulesNow(), 'nothing is stored by the click').toEqual([]);
+  await expect(form.getByRole('combobox', { name: 'Applies to' })).toHaveValue('device');
+  await form.getByRole('button', { name: 'Save rule' }).click();
+  await expect(page.getByTestId('quick-rule-saved')).toBeVisible();
+  const made = await rulesNow();
+  expect(made).toHaveLength(1);
+  expect(made[0].action).toBe('allow');
+  expect(made[0].devices.length, 'a rule for one device, not for everyone').toBe(1);
+  await removeRules();
 });
 
 // REQ: OBS-003 (ADR-244, GitHub issue #161) — multi-day query log shows day separators, respects

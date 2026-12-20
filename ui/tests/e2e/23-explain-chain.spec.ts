@@ -1,10 +1,10 @@
-// REQ: FLT-007, FLT-013, FLT-005 (ADR-291, ADR-245, GitHub issue #230) — Explain lists the names the cached answer points to, and
-// the query log's Explain & rule drawer allows the blocked one by name. A name allowed by a quick rule can still fail because a name
-// its answer points to (a CNAME target) is blocked: the log row says `cname`, its own Allow would allow the wrong name, so its button
-// is "Which name?", which opens the drawer; the drawer's "Names it points to" shows the blocked name with "Allow {name} for everyone"
-// (a global quick allow of that name, with Undo). In the browser against the real server (the admin 1-ui.spec.ts leaves): the
-// query log's rows and the explanation's chain are made by the test (a one-node test server has no list that blocks a target);
-// the rule is written and removed through the real routes. Expects the state 1-ui.spec.ts leaves (the admin).
+// REQ: FLT-007, FLT-013, FLT-005, FLT-018 (ADR-291, ADR-245, ADR-308, GitHub issue #230) — Explain lists the names the cached answer
+// points to, and the query log's Explain & rule drawer offers the blocked one by name. A name allowed by a quick rule can still fail
+// because a name its answer points to (a CNAME target) is blocked: the log row says `cname`, its own Allow… would allow the wrong
+// name, so its button is "Which name?", which opens the drawer; the drawer's "Names it points to" shows the blocked name with
+// "Allow {name}…", which opens the quick rule form for that name and writes nothing (27-allow-drawer.spec.ts covers the form's
+// flow). In the browser against the real server (the admin 1-ui.spec.ts leaves): the query log's rows and the explanation's chain
+// are made by the test (a one-node test server has no list that blocks a target). Expects the state 1-ui.spec.ts leaves (the admin).
 import { expect, test, type Page } from '@playwright/test';
 import { failOnPageErrors } from './page-errors';
 
@@ -85,7 +85,7 @@ test('flt_007 a cname row opens the drawer, which names the blocked name and all
   const which = tr.getByTestId('quick-allow-cname');
   await expect(which).toHaveText('Which name?');
   await expect(tr.locator('td[title]').filter({ hasText: 'cname' })).toHaveAttribute('title', /a name this one points to is blocked/);
-  // Another blocked row keeps its one-click Allow.
+  // Another blocked row keeps its Allow… button.
   await expect(page.locator('table.log tbody tr', { hasText: PLAIN }).getByTestId('quick-allow')).toBeVisible();
   await which.click();
   const chain = page.getByTestId('explain-chain');
@@ -96,18 +96,12 @@ test('flt_007 a cname row opens the drawer, which names the blocked name and all
   await expect(page.getByTestId('explain-hop').nth(2)).toContainText('an earlier name already blocks the answer');
   // The summary leads with the blocked name.
   await expect(page.locator('.explain .notice')).toContainText(`the name it points to, ${TARGET}, is blocked by list ads`);
-  // The button names the target; it allows that name, for everyone, and Undo takes the rule away.
+  // The button names the target and opens the form for it: nothing is written by the click.
   const allow = chain.getByTestId('chain-allow');
-  await expect(allow).toHaveText(`Allow ${TARGET} for everyone`);
+  await expect(allow).toHaveText(`Allow ${TARGET}…`);
   await expect(chain.getByTestId('chain-allow')).toHaveCount(1);
   await allow.click();
-  await expect(chain.getByTestId('chain-allowed')).toBeVisible();
-  const made = (await rules(page)).filter((r) => r.domain === TARGET);
-  expect(made).toHaveLength(1);
-  expect(made[0].action).toBe('allow');
-  await expect(chain.getByTestId('chain-allowed-hint')).toHaveText('Explain again to see the new result');
-  await chain.getByRole('button', { name: `Undo allowing ${TARGET}`, exact: true }).click();
-  await expect(chain.getByTestId('chain-allow')).toBeVisible();
+  await expect(page.getByTestId('quick-rule-form').getByRole('textbox', { name: 'Domain' })).toHaveValue(TARGET);
   expect((await rules(page)).length).toBe(before);
 });
 
@@ -148,7 +142,7 @@ test('flt_007 the Explain page lists the names it points to, without an Allow', 
   await expect(page.getByTestId('chain-allow')).toHaveCount(0);
 });
 
-test('flt_007 a refused Allow shows its error inside the drawer, not only behind it', async ({ page }) => {
+test('flt_007 a refused save of the chain\'s rule shows its error inside the drawer', async ({ page }) => {
   await signIn(page);
   await stubLog(page);
   await stubExplain(page, blockedChain);
@@ -162,10 +156,11 @@ test('flt_007 a refused Allow shows its error inside the drawer, not only behind
   await page.locator('table.log tbody tr', { hasText: ASKED }).getByTestId('quick-allow-cname').click();
   const drawer = page.getByRole('dialog');
   await drawer.getByTestId('chain-allow').click();
+  await drawer.getByRole('button', { name: 'Save rule' }).click();
   await expect(drawer.getByRole('alert')).toContainText('stubbed refusal');
   // Nothing was allowed: the button is still there.
   await expect(drawer.getByTestId('chain-allow')).toBeVisible();
-  await expect(drawer.getByTestId('chain-allowed')).toHaveCount(0);
+  await expect(drawer.getByTestId('quick-rule-saved')).toHaveCount(0);
 });
 
 test('flt_007 a name written with an escape is not offered as a rule domain', async ({ page }) => {

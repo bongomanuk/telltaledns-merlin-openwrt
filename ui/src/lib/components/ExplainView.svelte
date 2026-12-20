@@ -9,16 +9,10 @@
   import T from '../i18n/T.svelte';
   const { t } = tr('explainView');
 
-  // REQ: FLT-005, FLT-007 (ADR-245, ADR-291) — `allow` is given where the caller may make rules (the query log's
-  // drawer): a blocked name the answer points to gets "Allow {name} for everyone", a global quick allow of that name,
-  // with its state and Undo kept by the page, keyed by the name.
-  let {
-    x,
-    allow,
-  }: {
-    x: S['Explanation'];
-    allow?: { busy: Record<string, boolean>; done: Record<string, string>; run: (domain: string) => void; undo: (domain: string, id: string) => void };
-  } = $props();
+  // REQ: FLT-005, FLT-007, FLT-018 (ADR-245, ADR-291, ADR-308) — `onallow` is given where the caller may make rules (the
+  // query log's drawer): a blocked name the answer points to gets "Allow {name}…", which opens the quick rule form for that
+  // name (the page's form: who and how long are chosen there), and writes nothing itself.
+  let { x, onallow }: { x: S['Explanation']; onallow?: (domain: string) => void } = $props();
 
   const tierLabel: Record<string, string> = {
     important_allow: t('allow (important)'),
@@ -56,11 +50,6 @@
     resolved: t('no rule applies'),
     not_checked: t('not checked'),
   };
-  const allowedRule = (domain: string) => allow?.done[domain];
-  function undoAllow(domain: string) {
-    const id = allow?.done[domain];
-    if (id) allow?.undo(domain, id);
-  }
   const chainBlocked = $derived(x.chain?.some((h) => h.outcome === 'blocked') ?? false);
   const showChain = $derived(!!x.chain?.length || (!!x.chainNote && (x.outcome === 'resolved' || x.outcome === 'allowed')));
 
@@ -196,15 +185,9 @@
                 <span class="mono" translate="no">{h.name} → {h.target}</span>
                 {#if h.outcome === 'blocked' && h.rule === 'quick'}
                   <a href="#/rules">{t('Quick rules')}</a>
-                {:else if h.outcome === 'blocked' && allow && !h.target.includes('\\')}
+                {:else if h.outcome === 'blocked' && onallow && !h.target.includes('\\')}
                   <!-- A name written with an escape (a backslash) is shown as it is, but is not sent as a rule's domain. -->
-                  {#if allowedRule(h.target)}
-                    <span class="badge ok" data-testid="chain-allowed">{t('Allowed')}</span>
-                    <button type="button" class="link" aria-label={t('Undo allowing {name}', { name: h.target })} onclick={() => undoAllow(h.target)}>{t('Undo')}</button>
-                    <span class="muted small" data-testid="chain-allowed-hint">{t('Explain again to see the new result')}</span>
-                  {:else}
-                    <button type="button" class="small" data-testid="chain-allow" disabled={!!allow.busy[h.target]} onclick={() => allow?.run(h.target)}>{allow.busy[h.target] ? t('Allowing…') : t('Allow {name} for everyone', { name: h.target })}</button>
-                  {/if}
+                  <button type="button" class="small" data-testid="chain-allow" onclick={() => onallow?.(h.target)}>{t('Allow {name}…', { name: h.target })}</button>
                 {/if}
               </div>
               {#if h.list || h.note}

@@ -1,6 +1,8 @@
 <script lang="ts">
   // REQ: API-005, OBS-007 — the query log: filters (kept in the URL), newest first, paging by
   // cursor, a stage-timing bar per row, and "Why?" (explain, FLT-013) in a drawer.
+  // REQ: FLT-018 (ADR-308) — Allow… and the chain button open the quick rule form in that drawer and
+  // write nothing: who and for how long are chosen there.
   import { api, type S } from '../lib/api';
   import { route, navigate } from '../lib/router.svelte';
   import { logDate, logDateTimeTz, logDayKey, logDayLabel, logTime, ms, num } from '../lib/format';
@@ -40,9 +42,8 @@
   const upstreamTip = t('The upstream whose answer was used');
   // REQ: FLT-005, FLT-013 (ADR-245, GitHub issue #151) — name tells operators both actions behind it.
   const whyText = t('Explain & rule');
-  const allowText = t('Allow');
-  const allowingText = t('Allowing…');
-  const allowedText = t('Allowed');
+  // REQ: FLT-018 (ADR-308) — the button opens the form, so it says so.
+  const allowText = t('Allow…');
   // REQ: FLT-007 (ADR-291, GitHub issue #230) — a cname row was blocked for a name its answer points to, not for its own.
   const cnameTip = t('a name this one points to is blocked; open Explain & rule to see which');
   const cnameText = t('Which name?');
@@ -142,14 +143,23 @@
   let live = $state(false);
   let why = $state<S['QueryRow'] | null>(null);
   let explained = $state<S['Explanation'] | null>(null);
-  // The configured devices, for the quick rule form's pre-fill: null until they have arrived.
-  let configured = $state<S['ClientInfo'][] | null>(null);
-  // REQ: FLT-005, FLT-006 (ADR-183, GitHub issue #95) — how the row's address is recognized now, as the
-  // naming dialog reads it: the MAC a device there could be named by, where it comes from, and whether
-  // several addresses share it, for the form's hint. Null when the read fails or leaves it out.
-  let recognition = $state<S['DeviceRecognition'] | null>(null);
   let whySeq = 0;
   let whyError = $state<unknown>(null);
+  // REQ: FLT-018 (ADR-308) — what the quick rule form starts with, taken once when the drawer has what it needs
+  // (the devices, and Explain's answer or its failure): a later explanation must not reset what is typed.
+  type Pre = ReturnType<typeof prefillOf> & { known: S['ClientInfo'][]; mac: string; macFrom: string; macShared: boolean };
+  let pre = $state<Pre | null>(null);
+  // Set by Allow… and the chain button: focus goes to the form's heading when it is there.
+  let wantForm = $state(false);
+  let formHead = $state<HTMLElement | undefined>();
+  let ruleDomain = $state('');
+  let formKey = $state(0);
+  // After a save, Keep or End now: whether this node has applied it yet ('' once it has or when it can't differ).
+  let lag = $state<'' | 'checking' | 'primary'>('');
+  let reSeq = 0;
+  /** A query log row with no usable address (privacy level 2 zeroes it) has nothing to explain. */
+  const unknownClient = (r: S['QueryRow']) => /^(::|0\.0\.0\.0)$/.test(r.client);
+  const noExplain = (r: S['QueryRow']) => !!r.byClientId || unknownClient(r);
 
   function query(): Record<string, string> {
     const q = route.params;
@@ -300,59 +310,97 @@
     else void load();
   }
 
-  async function explain(r: S['QueryRow']) {
+  async function explain(r: S['QueryRow'], toForm = false) {
     const mine = ++whySeq;
+    reSeq++;
     why = r;
     explained = null;
-    configured = null;
-    recognition = null;
+    pre = null;
     whyError = null;
-    // REQ: FLT-005, OBS-001 (ADR-231) — the row of a device recognized by client ID: the address in it may be a
-    // proxy's, so there is nothing to explain from it and no identity to read for it. Only the quick rule form
-    // (for the device, by its name) needs the configured devices, and only someone who makes rules sees it.
-    if (r.byClientId) {
-      if (can('operator')) {
-        void api
-          .clients(false)
-          .then((c) => c.items)
-          .catch(() => [] as S['ClientInfo'][])
-          .then((items) => {
-            if (mine === whySeq) configured = items;
-          });
-      }
-      return;
-    }
+    wantForm = toForm;
+    ruleDomain = '';
+    formKey++;
+    lag = '';
     // The configured devices are for the quick rule form, which only someone who makes rules sees:
     // asked beside the explanation (a read from every node that must not hold it up), and not at all
     // for anyone else. So is the address's identity, for its recognition: in a cluster that read asks
     // every node too, and only the recognition in it is this node's own. The form waits for both, so
     // its hint doesn't appear after the form does.
+    // REQ: FLT-005, OBS-001 (ADR-231) — the row of a device recognized by client ID: the address in it may be a
+    // proxy's, so there is nothing to explain from it and no identity to read for it.
+    const skip = noExplain(r);
     const devices = can('operator')
       ? Promise.all([
           api
             .clients(false)
             .then((c) => c.items)
             .catch(() => [] as S['ClientInfo'][]),
-          api
-            .identity(r.client)
-            .then((id) => id.recognition ?? null)
-            .catch(() => null),
+          skip
+            ? null
+            : api
+                .identity(r.client)
+                .then((id) => id.recognition ?? null)
+                .catch(() => null),
         ])
       : null;
-    try {
-      const x = await api.explain({ name: r.name, client: r.client, qtype: r.qtype });
-      if (mine === whySeq) explained = x;
-    } catch (e) {
-      if (mine === whySeq) whyError = e;
-      return;
+    if (!skip) {
+      try {
+        const x = await api.explain({ name: r.name, client: r.client, qtype: r.qtype });
+        if (mine === whySeq) explained = x;
+      } catch (e) {
+        // REQ: FLT-018 (ADR-308) — a failed explanation never takes the form away.
+        if (mine === whySeq) whyError = e;
+      }
     }
-    if (devices)
-      void devices.then(([items, rec]) => {
-        if (mine !== whySeq) return;
-        recognition = rec;
-        configured = items;
-      });
+    if (!devices) return;
+    const [items, rec] = await devices;
+    if (mine !== whySeq) return;
+    pre = { ...prefillOf(r, explained, items), known: items, mac: rec?.mac ?? '', macFrom: rec?.macFrom ?? '', macShared: rec?.macShared ?? false };
   }
+
+  /**
+   * REQ: FLT-018 (ADR-308) — asks Explain again after a rule was saved, kept or ended, so the drawer shows what it decides
+   * now. `id` is the saved rule (`gone`: it was ended); for a name the answer points to, `hop` is that name. A node of a
+   * cluster may not have applied the change yet: the old verdict stays, marked, and the check is repeated three times.
+   */
+  async function reexplain(id: string, gone = false, hop = '') {
+    const row = why;
+    if (!row || noExplain(row)) return;
+    const [mine, seq] = [++reSeq, whySeq];
+    lag = '';
+    for (const wait of [0, 1000, 2000, 4000]) {
+      if (wait) await new Promise((done) => setTimeout(done, wait));
+      if (mine !== reSeq || seq !== whySeq) return;
+      let x: S['Explanation'];
+      try {
+        x = await api.explain({ name: row.name, client: row.client, qtype: row.qtype });
+      } catch {
+        return;
+      }
+      if (mine !== reSeq || seq !== whySeq) return;
+      explained = x;
+      const seen = hop ? x.chain?.find((h) => h.target === hop)?.outcome !== 'blocked' : (x.decidingRule?.id === id) !== gone;
+      if (!x.evaluatedOn || seen) {
+        lag = '';
+        return;
+      }
+      lag = 'checking';
+    }
+    lag = 'primary';
+  }
+
+  // Allow {name}… on the chain: the same form, for that name.
+  function allowName(domain: string) {
+    ruleDomain = domain;
+    formKey++;
+    wantForm = true;
+  }
+  $effect(() => {
+    if (wantForm && pre && formHead) {
+      formHead.focus();
+      wantForm = false;
+    }
+  });
 
   /**
    * REQ: FLT-005, FLT-017 (issue #73) — what the quick rule form starts with. A rule can name a
@@ -370,16 +418,20 @@
    *   not that device;
    * - the address, with what the log shows for it as a label, not as the value.
    */
-  function prefillOf(row: S['QueryRow'], x: S['Explanation'], devices: S['ClientInfo'][]) {
-    const pod = x.client.workload ?? undefined;
+  function prefillOf(row: S['QueryRow'], x: S['Explanation'] | null, devices: S['ClientInfo'][]) {
+    // REQ: FLT-018 (ADR-308) — a device recognized by client ID starts by its name; a row with no recorded address
+    // starts empty, so a device is named (or everyone chosen) before Save.
+    if (row.byClientId) return { device: row.clientName ?? '', seenAs: '', workload: '', workloadFrom: '', group: row.group ?? '' };
+    if (unknownClient(row)) return { device: '', seenAs: '', workload: '', workloadFrom: '', group: '' };
+    const pod = x?.client.workload ?? undefined;
     const logged = row.clientName ?? '';
-    if (pod) {
+    if (pod && x) {
       return { device: row.client, seenAs: '', workload: pod.name, workloadFrom: pod.groupFrom, group: x.client.groups[0] ?? '' };
     }
-    const own = x.client.device ?? undefined;
+    const own = x?.client.device ?? undefined;
     const named = own
       ? undefined
-      : devices.find((d) => d.name.toLowerCase() === logged.toLowerCase() && mayBeAt(d, row.client, x.client.mac))?.name;
+      : devices.find((d) => d.name.toLowerCase() === logged.toLowerCase() && mayBeAt(d, row.client, x?.client.mac))?.name;
     const device = own ?? named ?? row.client;
     return {
       device,
@@ -392,49 +444,8 @@
 
   const maxMs = $derived(Math.max(1, ...rows.map((r) => r.totalMs)));
   const canOperate = $derived(can('operator'));
-  // REQ: OPS-005 — Allow writes a rule, so under a cluster whose configuration comes from Git it is not offered.
+  // REQ: OPS-005 — Allow… opens a form that writes a rule, so under a cluster whose configuration comes from Git it is not offered.
   const canAllow = $derived(canOperate && gitops.writable);
-  // REQ: FLT-005 (ADR-245, GitHub issue #151) — one-click global Allow on blocked rows, with inline
-  // status feedback and one-click Undo.
-  let allowBusy = $state<Record<string, boolean>>({});
-  let allowedIds = $state<Record<string, string>>({});
-  let allowNotice = $state<{ domain: string; id: string; text: string } | null>(null);
-  let allowError = $state<unknown>(null);
-
-  async function quickAllow(domain: string) {
-    if (allowBusy[domain] || allowedIds[domain]) return;
-    allowBusy = { ...allowBusy, [domain]: true };
-    allowError = null;
-    const id = `r-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-    try {
-      const c = await api.putRule(id, {
-        action: 'allow',
-        domain,
-        devices: [],
-        groups: [],
-        note: 'Allowed from query log',
-      });
-      allowedIds = { ...allowedIds, [domain]: id };
-      allowNotice = { domain, id, text: c.impact ?? t('Allowed {domain} for everyone.', { domain }) };
-    } catch (e) {
-      allowError = e;
-    } finally {
-      allowBusy = { ...allowBusy, [domain]: false };
-    }
-  }
-
-  async function undoQuickAllow(domain: string, id: string) {
-    allowError = null;
-    try {
-      await api.deleteRule(id);
-      const next = { ...allowedIds };
-      delete next[domain];
-      allowedIds = next;
-      if (allowNotice?.id === id) allowNotice = null;
-    } catch (e) {
-      allowError = e;
-    }
-  }
 
   // REQ: API-005 (ADR-246, GitHub issue #152) — client-side sort of the loaded query log page.
   type LogCol = 'time' | 'client' | 'name' | 'qtype' | 'status' | 'rule' | 'totalMs';
@@ -589,17 +600,6 @@
   </form>
 
   <ErrorNote {error} />
-  <ErrorNote error={allowError} />
-  {#if allowNotice}
-    <!-- REQ: FLT-005 (ADR-245, GitHub issue #151) — confirmation with Undo and link to Quick rules. -->
-    <div class="notice ok small row" role="status" data-testid="quick-allow-notice">
-      <span>{allowNotice.text}</span>
-      <span class="spacer"></span>
-      <button type="button" class="link" onclick={() => allowNotice && undoQuickAllow(allowNotice.domain, allowNotice.id)}>{t('Undo')}</button>
-      <a href="#/rules">{t('Quick rules')}</a>
-      <button type="button" class="link" onclick={() => (allowNotice = null)}>{t('Dismiss')}</button>
-    </div>
-  {/if}
 
   <section class="card">
     {#if rows.length === 0 && !loading}
@@ -660,17 +660,8 @@
                       {#if r.rule === 'cname'}
                         <!-- REQ: FLT-007 (ADR-291) — allowing this row's own name would not help: the Why? drawer names the blocked name and offers its Allow. -->
                         <button type="button" class="small" data-testid="quick-allow-cname" title={cnameTip} onclick={() => explain(r)}>{cnameText}</button>
-                      {:else if allowedIds[r.name]}
-                        <span class="badge ok" data-testid="quick-allowed">{allowedText}</span>
                       {:else}
-                        <button
-                          type="button"
-                          class="small"
-                          data-testid="quick-allow"
-                          disabled={!!allowBusy[r.name]}
-                          title={t('Allow {name} for everyone', { name: r.name })}
-                          onclick={() => quickAllow(r.name)}
-                        >{allowBusy[r.name] ? allowingText : allowText}</button>
+                        <button type="button" class="small" data-testid="quick-allow" title={t('Allow {name}: you choose who and for how long before anything is saved', { name: r.name })} onclick={() => explain(r, true)}>{allowText}</button>
                       {/if}
                     {/if}
                   </span>
@@ -711,60 +702,31 @@
           {strong}
         />
       </p>
-      {#if can('operator')}
-        <section class="card quick-card">
-          <h2>{t('Make a quick rule')}<HelpButton id="quick-rules" /></h2>
-          {#if configured}
-            <QuickRuleForm domain={why.name} device={why.clientName ?? ''} address={why.client} group={why.group ?? ''} sharedAddress known={configured} />
-          {:else}
-            <p class="muted small" role="status">{t('Loading devices…')}</p>
-          {/if}
-        </section>
-      {/if}
-      <div class="quick-card"><CacheCard name={why.name} compact /></div>
     {:else if explained}
       <p class="muted small">
-        {#if why.list}
-          <T ctx="queries" msg={'Explains how this query would be handled now; lists or settings may have changed since {time}. Logged as <strong>{status}</strong> by {list}.'} params={{ time: logDateTimeTz(why.time, displayTz.value), status: why.status, list: why.list }} {strong} />
-        {:else if why.upstream}
-          <T ctx="queries" msg={'Explains how this query would be handled now; lists or settings may have changed since {time}. Logged as <strong>{status}</strong> via {upstream}.'} params={{ time: logDateTimeTz(why.time, displayTz.value), status: why.status, upstream: why.upstream }} {strong} />
-        {:else}
-          <T ctx="queries" msg={'Explains how this query would be handled now; lists or settings may have changed since {time}. Logged as <strong>{status}</strong>.'} params={{ time: logDateTimeTz(why.time, displayTz.value), status: why.status }} {strong} />
-        {/if}
+        <T ctx="queries" msg={'Explains how this query would be handled now; lists or settings may have changed since {time}. Logged as <strong>{status}</strong>.'} params={{ time: logDateTimeTz(why.time, displayTz.value), status: why.status }} {strong} />
       </p>
-      <!-- The drawer covers the page, so a failed Allow or Undo is shown here too. -->
-      <ErrorNote error={allowError} />
-      <ExplainView x={explained} allow={canAllow ? { busy: allowBusy, done: allowedIds, run: quickAllow, undo: undoQuickAllow } : undefined} />
-      {#if can('operator')}
-        <!-- REQ: FLT-005 (T6.12) — act on it: a quick rule for this device or its group. -->
-        <section class="card quick-card">
-          <h2>{t('Make a quick rule')}<HelpButton id="quick-rules" /></h2>
-          {#if configured}
-            {@const pre = prefillOf(why, explained, configured)}
-            <!-- REQ: FLT-005, FLT-017 (issue #73) — what a rule can name; see prefillOf. -->
-            <QuickRuleForm
-              domain={why.name}
-              device={pre.device}
-              address={why.client}
-              seenAs={pre.seenAs}
-              workload={pre.workload}
-              workloadFrom={pre.workloadFrom}
-              group={pre.group}
-              mac={recognition?.mac ?? ''}
-              macFrom={recognition?.macFrom ?? ''}
-              macShared={recognition?.macShared ?? false}
-              known={configured}
-            />
-          {:else}
-            <p class="muted small" role="status">{t('Loading devices…')}</p>
-          {/if}
-        </section>
-      {/if}
-      <!-- REQ: DNS-006 (T6.13) — what the cache holds for this name, and flushing it. -->
-      <div class="quick-card"><CacheCard name={why.name} compact /></div>
-    {:else if !whyError}
+      {#if lag}<p class="muted small" role="status" data-testid="explain-lag">{lag === 'checking' ? t('Saved. This node has not applied it yet; checking again.') : t('Saved on the primary. Other nodes can take longer.')}</p>{/if}
+      <div class:dim={lag === 'checking'}><ExplainView x={explained} onallow={canAllow ? allowName : undefined} /></div>
+    {:else if !whyError && !noExplain(why)}
       <p class="muted">{t('Loading…')}</p>
     {/if}
+    {#if can('operator')}
+      <!-- REQ: FLT-005 (T6.12), FLT-018 (ADR-308) — act on it: a quick rule for this device or its group. The form does not wait
+           for Explain, and is offered when Explain fails. REQ: FLT-005, FLT-017 (issue #73) — what a rule can name; see prefillOf. -->
+      <section class="card quick-card">
+        <h2 tabindex="-1" bind:this={formHead}>{t('Make a quick rule')}<HelpButton id="quick-rules" /></h2>
+        {#if pre}
+          {#key formKey}
+            <QuickRuleForm domain={ruleDomain || why.name} address={why.client} sharedAddress={!!why.byClientId} {...pre} onwrote={(id, gone) => reexplain(id, gone, ruleDomain)} />
+          {/key}
+        {:else}
+          <p class="muted small" role="status">{t('Loading devices…')}</p>
+        {/if}
+      </section>
+    {/if}
+    <!-- REQ: DNS-006 (T6.13) — what the cache holds for this name, and flushing it. -->
+    <div class="quick-card"><CacheCard name={why.name} compact /></div>
   </Drawer>
 {/if}
 
@@ -882,5 +844,8 @@
   }
   .quick-card {
     margin-top: 16px;
+  }
+  .dim {
+    opacity: 0.55;
   }
 </style>

@@ -57,6 +57,7 @@
     known,
     rule,
     onsaved,
+    onwrote,
     oncancel,
   }: {
     domain?: string;
@@ -86,6 +87,8 @@
     known?: S['ClientInfo'][];
     rule?: S['RuleInfo'];
     onsaved?: (message: string, keepInGit?: string) => void;
+    /** REQ: FLT-018 (ADR-308) — a rule was written or ended (the query log's drawer asks Explain again). */
+    onwrote?: (id: string, gone?: boolean) => void;
     oncancel?: () => void;
   } = $props();
 
@@ -169,7 +172,8 @@
     multiDevices = device;
     multiGroups = group ? [group] : [];
     // A pod starts as a rule for its group only where an operator placed the workload in one.
-    scope = placed ? 'group' : device ? 'device' : group ? 'group' : 'everyone';
+    // REQ: FLT-018 (ADR-308) — never everyone by fallback when the query has an address: a device is named first.
+    scope = placed ? 'group' : device ? 'device' : group ? 'group' : address ? 'device' : 'everyone';
   });
   $effect(() => {
     void refreshGitops();
@@ -321,6 +325,7 @@
       saved = c.impact ?? t('Saved.');
       keepInGit = c.keepInGit ?? null;
       onsaved?.(saved, c.keepInGit ?? undefined);
+      onwrote?.(id);
     } catch (err) {
       error = err;
     } finally {
