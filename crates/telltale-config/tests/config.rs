@@ -3868,3 +3868,101 @@ fn dns_018_a_route_under_a_zone_is_warned_about() {
         1
     );
 }
+
+/// REQ: OBS-047 (ADR-305) — `disabled_kinds` and `volume_floor` default to today's behaviour (no kind
+/// off, only the built-in minimums), load as written, keep the order of the list, and are the only
+/// keys of `[telemetry.anomaly]` the check looks at.
+#[test]
+fn obs_047_the_keys_default_and_load() {
+    use telltale_config::AnomalyKind;
+    let d = load_str("").unwrap().config.telemetry.anomaly;
+    assert_eq!(d.disabled_kinds, Vec::<AnomalyKind>::new());
+    assert_eq!(d.volume_floor, 0);
+    assert_eq!(d, telltale_config::AnomalyConfig::default());
+    let set = load_str(
+        "[telemetry.anomaly]\ndisabled_kinds = [\"drift\", \"chatty_loop\"]\nvolume_floor = 500\nsensitivity = \"low\"\n",
+    )
+    .unwrap()
+    .config
+    .telemetry
+    .anomaly;
+    assert_eq!(
+        set.disabled_kinds,
+        [AnomalyKind::Drift, AnomalyKind::ChattyLoop]
+    );
+    assert_eq!(set.volume_floor, 500);
+    // An empty list is the default.
+    let empty = load_str("[telemetry.anomaly]\ndisabled_kinds = []\n").unwrap();
+    assert_eq!(
+        empty.config.telemetry.anomaly.disabled_kinds,
+        Vec::<AnomalyKind>::new()
+    );
+    // All eight kinds may be listed (the engine still learns).
+    let all = load_str(
+        "[telemetry.anomaly]\ndisabled_kinds = [\"rate_spike\", \"domain_volume\", \"drift\", \"beacon\", \"nxdomain_storm\", \"dga\", \"chatty_loop\", \"reverse_sweep\"]\n",
+    )
+    .unwrap();
+    assert_eq!(all.config.telemetry.anomaly.disabled_kinds.len(), 8);
+    // The shipped example doesn't name them, so it is unchanged by them.
+    assert!(!EXAMPLE.contains("disabled_kinds"));
+    // A file written before the keys existed loads as it did.
+    let old = load_str("[telemetry.anomaly]\nlearning_days = 3\nnxdomain_percent = 60\n").unwrap();
+    assert_eq!(
+        old.config.telemetry.anomaly.disabled_kinds,
+        Vec::<AnomalyKind>::new()
+    );
+    assert_eq!(old.config.telemetry.anomaly.volume_floor, 0);
+}
+
+/// REQ: OBS-047 (ADR-305) — the floor is 0 to 65,535 (the engine counts an hour's queries in 16
+/// bits): 0, 1, 199 and 65,535 load; 65,536 is refused at the key; a negative or fractional number
+/// or a string doesn't parse.
+#[test]
+fn obs_047_the_floor_bounds() {
+    for v in [0u32, 1, 199, 500, 65_535] {
+        let l = load_str(&format!("[telemetry.anomaly]\nvolume_floor = {v}\n")).unwrap();
+        assert_eq!(l.config.telemetry.anomaly.volume_floor, v);
+    }
+    let errs = load_str("[telemetry.anomaly]\nvolume_floor = 65536\n").unwrap_err();
+    assert!(
+        paths(&errs).contains(&"telemetry.anomaly.volume_floor"),
+        "{:?}",
+        paths(&errs)
+    );
+    for bad in ["-1", "2.5", "\"500\"", "4294967296"] {
+        assert!(
+            load_str(&format!("[telemetry.anomaly]\nvolume_floor = {bad}\n")).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+/// REQ: OBS-047 (ADR-305) — a kind listed twice is refused, naming the key and the kind.
+#[test]
+fn obs_047_a_kind_listed_twice_is_refused() {
+    let errs =
+        load_str("[telemetry.anomaly]\ndisabled_kinds = [\"drift\", \"beacon\", \"drift\"]\n")
+            .unwrap_err();
+    assert_eq!(paths(&errs), ["telemetry.anomaly.disabled_kinds[2]"]);
+    assert!(errs[0].message.contains("drift"), "{}", errs[0].message);
+}
+
+/// REQ: OBS-047 (ADR-305) — a kind that does not exist is a parse error, and the names are the mute's:
+/// `snake_case`, lower case, nothing around them.
+#[test]
+fn obs_047_an_unknown_kind_is_refused() {
+    for bad in [
+        "\"ddos\"",
+        "\"Drift\"",
+        "\"drift \"",
+        "\"rate-spike\"",
+        "\"\"",
+        "3",
+    ] {
+        assert!(
+            load_str(&format!("[telemetry.anomaly]\ndisabled_kinds = [{bad}]\n")).is_err(),
+            "{bad}"
+        );
+    }
+    assert!(load_str("[telemetry.anomaly]\ndisabled_kinds = \"drift\"\n").is_err());
+}

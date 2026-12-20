@@ -434,13 +434,15 @@
       "$ref": "#/$defs/TelemetryConfig",
       "default": {
         "anomaly": {
+          "disabled_kinds": [],
           "enabled": true,
           "ignore_domains": [],
           "learning_days": 7,
           "max_clients": 1024,
           "nxdomain_per_minute": 30,
           "nxdomain_percent": 50,
-          "sensitivity": "normal"
+          "sensitivity": "normal",
+          "volume_floor": 0
         },
         "dnstap": {
           "buffer": 10000,
@@ -881,6 +883,14 @@
       "description": "Device anomaly detection (OBS-013, ADR-019): rate spikes, heavy volume to one domain,\ndrift to many new domains, and regular phone-home beacons, each against the device's own\nlearned baseline. Findings never block anything.",
       "type": "object",
       "properties": {
+        "disabled_kinds": {
+          "description": "REQ: OBS-047 (ADR-305) — kinds of finding that record nothing: no finding, no count. Findings\nrecorded before stay listed. The same on every node (shared by the cluster, with\n`volume_floor`, when either is set).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/AnomalyKind"
+          }
+        },
         "enabled": {
           "type": "boolean",
           "default": true
@@ -925,6 +935,13 @@
         "sensitivity": {
           "$ref": "#/$defs/AnomalySensitivity",
           "default": "normal"
+        },
+        "volume_floor": {
+          "description": "REQ: OBS-047 (ADR-305) — queries in an hour below which a `rate_spike` or `domain_volume`\nfinding is not raised, whatever the device's baseline says (0 to 65535). It can only raise\nthe built-in minimums of 300 and 200; 0 leaves them as they are.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -4211,13 +4228,15 @@
           "description": "Per-device anomaly detection (OBS-013): alert-only, deterministic, explainable.",
           "$ref": "#/$defs/AnomalyConfig",
           "default": {
+            "disabled_kinds": [],
             "enabled": true,
             "ignore_domains": [],
             "learning_days": 7,
             "max_clients": 1024,
             "nxdomain_per_minute": 30,
             "nxdomain_percent": 50,
-            "sensitivity": "normal"
+            "sensitivity": "normal",
+            "volume_floor": 0
           }
         },
         "dnstap": {

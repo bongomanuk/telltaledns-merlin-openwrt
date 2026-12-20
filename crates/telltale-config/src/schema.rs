@@ -3121,6 +3121,14 @@ pub struct AnomalyConfig {
     pub nxdomain_per_minute: u32,
     /// ...that are at least this percentage of its queries in that minute.
     pub nxdomain_percent: u32,
+    /// REQ: OBS-047 (ADR-305) — kinds of finding that record nothing: no finding, no count. Findings
+    /// recorded before stay listed. The same on every node (shared by the cluster, with
+    /// `volume_floor`, when either is set).
+    pub disabled_kinds: Vec<AnomalyKind>,
+    /// REQ: OBS-047 (ADR-305) — queries in an hour below which a `rate_spike` or `domain_volume`
+    /// finding is not raised, whatever the device's baseline says (0 to 65535). It can only raise
+    /// the built-in minimums of 300 and 200; 0 leaves them as they are.
+    pub volume_floor: u32,
 }
 
 impl Default for AnomalyConfig {
@@ -3133,6 +3141,8 @@ impl Default for AnomalyConfig {
             ignore_domains: Vec::new(),
             nxdomain_per_minute: 30,
             nxdomain_percent: 50,
+            disabled_kinds: Vec::new(),
+            volume_floor: 0,
         }
     }
 }

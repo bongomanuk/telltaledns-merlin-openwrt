@@ -62,6 +62,7 @@ pub(crate) fn validate(cfg: &Config, errors: &mut Vec<ConfigError>, files: bool)
     services(cfg, &mut r);
     schedules(cfg, &mut r);
     anomaly_mutes(cfg, &mut r);
+    anomaly_settings(cfg, &mut r);
     watchdog(cfg, &mut r);
     alerts(cfg, &mut r);
     slo(cfg, &mut r);
@@ -1527,6 +1528,33 @@ fn watchdog(cfg: &Config, r: &mut Report<'_>) {
             "watchdog.max_restarts_per_hour",
             "use 0 to 60 (0 never restarts)",
         );
+    }
+}
+
+/// The largest `[telemetry.anomaly] volume_floor`: the engine counts an hour's queries as a 16-bit
+/// number, so a larger floor could never be reached.
+pub const MAX_VOLUME_FLOOR: u32 = 65_535;
+
+// REQ: OBS-047 (ADR-305) — the two keys that switch a kind off and raise the volume minimums. They
+// are the only keys of `[telemetry.anomaly]` checked here (the others are clamped where they are
+// used), so no existing file starts to fail.
+fn anomaly_settings(cfg: &Config, r: &mut Report<'_>) {
+    let a = &cfg.telemetry.anomaly;
+    if a.volume_floor > MAX_VOLUME_FLOOR {
+        r.err(
+            "telemetry.anomaly.volume_floor",
+            format!(
+                "use 0 to {MAX_VOLUME_FLOOR} queries an hour (0 keeps the built-in minimums of 300 and 200)"
+            ),
+        );
+    }
+    for (i, k) in a.disabled_kinds.iter().enumerate() {
+        if a.disabled_kinds[..i].contains(k) {
+            r.err(
+                format!("telemetry.anomaly.disabled_kinds[{i}]"),
+                format!("`{}` is listed twice", k.label()),
+            );
+        }
     }
 }
 
