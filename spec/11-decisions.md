@@ -6858,6 +6858,32 @@ The cause is in what a scope reads. `scope=node:<…>` reads the node's own buff
 - *Keep the newest part on a restarted node until a newer one exists, as before:* hides the gap for one part and delays delivery of a closed part for no reason a reader can see. Not chosen.
 - *Accept an empty `site:r` answer in the test:* the test would no longer show that a site scope reads the site's nodes at all. Not chosen; the new query shows it.
 
-**Consequences:** the step no longer depends on when the replica delivers its closed part. Until the follow-up, an old row of a ship-mode node (in Kubernetes, a resolver pod) is not in a `site:` scope; the unscoped read and `node:` still list it, and a site that contains the node that keeps the shipped logs also lists the rows other sites delivered to it.
+**Consequences:** the step no longer depends on when the replica delivers its closed part. Until the follow-up, an old row of a ship-mode node (in Kubernetes, a resolver pod) is not in a `site:` scope; the unscoped read and `node:` still list it, and a site that contains the node that keeps the shipped logs also lists the rows other sites delivered to it. The follow-up (decision 3) is decided in ADR-303.
+
+REQ: CLU-007, CLU-002, AGT-011, OBS-028.
+
+## ADR-303 — A site-scoped query-log read: each node answers its own rows, then each node that keeps delivered logs answers what the site delivered (Proposed)
+
+**Context:** T62.6 and ADR-302, which records the gap and defers this change. A read with `scope=site:<name>` asked the nodes of the site, each of which answered its own rows and every log delivered to it. A node that keeps delivered logs and is not in the site was never asked, so a ship-mode node's closed parts (one every `interval_secs`, 300 s on a resolver pod) were missing from the read. A node in the site listed the rows that nodes of other sites had delivered to it.
+
+**Decision:**
+1. **Two ordered steps.** Step 1: the nodes of the site (this node, if it is in the site, and the site's connected peers) answer their own rows, asked with `scope=node:local`. A node's own read of a `site:` scope is its own log only, whoever asked (`Logs::Own`); `Logs::All` stays for no scope and for `cluster`. Step 2, after step 1 has answered: every node that keeps delivered logs (every connected serving member that is not ephemeral, and this node if it is not) answers a new read, `QueriesShippedSite { site, params, from_us, to_us, limit }`: the rows that nodes of the site delivered to it, never its own log, as one page. A part is stored on the keeping node before the sender removes it, so asking the sender first and the keeper second can show a row twice and cannot lose one. A node that does not know the read is listed in `missingNodes`, as for ADR-219.
+2. **Cursor.** The `fed:` format is unchanged. Step 1 keeps its node-ID keys; step 2 adds the key `held:<node ID>`. The prefix is not `shipped:`, which a keeping node uses inside its own read of every log, where each source stays an ordinary one. A `held:` source is asked again on every page, because a part moves from a node to its keeper between two pages. Its end is always the page's frontier (the time of the last row of the merged page, and every row of the page is newer), whether it ran out or not: a part that moves in later holds only rows the page already showed or rows older than the frontier. It sets "more" only while it still has rows. A cursor from before this change has no `held:` key, so step 2 is skipped for that walk.
+3. **One row once.** A row a node still has and its keeper already has (a part is on both for a moment) is one row. After sorting and before the page is cut, a keeper's row that equals a node's row (time, client, type, name, status, total time, response size) is dropped, one for one, and counts as taken from the keeper. The page can then hold fewer than `limit` rows and still have a cursor.
+4. **Which delivered logs belong to a site.** The keeper decides from the cluster's membership and registry as they are now, never from a list the asker sends and never from a value the sender put in its data. A node that moved takes its history to its new site.
+5. **A search by a device's name.** The read is still sent to every keeper. A keeper that has delivered logs of the site reads none of them and answers an empty page with `shippedNotSearched` set (ADR-301); one that has none answers an empty page.
+6. **Cost bounds.** The keeper reads the site's directories one at a time and holds two pages (a fold), returns early for a directory with no row in the time range, and answers 503 past 1.5 s between directories (the asker lists it in `missingNodes`). There is no cap on the number of directories. A site read is up to two steps, each waiting at most its own deadline.
+7. **Missing nodes.** `missingNodes` is the union of both steps, plus every member that keeps delivered logs and is not connected, even outside the site.
+
+**Alternatives considered:**
+- *One concurrent step with a duplicate rule:* smaller, with the millisecond gap that `scope=node:` has today. The ordered steps leave no gap and the duplicate rule covers the overlap. Not chosen.
+- *The asker sends the IDs of the site's nodes:* the request grows with the site, and it cannot name a node that has left. Not chosen.
+- *A keeper's source ends when it runs out, as a node's does:* rows that move to it between two pages are never read. Not chosen.
+
+**Consequences:** a site scope reads its nodes' own rows and what they delivered, and no other site's. A node that has left the cluster is in no site (the marker below says which, where it is built); its rows are read with no scope or with `node:<id>`. A site read can take the time of two steps. An older keeper is listed in `missingNodes`, so a rolling upgrade shows an incomplete read as incomplete; an older node asked for `site:` by an older entry node still answers every log it keeps, as before. A keeper whose own list does not key a device name that the asker's list keys searches the delivered rows as text: a known limit, the same as for `scope=node:`. Rows delivered in the instant of a read are listed once.
+
+**Marker (the last commit of T62.6, may be cut):** the receiver writes `.site` in a delivered node's directory, from its own registry, when it stores a part; the keeper reads it, at most 256 bytes, for a node no member list knows. The retention sweep removes it together with the then-empty directory. Without it, a node that has left is read with no scope or with `node:<id>`.
+
+**Not done here:** the same ordered steps and cursor for `scope=node:` and for the cluster scope (a follow-up task); a marker for nodes that left before this change.
 
 REQ: CLU-007, CLU-002, AGT-011, OBS-028.
