@@ -68,6 +68,12 @@ app.kubernetes.io/component: resolver
 {{- define "telltale.serviceAccountName" -}}
 {{- .Values.kubernetes.rbac.serviceAccountName | default (printf "%s-workloads" (include "telltale.fullname" .)) }}
 {{- end }}
+{{/* REQ: FLT-017, DNS-023 — the controller (or allInOne pod) reads the Kubernetes API: pods and
+namespaces (kubernetes.enabled), Gateway API routes (kubernetes.gatewayApi.enabled), or both.
+Renders "true" or nothing. */}}
+{{- define "telltale.kubeApi" -}}
+{{- if or .Values.kubernetes.enabled .Values.kubernetes.gatewayApi.enabled }}true{{ end }}
+{{- end }}
 {{/* REQ: FLT-017 — an IPv4 CIDR's reverse zone, rounded to whole octets (10.42.0.0/16 →
 42.10.in-addr.arpa). Empty for anything else. */}}
 {{- define "telltale.reverseZone" -}}

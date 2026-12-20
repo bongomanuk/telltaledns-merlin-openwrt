@@ -10,6 +10,8 @@
 #   6. staged rollouts (CLU-013): with nothing set, a change reaches the outside node at once;
 #      after `canaries = ["ephemeral"]` through the settings API, the pods are the canaries and
 #      the outside node gets the next change only after the bake.
+# REQ: DNS-023 (ADR-306). With the `Deployment` kind and an image that knows `gateway_api`: zone names from
+# Gateway API routes (9), kept while the controller is down (9a) and refreshed when it returns (9b).
 # REQ: OPS-002, OPS-003 (ADR-239, T35.1 AC 4). `KIND=DaemonSet`: the same with a resolver pod
 # on each of three nodes, plus a rollout (5) and switching the kind both ways (7, 8).
 #
@@ -446,5 +448,134 @@ if [[ "$KIND" == DaemonSet ]]; then
   [[ "$up" == $((n + 1)) ]] || fail "the controller sees $up peers up after the switch back, not $((n + 1))"
   [[ -z "$(k get pdb -o name)" ]] || fail "the Deployment's PodDisruptionBudget is still there after the switch back: $(k get pdb -o name | tr '\n' ' ')"
   echo "ok ($n pods, one on each node, joined, no PodDisruptionBudget)"
+fi
+# REQ: DNS-023 (ADR-306) — zone names from Gateway API routes: the resolver pods answer the
+# names the controller read, keep answering them while the controller is down, and follow it
+# when it comes back. The CRDs are installed here (the cluster has none); the Gateways' status is
+# written by hand, as a controller would write it.
+if [[ "$KIND" == Deployment ]] && "$B" config schema 2>/dev/null | grep -q '"gateway_api"'; then
+  echo "== 9. Gateway API names, and the controller down"
+  crds=${GATEWAY_API_CRDS:-https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.2.1/standard-install.yaml}
+  for _ in 1 2 3; do curl -fsSL --max-time 60 -o "$E/crds.yaml" "$crds" && break; sleep 3; done
+  [[ -s "$E/crds.yaml" ]] || fail "could not download the Gateway API CRDs from $crds"
+  kubectl apply -f "$E/crds.yaml" >/dev/null || fail "applying the Gateway API CRDs"
+  kubectl wait --for=condition=Established crd/gateways.gateway.networking.k8s.io \
+    crd/httproutes.gateway.networking.k8s.io --timeout 60s >/dev/null || fail "the CRDs never became established"
+  cat > "$E/gw-values.yaml" <<'EOF'
+kubernetes: { gatewayApi: { enabled: true } }
+config: |
+  [[upstream]]
+  name = "nowhere"
+  url = "udp://127.0.0.1:9"
+  [[upstream_group]]
+  name = "default"
+  members = ["nowhere"]
+  [[record]]
+  name = "scaled.e2e.test"
+  type = "A"
+  value = "10.9.8.7"
+  [[zone]]
+  name = "gw.e2e.test"
+  [zone.kubernetes]
+  gateway_classes = ["e2e-lan"]
+  [[zone.record]]
+  name = "static.gw.e2e.test"
+  type = "A"
+  value = "10.9.8.9"
+EOF
+  helm upgrade t deploy/helm/telltale -n "$ns" -f "$E/values.yaml" -f "$E/resolvers.yaml" -f "$E/gw-values.yaml" \
+    --wait --timeout 300s >/dev/null || fail "helm upgrade with gatewayApi.enabled"
+  k wait --for=condition=Ready pod -l app.kubernetes.io/component=resolver --timeout 180s >/dev/null \
+    || fail "the resolver pods never became ready with gatewayApi.enabled"
+  [[ "$(k get clusterrole t-telltale-gateway-api -o jsonpath='{.rules[0].resources}')" == '["gateways","httproutes"]' ]] \
+    || fail "the Gateway API ClusterRole: $(k get clusterrole t-telltale-gateway-api -o jsonpath='{.rules}')"
+  [[ "$(k get pod -l app.kubernetes.io/component=resolver -o jsonpath='{.items[0].spec.automountServiceAccountToken}')" != true ]] \
+    || fail "a resolver pod has a service-account token"
+  cat <<'EOF' | kubectl apply -f - >/dev/null || fail "creating the Gateways and the route"
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: { name: e2e-lan }
+spec: { controllerName: example.com/e2e }
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: { name: lan-gw, namespace: default }
+spec:
+  gatewayClassName: e2e-lan
+  listeners:
+    - { name: web, port: 80, protocol: HTTP, hostname: "*.gw.e2e.test" }
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: app, namespace: default }
+spec:
+  hostnames: ["app.gw.e2e.test"]
+  parentRefs: [{ name: lan-gw, namespace: default, sectionName: web }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: unaccepted, namespace: default }
+spec:
+  hostnames: ["unaccepted.gw.e2e.test"]
+  parentRefs: [{ name: lan-gw, namespace: default, sectionName: web }]
+EOF
+  gw_status() { # address: what a controller writes for the Gateway and for the accepted route
+    kubectl patch gateway lan-gw -n default --subresource=status --type=merge \
+      -p "{\"status\":{\"addresses\":[{\"type\":\"IPAddress\",\"value\":\"$1\"}]}}" >/dev/null || fail "patching the Gateway status"
+    kubectl patch httproute app -n default --subresource=status --type=merge -p '{"status":{"parents":[{"controllerName":"example.com/e2e","parentRef":{"name":"lan-gw","namespace":"default","sectionName":"web"},"conditions":[{"type":"Accepted","status":"True","reason":"Accepted","message":"ok","lastTransitionTime":"2024-01-01T00:00:00Z"}]}]}}' >/dev/null \
+      || fail "patching the route status"
+  }
+  tcp_rcode() { # local port, name -> the response code of an A query over TCP
+    python3 - "$1" "$2" <<'PY'
+import socket, struct, sys
+q = struct.pack('>HHHHHH', 9, 0x0100, 1, 0, 0, 0) + b''.join(bytes([len(l)]) + l.encode() for l in sys.argv[2].split('.')) + b'\0' + struct.pack('>HH', 1, 1)
+s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), 3); s.sendall(struct.pack('>H', len(q)) + q)
+n = struct.unpack('>H', s.recv(2))[0]; r = b''
+while len(r) < n: r += s.recv(n - len(r))
+print(r[3] & 15)
+PY
+  }
+  gw_pod() { # a resolver pod, forwarded to local port 15360
+    [[ -n "${GW_FWD:-}" ]] && unforward "$GW_FWD"
+    local p
+    p=$(k get pods -l app.kubernetes.io/component=resolver --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
+    forward "pod/$p" 15360:5353
+    GW_FWD=$FWD
+    wait_port 15360 || fail "the port-forward to $p never came up"
+  }
+  want_a() { # name address [seconds]: until a resolver pod answers the address
+    local got=""
+    for _ in $(seq "${3:-60}"); do
+      got=$(tcp_q 15360 "$1") || got=""
+      [[ "$got" == "$2" ]] && return 0
+      sleep 1
+    done
+    fail "$1 answers '$got', not $2"
+  }
+  gw_pod
+  # Before any status: the zone's own record answers, the route's name does not exist.
+  want_a static.gw.e2e.test 10.9.8.9
+  gw_status 192.0.2.10
+  want_a app.gw.e2e.test 192.0.2.10
+  [[ "$(tcp_rcode 15360 unaccepted.gw.e2e.test)" == 3 ]] || fail "a route nobody accepted answers"
+  [[ "$(tcp_rcode 15360 nothing.gw.e2e.test)" == 3 ]] || fail "a missing name in the zone is not NXDOMAIN"
+  echo "ok (the route's name, the static name, NXDOMAIN for the rest)"
+
+  echo "== 9a. the controller is down: the resolver pods keep the last names"
+  k scale sts/t-telltale --replicas=0 >/dev/null || fail "scaling the controller to zero"
+  for _ in $(seq 60); do [[ -z "$(k get pod t-telltale-0 -o name 2>/dev/null)" ]] && break; sleep 1; done
+  sleep 5
+  want_a app.gw.e2e.test 192.0.2.10 10
+  want_a static.gw.e2e.test 10.9.8.9 10
+  echo "ok (answers kept without the controller)"
+
+  echo "== 9b. the controller returns, and a changed address reaches the pods"
+  k scale sts/t-telltale --replicas=1 >/dev/null || fail "scaling the controller back"
+  k rollout status sts/t-telltale --timeout 180s >/dev/null || fail "the controller never came back"
+  gw_status 192.0.2.11
+  want_a app.gw.e2e.test 192.0.2.11 90
+  echo "ok (the new address after the controller came back)"
+  [[ -n "${GW_FWD:-}" ]] && unforward "$GW_FWD"
+  kubectl delete -f "$E/crds.yaml" --ignore-not-found >/dev/null 2>&1 || true
 fi
 echo PASS

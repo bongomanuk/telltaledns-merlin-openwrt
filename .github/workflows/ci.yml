@@ -256,6 +256,9 @@ jobs:
       # REQ: OPS-002, CLU-009 (ADR-295) — the resolver PodDisruptionBudget and soft spread; the controller's opt-in budget.
       - name: Resolver budget and spread
         run: bash deploy/helm/ha-defaults-test.sh
+      # REQ: DNS-023 (ADR-306) — kubernetes.gatewayApi: a second read-only ClusterRole, the config table, the schema.
+      - name: Gateway API names (chart render)
+        run: bash deploy/helm/gateway-api-test.sh
       # REQ: OBS-016 — the standalone SLO rules file is rendered from the chart.
       - name: Standalone SLO rules are current
         # Its own virtualenv: chart-testing-action 2.9 leaves one active that has no pip.
@@ -276,6 +279,10 @@ jobs:
         run: KEEP=1 E2E_KUBECONFIG="$RUNNER_TEMP/kubeconfig" TOOL=${{ matrix.tool }} bash deploy/helm/e2e.sh
       - name: ct install (every ci/*-values.yaml)
         run: KUBECONFIG="$RUNNER_TEMP/kubeconfig" ct install --config ct.yaml --all
+      # REQ: DNS-023 (ADR-306) — after `ct install`, which needs a cluster without the Gateway API CRDs:
+      # the CRD-missing path first, then the CRDs, a Gateway and routes, then the CRDs removed again.
+      - name: Gateway API names (CRDs missing, then present)
+        run: E2E_KUBECONFIG="$RUNNER_TEMP/kubeconfig" TOOL=${{ matrix.tool }} bash deploy/helm/gateway-e2e.sh
 
   # REQ: OPS-004 — the Pi/Linux paths end to end on a disposable runner: the Compose bundle
   # (host network, healthcheck, hardening) and install.sh + the systemd unit (signed fake

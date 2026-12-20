@@ -139,9 +139,20 @@ PY
 }
 # REQ: FLT-017 — Kubernetes workloads: the primary watches a fixture file (the test hook: no
 # API server), every node takes its table.
+# REQ: DNS-023 — and Gateway API names: the fixture also lists a Gateway and a route.
 cat >> "$E/p.toml" <<EOF
 [kubernetes]
 enabled = true
+[kubernetes.gateway_api]
+enabled = true
+[[zone]]
+name = "gw.p.test"
+[zone.kubernetes]
+gateway_classes = ["e2e"]
+[[zone.record]]
+name = "static.gw.p.test"
+type = "A"
+value = "10.0.0.77"
 EOF
 k8s_pods() { # pod-name:ip ... -> the fixture (one Deployment per pod, in namespace e2e)
   python3 - "$@" > "$E/k8s.json.tmp" <<'PY'
@@ -153,7 +164,18 @@ for arg in sys.argv[1:]:
                                "labels": {"pod-template-hash": "6c9f7b"},
                                "ownerReferences": [{"kind": "ReplicaSet", "name": f"{name}-6c9f7b", "controller": True}]},
                   "spec": {}, "status": {"phase": "Running", "podIPs": [{"ip": ip}]}})
-print(json.dumps({"pods": {"items": items}, "namespaces": {"items": [{"metadata": {"name": "e2e"}}]}}))
+import os
+addr = os.environ.get("GW_ADDR", "10.0.8.1")
+parent = {"name": "gw", "namespace": "e2e", "sectionName": "web"}
+gateway_api = {
+    "gateways": [{"metadata": {"name": "gw", "namespace": "e2e"},
+                  "spec": {"gatewayClassName": "e2e", "listeners": [{"name": "web", "port": 80, "hostname": "*.gw.p.test"}]},
+                  "status": {"addresses": [{"type": "IPAddress", "value": addr}]}}],
+    "httproutes": [{"metadata": {"name": "app", "namespace": "e2e"},
+                    "spec": {"hostnames": ["app.gw.p.test"], "parentRefs": [parent]},
+                    "status": {"parents": [{"parentRef": parent, "conditions": [{"type": "Accepted", "status": "True"}]}]}}],
+}
+print(json.dumps({"pods": {"items": items}, "namespaces": {"items": [{"metadata": {"name": "e2e"}}]}, "gateway_api": gateway_api}))
 PY
   mv "$E/k8s.json.tmp" "$E/k8s.json"
 }
@@ -347,6 +369,25 @@ for _ in $(seq 400); do
   sleep 0.1
 done
 echo "ok (pushed in ${pushed} s; a new replica pulled it in ${pulled} s; a stopped one is missing)"
+
+# REQ: DNS-023 (ADR-306) — the names of a zone that takes them from Gateway API routes reach every
+# node the way the workload table does: the route's name answers on the primary and the replica,
+# the zone's own record still answers, a name nothing holds does not, and a changed Gateway address
+# reaches the replica within 5 s (pushed).
+echo "== Gateway API names reach every node (DNS-023)"
+for node in 25301 25302; do
+  for _ in $(seq 100); do [ "$(q $node app.gw.p.test)" = 10.0.8.1 ] && break; sleep 0.1; done
+  [ "$(q $node app.gw.p.test)" = 10.0.8.1 ] || fail "the node on $node doesn't answer the route's name (got '$(q $node app.gw.p.test)')"
+  [ "$(q $node static.gw.p.test)" = 10.0.0.77 ] || fail "the node on $node lost the zone's own record"
+  [ -z "$(q $node nothing.gw.p.test)" ] || fail "the node on $node answers a name no route has"
+done
+t0=$(date +%s.%N)
+GW_ADDR=10.0.8.2 k8s_pods web:127.0.9.1 api:127.0.9.2 db:127.0.9.3
+for _ in $(seq 100); do [ "$(q 25302 app.gw.p.test)" = 10.0.8.2 ] && break; sleep 0.1; done
+pushed=$(python3 -c "import time; print(round(time.time() - $t0, 1))")
+[ "$(q 25302 app.gw.p.test)" = 10.0.8.2 ] || fail "a changed Gateway address didn't reach the replica"
+python3 -c "import sys; sys.exit(0 if $pushed <= 5 else 1)" || fail "the new address took ${pushed} s to reach the replica (over 5 s)"
+echo "ok (the route's name on both nodes; a new address on the replica in ${pushed} s)"
 
 # REQ: AGT-011, CLU-002 (T7.3) — a read scoped to a site or a node reads only those nodes.
 echo "== scoped reads (AGT-011)"

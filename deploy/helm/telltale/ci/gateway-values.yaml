@@ -1,0 +1,23 @@
+# chart-testing: Gateway API names (DNS-023). The Gateway API CRDs are not installed in the test
+# cluster, so this also proves the CRD-missing path: the pod turns ready, the zone answers its own
+# records, and the status says `crdsMissing`.
+image:
+  tag: edge
+  pullPolicy: Always
+service:
+  dns:
+    type: NodePort
+persistence:
+  enabled: false
+kubernetes:
+  gatewayApi:
+    enabled: true
+config: |
+  [[zone]]
+  name = "home.example"
+  [zone.kubernetes]
+  gateway_classes = ["cilium"]
+  [[zone.record]]
+  name = "static.home.example"
+  type = "A"
+  value = "192.0.2.99"
