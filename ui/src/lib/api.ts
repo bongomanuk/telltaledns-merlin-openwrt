@@ -97,7 +97,7 @@ function newKey(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export type EntryPath = 'upstreams' | 'upstream-groups' | 'lists' | 'groups' | 'alerts/destinations' | 'alerts/rules' | 'alerts/settings' | 'schedules' | 'anomaly-mutes' | 'ratelimit' | 'exclusions' | 'simulate-settings' | 'reverse-dns' | 'cluster/rollout-settings' | 'routers' | 'listen-interfaces' | 'outbound-proxy' | 'kubernetes/map' | 'dnssec' | 'special' | 'slo-settings' | 'upstream-check' | 'local-settings' | 'identify-settings' | 'zones' | 'access' | 'agents-settings' | 'updates-settings' | 'probe-settings' | 'drill-settings' | 'clients-settings' | 'filter-settings' | 'kubernetes-settings' | 'telemetry/sinks';
+export type EntryPath = 'upstreams' | 'upstream-groups' | 'lists' | 'groups' | 'alerts/destinations' | 'alerts/rules' | 'alerts/settings' | 'schedules' | 'anomaly-mutes' | 'ratelimit' | 'exclusions' | 'simulate-settings' | 'reverse-dns' | 'cluster/rollout-settings' | 'routers' | 'listen-interfaces' | 'outbound-proxy' | 'kubernetes/map' | 'dnssec' | 'special' | 'slo-settings' | 'upstream-check' | 'local-settings' | 'identify-settings' | 'zones' | 'access' | 'agents-settings' | 'updates-settings' | 'probe-settings' | 'drill-settings' | 'clients-settings' | 'filter-settings' | 'kubernetes-settings' | 'anomaly-settings' | 'telemetry/sinks';
 
 function encodeEntryName(path: EntryPath, name: string): string {
   // REQ: FLT-017 — kubernetes/map keys keep their slashes (`namespace/kind/name`).
