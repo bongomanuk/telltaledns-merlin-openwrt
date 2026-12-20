@@ -20,6 +20,9 @@
   // the Device field holds the bare address and such a MAC is known (`mac`, `macFrom`, `macShared`: the
   // naming dialog's own read), the form says so and opens the naming dialog; once the device is named,
   // the field holds its name.
+  // REQ: FLT-018 (ADR-308) — 5 minutes is a choice; a rule that has an end shows it after Save with End now and the keep options,
+  // which write the rule as it was saved (never the fields as they are by then); one rule id per attempt, so a retry replaces
+  // instead of making a second rule; everyone with no end is said in words before Save.
   // REQ: FLT-005, OBS-001 (ADR-231, GitHub issue #133) — with `sharedAddress` (the query was of a device
   // recognized by client ID, so `address` is where its queries came from: a proxy's), the form starts for the
   // device by its name, says which address the queries came from, and warns when the Device field holds that
@@ -55,6 +58,7 @@
     macShared = false,
     sharedAddress = false,
     known,
+    startNote = '',
     rule,
     onsaved,
     onwrote,
@@ -85,6 +89,8 @@
     sharedAddress?: boolean;
     /** The configured devices, when the page has them already (the Why? drawer): the form doesn't ask again. */
     known?: S['ClientInfo'][];
+    /** A Note to start with (a rule made from the chain says which name needed it). */
+    startNote?: string;
     rule?: S['RuleInfo'];
     onsaved?: (message: string, keepInGit?: string) => void;
     /** REQ: FLT-018 (ADR-308) — a rule was written or ended (the query log's drawer asks Explain again). */
@@ -138,7 +144,10 @@
   let note = $state('');
   let saving = $state(false);
   let error = $state<unknown>(null);
-  let saved = $state('');
+  /** What was saved: Keep and End now act on this, never on the fields as they are now. */
+  let snap = $state<{ id: string; body: S['RuleInput']; text: string; ends: string | null; long: boolean; ended: boolean } | null>(null);
+  let acting = $state(false);
+  let attempt: { id: string; key: string } | null = null;
   let keepInGit = $state<string | null>(null);
   let groups = $state<S['GroupInfo'][]>([]);
   let devices = $state<S['ClientInfo'][]>([]);
@@ -174,6 +183,7 @@
     // A pod starts as a rule for its group only where an operator placed the workload in one.
     // REQ: FLT-018 (ADR-308) — never everyone by fallback when the query has an address: a device is named first.
     scope = placed ? 'group' : device ? 'device' : group ? 'group' : address ? 'device' : 'everyone';
+    note = startNote;
   });
   $effect(() => {
     void refreshGitops();
@@ -182,6 +192,7 @@
   });
 
   const durations = [
+    { v: '5', l: t('5 minutes') },
     { v: '30', l: t('30 minutes') },
     { v: '60', l: t('1 hour') },
     { v: '120', l: t('2 hours') },
@@ -281,6 +292,11 @@
   }
   // The Device field names a configured device the address is: the row's, or the one just named from the
   // MAC hint, so the form still says which device the address is after naming it.
+  // A configured device whose keys are several, or a network, covers more than one address.
+  const covers = $derived.by(() => {
+    const d = (known ?? devices).find((x) => x.name === who.trim());
+    return d && (d.match.length > 1 || d.match.some((k) => k.includes('/'))) ? d.match.length : 0;
+  });
   const isDevice = $derived(!!who.trim() && ((device !== address && who.trim() === device) || (!!namedAs && who.trim() === namedAs)));
   $effect(() => {
     const ready = touched && name.trim() !== '' && scopeReady && durationReady;
@@ -316,20 +332,54 @@
     if (gitops.locked || !gitops.known || !name.trim() || !scopeReady || !durationReady) return;
     saving = true;
     error = null;
-    saved = '';
+    snap = null;
     keepInGit = null;
     const body = ruleBody();
-    const id = rule?.id ?? (customId.trim() || `r-${Date.now().toString(36)}`);
+    // One rule id per attempt, tied to what it was made for: a retry of the same rule replaces it.
+    const key = JSON.stringify(body) + customId;
+    if (attempt?.key !== key) attempt = { id: rule?.id ?? (customId.trim() || `r-${Date.now().toString(36)}`), key };
+    const id = attempt.id;
     try {
       const c = await api.putRule(id, body);
-      saved = c.impact ?? t('Saved.');
+      attempt = null;
+      const text = c.impact ?? t('Saved.');
+      const ends = (c.after as { expires?: string | null } | null | undefined)?.expires ?? null;
+      const minutes = body.forMinutes ?? (body.expires ? (Date.parse(body.expires) - Date.now()) / 60000 : Infinity);
+      snap = { id, body, text, ends, long: minutes >= 60, ended: false };
       keepInGit = c.keepInGit ?? null;
-      onsaved?.(saved, c.keepInGit ?? undefined);
+      onsaved?.(text, c.keepInGit ?? undefined);
       onwrote?.(id);
     } catch (err) {
       error = err;
     } finally {
       saving = false;
+    }
+  }
+
+  /** End now, Keep for 1 hour, Keep until I remove it: the saved rule, written again or deleted. */
+  async function change(how: 'end' | 'hour' | 'keep') {
+    const s = snap;
+    if (!s || acting) return;
+    acting = true;
+    error = null;
+    try {
+      if (how === 'end') {
+        // A rule already ended or swept answers 404: it has ended all the same.
+        await api.deleteRule(s.id).catch((err) => {
+          if (!(err instanceof ApiError && err.status === 404)) throw err;
+        });
+        snap = { ...s, ended: true };
+        onwrote?.(s.id, true);
+      } else {
+        const body = { ...s.body, expires: undefined, forMinutes: how === 'hour' ? 60 : undefined };
+        const c = await api.putRule(s.id, body);
+        snap = { ...s, body, text: c.impact ?? s.text, ends: (c.after as { expires?: string | null } | null | undefined)?.expires ?? null, long: how === 'hour' };
+        onwrote?.(s.id);
+      }
+    } catch (err) {
+      error = err;
+    } finally {
+      acting = false;
     }
   }
 </script>
@@ -410,6 +460,9 @@
       </label>
     </div>
   {/if}
+  {#if scope === 'everyone' && duration === 'always'}
+    <p class="notice warn small" role="status" data-testid="quick-rule-no-end">{t('This rule is for every device and has no end. End it from Quick rules.')}</p>
+  {/if}
   <div class="row">
     <input class="grow" aria-label={t('Note')} placeholder={t('Note (optional), e.g. Mom\'s game')} bind:value={note} />
     <button class="primary" disabled={gitops.locked || !gitops.known || saving || !name.trim() || !scopeReady || !durationReady}>
@@ -449,7 +502,9 @@
       </p>
     {:else if scope === 'device' && isDevice}
       <p class="muted small seen" data-testid="quick-rule-seen-as">
-        {#if sharedAddress}
+        {#if covers && !sharedAddress}
+          <T ctx="quickRuleForm" msg={'{address} is part of the device “<bdi>{device}</bdi>” (covers {n} addresses).'} params={{ address, device: who.trim(), n: covers }}>{#snippet bdi(text: string)}<bdi translate="no">{text}</bdi>{/snippet}</T>
+        {:else if sharedAddress}
           <!-- REQ: FLT-005, OBS-001 (ADR-231) — the device has a client ID (the row doesn't say how this query was recognized): the rule follows the device, not the address. -->
           <T
             ctx="quickRuleForm"
@@ -494,12 +549,25 @@
   {/if}
   <p class="muted small">
     {t('Includes subdomains. Decides before any list. Devices may keep an old answer for a few minutes.')}{#if rule} {t('Saving keeps who made the rule and when.')}{/if}
+    {#if duration === '5' && action === 'allow'}{t('A device may keep an old answer for a minute or more, so a rule this short can end before it asks again.')}{/if}
   </p>
   <!-- A polite live region that stays in the page, so a refusal that comes and goes while someone types
        is announced once, and the Device field points at it while it is there. -->
   <div id={checkDomId} role="status" data-testid="quick-rule-check">{#if !error}<ErrorNote error={checkError} quiet />{/if}</div>
   <ErrorNote {error} />
-  {#if saved && !rule}<div class="notice ok small" data-testid="quick-rule-saved">{saved}</div>{/if}
+  {#if snap && !rule}
+    <div class="notice ok small" role="status" data-testid="quick-rule-saved">
+      {snap.ended ? t('The rule has ended.') : snap.text}
+      {#if snap.ends && !snap.ended}
+        {t('Ends at {time}.', { time: endsAt(snap.ends) })}
+        <span class="row">
+          <button type="button" class="link" disabled={acting} onclick={() => change('end')}>{t('End now')}</button>
+          {#if !snap.long}<button type="button" class="link" disabled={acting} onclick={() => change('hour')}>{t('Keep for 1 hour')}</button>{/if}
+          <button type="button" class="link" disabled={acting} onclick={() => change('keep')}>{t('Keep until I remove it')}</button>
+        </span>
+      {/if}
+    </div>
+  {/if}
   {#if keepInGit && !rule}<KeepInGit toml={keepInGit} />{/if}
   {#if sharedAddress && scope === 'device' && isDevice}
     <!-- REQ: OBS-024, FLT-005 (ADR-231) — the simulation identifies each logged query by its address, so a rule for a device

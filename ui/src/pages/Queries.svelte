@@ -718,7 +718,7 @@
         <h2 tabindex="-1" bind:this={formHead}>{t('Make a quick rule')}<HelpButton id="quick-rules" /></h2>
         {#if pre}
           {#key formKey}
-            <QuickRuleForm domain={ruleDomain || why.name} address={why.client} sharedAddress={!!why.byClientId} {...pre} onwrote={(id, gone) => reexplain(id, gone, ruleDomain)} />
+            <QuickRuleForm domain={ruleDomain || why.name} startNote={ruleDomain ? t('needed by {name}', { name: why.name }) : ''} address={why.client} sharedAddress={!!why.byClientId} {...pre} onwrote={(id, gone) => reexplain(id, gone, ruleDomain)} />
           {/key}
         {:else}
           <p class="muted small" role="status">{t('Loading devices…')}</p>

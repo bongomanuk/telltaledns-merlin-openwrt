@@ -66,7 +66,7 @@
     await load();
   }
   // The words of the rows are read once, here: language is fixed for the life of the page.
-  const words = { everyone: t('everyone'), never: t('never'), expired: t('expired'), edit: t('Edit'), remove: t('Remove'), file: t('in the config file'), byFile: t('config file') };
+  const words = { everyone: t('everyone'), never: t('never'), expired: t('expired'), edit: t('Edit'), remove: t('Remove'), end: t('End now'), file: t('in the config file'), byFile: t('config file') };
   const whom = (r: S['RuleInfo']) => {
     const parts = [
       ...r.devices,
@@ -123,7 +123,12 @@
                     {#if r.expiresInSeconds !== 0}
                       <button class="link" disabled={editing?.id === r.id} onclick={() => edit(r)}>{words.edit}</button>
                     {/if}
-                    <button class="link" disabled={removing === r.id} onclick={() => remove(r.id)}>{words.remove}</button>
+                    <!-- REQ: FLT-018 (ADR-308) — a rule that has an end is ended, not removed. -->
+                    {#if r.expiresInSeconds}
+                      <button class="link" disabled={removing === r.id} aria-label={t('End {domain} now', { domain: r.domain })} onclick={() => remove(r.id)}>{words.end}</button>
+                    {:else}
+                      <button class="link" disabled={removing === r.id} onclick={() => remove(r.id)}>{words.remove}</button>
+                    {/if}
                   {:else if r.source === 'file'}
                     <span class="muted small">{words.file}</span>
                   {/if}

@@ -258,3 +258,83 @@ test('flt_018 under Git authority there is no allow', async ({ page }) => {
   await expect(page.locator('table.log tbody tr', { hasText: NAME }).getByRole('button', { name: 'Explain & rule' })).toBeVisible();
   await expect(page.getByTestId('quick-allow')).toHaveCount(0);
 });
+
+// REQ: FLT-018 (ADR-308) — 5 minutes, the notice for a rule with no end, and what the saved rule offers.
+test('flt_018 the form offers 5 minutes and says when a rule has no end', async ({ page }) => {
+  await signIn(page);
+  await stubLog(page);
+  await stubExplain(page);
+  await stubRules(page);
+  await open(page);
+  const f = form(page);
+  const duration = f.getByRole('combobox', { name: 'Duration' });
+  await expect(duration.locator('option').first()).toHaveText('5 minutes');
+  await expect(f.getByTestId('quick-rule-no-end')).toHaveCount(0);
+  await f.getByRole('combobox', { name: 'Applies to' }).selectOption('everyone');
+  await duration.selectOption('always');
+  await expect(f.getByTestId('quick-rule-no-end')).toHaveText('This rule is for every device and has no end. End it from Quick rules.');
+  await duration.selectOption('60');
+  await expect(f.getByTestId('quick-rule-no-end')).toHaveCount(0);
+});
+
+test('flt_018 End now deletes the saved rule and Keep writes it again without an end', async ({ page }) => {
+  await signIn(page);
+  await stubLog(page);
+  await stubExplain(page);
+  const writes = await stubRules(page);
+  await open(page);
+  const f = form(page);
+  await f.getByRole('combobox', { name: 'Duration' }).selectOption('5');
+  await f.getByRole('button', { name: 'Save rule' }).click();
+  const done = f.getByTestId('quick-rule-saved');
+  await expect(done).toContainText('Ends at');
+  const id = saved(writes)[0].id;
+  // The fields change after saving: Keep and End now still act on the rule as it was saved.
+  await f.getByRole('combobox', { name: 'Duration' }).selectOption('always');
+  await done.getByRole('button', { name: 'Keep for 1 hour' }).click();
+  await expect.poll(() => saved(writes).length).toBe(2);
+  expect(saved(writes)[1]).toMatchObject({ method: 'PUT', id });
+  expect(saved(writes)[1].body).toMatchObject({ domain: NAME, devices: [DEVICE], forMinutes: 60 });
+  await done.getByRole('button', { name: 'End now' }).click();
+  await expect(done).toContainText('The rule has ended.');
+  expect(saved(writes)[2]).toMatchObject({ method: 'DELETE', id });
+  await expect(done.getByRole('button', { name: /Keep/ })).toHaveCount(0);
+});
+
+test('flt_018 a failed save is retried under one rule id', async ({ page }) => {
+  await signIn(page);
+  await stubLog(page);
+  await stubExplain(page);
+  let first = true;
+  const writes = await stubRules(page, (w) => {
+    if (w.dry || !first) return undefined;
+    first = false;
+    return 500;
+  });
+  await open(page);
+  const f = form(page);
+  await f.getByRole('button', { name: 'Save rule' }).click();
+  await expect(page.getByRole('dialog').getByRole('alert').first()).toBeVisible();
+  await f.getByRole('button', { name: 'Save rule' }).click();
+  await expect.poll(() => saved(writes).length).toBe(2);
+  expect(saved(writes)[1].id).toBe(saved(writes)[0].id);
+});
+
+test('flt_018 the rules page ends a rule that has an end and removes one that has none', async ({ page }) => {
+  await signIn(page);
+  await page.route('**/api/v1/rules', (route) =>
+    route.request().method() === 'GET'
+      ? route.fulfill({
+          json: {
+            items: [
+              { id: 'r-short', action: 'allow', domain: 'a.allow18.example', devices: [DEVICE], groups: [], note: null, expires: '2099-01-01T00:00:00Z', expiresInSeconds: 300, source: 'api', created: '2026-12-20T10:00:00Z' },
+              { id: 'r-open', action: 'allow', domain: 'b.allow18.example', devices: [DEVICE], groups: [], note: null, expires: null, expiresInSeconds: null, source: 'api', created: '2026-12-20T10:00:00Z' },
+            ],
+          },
+        })
+      : route.fallback(),
+  );
+  await page.goto('/#/rules');
+  await expect(page.getByRole('button', { name: 'End a.allow18.example now' })).toHaveText('End now');
+  await expect(page.getByRole('button', { name: 'Remove' })).toHaveCount(1);
+});
