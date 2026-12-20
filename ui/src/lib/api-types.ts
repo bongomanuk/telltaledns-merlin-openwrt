@@ -6724,6 +6724,14 @@ export interface components {
         GatewayApiStatus: {
             /** @description A route kind the API server does not know: the Gateway API CRDs are not installed. */
             crdsMissing: boolean;
+            /**
+             * @description By resource (`gateways`, `httproutes`, `grpcroutes`), what its last list or watch failed
+             *     with (a refusal says what the service account needs). A zone whose kind fails is not
+             *     ready: its names the records do not hold answer SERVFAIL.
+             */
+            errors?: {
+                [key: string]: string;
+            };
             /** Format: int64 */
             gateways: number;
             /**
@@ -8155,7 +8163,8 @@ export interface components {
                 negativeTtlSeconds: number;
                 /**
                  * Format: int64
-                 * @description Records loaded (from the file and inline).
+                 * @description Records loaded (from the file and inline); the names taken from Kubernetes are not counted
+                 *     (see `kubernetes`).
                  */
                 records: number;
             }[];
@@ -8172,7 +8181,10 @@ export interface components {
              * @description Pod addresses left out past the table's cap (20,000).
              */
             addressesDropped: number;
-            /** @description `[kubernetes] enabled` (the chart's `kubernetes.enabled`). */
+            /**
+             * @description `[kubernetes] enabled` (the chart's `kubernetes.enabled`): the pod watcher. A node that
+             *     reads only Gateway API routes reports `false` here and has a `gatewayApi` part.
+             */
             enabled: boolean;
             gatewayApi?: components["schemas"]["GatewayApiStatus"] | null;
             /** @description The last error, until the next success. */
@@ -11371,7 +11383,8 @@ export interface components {
             negativeTtlSeconds: number;
             /**
              * Format: int64
-             * @description Records loaded (from the file and inline).
+             * @description Records loaded (from the file and inline); the names taken from Kubernetes are not counted
+             *     (see `kubernetes`).
              */
             records: number;
         };
@@ -11394,7 +11407,9 @@ export interface components {
             ready: boolean;
             /**
              * Format: int64
-             * @description Seconds since the table was last confirmed (watcher) or received (peer).
+             * @description Seconds since the table was last confirmed (watcher) or received (peer). Absent for names
+             *     restored from the saved file that nothing has confirmed since the start (they are in use
+             *     whatever their age, and do not expire).
              */
             updatedSecondsAgo?: number | null;
         };

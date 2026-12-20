@@ -60,7 +60,6 @@ pub(super) struct Event {
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct Spec {
     /// Gateway: `spec.gatewayClassName`, what a zone selects by.
-    #[allow(dead_code)] // REQ: DNS-023 — read by the zone selection, a later commit
     pub(super) gateway_class_name: String,
     pub(super) listeners: Vec<Listener>,
     /// Routes: `spec.hostnames` and `spec.parentRefs`.

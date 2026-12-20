@@ -419,6 +419,7 @@ impl ApiBackend {
             names: g.names as u64,
             skipped: crate::kubernetes::gateway_skipped(&g),
             crds_missing: g.crds_missing,
+            errors: g.errors.iter().cloned().collect(),
         })
     }
 

@@ -776,6 +776,11 @@ pub(crate) fn from_wire(w: Wire) -> Result<WorkloadTable, String> {
 
 /// How far ahead of this node's clock a table's build time may be, in seconds.
 const BUILT_SLACK_S: u64 = 300;
+
+/// REQ: DNS-023 — seconds a controller whose Gateway API reader has not listed every kind holds
+/// back its table's announcement; past it the pod table goes out without the names (a missing
+/// permission on Gateways must not stop pods being named).
+const GW_WAIT_S: u64 = 20;
 /// Most bytes of a table sent to a peer: the cluster channel's frame limit less its headroom. The
 /// names are left out first when the body is over it, never the workloads.
 const MAX_BODY: usize = (1 << 20) - 1024 - 4096;
@@ -902,9 +907,11 @@ pub(crate) struct Kube {
     /// REQ: DNS-023 — the names of the zones in use, in their wire form (`None` until the first
     /// table made from complete lists).
     pub(crate) names: Mutex<Option<Vec<gateway::WireZone>>>,
-    /// REQ: DNS-023 — the reader is on and has not yet listed every kind: this node announces no
-    /// table time (like a pod watcher before its first list, ADR-249).
-    gw_pending: AtomicBool,
+    /// REQ: DNS-023 — Unix seconds since the reader is on and has not yet listed every kind
+    /// (0: none pending): this node announces no table time for up to [`GW_WAIT_S`] meanwhile
+    /// (like a pod watcher before its first list, ADR-249), so a resolver pod does not turn
+    /// ready before it has the names; after it the pod table goes out alone.
+    gw_pending: AtomicU64,
     last_log: Mutex<Option<Instant>>,
 }
 
@@ -924,6 +931,12 @@ impl Kube {
     fn error(&self, what: &str, e: &str) {
         self.watch_errors.fetch_add(1, Ordering::Relaxed);
         let msg = format!("{what}: {e}");
+        self.log_once(&msg);
+        self.update(|s| s.last_error = Some(msg));
+    }
+
+    /// Logged at most once an hour.
+    fn log_once(&self, msg: &str) {
         let mut last = self.last_log.lock().unwrap_or_else(PoisonError::into_inner);
         if last.is_none_or(|t| t.elapsed() >= LOG_EVERY) {
             *last = Some(Instant::now());
@@ -931,8 +944,6 @@ impl Kube {
                 "kubernetes: {msg} (DNS keeps answering; pods keep their last names; logged once an hour)"
             );
         }
-        drop(last);
-        self.update(|s| s.last_error = Some(msg));
     }
 
     fn synced(&self, now: u64) {
@@ -940,6 +951,19 @@ impl Kube {
             s.last_sync_s = now;
             s.last_error = None;
         });
+    }
+
+    /// REQ: DNS-023 — a Gateway API loop confirmed its data: the table is as fresh as `now`, and
+    /// an error another loop set stays (each kind keeps its own, see `gateway::Model`).
+    fn touch(&self, now: u64) {
+        self.update(|s| s.last_sync_s = now);
+    }
+
+    /// REQ: DNS-023 — an error of a Gateway API loop: counted and logged like [`Self::error`],
+    /// and not written over the pod watcher's `last_error` (the kind keeps its own).
+    fn note_error(&self, what: &str, e: &str) {
+        self.watch_errors.fetch_add(1, Ordering::Relaxed);
+        self.log_once(&format!("{what}: {e}"));
     }
 
     /// Seconds since the table was last confirmed (watcher) or received (peer); `None` with
@@ -958,7 +982,9 @@ impl Kube {
     /// tables received.) Read this before the table: a non-zero answer then comes with that
     /// build's table or a later one.
     pub(crate) fn announced_s(&self) -> u64 {
-        if self.listed_build.load(Ordering::Acquire) && !self.gw_pending.load(Ordering::Acquire) {
+        let pending = self.gw_pending.load(Ordering::Acquire);
+        let waiting = pending > 0 && now_s().saturating_sub(pending) < GW_WAIT_S;
+        if self.listed_build.load(Ordering::Acquire) && !waiting {
             self.table_s.load(Ordering::Relaxed)
         } else {
             0
@@ -1386,8 +1412,9 @@ impl Api {
             if !resp.status().is_success() {
                 return Err(self.status_error(resp.status(), path));
             }
+            // The parser's message can quote the text it choked on: it is not kept.
             let page: List<T> = serde_json::from_slice(resp.body())
-                .map_err(|e| ApiError::Other(format!("{path}: {e}")))?;
+                .map_err(|_| ApiError::Other(format!("{path}: not a valid list")))?;
             items.extend(page.items);
             if page.metadata.cont.is_empty() {
                 return Ok((items, page.metadata.resource_version));
@@ -1964,6 +1991,25 @@ pub(crate) fn handle(
     receive(src, body)
 }
 
+/// REQ: DNS-023 — the names of the saved table are in use from the start, whatever its age: a node
+/// that restarts while the controller is out of reach answers its last names, and its zones are
+/// ready. True when some were applied.
+fn apply_saved_names(cfg: &telltale_config::Config, kube: &Kube, saved: Option<&Wire>) -> bool {
+    if let Some(w) = saved
+        && gateway_wanted(cfg)
+        && let Some(z) = &w.names
+        && let Ok(tables) = gateway::from_wire_names(z)
+    {
+        kube.names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone_from(&w.names);
+        telltale_policy::cluster_names().set(tables, true);
+        return true;
+    }
+    false
+}
+
 fn receive(src: &crate::http::Sources, body: &[u8]) -> Result<Vec<u8>, String> {
     let kube = &src.pipeline.kube;
     let mut w: Wire = serde_json::from_slice(body).map_err(|e| format!("bad table: {e}"))?;
@@ -2243,17 +2289,7 @@ pub(crate) async fn run(
     let saved = load(&data_dir);
     // REQ: DNS-023 — the names of the last table are in use from the start: a node that restarts
     // while the controller is out of reach answers its last names (and its zones are ready).
-    if let Some(w) = &saved
-        && gateway_wanted(&src.config.load())
-        && let Some(z) = &w.names
-        && let Ok(tables) = gateway::from_wire_names(z)
-    {
-        kube.names
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone_from(&w.names);
-        telltale_policy::cluster_names().set(tables, true);
-    }
+    apply_saved_names(&src.config.load(), &kube, saved.as_ref());
     let mut role = Role::Off;
     let mut pods_on = false;
     let mut watcher: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> = None;

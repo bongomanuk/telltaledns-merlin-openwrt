@@ -42,10 +42,17 @@ const MAX_LISTENERS: usize = 64;
 pub(super) const MAX_NAMES: usize = 2_000;
 /// Seconds a Gateway that reports no address keeps answering with its last addresses.
 const HOLD_S: u64 = 600;
-/// Most (route, listener, hostname) combinations one rebuild visits.
+/// Most steps one rebuild takes: each (Gateway, route) pair and parent reference looked at, and
+/// each (route, listener, hostname) combination that survives acceptance.
 const MAX_WORK: usize = 100_000;
 /// A kind whose CRD is missing is asked again this often.
 const CRD_RETRY: Duration = Duration::from_secs(60);
+/// A kind that was listed and then answers 404 keeps what it held for this long (an API server
+/// that is starting can answer 404 for a moment); after it the kind counts as having no objects.
+const KEEP_ON_404: Duration = Duration::from_secs(600);
+
+/// Every kind, in the order of `Kind as usize`.
+const KINDS: [Kind; 3] = [Kind::Gateway, Kind::Http, Kind::Grpc];
 
 /// What a loop reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,8 +96,10 @@ pub(super) struct Model {
     held: BTreeMap<(String, String), Held>,
     /// Bumped by every change: a rebuild is skipped while it is the same.
     changes: u64,
-    /// Items left out past the caps.
-    dropped: u64,
+    /// Items left out past the caps, per kind since its last list.
+    dropped: [u64; 3],
+    /// What the last list or watch of each kind failed with (fixed text, never an object's).
+    errors: [Option<String>; 3],
     /// The kinds the API server does not know (the CRDs are not installed): a complete
     /// answer, asked again later.
     missing: [bool; 3],
@@ -105,11 +114,41 @@ impl Model {
         kinds.iter().all(|k| self.listed[*k as usize])
     }
 
+    /// Items left out past the caps, over the kinds.
+    fn dropped_total(&self) -> u64 {
+        self.dropped.iter().sum()
+    }
+
+    /// A list or watch of `kind` failed (`None`: it works again). A change of the text is a change.
+    fn set_error(&mut self, kind: Kind, e: Option<String>) {
+        if self.errors[kind as usize] != e {
+            self.errors[kind as usize] = e;
+            self.changes += 1;
+        }
+    }
+
+    /// A list of `kind` answered 404 (the CRD is not served), `held_for` after the first 404 of
+    /// this run of them. A kind never listed counts as listed with nothing, so the first table
+    /// can be built; one that was listed keeps its objects through a short 404 and loses them
+    /// when it lasts.
+    fn not_found(&mut self, kind: Kind, held_for: Duration, now: u64) {
+        let i = kind as usize;
+        let flips = !self.missing[i];
+        if !self.listed[i] || (held_for >= KEEP_ON_404 && !self.items[i].is_empty()) {
+            self.replace_at(kind, Vec::new(), now);
+        } else if flips {
+            self.changes += 1;
+        }
+        self.missing[i] = true;
+    }
+
     /// A kind that is no longer read: what it held goes.
     fn forget(&mut self, kind: Kind) {
         self.items[kind as usize].clear();
         self.missing[kind as usize] = false;
         self.listed[kind as usize] = false;
+        self.dropped[kind as usize] = 0;
+        self.errors[kind as usize] = None;
         if kind == Kind::Gateway {
             self.held.clear();
         }
@@ -125,6 +164,8 @@ impl Model {
         self.items[kind as usize].clear();
         self.missing[kind as usize] = false;
         self.listed[kind as usize] = true;
+        self.dropped[kind as usize] = 0;
+        self.errors[kind as usize] = None;
         if kind == Kind::Gateway {
             // A Gateway the list no longer has holds nothing.
             let listed: Vec<(String, String)> = items
@@ -167,7 +208,7 @@ impl Model {
         } else if map.len() < CAPS[kind as usize] || map.contains_key(&key) {
             map.insert(key, o);
         } else {
-            self.dropped += 1;
+            self.dropped[kind as usize] += 1;
         }
         self.changes += 1;
     }
@@ -347,6 +388,23 @@ fn addresses_of<'a>(m: &'a Model, g: &'a Object, now: u64) -> (&'a [Address], bo
     }
 }
 
+/// The parent references of route `r` that name Gateway `g`: the same reference twice counts
+/// once, and a route has at most [`MAX_PARENTS`]. True: more were left out.
+fn refs_naming<'a>(r: &'a Object, g: &Object) -> (Vec<&'a Parent>, bool) {
+    let ns = &r.metadata.namespace;
+    let mut refs: Vec<&Parent> = Vec::new();
+    for p in r.spec.parent_refs.iter().filter(|p| p.names(ns, g)) {
+        if refs.contains(&p) {
+            continue;
+        }
+        if refs.len() >= MAX_PARENTS {
+            return (refs, true);
+        }
+        refs.push(p);
+    }
+    (refs, false)
+}
+
 /// [`build`] at a given time (the hold of an empty address list is measured against it).
 fn build_at(m: &Model, selected: &dyn Fn(&Object) -> bool, apex: Option<&str>, now: u64) -> Built {
     let mut out = Built::default();
@@ -360,18 +418,15 @@ fn build_at(m: &Model, selected: &dyn Fn(&Object) -> bool, apex: Option<&str>, n
             skip(&mut out, Skip::AddressHeld);
         }
         for r in m.routes() {
-            let ns = &r.metadata.namespace;
-            // The same reference twice counts once; a route has at most 32.
-            let mut refs: Vec<&Parent> = Vec::new();
-            for p in r.spec.parent_refs.iter().filter(|p| p.names(ns, g)) {
-                if refs.contains(&p) {
-                    continue;
-                }
-                if refs.len() >= MAX_PARENTS {
-                    skip(&mut out, Skip::Dropped);
-                    break;
-                }
-                refs.push(p);
+            // The scan itself is work: a Gateway looks at every route and its parent references.
+            work += 1 + r.spec.parent_refs.len();
+            if work > MAX_WORK {
+                skip(&mut out, Skip::Dropped);
+                break 'gateways;
+            }
+            let (refs, over) = refs_naming(r, g);
+            if over {
+                skip(&mut out, Skip::Dropped);
             }
             for p in refs {
                 let listeners = accepted_listeners(r, p, g);
@@ -411,7 +466,9 @@ fn build_at(m: &Model, selected: &dyn Fn(&Object) -> bool, apex: Option<&str>, n
                             (x, "") | ("", x) => Some(x.to_owned()),
                             (a, b) => intersect(a, b),
                         };
-                        let Some(name) = name else { continue };
+                        let Some(name) = name.map(|n| n.to_ascii_lowercase()) else {
+                            continue;
+                        };
                         if !valid(&name) {
                             skip(&mut out, Skip::Dropped);
                         } else if apex.is_some_and(|a| !in_zone(&name, a)) {
@@ -611,9 +668,12 @@ pub(super) fn from_wire_names(
     Ok(zones
         .iter()
         .map(|z| {
+            let apex = z.apex.trim_end_matches('.').to_ascii_lowercase();
             let names = z
                 .names
                 .iter()
+                // A name outside its zone is ignored.
+                .filter(|n| in_zone(&n.name.to_ascii_lowercase(), &apex))
                 .filter_map(|n| {
                     let target = match &n.cname {
                         Some(c) => Target::Cname(c.clone()),
@@ -621,7 +681,7 @@ pub(super) fn from_wire_names(
                         None => return None,
                     };
                     Some(ClusterName {
-                        name: n.name.clone(),
+                        name: n.name.to_ascii_lowercase(),
                         target,
                     })
                 })
@@ -645,6 +705,9 @@ pub(crate) struct Stats {
     pub(crate) skipped: [u64; Skip::ALL.len()],
     /// A configured kind the API server does not know (the CRDs are not installed).
     pub(crate) crds_missing: bool,
+    /// Per resource, what its last list or watch failed with (a refusal says what the service
+    /// account needs); a zone whose kind fails is not ready.
+    pub(crate) errors: Vec<(String, String)>,
 }
 
 /// The zones of `cfg` that take their names from Gateways.
@@ -707,7 +770,7 @@ pub(super) fn refresh(
     }
     let t = zone_tables(&m, zones, now);
     let mut skipped = t.skipped;
-    skipped[Skip::Dropped as usize] += m.dropped;
+    skipped[Skip::Dropped as usize] += m.dropped_total();
     let wire = complete.then(|| to_wire_names(&t.tables));
     if let Some((_, dropped)) = &wire {
         skipped[Skip::Dropped as usize] += dropped;
@@ -724,6 +787,12 @@ pub(super) fn refresh(
             .collect(),
         skipped,
         crds_missing: m.missing.contains(&true),
+        errors: m
+            .errors
+            .iter()
+            .zip(KINDS)
+            .filter_map(|(e, k)| Some((k.resource().to_owned(), e.clone()?)))
+            .collect(),
     };
     *applied = Applied {
         changes: m.changes,
@@ -737,7 +806,7 @@ pub(super) fn refresh(
         // one), then the node's own zones, then the mark that nothing is pending.
         *kube.names.lock().unwrap_or_else(PoisonError::into_inner) = Some(zones);
         names.set(t.tables, true);
-        kube.gw_pending.store(false, Ordering::Release);
+        kube.gw_pending.store(0, Ordering::Release);
     }
     *kube.gateway.lock().unwrap_or_else(PoisonError::into_inner) = stats;
     complete
@@ -772,7 +841,7 @@ pub(super) fn reset(
     *kube.gateway.lock().unwrap_or_else(PoisonError::into_inner) = Stats::default();
     *applied = Applied::default();
     *kube.names.lock().unwrap_or_else(PoisonError::into_inner) = None;
-    kube.gw_pending.store(false, Ordering::Release);
+    kube.gw_pending.store(0, Ordering::Release);
     names.clear();
 }
 
@@ -824,8 +893,8 @@ impl Reader {
         match &want {
             Some(kinds) => {
                 narrow(&self.model, kinds);
-                // Nothing is announced until every kind has been listed.
-                kube.gw_pending.store(true, Ordering::Release);
+                // Nothing is announced until every kind has been listed (or the wait ends).
+                kube.gw_pending.store(now_s(), Ordering::Release);
                 if let Some(api) = api {
                     let shared = Shared {
                         model: Arc::clone(&self.model),
@@ -947,33 +1016,36 @@ fn watch_line(m: &Mutex<Model>, kind: Kind, line: &[u8]) -> Result<Option<String
 async fn resource_loop(api: Arc<Api>, kind: Kind, sh: Shared) {
     let path = format!("{API}/{}", kind.resource());
     let mut backoff = Backoff(0);
+    let mut not_found_since: Option<Instant> = None;
     loop {
         let (items, rv) = match api.list::<Object>(&path, "").await {
             Ok(x) => x,
             Err(ApiError::NotFound(_)) => {
-                // The CRDs are not installed (yet): a complete answer, asked again later.
-                {
-                    let mut m = sh.model.lock().unwrap_or_else(PoisonError::into_inner);
-                    m.replace(kind, Vec::new());
-                    m.missing[kind as usize] = true;
-                }
+                // The CRDs are not installed (yet), or the API server is starting: asked again
+                // later. What the kind held stays for a while (see `Model::not_found`).
+                let since = *not_found_since.get_or_insert_with(Instant::now);
+                sh.model
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .not_found(kind, since.elapsed(), now_s());
                 sh.changed.notify_one();
                 tokio::time::sleep(CRD_RETRY).await;
                 continue;
             }
             Err(e) => {
                 sh.kube.sync_failed.fetch_add(1, Ordering::Relaxed);
-                sh.kube.error(&path, &denied(&e));
+                fail(&sh, kind, &path, &e);
                 backoff.wait().await;
                 continue;
             }
         };
+        not_found_since = None;
         sh.model
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .replace(kind, items);
         sh.kube.sync_ok.fetch_add(1, Ordering::Relaxed);
-        sh.kube.synced(now_s());
+        sh.kube.touch(now_s());
         sh.changed.notify_one();
         backoff.reset();
         let started = Instant::now();
@@ -981,7 +1053,7 @@ async fn resource_loop(api: Arc<Api>, kind: Kind, sh: Shared) {
             .watch(&path, "", &rv, |l| {
                 let r = watch_line(&sh.model, kind, l);
                 if r.is_ok() {
-                    sh.kube.synced(now_s());
+                    sh.kube.touch(now_s());
                     sh.changed.notify_one();
                 }
                 r
@@ -991,11 +1063,23 @@ async fn resource_loop(api: Arc<Api>, kind: Kind, sh: Shared) {
             Ok(_) if started.elapsed() < Duration::from_secs(5) => backoff.wait().await,
             Ok(_) | Err(ApiError::Gone) => {}
             Err(e) => {
-                sh.kube.error(&path, &denied(&e));
+                fail(&sh, kind, &path, &e);
                 backoff.wait().await;
             }
         }
     }
+}
+
+/// A list or watch of `kind` failed: counted and logged, and kept for the status under the kind
+/// (a sibling loop's success does not clear it; this kind's next list does).
+fn fail(sh: &Shared, kind: Kind, path: &str, e: &ApiError) {
+    let text = denied(e);
+    sh.kube.note_error(path, &text);
+    sh.model
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_error(kind, Some(format!("{path}: {text}")));
+    sh.changed.notify_one();
 }
 
 /// An API error's text; a refusal says what the service account needs.

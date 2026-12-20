@@ -1222,3 +1222,35 @@ async fn dns_023_each_group_gets_its_own_gateways_address() {
     );
     assert_eq!(asked_of(&d_seen).len(), 1);
 }
+
+/// REQ: DNS-023 (ADR-306) — a reload that loads the zones again keeps the last names and the
+/// ready state: the new zone answers its names at once and a missing name is NXDOMAIN, not
+/// SERVFAIL.
+#[tokio::test]
+async fn dns_023_a_reload_keeps_the_last_names() {
+    let reg = telltale_policy::ClusterNames::new();
+    let first = node_in(None, None, K_ZONE, &reg);
+    reg.set(
+        vec![(
+            key("k.example", &[]),
+            vec![cname("app.k.example", "192.0.2.10")],
+        )],
+        true,
+    );
+    assert!(contains(
+        &ask(&first, "app.k.example", rtype::A).await.answer,
+        &[192, 0, 2, 10]
+    ));
+    // The zones are loaded again from the same configuration.
+    let second = node_in(None, None, K_ZONE, &reg);
+    assert!(contains(
+        &ask(&second, "app.k.example", rtype::A).await.answer,
+        &[192, 0, 2, 10]
+    ));
+    assert_eq!(
+        summarize(&ask(&second, "nope.k.example", rtype::A).await.answer)
+            .unwrap()
+            .rcode,
+        rcode::NXDOMAIN
+    );
+}

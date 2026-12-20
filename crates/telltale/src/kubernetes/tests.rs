@@ -1699,9 +1699,14 @@ fn dns_023_a_resolver_pod_waits_for_the_names() {
     let kube = &src.pipeline.kube;
     kube.table_s.store(4_000, Ordering::Relaxed);
     kube.listed_build.store(true, Ordering::Release);
-    kube.gw_pending.store(true, Ordering::Release);
+    kube.gw_pending.store(now_s(), Ordering::Release);
     assert_eq!(kube.announced_s(), 0);
-    kube.gw_pending.store(false, Ordering::Release);
+    // The wait is bounded: a Gateway list that never completes (a missing permission) does not
+    // keep the pod table from being announced, so pods are still named.
+    kube.gw_pending
+        .store(now_s() - GW_WAIT_S - 1, Ordering::Release);
+    assert_eq!(kube.announced_s(), 4_000);
+    kube.gw_pending.store(0, Ordering::Release);
     assert_eq!(kube.announced_s(), 4_000);
 }
 
@@ -1725,4 +1730,47 @@ async fn dns_023_names_survive_a_restart() {
     ahead.built_s = u64::MAX / 2;
     save(&data, &ahead);
     assert!(load(&data).unwrap().built_s <= now_s() + BUILT_SLACK_S);
+}
+
+// REQ: DNS-023 — the saved names are in use from the start whatever the age of the table, and
+// not at all when no zone takes names.
+#[test]
+fn dns_023_saved_names_are_applied_at_start_whatever_their_age() {
+    let src = names_node("restart.example");
+    let saved = Wire {
+        built_s: 5,
+        source: "ctrl".into(),
+        names: Some(vec![wire_zone(
+            "restart.example",
+            "app.restart.example",
+            "192.0.2.7",
+        )]),
+        ..Wire::default()
+    };
+    let key = telltale_policy::ZoneKey::new("restart.example", std::iter::empty::<&str>());
+    let off = telltale_config::Config::default();
+    assert!(!apply_saved_names(&off, &src.pipeline.kube, Some(&saved)));
+    assert!(!telltale_policy::cluster_names().is_ready(&key));
+    assert!(!apply_saved_names(
+        &src.config.load(),
+        &src.pipeline.kube,
+        None
+    ));
+    assert!(apply_saved_names(
+        &src.config.load(),
+        &src.pipeline.kube,
+        Some(&saved)
+    ));
+    assert!(telltale_policy::cluster_names().is_ready(&key));
+    assert_eq!(telltale_policy::cluster_names().names_for(&key), 1);
+    assert_eq!(
+        src.pipeline
+            .kube
+            .names
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(Vec::len),
+        Some(1)
+    );
 }

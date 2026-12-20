@@ -20110,6 +20110,16 @@
             "type": "boolean",
             "description": "A route kind the API server does not know: the Gateway API CRDs are not installed."
           },
+          "errors": {
+            "type": "object",
+            "description": "By resource (`gateways`, `httproutes`, `grpcroutes`), what its last list or watch failed\nwith (a refusal says what the service account needs). A zone whose kind fails is not\nready: its names the records do not hold answer SERVFAIL.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "gateways": {
             "type": "integer",
             "format": "int64",
@@ -23574,7 +23584,7 @@
                 "records": {
                   "type": "integer",
                   "format": "int64",
-                  "description": "Records loaded (from the file and inline).",
+                  "description": "Records loaded (from the file and inline); the names taken from Kubernetes are not counted\n(see `kubernetes`).",
                   "minimum": 0
                 }
               }
@@ -23610,7 +23620,7 @@
           },
           "enabled": {
             "type": "boolean",
-            "description": "`[kubernetes] enabled` (the chart's `kubernetes.enabled`)."
+            "description": "`[kubernetes] enabled` (the chart's `kubernetes.enabled`): the pod watcher. A node that\nreads only Gateway API routes reports `false` here and has a `gatewayApi` part."
           },
           "gatewayApi": {
             "oneOf": [
@@ -30446,7 +30456,7 @@
           "records": {
             "type": "integer",
             "format": "int64",
-            "description": "Records loaded (from the file and inline).",
+            "description": "Records loaded (from the file and inline); the names taken from Kubernetes are not counted\n(see `kubernetes`).",
             "minimum": 0
           }
         }
@@ -30482,7 +30492,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Seconds since the table was last confirmed (watcher) or received (peer).",
+            "description": "Seconds since the table was last confirmed (watcher) or received (peer). Absent for names\nrestored from the saved file that nothing has confirmed since the start (they are in use\nwhatever their age, and do not expire).",
             "minimum": 0
           }
         }

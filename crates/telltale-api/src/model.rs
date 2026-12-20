@@ -1012,7 +1012,8 @@ pub struct ZoneInfo {
     pub name: String,
     /// Groups that see it (split horizon); empty: everyone.
     pub groups: Vec<String>,
-    /// Records loaded (from the file and inline).
+    /// Records loaded (from the file and inline); the names taken from Kubernetes are not counted
+    /// (see `kubernetes`).
     pub records: u64,
     /// The zone file, when it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1035,7 +1036,9 @@ pub struct ZoneKubernetesInfo {
     /// The zone has received its first table: until then a name its own records do not hold
     /// answers SERVFAIL.
     pub ready: bool,
-    /// Seconds since the table was last confirmed (watcher) or received (peer).
+    /// Seconds since the table was last confirmed (watcher) or received (peer). Absent for names
+    /// restored from the saved file that nothing has confirmed since the start (they are in use
+    /// whatever their age, and do not expire).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_seconds_ago: Option<u64>,
 }
@@ -4620,7 +4623,8 @@ pub struct WorkloadCount {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct KubernetesStatus {
-    /// `[kubernetes] enabled` (the chart's `kubernetes.enabled`).
+    /// `[kubernetes] enabled` (the chart's `kubernetes.enabled`): the pod watcher. A node that
+    /// reads only Gateway API routes reports `false` here and has a `gatewayApi` part.
     pub enabled: bool,
     /// `off`, `watching` (this node watches the API server), `peer` (it takes the table from
     /// the cluster), or `fixture` (a test file).
@@ -4660,6 +4664,11 @@ pub struct GatewayApiStatus {
     pub skipped: BTreeMap<String, u64>,
     /// A route kind the API server does not know: the Gateway API CRDs are not installed.
     pub crds_missing: bool,
+    /// By resource (`gateways`, `httproutes`, `grpcroutes`), what its last list or watch failed
+    /// with (a refusal says what the service account needs). A zone whose kind fails is not
+    /// ready: its names the records do not hold answer SERVFAIL.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub errors: BTreeMap<String, String>,
 }
 
 /// REQ: API-014 (ADR-268) — what `GET /api/v1/settings/export` answers with: the file, and the

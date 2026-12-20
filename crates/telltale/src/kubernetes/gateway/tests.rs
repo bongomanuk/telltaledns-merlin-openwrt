@@ -528,17 +528,18 @@ fn dns_023_caps_drop_and_count() {
         );
     }
     assert_eq!(held.items[http].len(), CAPS[http]);
-    assert_eq!(held.dropped, 5);
+    assert_eq!(held.dropped_total(), 5);
     // An existing route is still updated at the cap.
     held.apply(
         Kind::Http,
         route("r0", &["x.example"], vec![], vec![]),
         false,
     );
-    assert_eq!(held.dropped, 5);
-    // A list replaces what the kind held.
+    assert_eq!(held.dropped_total(), 5);
+    // A list replaces what the kind held, and the count of what was left out starts again.
     held.replace(Kind::Http, vec![route("only", &[], vec![], vec![])]);
     assert_eq!(held.items[http].len(), 1);
+    assert_eq!(held.dropped_total(), 0);
 }
 
 // REQ: DNS-023 — 200 routes with 16 hostnames each on 64 listeners reach the work cap of a
@@ -1181,12 +1182,19 @@ async fn dns_023_a_refused_list_leaves_the_zone_unready() {
     })
     .await;
     assert!(shared.kube.watch_errors.load(Ordering::Relaxed) >= 1);
-    // What the status says about a refusal: what the service account needs.
-    let text = denied(&ApiError::Denied("403".into()));
+    // What the loop set for the refused kind: what the service account needs, under its kind.
+    wait_for("the kind's error", || {
+        shared.model.lock().unwrap().errors[Kind::Gateway as usize].is_some()
+    })
+    .await;
+    let text = shared.model.lock().unwrap().errors[Kind::Gateway as usize]
+        .clone()
+        .unwrap();
     assert!(
         text.contains("not allowed") && text.contains("gateways"),
         "{text}"
     );
+    assert!(shared.model.lock().unwrap().errors[Kind::Http as usize].is_none());
     let names = telltale_policy::ClusterNames::new();
     let zone = zone_a();
     let mut applied = Applied::default();
@@ -1253,4 +1261,181 @@ fn dns_023_the_metrics_count_names_and_name_no_object() {
             "{object} in the metrics: {text}"
         );
     }
+}
+
+// REQ: DNS-023, CLU-004 (ADR-306) — a 404 that follows a list does not empty the names: the kind
+// keeps its objects (the status says the CRD is missing) until the 404 has lasted, and a kind that
+// was never listed counts as listed with nothing, so the first table can be built.
+#[test]
+fn dns_023_a_short_404_keeps_the_names_and_a_kind_never_listed_counts_as_listed() {
+    let names = telltale_policy::ClusterNames::new();
+    let kube = Kube::default();
+    let zone = zone_a();
+    let kinds = [Kind::Gateway, Kind::Http, Kind::Grpc];
+    let zones = [zone.clone()];
+    let model = Mutex::new(lan_model(&kinds));
+    let mut applied = Applied::default();
+    refresh(&model, &kube, &names, &zones, &kinds, &mut applied, 100);
+    assert_eq!(names.names_for(&zone.key), 1);
+    // The API server answers 404 for the route kind once: the name stays.
+    model
+        .lock()
+        .unwrap()
+        .not_found(Kind::Http, Duration::ZERO, 101);
+    refresh(&model, &kube, &names, &zones, &kinds, &mut applied, 101);
+    assert_eq!(names.names_for(&zone.key), 1, "kept through a 404");
+    assert!(kube.gateway.lock().unwrap().crds_missing);
+    // Asked again a minute later, still 404: still kept.
+    model
+        .lock()
+        .unwrap()
+        .not_found(Kind::Http, Duration::from_secs(60), 161);
+    refresh(&model, &kube, &names, &zones, &kinds, &mut applied, 161);
+    assert_eq!(names.names_for(&zone.key), 1);
+    // The list works again: nothing is missing.
+    model.lock().unwrap().replace_at(
+        Kind::Http,
+        vec![route(
+            "app",
+            &["app.home.example"],
+            vec![parent("gateways", "lan", "https")],
+            vec![parent("gateways", "lan", "https")],
+        )],
+        200,
+    );
+    refresh(&model, &kube, &names, &zones, &kinds, &mut applied, 200);
+    assert!(!kube.gateway.lock().unwrap().crds_missing);
+    // A 404 that lasts (the CRD was removed) empties the kind.
+    model
+        .lock()
+        .unwrap()
+        .not_found(Kind::Http, KEEP_ON_404, 900);
+    refresh(&model, &kube, &names, &zones, &kinds, &mut applied, 900);
+    assert_eq!(names.names_for(&zone.key), 0);
+    // A kind that never listed and answers 404 is listed, with nothing.
+    let mut fresh = Model::default();
+    assert!(!fresh.complete(&[Kind::Grpc]));
+    fresh.not_found(Kind::Grpc, Duration::ZERO, 1);
+    assert!(fresh.complete(&[Kind::Grpc]));
+    assert!(fresh.missing[Kind::Grpc as usize]);
+}
+
+// REQ: DNS-023 — the scan of every route and parent reference by each selected Gateway counts as
+// work, so a rebuild over many routes stops at the cap and says so.
+#[test]
+fn dns_023_the_scan_of_routes_counts_as_work() {
+    let gateways: Vec<Object> = (0..2)
+        .map(|n| {
+            gw(
+                "g",
+                &format!("gw{n}"),
+                "c",
+                &[("l", "*.z.example", 443)],
+                &[],
+            )
+        })
+        .collect();
+    let other: Vec<Parent> = (0..MAX_PARENTS)
+        .map(|n| parent("g", &format!("other{n}"), ""))
+        .collect();
+    let routes: Vec<Object> = (0..CAPS[Kind::Http as usize])
+        .map(|n| route(&format!("r{n}"), &["a.z.example"], other.clone(), vec![]))
+        .collect();
+    let built = build(&model(gateways, routes), &all, None);
+    assert_eq!(skipped(&built, Skip::Dropped), 1, "stopped at the cap");
+    assert!(built.names.is_empty());
+}
+
+// REQ: DNS-023 — a list that cannot be read is an error of its kind with a fixed text that never
+// quotes the object, and the error stays while the other kinds read well (it is not cleared by
+// their success): the status says which kind fails and the zone is not ready.
+#[tokio::test]
+async fn dns_023_a_failing_kind_keeps_its_own_error_and_the_text_never_quotes_objects() {
+    let broken = r#"{"metadata":{"resourceVersion":"7"},"items":[{"metadata":{"name":"x","namespace":"secret-ns"},"spec":{"listeners":[{"name":"l","port":"secret-port"}]}}]}"#;
+    let answers = Arc::new(Mutex::new(BTreeMap::from([
+        ("gateways", list_of(&[LAN_JSON])),
+        ("httproutes", (200, broken.to_owned())),
+    ])));
+    let addr = fake_gateway_api(answers).await;
+    let (api, _dir) = api_at(addr);
+    let shared = Shared {
+        model: Arc::new(Mutex::new(Model::default())),
+        kube: Arc::new(Kube::default()),
+        changed: Arc::new(tokio::sync::Notify::new()),
+    };
+    let kinds = kinds_of(&["HTTPRoute".to_owned()]);
+    let tasks = spawn(&api, &kinds, &shared);
+    wait_for("the failing kind's error", || {
+        shared.model.lock().unwrap().errors[Kind::Http as usize].is_some()
+    })
+    .await;
+    // The Gateways list works and its watch confirms the data; the route kind's error stays.
+    wait_for("the gateways", || {
+        shared.model.lock().unwrap().listed[Kind::Gateway as usize]
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let text = shared.model.lock().unwrap().errors[Kind::Http as usize]
+        .clone()
+        .unwrap();
+    assert!(text.contains("not a valid list"), "{text}");
+    assert!(
+        !text.contains("secret"),
+        "the text quotes the object: {text}"
+    );
+    assert!(shared.model.lock().unwrap().errors[Kind::Gateway as usize].is_none());
+    assert!(shared.kube.state().last_error.is_none());
+    let names = telltale_policy::ClusterNames::new();
+    let zone = zone_a();
+    refresh(
+        &shared.model,
+        &shared.kube,
+        &names,
+        std::slice::from_ref(&zone),
+        &kinds,
+        &mut Applied::default(),
+        now_s(),
+    );
+    assert!(!names.is_ready(&zone.key), "a failing kind: no table");
+    let st = shared.kube.gateway.lock().unwrap().clone();
+    assert_eq!(st.errors.len(), 1);
+    assert_eq!(st.errors[0].0, "httproutes");
+    for t in tasks {
+        t.abort();
+    }
+}
+
+// REQ: DNS-023 — names a peer sends that are not under their zone's apex are ignored (and the
+// ones under it, in any letter case, are kept).
+#[test]
+fn dns_023_a_name_outside_its_zone_is_ignored() {
+    let wire = |name: &str| WireName {
+        name: name.into(),
+        addrs: vec!["192.0.2.1".parse().unwrap()],
+        cname: None,
+    };
+    let zones = vec![WireZone {
+        apex: "Home.Example.".into(),
+        groups: vec![],
+        names: vec![
+            wire("app.home.example"),
+            wire("*.wild.home.example"),
+            wire("home.example"),
+            wire("app.other.example"),
+            wire("nothome.example"),
+            wire("APP2.home.example"),
+        ],
+    }];
+    let t = from_wire_names(&zones).unwrap();
+    let mut got: Vec<String> = t[0].1.iter().map(|n| n.name.to_ascii_lowercase()).collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "*.wild.home.example",
+            "app.home.example",
+            "app2.home.example",
+            "home.example"
+        ]
+    );
 }
