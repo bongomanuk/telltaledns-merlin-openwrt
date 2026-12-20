@@ -12,7 +12,7 @@
 [![Dependabot](https://img.shields.io/badge/dependabot-enabled-025e8c?logo=dependabot)](https://github.com/paimonsoror/telltaledns/pulls?q=is%3Apr+author%3Aapp%2Fdependabot)
 
 <!-- languages:begin -->
-**Languages:** web UI in English, Français (82%), Русский (91%) and 简体中文 (82%) · installer in English and 简体中文 · [help translate](https://paimonsoror.github.io/telltaledns/dev-languages.html)
+**Languages:** web UI in English, Français (100%), Русский (91%) and 简体中文 (82%) · installer in English and 简体中文 · [help translate](https://paimonsoror.github.io/telltaledns/dev-languages.html)
 <!-- languages:end -->
 
 **See every question. Answer on your terms.**
