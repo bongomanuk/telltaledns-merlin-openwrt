@@ -529,10 +529,38 @@ would not fit). TLSRoute, Ingress and Services of type LoadBalancer are not read
 `kubernetes` table is set in the configuration file only: the API refuses to write or replace
 one. Route changes are not configuration changes (no new version, nothing to roll out).
 
+**What it reads.** `gateway.networking.k8s.io/v1`: Gateway API 1.0 or newer, and 1.1 or newer for
+`GRPCRoute`. A cluster that does not serve a kind answers 404, which counts as listed with no
+routes of that kind (`crdsMissing` says so). A 404 after a list does not empty the names: the kind
+keeps its objects for 10 minutes while the API server answers 404 (a server that is starting can),
+and loses them only when it lasts.
+
+**Upgrading.** Upgrade every node before you set `[kubernetes.gateway_api]` or a zone's
+`[zone.kubernetes]`: an older node refuses keys it does not know. The keys are not written while
+they are default, so a rolling upgrade is safe until you set them. An older node reading a newer
+table ignores the names.
+
+**Names do not expire.** A table stays in use until the next one replaces it, and the saved copy
+(`workloads.json` in the data directory) is applied when the node starts, whatever its age: a node
+that was down for weeks and restarts while the controller is out of reach answers the names it
+had. Such a table has no `updatedSecondsAgo` until the controller confirms it. Some stub
+resolvers cache a SERVFAIL for a moment, like a NXDOMAIN, so a name answered SERVFAIL before
+the first table can linger briefly on a client.
+
 **Seeing it.** `GET /api/v1/zones` shows, for such a zone, `kubernetes.names`, `hidden`, `ready`
-and `updatedSecondsAgo`; `GET /api/v1/kubernetes/status` has a `gatewayApi` part with the
-Gateways and routes read, the names built, why others were left out (`skipped`: `not_accepted`,
-`outside_zone`, `matches_every_name`, `no_address`, `address_held`, `cname_at_apex`, `dropped`)
-and `crdsMissing`. Explain says when a name came from a Gateway or when the zone had no table
-yet. The metric is `telltale_kubernetes_route_names{zone,groups}`. The API server being down or refusing the read never affects
-answering.
+and `updatedSecondsAgo`; a zone with `ready: false` answers SERVFAIL for the names its records do
+not hold. `GET /api/v1/kubernetes/status` has a `gatewayApi` part with the Gateways and routes
+read, the names built, why others were left out (`skipped`: `not_accepted`, `outside_zone`,
+`matches_every_name`, `no_address`, `address_held`, `cname_at_apex`, `dropped`), `crdsMissing`, and
+`errors` by resource (`gateways`, `httproutes`, `grpcroutes`): what that kind's last list or watch
+failed with, for instance a refusal that says what the service account needs. A kind that fails
+keeps its error until its own next list works; the other kinds' success does not clear it. Its
+`enabled` is `[kubernetes] enabled`: a node that reads only routes reports `false` there.
+Explain says when a name came from a Gateway or when the zone had no table yet. The metric is
+`telltale_kubernetes_route_names{zone,groups}`. The API server being down or refusing the read
+never affects answering.
+
+**With the pod names on too.** The controller holds back its table's announcement for up to 20
+seconds until every Gateway API kind has been listed, so a new resolver pod turns ready with the
+names; after that the pod table goes out without them, so a missing permission on Gateways never
+stops pods being named.
