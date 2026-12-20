@@ -130,6 +130,9 @@ Moved to [Running on Kubernetes](running/kubernetes.md#scaling-in-kubernetes).
 
 ### Kubernetes workloads as devices
 Moved to [Running on Kubernetes](running/kubernetes.md#kubernetes-workloads-as-devices).
+
+### Names from Gateway API routes
+Moved to [Running on Kubernetes](running/kubernetes.md#names-from-gateway-api-routes).
 <!-- stubs:end Kubernetes (Helm) -->
 
 <!-- stubs:begin Seeing real client IPs -->
