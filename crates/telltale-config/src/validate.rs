@@ -699,6 +699,28 @@ fn kubernetes(cfg: &Config, r: &mut Report<'_>) {
             r.err(p, format!("a second rule for `{}`", m.key()));
         }
     }
+    gateway_api(&k.gateway_api, r);
+}
+
+// REQ: DNS-023 — the route kinds read: `HTTPRoute`, and `GRPCRoute` when listed.
+fn gateway_api(g: &crate::schema::GatewayApiConfig, r: &mut Report<'_>) {
+    if g.routes.is_empty() {
+        r.err(
+            "kubernetes.gateway_api.routes",
+            "name the route kinds to read: `HTTPRoute`, and `GRPCRoute` if you use it",
+        );
+    }
+    for (i, k) in g.routes.iter().enumerate() {
+        let path = format!("kubernetes.gateway_api.routes[{i}]");
+        match k.as_str() {
+            "HTTPRoute" | "GRPCRoute" if g.routes[..i].contains(k) => {
+                r.err(path, format!("`{k}` is listed twice"));
+            }
+            "HTTPRoute" | "GRPCRoute" => {}
+            "TLSRoute" => r.err(path, "`TLSRoute` is not supported yet"),
+            _ => r.err(path, "`HTTPRoute` or `GRPCRoute`"),
+        }
+    }
 }
 
 // REQ: OBS-025 (T13.3) — a device kind belongs to one group at most; bounded device counts.

@@ -2104,6 +2104,29 @@
         "name"
       ]
     },
+    "GatewayApiConfig": {
+      "description": "REQ: DNS-023 — `[kubernetes.gateway_api]`: read Gateway API routes (read-only, by the same\nwatcher as the pods) to take zone names from their hostnames.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Read Gateways and routes.",
+          "type": "boolean",
+          "default": false
+        },
+        "routes": {
+          "description": "The route kinds read: `HTTPRoute`, and `GRPCRoute` when listed.",
+          "type": "array",
+          "default": [
+            "HTTPRoute"
+          ],
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "GitSourceConfig": {
       "description": "`[cluster.git]`: the cluster's configuration from a file in a Git repository (ADR-049).",
       "type": "object",
@@ -2429,6 +2452,10 @@
             "type": "string",
             "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
           }
+        },
+        "gateway_api": {
+          "description": "REQ: DNS-023 — zone names from Gateway API routes. Not written while it is the default,\nso a node that doesn't know it (a rolling upgrade) still reads the shared config\n(CLU-003).",
+          "$ref": "#/$defs/GatewayApiConfig"
         },
         "label": {
           "description": "The pod or namespace label that names a workload's group.",

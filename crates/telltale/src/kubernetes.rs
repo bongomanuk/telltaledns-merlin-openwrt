@@ -28,6 +28,7 @@ use telltale_policy::workloads::glob;
 use telltale_policy::{GroupOrigin, Interval, Pod, Workload, WorkloadTable};
 use tracing::{info, warn};
 
+mod gateway;
 #[cfg(test)]
 mod tests;
 
@@ -861,6 +862,8 @@ pub(crate) struct Kube {
     /// Pull rounds started: the tests count them, to check the cadence through `run`.
     #[cfg(test)]
     pulls: AtomicU64,
+    /// REQ: DNS-023 — what the Gateway API reader counts (empty while it is off).
+    pub(crate) gateway: Mutex<gateway::Stats>,
     last_log: Mutex<Option<Instant>>,
 }
 
@@ -1007,6 +1010,45 @@ impl Kube {
             &[],
             self.dropped.load(Ordering::Relaxed),
         );
+        self.render_gateway(w);
+    }
+
+    /// REQ: DNS-023 — the Gateway API reader's counts, while `[kubernetes.gateway_api]` is on.
+    fn render_gateway(&self, w: &mut telltale_telemetry::prom::PromWriter) {
+        let g = self.gateway.lock().unwrap_or_else(PoisonError::into_inner);
+        if !g.enabled {
+            return;
+        }
+        w.family(
+            "telltale_kubernetes_gateways",
+            "gauge",
+            "Gateway API Gateways read from the API server.",
+        )
+        .sample("telltale_kubernetes_gateways", &[], g.gateways);
+        w.family(
+            "telltale_kubernetes_routes",
+            "gauge",
+            "Gateway API routes read from the API server.",
+        )
+        .sample("telltale_kubernetes_routes", &[], g.routes);
+        w.family(
+            "telltale_kubernetes_route_names",
+            "gauge",
+            "Names the routes the Gateways accepted give.",
+        )
+        .sample("telltale_kubernetes_route_names", &[], g.names);
+        w.family(
+            "telltale_kubernetes_routes_skipped",
+            "gauge",
+            "Routes and names left out, by reason.",
+        );
+        for why in gateway::Skip::ALL {
+            w.sample(
+                "telltale_kubernetes_routes_skipped",
+                &[("reason", why.label())],
+                g.skipped[why as usize],
+            );
+        }
     }
 }
 
@@ -1139,6 +1181,8 @@ pub(crate) enum ApiError {
     Gone,
     /// 401/403: the token (re-read at once next time) or the RBAC.
     Denied(String),
+    /// 404: the resource is not served (REQ: DNS-023 — the Gateway API CRDs are not installed).
+    NotFound(String),
     Other(String),
 }
 
@@ -1146,7 +1190,7 @@ impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Gone => f.write_str("410 Gone (resource version too old)"),
-            Self::Denied(e) | Self::Other(e) => f.write_str(e),
+            Self::Denied(e) | Self::NotFound(e) | Self::Other(e) => f.write_str(e),
         }
     }
 }
@@ -1247,6 +1291,7 @@ impl Api {
                     "{path}: HTTP {status} (the service account needs get/list/watch on pods and namespaces)"
                 ))
             }
+            404 => ApiError::NotFound(format!("{path}: HTTP 404")),
             _ => ApiError::Other(format!("{path}: HTTP {status}")),
         }
     }
@@ -1601,6 +1646,12 @@ async fn watch_main(
     let changed = Arc::new(tokio::sync::Notify::new());
     let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut scopes: Option<Vec<String>> = None;
+    // REQ: DNS-023 — the Gateway API reader: its model, loops, the route kinds they were
+    // started for (`None`: off), and the model's change count at the last count.
+    let gw = Arc::new(Mutex::new(gateway::Model::default()));
+    let mut gw_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut gw_want: Option<Vec<String>> = None;
+    let mut gw_seen = 0u64;
     let mut fixture_mtime = None;
     let mut warned = HashSet::new();
     let mut last_built: Option<Stamp> = None;
@@ -1650,6 +1701,35 @@ async fn watch_main(
                     });
                     scopes = Some(want);
                 }
+                // REQ: DNS-023 — the Gateway API reader, while `[kubernetes.gateway_api]` is on
+                // (C0: inside the pod watcher; the independent switch comes later).
+                let gw_now = k.gateway_api.enabled.then(|| {
+                    k.gateway_api
+                        .routes
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                });
+                if gw_want != gw_now {
+                    for t in gw_tasks.drain(..) {
+                        t.abort();
+                    }
+                    match &gw_now {
+                        Some(routes) => {
+                            let shared = gateway::Shared {
+                                model: Arc::clone(&gw),
+                                kube: Arc::clone(&kube),
+                                changed: Arc::clone(&changed),
+                            };
+                            gw_tasks = gateway::spawn(api, routes, &shared);
+                        }
+                        None => gateway::reset(&gw, &kube, &mut gw_seen),
+                    }
+                    gw_want = gw_now;
+                }
+                if gw_want.is_some() {
+                    gateway::refresh(&gw, &kube, &mut gw_seen);
+                }
             }
             Source::Fixture(path) => {
                 let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
@@ -1690,7 +1770,7 @@ async fn watch_main(
             now_s(),
         );
     }
-    for t in tasks {
+    for t in tasks.into_iter().chain(gw_tasks) {
         t.abort();
     }
 }

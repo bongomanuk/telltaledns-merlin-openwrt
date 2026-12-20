@@ -1123,6 +1123,11 @@ pub struct KubernetesConfig {
     /// Groups by namespace (and optionally kind and name), first match wins, after the
     /// labels and before `default_group`.
     pub map: Vec<KubernetesMapRule>,
+    /// REQ: DNS-023 — zone names from Gateway API routes. Not written while it is the default,
+    /// so a node that doesn't know it (a rolling upgrade) still reads the shared config
+    /// (CLU-003).
+    #[serde(skip_serializing_if = "GatewayApiConfig::is_default")]
+    pub gateway_api: GatewayApiConfig,
 }
 
 impl Default for KubernetesConfig {
@@ -1134,7 +1139,35 @@ impl Default for KubernetesConfig {
             default_group: SafeString::default(),
             label: SafeString::from("telltaledns.io/group"),
             map: Vec::new(),
+            gateway_api: GatewayApiConfig::default(),
         }
+    }
+}
+
+/// REQ: DNS-023 — `[kubernetes.gateway_api]`: read Gateway API routes (read-only, by the same
+/// watcher as the pods) to take zone names from their hostnames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct GatewayApiConfig {
+    /// Read Gateways and routes.
+    pub enabled: bool,
+    /// The route kinds read: `HTTPRoute`, and `GRPCRoute` when listed.
+    pub routes: Vec<SafeString>,
+}
+
+impl Default for GatewayApiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            routes: vec![SafeString::from("HTTPRoute")],
+        }
+    }
+}
+
+impl GatewayApiConfig {
+    /// Whether this is what an absent table means.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
     }
 }
 

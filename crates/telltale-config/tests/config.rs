@@ -1843,6 +1843,51 @@ fn t8_2_mikrotik_username_has_no_colon() {
     assert_eq!(paths(&errs), ["router[0].username"], "{errs:?}");
 }
 
+// REQ: DNS-023, CLU-003 — `[kubernetes.gateway_api]`: off by default and not written then (an
+// older replica refuses unknown keys); `HTTPRoute` and `GRPCRoute` are read, `TLSRoute` is not
+// supported yet, and a list is not empty or repeated.
+#[test]
+fn dns_023_gateway_api_config() {
+    let off = Config::default();
+    assert!(!off.kubernetes.gateway_api.enabled);
+    assert_eq!(off.kubernetes.gateway_api.routes.len(), 1);
+    let printed = toml::to_string(&off).unwrap();
+    assert!(!printed.contains("gateway_api"), "{printed}");
+    let shared = telltale_config::shared::shared_part(&off);
+    assert!(shared.get("kubernetes").is_none(), "defaults aren't sent");
+
+    let on = load_str(
+        "[kubernetes.gateway_api]\nenabled = true\nroutes = [\"HTTPRoute\", \"GRPCRoute\"]\n",
+    )
+    .unwrap()
+    .config;
+    assert!(on.kubernetes.gateway_api.enabled);
+    assert_eq!(on.kubernetes.gateway_api.routes.len(), 2);
+    let printed = toml::to_string(&on).unwrap();
+    assert!(printed.contains("[kubernetes.gateway_api]"), "{printed}");
+    let again = load_str(&printed).unwrap().config;
+    assert_eq!(again.kubernetes.gateway_api, on.kubernetes.gateway_api);
+    assert!(
+        telltale_config::shared::shared_part(&on)
+            .get("kubernetes")
+            .is_some()
+    );
+
+    for (routes, path) in [
+        ("[]", "kubernetes.gateway_api.routes"),
+        ("[\"TLSRoute\"]", "kubernetes.gateway_api.routes[0]"),
+        ("[\"Ingress\"]", "kubernetes.gateway_api.routes[0]"),
+        (
+            "[\"HTTPRoute\", \"HTTPRoute\"]",
+            "kubernetes.gateway_api.routes[1]",
+        ),
+    ] {
+        let errs = load_str(&format!("[kubernetes.gateway_api]\nroutes = {routes}\n")).unwrap_err();
+        assert_eq!(paths(&errs), [path], "{routes}");
+    }
+    assert!(load_str("[kubernetes.gateway_api]\nnope = 1\n").is_err());
+}
+
 // REQ: FLT-017 (T15.1) — `[kubernetes]`: map rules name known groups and kinds; the section is
 // shared but left out of the shared part while at its defaults (older replicas).
 #[test]
