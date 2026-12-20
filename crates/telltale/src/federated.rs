@@ -658,31 +658,41 @@ pub(crate) fn rpc_handler(
                 }
                 return crate::simulate::handle(src, body).await;
             }
+            let mut known_site = String::new();
             if kind == crate::ship::KIND || kind == crate::ship::ROLLUP_KIND {
                 // REQ: CLU-007 (T10.7) — only from a member the registry lists: a pod that
                 // expired and came back with its certificate rejoins first.
-                let known = cluster
+                let site = cluster
                     .identity
                     .registry()
-                    .iter()
-                    .any(|n| n.node_id == peer);
-                if !known {
+                    .into_iter()
+                    .find(|n| n.node_id == peer)
+                    .map(|n| n.site);
+                let Some(site) = site else {
                     return Err("this node isn't in the cluster's registry".into());
-                }
+                };
+                known_site = site;
             }
             if kind == crate::ship::KIND {
                 // REQ: CLU-007 — a node in ship mode delivering its query log.
                 return tokio::task::spawn_blocking(move || {
                     let cfg = src.config.load();
                     let q = &cfg.telemetry.qlog;
-                    crate::ship::receive(
-                        cfg.node.data_dir.as_str(),
+                    let dd = cfg.node.data_dir.as_str();
+                    let done = crate::ship::receive(
+                        dd,
                         &peer,
                         &body,
                         q.retention_days,
                         q.retention_bytes.bytes(),
                         &src.ship,
-                    )
+                    )?;
+                    // REQ: CLU-007 (ADR-303) — which site the node is in, as this node's registry
+                    // lists it (the value above), noted beside its parts once a part is whole.
+                    if done == b"done" {
+                        crate::ship::note_site(dd, &peer, &known_site);
+                    }
+                    Ok(done)
                 })
                 .await
                 .map_err(|e| format!("receive worker failed: {e}"))?;

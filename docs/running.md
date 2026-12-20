@@ -2708,7 +2708,8 @@ mode = "ship"
   each node that keeps delivered logs answers what that site's nodes delivered to it, and no
   row that nodes of other sites delivered. A member that keeps delivered logs and isn't
   connected is listed in `missingNodes`, in the site or not. A node that has left the cluster
-  is in no site: read its history with `scope=node:<ID>` or with no scope.
+  stays in the site it was in when it last delivered a part, while its logs are kept; its older
+  history (before this was noted) is read with `scope=node:<ID>` or with no scope.
 - Every row lives in one place at a time: the sender's buffer until it's delivered, then the
   target. So cluster-wide searches don't count a row twice (a row that both copies show in the
   instant a part is delivered is listed once), and recent rows are searchable from the sender

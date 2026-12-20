@@ -438,7 +438,7 @@ fn registry_of(dir: &Path, sites: &[&str]) -> (Arc<Cluster>, Vec<String>) {
     let ids = sites
         .iter()
         .map(|site| {
-            let token = id
+            let invite = id
                 .create_token_for(
                     60,
                     None,
@@ -453,7 +453,7 @@ fn registry_of(dir: &Path, sites: &[&str]) -> (Arc<Cluster>, Vec<String>) {
                 &JoinRequest {
                     witness: false,
                     ephemeral: false,
-                    secret: token.secret,
+                    secret: invite.secret,
                     csr_pem: key.csr_pem,
                     advertise: vec![],
                     site: (*site).into(),
@@ -529,6 +529,42 @@ fn clu_007_a_shipped_site_read_returns_only_directories_of_the_site() {
     }
 }
 
+// REQ: CLU-007 (ADR-303) — a node the cluster no longer lists is read in the site its marker names, and
+// in no other; a node the cluster lists follows the cluster, whatever its marker says (it moved to
+// another site, or the site was renamed); a marker that is empty, too long or not one line names no
+// site.
+#[test]
+fn clu_007_a_departed_nodes_directory_follows_its_marker_and_a_member_follows_the_cluster() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cluster, ids) = registry_of(dir.path(), &["r"]);
+    let root = dir.path().join("qlog-nodes");
+    let put = |id: &str, prefix: &str, marker: Option<&[u8]>| {
+        write_log(&root.join(id), prefix, 1, 0);
+        if let Some(m) = marker {
+            std::fs::write(root.join(id).join(".site"), m).unwrap();
+        }
+    };
+    put("0f01", "gonea", Some(b"r\n"));
+    put("0f02", "goneb", Some(b"x"));
+    put("0f03", "nomark", None);
+    put("0f04", "long", Some(&[b'r'; 300]));
+    put("0f05", "lines", Some(b"r\nx"));
+    // A member of the site r whose marker says x (it was noted in another site's time).
+    put(&ids[0], "member", Some(b"x"));
+    let b = keeper_backend(dir.path(), cluster);
+    let q = QueryParams::default();
+    let read = |site: &str| {
+        let mut n: Vec<String> = names(&b.shipped_site_queries(site, &q, 0, 0, 100).unwrap())
+            .into_iter()
+            .map(|n| n.split('0').next().unwrap_or_default().to_owned())
+            .collect();
+        n.sort();
+        n
+    };
+    assert_eq!(read("r"), ["gonea", "member"]);
+    assert_eq!(read("x"), ["goneb"]);
+}
+
 // REQ: OBS-003, CLU-007 (ADR-303) — the directories are folded into one page of `limit` rows: the
 // newest of all of them, however many directories there are.
 #[test]
@@ -555,6 +591,41 @@ fn obs_003_a_shipped_site_read_folds_directories_into_one_page() {
     let at = all.items[3].ts_unix_micros;
     let page = b.shipped_site_queries("r", &q, 0, at, 100).unwrap();
     assert_eq!(names(&page), names(&all)[4..]);
+}
+
+// REQ: AGT-004, CLU-007 (ADR-303) — the filters of the read reach the keeper's search of the delivered
+// rows: a group the keeper does not have is an error (the asker lists the keeper as missing), a group it
+// has narrows the rows to that group's, and a range of time with no row gives an empty page.
+#[test]
+fn agt_004_the_filters_of_a_site_read_reach_the_keeper() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cluster, ids) = registry_of(dir.path(), &["r"]);
+    write_log(&dir.path().join("qlog-nodes").join(&ids[0]), "g", 3, 0);
+    let b = keeper_backend(dir.path(), cluster);
+    let ask = |q: QueryParams, from_us: u64| b.shipped_site_queries("r", &q, from_us, 0, 100);
+    let group = |g: &str| QueryParams {
+        group: Some(g.to_owned()),
+        ..QueryParams::default()
+    };
+    assert!(ask(group("nogroup"), 0).is_err());
+    assert_eq!(ask(group("default"), 0).unwrap().items.len(), 3);
+    assert_eq!(ask(group("kids"), 0).unwrap().items.len(), 0);
+    let name = QueryParams {
+        name: Some("g1.".to_owned()),
+        ..QueryParams::default()
+    };
+    assert_eq!(names(&ask(name, 0).unwrap()), ["g1.example.com"]);
+    let later = log_start_us_after_rows();
+    assert!(ask(QueryParams::default(), later).unwrap().items.is_empty());
+}
+
+/// A time after every row `write_log` wrote (two days ago, 3 s apart), in microseconds.
+fn log_start_us_after_rows() -> u64 {
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    (now_s / 86_400 - 1) * 86_400 * 1_000_000
 }
 
 // REQ: CLU-004, CLU-007 (ADR-303) — the keeper stops at its budget with an error (so the asker lists it

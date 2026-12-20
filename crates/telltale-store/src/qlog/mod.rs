@@ -22,6 +22,10 @@ pub use search::{
 };
 pub use writer::{Builder, Settings, Stats, hidden_name};
 
+/// REQ: CLU-007 (ADR-303) — the file in a delivered node's directory (`qlog-nodes/<node ID>/`) that
+/// names the site the receiving node knew it in. The sweep removes it with the empty directory.
+pub const SITE_MARKER: &str = ".site";
+
 /// Identifies a segment file. Orders oldest first (hour, then node, then part).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SegmentId {

@@ -1376,7 +1376,7 @@ impl ApiBackend {
             // REQ: CLU-007 (ADR-303) — the logs the nodes of a site delivered here.
             Logs::ShippedSite(site) => crate::ship::shipped_dirs(&data_dir)
                 .into_iter()
-                .filter(|(id, _)| self.in_site(id, site))
+                .filter(|(id, dir)| self.in_site(id, dir, site))
                 .collect(),
         };
         let delivered = matches!(logs, Logs::ShippedFrom(_) | Logs::ShippedSite(_));
@@ -1879,11 +1879,15 @@ impl ApiBackend {
             })
     }
 
-    /// REQ: CLU-007 (ADR-303) — whether the logs node `id` delivered here belong to `site`: the
-    /// cluster's membership and registry as they are now say so (a node that moved takes its history
-    /// with it); never a value the sender put in its data.
-    fn in_site(&self, id: &str, site: &str) -> bool {
-        self.site_known(id).as_deref() == Some(site)
+    /// REQ: CLU-007 (ADR-303) — whether the logs node `id` delivered here (to `dir`) belong to `site`:
+    /// the cluster's membership and registry as they are now say so (a node that moved takes its
+    /// history with it); for a node they no longer list, the site this node noted when it stored the
+    /// node's last parts. Never a value the sender put in its data.
+    fn in_site(&self, id: &str, dir: &Path, site: &str) -> bool {
+        match self.site_known(id) {
+            Some(s) => s == site,
+            None => crate::ship::marked_site(dir).as_deref() == Some(site),
+        }
     }
 
     /// This node's own site (else its ID; empty outside a cluster).
