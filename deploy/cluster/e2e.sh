@@ -624,24 +624,29 @@ names=$(curl -sf -b "$E/rjar" "$RAPI/api/v1/cache/entries?limit=5" | field '" ".
 echo "ok ($names)"
 
 echo "== query-log ship mode (CLU-007)"
+# What the replica has delivered so far (its own counters), before the query this step looks for.
+sent() { curl -s http://127.0.0.1:29002/metrics | awk '/^telltale_qlog_ship_segments_total/ {s+=$2} END {print s+0}'; }
+pending() { curl -s http://127.0.0.1:29002/metrics | awk '/^telltale_qlog_ship_pending_segments/ {s+=$2} END {print s+0}'; }
+sent0=$(sent)
 q 25302 ship1.r.test >/dev/null
 # The replica's node ID, as the primary knows it.
 rid=$(get '/api/v1/cluster' | field 'next(n["nodeId"] for n in d["nodes"] if n["site"] == "r")')
 # A part closes after interval_secs (on the next query), then the shipper delivers it and drops its
-# own copy. Wait until the replica no longer holds ship1 (`scope=node:local` on the replica: its own
-# log) and the primary finds it through the replica's scope (REQ: OBS-028, ADR-219: a node's scope
-# reads its rows wherever they are kept).
+# own copy. Wait until the replica has delivered a part since (its own counter, nothing pending) and
+# the primary lists ship1 once, as the replica's, through the replica's scope (REQ: OBS-028, ADR-219:
+# a node's scope reads its rows wherever they are kept). A read of `node:local` on the replica is not
+# a probe of its own log: it reads the parts the replica shipped as well.
 shipped="" held="" node=""
 for i in $(seq 60); do
   q 25302 "tick$i.r.test" >/dev/null
-  held=$(curl -sf -b "$E/rjar" "$RAPI/api/v1/queries?name=ship1.r.test&scope=node:local" | field 'len(d["items"])')
+  held=1; [ "$(sent)" -gt "$sent0" ] && [ "$(pending)" = 0 ] && held=0
   node=$(get "/api/v1/queries?name=ship1.r.test&scope=node:$rid" | field '" ".join(r.get("node","") for r in d["items"])')
   [ "$held" = 0 ] && [ "$node" = r ] && break; sleep 1
 done
 shipped=$(curl -s http://127.0.0.1:29001/metrics | awk '/^telltale_qlog_received_segments_total/ {print $2}')
 [ "${shipped:-0}" -gt 0 ] || fail "the primary never received the replica's query log"
 ls "$E/p/qlog-nodes/$rid/" >/dev/null 2>&1 || fail "no shipped query log under the primary's qlog-nodes/$rid"
-[ "$held" = 0 ] || fail "the replica still holds ship1.r.test: it was never shipped (got $held rows)"
+[ "$held" = 0 ] || fail "the replica never delivered the part that holds ship1.r.test"
 [ "$node" = r ] || fail "the replica's scope on the primary doesn't show its shipped row as the replica's (got '$node')"
 # The primary's own rows (`node:local`) don't include what the replica shipped to it, and the whole
 # cluster's log lists the row once, as the replica's: nothing lost, nothing counted twice.
