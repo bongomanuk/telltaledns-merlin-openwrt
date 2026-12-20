@@ -303,6 +303,59 @@ pub fn until(prev: &Bounds, node: &str, to_us: u64) -> Option<u64> {
     }
 }
 
+/// REQ: CLU-007 (ADR-303) — the prefix of the cursor key of a node that keeps delivered logs, in a
+/// read of a site: `held:` and the node's ID.
+pub const HELD_PREFIX: &str = "held:";
+
+fn is_held(key: &str) -> bool {
+    key.starts_with(HELD_PREFIX)
+}
+
+/// The fields two copies of one row agree on: the same bytes written by the same node.
+type RowKey<'a> = (&'a str, &'a str, &'a str, &'a str, u64, u16);
+
+fn row_key(r: &QueryRow) -> RowKey<'_> {
+    (
+        &r.client,
+        &r.qtype,
+        &r.name,
+        &r.status,
+        r.total_ms.to_bits(),
+        r.response_bytes,
+    )
+}
+
+/// REQ: CLU-007 (ADR-303) — a row a keeper has and a node still has (a part is on both for a
+/// moment) is one row: the keeper's copy is dropped, one for one, and counted as taken from the
+/// keeper. `rows` are newest first, a node's own before a keeper's of the same time.
+fn drop_held_copies(rows: &mut Vec<(String, QueryRow)>) -> BTreeMap<String, usize> {
+    let mut dropped = BTreeMap::new();
+    if !rows.iter().any(|(k, _)| is_held(k)) {
+        return dropped;
+    }
+    let mut kept: Vec<(String, QueryRow)> = Vec::with_capacity(rows.len());
+    // The time being read, and which of the nodes' own rows of it a keeper's copy has not cancelled.
+    let (mut at, mut own): (u64, Vec<usize>) = (0, Vec::new());
+    for (key, row) in std::mem::take(rows) {
+        if row.ts_unix_micros != at {
+            (at, own) = (row.ts_unix_micros, Vec::new());
+        }
+        if !is_held(&key) {
+            own.push(kept.len());
+        } else if let Some(i) = own
+            .iter()
+            .position(|&j| row_key(&kept[j].1) == row_key(&row))
+        {
+            own.swap_remove(i);
+            *dropped.entry(key).or_insert(0) += 1;
+            continue;
+        }
+        kept.push((key, row));
+    }
+    *rows = kept;
+    dropped
+}
+
 /// One node's page for a federated read.
 #[derive(Debug)]
 pub struct NodePage {
@@ -342,8 +395,12 @@ pub fn merge_queries(pages: Vec<NodePage>, limit: usize, prev: &Bounds, to_us: u
             rows.push((p.node.clone(), r));
         }
     }
-    rows.sort_by_key(|r| std::cmp::Reverse(r.1.ts_unix_micros));
+    // Newest first; of rows at the same time a node's own come before a keeper's.
+    rows.sort_by_key(|r| (std::cmp::Reverse(r.1.ts_unix_micros), is_held(&r.0)));
+    let dropped = drop_held_copies(&mut rows);
     rows.truncate(limit);
+    // REQ: CLU-007 (ADR-303) — the time of the last row of the page: where a keeper's next page ends.
+    let frontier = rows.last().map(|r| r.1.ts_unix_micros);
     let mut bounds = prev.clone();
     let mut more = false;
     for (node, (n, asked)) in &returned {
@@ -352,8 +409,13 @@ pub fn merge_queries(pages: Vec<NodePage>, limit: usize, prev: &Bounds, to_us: u
             .filter(|(k, _)| k == node)
             .map(|(_, r)| r)
             .collect();
-        let exhausted = *n < *asked && taken.len() == *n;
-        let bound = if exhausted {
+        let exhausted = *n < *asked && taken.len() + dropped.get(node).copied().unwrap_or(0) == *n;
+        // REQ: CLU-007 (ADR-303) — a keeper's rows move in between two pages (a node delivers a
+        // part): it is asked again on every page, below the page's frontier, whether it ran out or
+        // not. Every row above the frontier was taken by this page.
+        let bound = if is_held(node) {
+            frontier.or_else(|| until(prev, node, to_us))
+        } else if exhausted {
             None
         } else {
             // Where its next page ends: before its oldest row in this page. A node with no row in
@@ -363,7 +425,7 @@ pub fn merge_queries(pages: Vec<NodePage>, limit: usize, prev: &Bounds, to_us: u
                 .last()
                 .map_or_else(|| until(prev, node, to_us), |r| Some(r.ts_unix_micros))
         };
-        more |= bound.is_some();
+        more |= bound.is_some() && !exhausted;
         bounds.insert(node.clone(), bound);
     }
     QueryPage {
@@ -894,6 +956,8 @@ mod tests {
     struct Source {
         key: String,
         times: Vec<u64>,
+        /// Rows named by their time, so two sources holding the same time hold equal rows.
+        alike: bool,
     }
 
     impl Source {
@@ -901,6 +965,15 @@ mod tests {
             Self {
                 key: key.to_owned(),
                 times: times.to_vec(),
+                alike: false,
+            }
+        }
+
+        /// A source whose rows are equal to another's row of the same time.
+        fn alike(key: &str, times: &[u64]) -> Self {
+            Self {
+                alike: true,
+                ..Self::new(key, times)
             }
         }
 
@@ -911,7 +984,13 @@ mod tests {
                 .copied()
                 .filter(|t| until == 0 || *t < until)
                 .take(asked)
-                .map(|t| row(t, &self.key))
+                .map(|t| {
+                    if self.alike {
+                        row(t, &format!("r{t}"))
+                    } else {
+                        row(t, &self.key)
+                    }
+                })
                 .collect();
             NodePage {
                 node: self.key.clone(),
@@ -1131,6 +1210,224 @@ mod tests {
                 walk(&sources, limit, to_us),
                 expected(&sources, to_us),
                 "{what}"
+            );
+        }
+    }
+
+    /// A read of a site: the state of the sources can change between two pages (`states[i]` is what
+    /// page `i` is read from; the last one goes on). A source whose key starts with `held:` is a node
+    /// that keeps delivered logs, asked on every page the cursor names it for.
+    fn walk_moving(states: &[Vec<Source>], limit: usize) -> Vec<u64> {
+        let (mut seen, mut cursor) = (Vec::new(), None::<String>);
+        for i in 0..200 {
+            let sources = &states[i.min(states.len() - 1)];
+            let page = read_page(sources, limit, cursor.as_deref(), 0);
+            let t = times(&page);
+            assert!(
+                t.len() <= limit,
+                "a page of {} rows, limit {limit}",
+                t.len()
+            );
+            assert!(t.windows(2).all(|w| w[0] > w[1]), "newest first: {t:?}");
+            seen.extend(t);
+            match page.next_cursor {
+                Some(c) => cursor = Some(c),
+                None => return seen,
+            }
+        }
+        panic!("the walk doesn't end: {seen:?}");
+    }
+
+    // REQ: CLU-007 (ADR-303) — a source of delivered rows that ran out keeps the frontier of the
+    // page as its end, so it is asked again: rows that a node delivers to it between two pages are
+    // read, and none is listed twice. Before: it was marked as having run out and the rows that
+    // moved were never listed.
+    #[test]
+    fn clu_007_a_held_source_that_ran_out_keeps_the_frontier_as_its_bound() {
+        let first = [
+            Source::alike("n", &[100, 90, 80, 70]),
+            Source::alike("held:h", &[]),
+        ];
+        let page = read_page(&first, 2, None, 0);
+        assert_eq!(times(&page), [100, 90]);
+        let bounds = decode_cursor(page.next_cursor.as_deref()).unwrap();
+        assert_eq!(bounds["n"], Some(90));
+        assert_eq!(
+            bounds["held:h"],
+            Some(90),
+            "it answered nothing and is asked again, below the page"
+        );
+        // The node delivers its two oldest rows between the pages.
+        let moved = [
+            Source::alike("n", &[100, 90]),
+            Source::alike("held:h", &[80, 70]),
+        ];
+        assert_eq!(
+            walk_moving(&[first.into(), moved.into()], 2),
+            [100, 90, 80, 70]
+        );
+    }
+
+    // REQ: CLU-007 (ADR-303) — a source of delivered rows that has more rows than the page took has
+    // the same end, the frontier, not the time of its own oldest row taken: a part that moves in
+    // later carries rows the page showed already, which a later page must not list again.
+    #[test]
+    fn clu_007_a_part_that_moves_between_pages_is_listed_once_and_nothing_is_lost() {
+        let first = [
+            Source::alike("n", &[90, 80, 70, 60]),
+            Source::alike("held:h", &[100, 95, 50]),
+        ];
+        let page = read_page(&first, 3, None, 0);
+        assert_eq!(times(&page), [100, 95, 90]);
+        let bounds = decode_cursor(page.next_cursor.as_deref()).unwrap();
+        assert_eq!(bounds["held:h"], Some(90), "the frontier, not 95");
+        // The node delivers its rows 90 and 80, which the keeper then holds with its own.
+        let moved = [
+            Source::alike("n", &[70, 60]),
+            Source::alike("held:h", &[100, 95, 90, 80, 50]),
+        ];
+        assert_eq!(
+            walk_moving(&[first.into(), moved.into()], 3),
+            [100, 95, 90, 80, 70, 60, 50]
+        );
+    }
+
+    // REQ: CLU-007 (ADR-303) — a source of delivered rows that still has rows keeps the read going;
+    // one that ran out does not: the cursor ends when the nodes and the keepers have nothing more.
+    #[test]
+    fn clu_007_a_cursor_ends_when_only_exhausted_held_sources_are_left() {
+        let sources = [
+            Source::alike("n", &[100]),
+            Source::alike("held:h", &[90, 80, 70]),
+        ];
+        let page = read_page(&sources, 2, None, 0);
+        assert_eq!(times(&page), [100, 90]);
+        assert!(
+            page.next_cursor.is_some(),
+            "the keeper still has rows: no gap"
+        );
+        let last = read_page(&sources, 2, page.next_cursor.as_deref(), 0);
+        assert_eq!(times(&last), [80, 70]);
+        let rest = read_page(&sources, 5, last.next_cursor.as_deref(), 0);
+        assert!(rest.items.is_empty() && rest.next_cursor.is_none());
+        let all = read_page(&sources, 10, None, 0);
+        assert_eq!(times(&all), [100, 90, 80, 70]);
+        assert!(all.next_cursor.is_none(), "every source ran out");
+    }
+
+    // REQ: CLU-007 (ADR-303) — a row a node still has and its keeper already has (a part is on both
+    // for a moment) is one row, and each source advances past its copy.
+    #[test]
+    fn clu_007_equal_rows_from_a_node_and_its_holder_are_one_row_and_both_sources_advance() {
+        let sources = [
+            Source::alike("n", &[100, 90]),
+            Source::alike("held:h", &[90, 80]),
+        ];
+        assert_eq!(times(&read_page(&sources, 10, None, 0)), [100, 90, 80]);
+        for limit in 1..=4 {
+            assert_eq!(
+                walk_moving(&[sources_copy(&sources)], limit),
+                [100, 90, 80],
+                "{limit} rows a page"
+            );
+        }
+        // Equal rows pair one for one: two copies on the keeper, one on the node, are two rows.
+        let twice = [
+            Source::alike("n", &[90]),
+            Source::alike("held:h", &[90, 90]),
+        ];
+        assert_eq!(times(&read_page(&twice, 10, None, 0)), [90, 90]);
+        // A row of a node that equals no row of the keeper stays; rows that differ stay.
+        let differ = [Source::new("n", &[90]), Source::alike("held:h", &[90])];
+        assert_eq!(times(&read_page(&differ, 10, None, 0)), [90, 90]);
+    }
+
+    fn sources_copy(s: &[Source]) -> Vec<Source> {
+        s.iter()
+            .map(|s| Source {
+                key: s.key.clone(),
+                times: s.times.clone(),
+                alike: s.alike,
+            })
+            .collect()
+    }
+
+    // REQ: CLU-007 (ADR-303) — equal rows are dropped before the page is cut, so a copy at the edge of
+    // the page does not split a pair: the page is full of rows that differ.
+    #[test]
+    fn clu_007_equal_rows_are_dropped_before_the_page_is_cut() {
+        let sources = [
+            Source::alike("n", &[100, 90, 80]),
+            Source::alike("held:h", &[90, 80, 70]),
+        ];
+        assert_eq!(times(&read_page(&sources, 3, None, 0)), [100, 90, 80]);
+        assert_eq!(walk_moving(&[sources_copy(&sources)], 3), [100, 90, 80, 70]);
+    }
+
+    // REQ: CLU-007 (ADR-303) — a cursor from before the change has no `held:` key: the keepers are
+    // not read for that walk, whatever they hold.
+    #[test]
+    fn clu_007_a_cursor_without_held_keys_reads_no_held_source() {
+        let nodes = [Source::alike("n", &[100, 90, 80, 70])];
+        let first = read_page(&nodes, 2, None, 0);
+        let all = [
+            Source::alike("n", &[100, 90, 80, 70]),
+            Source::alike("held:h", &[85, 75]),
+        ];
+        let rest = read_page(&all, 5, first.next_cursor.as_deref(), 0);
+        assert_eq!(times(&rest), [80, 70]);
+    }
+
+    // REQ: CLU-007 (ADR-303) — whatever moves between pages (a part of a node goes to a keeper, with
+    // a page in which both have it), a walk lists every row once, newest first.
+    #[test]
+    fn clu_007_a_site_walk_lists_every_row_once_while_parts_move() {
+        let mut rng = Prng(0x1234_5678_9ABC_DEF1);
+        for case in 0..2_000_u32 {
+            let nodes = 1 + rng.below(3);
+            let rows = rng.below(24);
+            let mut have: Vec<Vec<u64>> = vec![Vec::new(); nodes];
+            for k in 0..rows {
+                have[rng.below(nodes)].push(10_000 - 7 * u64::try_from(k).unwrap());
+            }
+            let mut held: Vec<u64> = Vec::new();
+            let every: Vec<u64> = (0..rows)
+                .map(|k| 10_000 - 7 * u64::try_from(k).unwrap())
+                .collect();
+            let limit = 1 + rng.below(5);
+            let mut states = Vec::new();
+            for _ in 0..12 {
+                let mut state: Vec<Source> = have
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| Source::alike(&format!("n{i}"), t))
+                    .collect();
+                state.push(Source::alike("held:h", &held));
+                states.push(state);
+                // A part (a run of one node's rows) is delivered: for one page both have it.
+                if rng.below(3) == 0 {
+                    let i = rng.below(nodes);
+                    if !have[i].is_empty() {
+                        let from = rng.below(have[i].len());
+                        let to = (from + 1 + rng.below(3)).min(have[i].len());
+                        let part: Vec<u64> = have[i][from..to].to_vec();
+                        held.extend(&part);
+                        held.sort_unstable_by(|a, b| b.cmp(a));
+                        let mut state: Vec<Source> = have
+                            .iter()
+                            .enumerate()
+                            .map(|(i, t)| Source::alike(&format!("n{i}"), t))
+                            .collect();
+                        state.push(Source::alike("held:h", &held));
+                        states.push(state);
+                        have[i].drain(from..to);
+                    }
+                }
+            }
+            assert_eq!(
+                walk_moving(&states, limit),
+                every,
+                "case {case}: {nodes} nodes, {rows} rows, limit {limit}"
             );
         }
     }
