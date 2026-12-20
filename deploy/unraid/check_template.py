@@ -2,7 +2,7 @@
 """REQ: OPS-004 — drift check for the Unraid Docker template (deploy/unraid/telltale.xml).
 
 Checks that deploy/unraid/telltale.xml stays aligned with deploy/unraid/README.md,
-deploy/unraid/telltale.png, the Docker Compose bundle, docs/running.md, and the
+deploy/unraid/telltale.png, the Docker Compose bundle, docs/running/install-and-operate.md, and the
 Rust sources under crates/. Python 3.10+, standard library only.
 
 Usage: python3 deploy/unraid/check_template.py [--root PATH]
@@ -24,7 +24,7 @@ XML_REL = "deploy/unraid/telltale.xml"
 README_REL = "deploy/unraid/README.md"
 COMPOSE_TOML_REL = "deploy/compose/telltale.toml"
 COMPOSE_YAML_REL = "deploy/compose/compose.yaml"
-RUNNING_MD_REL = "docs/running.md"
+RUNNING_MD_REL = "docs/running/install-and-operate.md"  # the page that holds "## Container image"
 SCHEMA_RS_REL = "crates/telltale-config/src/schema.rs"
 SECRET_PATH_RS_REL = "crates/telltale/src/secret_path.rs"
 
@@ -119,7 +119,7 @@ def _read_text(root: Path, rel: str, errors: list[str]) -> str | None:
 
 
 def _extract_running_md_ports(text: str) -> set[tuple[int, str]]:
-    """Parse published container ports from the `## Container image` section of docs/running.md."""
+    """Parse published container ports from the `## Container image` section of docs/running/install-and-operate.md."""
     ports: set[tuple[int, str]] = set()
     in_section = False
     for line in text.splitlines():

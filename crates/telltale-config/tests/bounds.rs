@@ -450,7 +450,7 @@ fn ops_005_the_limit_is_written_the_same_way_in_the_message_and_the_docs() {
     assert!(said.contains("more than 150,000 tables"), "{said}");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     for file in [
-        "docs/running.md",
+        "docs/running/install-and-operate.md",
         "site/guide-upgrades.html",
         "spec/11-decisions.md",
     ] {
