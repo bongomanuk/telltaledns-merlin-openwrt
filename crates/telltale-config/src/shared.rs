@@ -308,8 +308,11 @@ pub fn with_shared(local: &Config, shared: &Value) -> Result<Config, Vec<ConfigE
         && let Some(Value::Object(sa)) = shared.get("telemetry").and_then(|st| st.get("anomaly"))
         && let Some(Value::Object(a)) = t.get_mut("anomaly")
     {
-        for (k, v) in sa {
-            a.insert(k.clone(), v.clone());
+        // Only these two are taken: any other key of the message (known or not) is left out.
+        for k in ["disabled_kinds", "volume_floor"] {
+            if let Some(v) = sa.get(k) {
+                a.insert(k.into(), v.clone());
+            }
         }
     }
     for (k, v) in shared {
@@ -1844,10 +1847,43 @@ type = "stdout"
                 .any(|e| e.path == "telemetry.anomaly.volume_floor"),
             "{errs:?}"
         );
-        // And one it doesn't know is not dropped silently.
-        let mut newer = shared.clone();
-        newer["telemetry"]["anomaly"]["something_new"] = json!(1);
-        assert!(with_shared(&replica, &newer).is_err());
+    }
+
+    // REQ: OBS-047, CLU-003 (ADR-305) — only the two switches are taken from the shared settings: a
+    // message that also carries other `[telemetry.anomaly]` keys (known to this version or not)
+    // changes none of the replica's own values.
+    #[test]
+    fn obs_047_only_the_two_anomaly_switches_are_taken_from_the_shared_settings() {
+        use serde_json::json;
+        let replica = load(
+            "[telemetry.anomaly]\nenabled = true\nsensitivity = \"high\"\nlearning_days = 3\nignore_domains = [\"keep.example\"]\nnxdomain_percent = 70\n",
+        );
+        let mut shared = shared_part(&load(
+            "[telemetry.anomaly]\ndisabled_kinds = [\"drift\"]\nvolume_floor = 500\n",
+        ));
+        let an = shared["telemetry"]["anomaly"].as_object_mut().unwrap();
+        an.insert("enabled".into(), json!(false));
+        an.insert("sensitivity".into(), json!("low"));
+        an.insert("ignore_domains".into(), json!(["other.example"]));
+        an.insert("learning_days".into(), json!(30));
+        an.insert("something_new".into(), json!(1));
+        let merged = with_shared(&replica, &shared).unwrap();
+        let a = &merged.telemetry.anomaly;
+        // The two switches arrive.
+        assert_eq!(a.disabled_kinds, [crate::AnomalyKind::Drift]);
+        assert_eq!(a.volume_floor, 500);
+        // Nothing else moved.
+        assert!(a.enabled);
+        assert_eq!(a.sensitivity, crate::AnomalySensitivity::High);
+        assert_eq!(a.learning_days, 3);
+        assert_eq!(a.nxdomain_percent, 70);
+        assert_eq!(
+            a.ignore_domains
+                .iter()
+                .map(|d| d.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            ["keep.example"]
+        );
     }
 
     // REQ: OBS-047, CLU-003 (ADR-305) — a primary at the defaults sends nothing, so a replica whose own
