@@ -6633,7 +6633,7 @@ REQ: OBS-002, OBS-006, OBS-010, API-002, API-005, OPS-005, CLU-003, CLU-004, CLU
 REQ: DNS-010, DNS-018, FLT-005, FLT-007, FLT-010, FLT-013, FLT-014, OBS-001, OBS-024.
 
 
-## ADR-294 — Settings: one-row settings sit in their status card, and three cards move to the tab they belong to (Proposed)
+## ADR-294 — Settings: one-row settings sit in their status card, and three cards move to the tab they belong to (Accepted)
 
 **Context:** API-005, API-002, OPS-005, API-012, DOC-006, NFR-001, ADR-121, ADR-283, ADR-284, ADR-285, ADR-292. The System tab of Settings holds 11 cards for an administrator (2,252 px at 1440, 3,404 px at 390): the node's facts, version and updates, listener checks, the change list, and five one-row settings (network interfaces, outbound proxy, allowed networks, update checks, listener probe settings), each drawn as a card with its own heading, help button, source badge and, on a Git-managed cluster, its own notice, plus log shipping and the support package. A setting is far from what it controls (update checks four cards below the version card), the server sends people to `#/settings?tab=system` from fourteen places and none of them lands on the card that matters, and the tab strip does not wrap on a phone. The core bundle had 1,632 B of headroom (ADR-283) and the image 0.04 MiB (ADR-285).
 
@@ -6664,7 +6664,7 @@ REQ: DNS-010, DNS-018, FLT-005, FLT-007, FLT-010, FLT-013, FLT-014, OBS-001, OBS
 
 REQ: API-005, API-002, OPS-005, API-012, DOC-006, NFR-001.
 
-## ADR-295 — Helm chart: forwarding by default, a resolver PodDisruptionBudget and soft spread by default, no HPA (Proposed)
+## ADR-295 — Helm chart: forwarding by default, a resolver PodDisruptionBudget and soft spread by default, no HPA (Accepted)
 
 **Context:** OPS-002, OPS-003, CLU-009, UPS-004, UPS-007, OBS-003, ADR-035, ADR-239, ADR-281. A fresh `helm install` answered the names it holds itself and refused every other name (REFUSED with extended error 14) while the node said it was healthy: the chart's default `config` names no upstream, and the native installer and the Compose bundle write one. OPS-002 lists a PodDisruptionBudget and an HPA, and neither shipped. The query log is capped per directory at 2 GiB while the chart's default volume is 2Gi.
 
@@ -6691,7 +6691,7 @@ REQ: API-005, API-002, OPS-005, API-012, DOC-006, NFR-001.
 
 REQ: OPS-002, OPS-003, CLU-009, UPS-004, UPS-007, OBS-003.
 
-## ADR-296 — Public numbers say what was measured; the plain-HTTP default and the first-admin step are noticed; current practice is written down (Proposed)
+## ADR-296 — Public numbers say what was measured; the plain-HTTP default and the first-admin step are noticed; current practice is written down (Accepted)
 
 **Context:** the 0.13.0 review found README, site and docs figures that no longer match the repository's own measurements: an image of about 13 MiB against 15.4 to 16.2 MiB; idle memory of 14 MiB against 13.7 MiB at 40 s and 16.1 MiB at 3 min (October 2026, shipped build) and a later comparison run on the gate VM that read 21.0 and 23.4 MiB, whose build is not recorded. Also a gate row marked pass whose p99 part measured above its limit on a VM (ADR-145 is Proposed), a first-run path that never says the web UI and API use plain HTTP by default, and no page that says what has stayed compatible or how to go back.
 
@@ -6707,7 +6707,7 @@ REQ: OPS-002, OPS-003, CLU-009, UPS-004, UPS-007, OBS-003.
 
 REQ: NFR-001, OPS-001, API-003, OPS-004, DOC-006.
 
-## ADR-297 — The query-log writer closes idle parts and reports its failures (Proposed)
+## ADR-297 — The query-log writer closes idle parts and reports its failures (Accepted)
 
 **Context:** OBS-003, CLU-007, OBS-015, CLU-004, NFR-007. The 0.13.0 review found that a ship-mode node closes its part only when a query arrives (so the last rows of a quiet node wait until the next one), and that a query log that can't be written is invisible: `write_errors` is counted and nothing reads it. Checking the writer showed a third problem: a block that fails to write takes its dictionary entries with it, and an entry's ID is its place in the part, so the names of later blocks of that part could be read wrongly, with no error.
 
@@ -6726,7 +6726,7 @@ REQ: NFR-001, OPS-001, API-003, OPS-004, DOC-006.
 
 REQ: OBS-003, CLU-007, OBS-015, CLU-004, NFR-007.
 
-## ADR-298 — Two read tools, a problem code for an unwritable data directory, and a log line for a refused setup (Proposed)
+## ADR-298 — Two read tools, a problem code for an unwritable data directory, and a log line for a refused setup (Accepted)
 
 **Context:** API-016, AGT-006, AGT-001, OBS-010, OPS-005, API-003, ADR-287, ADR-292. The 0.13.0 release review found that the sink status and the settings comparison have REST routes and no MCP tool (ADR-287: "No MCP tool yet"; ADR-292: "It has no MCP tool"), that a state-database write refused because the volume is full answers an opaque `500 internal` ("state database: database or disk is full"), and that nothing is logged when a first-admin setup attempt is refused.
 
@@ -6751,7 +6751,7 @@ REQ: OBS-003, CLU-007, OBS-015, CLU-004, NFR-007.
 
 REQ: API-016, AGT-006, AGT-001, OBS-010, OPS-005, API-003, API-002.
 
-## ADR-299 — Shipped query logs expire, share one byte limit, and the receiver streams (Proposed)
+## ADR-299 — Shipped query logs expire, share one byte limit, and the receiver streams (Accepted)
 
 **Context:** OBS-003, CLU-007, CLU-004, ADR-055, ADR-295. A node that receives query logs from nodes in ship mode ran retention only when a part arrived and only on that sender's directory. A resolver pod has a new node ID at every start, so its directory was never visited again and its history never expired; the byte limit was per sender, so N senders held N times `retention_bytes`; the acknowledgement waited for a listing of every file the sender had delivered; the receiver read a whole part into memory to hash it; and a part delivered earlier must not be replaced by another file of the same name.
 
