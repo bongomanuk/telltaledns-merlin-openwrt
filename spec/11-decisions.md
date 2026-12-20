@@ -6401,7 +6401,7 @@ REQ: API-002, API-005, OPS-005.
 - About 0.18 MiB (16.25 less 16.07) is left on amd64, the tightest architecture: less than one feature.
 - The next change of that size needs E first, or another decision.
 - *Amended by ADR-289 (Accepted):* the MAC vendor table's new layout gives back about 0.10 MiB of that room on amd64 (the size proxy: 108,518 B).
-- *Amended by ADR-304 (Proposed):* the gate rises from 16.25 to 16.40 MiB per architecture, for the features of T62.6, T63.1 and T63.2.
+- *Amended by ADR-304 (Accepted):* the gate rises from 16.25 to 16.40 MiB per architecture, for the features of T62.6, T63.1 and T63.2.
 
 REQ: NFR-001, OPS-001.
 
@@ -6769,7 +6769,7 @@ REQ: API-016, AGT-006, AGT-001, OBS-010, OPS-005, API-003, API-002.
 
 REQ: OBS-003, CLU-007, CLU-004.
 
-## ADR-300 — When a configured device was last seen: a counter for devices with a client-ID key, the seen table for the rest, and an absence that says whether it is known (Proposed)
+## ADR-300 — When a configured device was last seen: a counter for devices with a client-ID key, the seen table for the rest, and an absence that says whether it is known (Accepted)
 
 **Context:** GitHub issue #233 (spec text drafted in PR #238). The Devices tab and `GET /api/v1/clients` say how a device is set up, never whether it still asks; the Last hour list covers 60 to 65 minutes, so a device quiet for a day cannot be told from one that never asked. Workloads (`WorkloadInfo.lastSeen`) and cluster nodes have a last-seen time. The seen table (CLU-014, ADR-151) keeps the first and last query per address for 30 days, but a device with a client-ID key (ADR-218) is counted under that key, which stays out of the seen table on purpose (ADR-218 condition 8).
 
@@ -6803,7 +6803,7 @@ REQ: OBS-003, CLU-007, CLU-004.
 
 REQ: OBS-046, OBS-025, CLU-002, CLU-014, AGT-001, AGT-004, API-005, API-010, DOC-006.
 
-## ADR-301 — The query log is searched by the name of a device recognized by client ID, on each node's own rows, through that node's history (Proposed)
+## ADR-301 — The query log is searched by the name of a device recognized by client ID, on each node's own rows, through that node's history (Accepted)
 
 **Context:** GitHub issue #232, the first item ADR-231 deferred ("searching by a device's name: a store filter from the same history, which must not reach a shipped directory"), and T34.2's first item. Since ADR-231 a node's own rows of a device recognized by client ID show its name, but `GET /api/v1/queries?client=<name>` answers `422 client_id_device_unsupported`. Searching by the address mixes the device with everything behind the same proxy or network and misses its queries from other networks; the only workaround is to page the whole log and filter on `clientName`. A device's `client_ref` (its configured index + 1) changes whenever the device list does, so one `client_ref` doesn't find a device over time; the node's history (`client-refs.json`, ADR-218) says which `client_ref` was which device key when. Spec text drafted in PR #239. One drift is corrected here (a gap in the spec, recorded here): `spec/06` said the block index holds a min/max per column and a bloom over `client_ref`; the code's block header holds the time range, masks of the statuses and response codes, the largest latency and a bloom over the query name and the client address, so a block cannot be skipped by `client_ref`.
 
@@ -6844,7 +6844,7 @@ REQ: OBS-046, OBS-025, CLU-002, CLU-014, AGT-001, AGT-004, API-005, API-010, DOC
 
 REQ: OBS-003, OBS-001, API-010, AGT-004, AGT-006, CLU-002, CLU-004.
 
-## ADR-302 — A query-log read scoped to a site reads what its nodes hold, not what they delivered (Proposed)
+## ADR-302 — A query-log read scoped to a site reads what its nodes hold, not what they delivered (Accepted)
 
 **Context:** CLU-007, CLU-002, AGT-011, OBS-028, ADR-219, ADR-297. After the 0.14.0 fix batches were pushed, the cluster test's step "scoped reads" failed on CI: `scope=site:r` found nothing for a query the replica had answered before it restarted. The replica runs in ship mode, and a ship-mode node delivers every part it has closed: a part closes when its `interval_secs` have passed (ADR-297), and a node that was stopped and started again sends the part it closed on the way down at once (with no part open, every part on disk is finished). Before that change the newest part of a node stayed on it until a newer one existed, so the test only ever saw the part still on the replica. The gap is therefore not a restart edge case: it opens every `interval_secs` on every ship-mode node (in Kubernetes, 300 s by default on every resolver pod). Measured on a test VM, the step failed in 9 of 40 runs with this build on 16 cores and in 24 of 40 on 2 cores; the build of 271cb3f5 failed in 0 of 40 and in 1 of 40 (that one at an hour change, when the replica opened a new part and delivered the one before it: the same cause). The row was not lost: `GET /queries` with no scope listed it once, as the replica's, from the primary's `qlog-nodes/<replica ID>/`.
 
@@ -6863,7 +6863,7 @@ The cause is in what a scope reads. `scope=node:<…>` reads the node's own buff
 
 REQ: CLU-007, CLU-002, AGT-011, OBS-028.
 
-## ADR-303 — A site-scoped query-log read: each node answers its own rows, then each node that keeps delivered logs answers what the site delivered (Proposed)
+## ADR-303 — A site-scoped query-log read: each node answers its own rows, then each node that keeps delivered logs answers what the site delivered (Accepted)
 
 **Context:** T62.6 and ADR-302, which records the gap and defers this change. A read with `scope=site:<name>` asked the nodes of the site, each of which answered its own rows and every log delivered to it. A node that keeps delivered logs and is not in the site was never asked, so a ship-mode node's closed parts (one every `interval_secs`, 300 s on a resolver pod) were missing from the read. A node in the site listed the rows that nodes of other sites had delivered to it.
 
@@ -6889,7 +6889,7 @@ REQ: CLU-007, CLU-002, AGT-011, OBS-028.
 
 REQ: CLU-007, CLU-002, AGT-011, OBS-028.
 
-## ADR-304 — The image size cap rises from 16.25 MiB to 16.40 MiB per architecture (Proposed)
+## ADR-304 — The image size cap rises from 16.25 MiB to 16.40 MiB per architecture (Accepted)
 
 **Context:** NFR-001, OPS-001, ADR-285, ADR-300, ADR-301, ADR-303. ADR-285 set the compressed image cap to 16.25 MiB per architecture. The `image` workflow's size gate on `main` at `783ea537` measured 16.23 MiB on amd64, 15.44 on arm64 and 15.70 on armv7, so amd64, the tightest architecture, had 0.02 MiB left. Three features of 0.14.0 are merged on one branch, and each adds code and text to the one static binary: the search of the query log by a device's name (T63.2, ADR-301), the last time each device was seen (T63.1, ADR-300) and the read of a site's delivered query logs (T62.6, ADR-303). Each was measured on its own with the size proxy of the gate (the stripped release binary, gzip -9, UI built first): +11.3 KB, +17.9 KB and +13.7 KB (different hosts). The merged gate measured both trees in one job on one host (the second build VM): `783ea537` 16,557,609 B and the branch tip `e1994fa8` 16,602,558 B, a difference of 44,949 B (0.043 MiB); the stripped binary grew from 39,361,584 B to 39,473,712 B. The proxy of `783ea537` was 16,557,621 B on the same host in an earlier run and the real amd64 image was 16.23 MiB, so the image is the proxy (in MiB) plus a fixed part of 0.44 MiB (the other layers). That puts the tip at 16.23 + 0.043 = 16.27 MiB on amd64 (0.02 MiB over the cap), 15.48 on arm64 and 15.74 on armv7, each with an error of about 0.01 MiB, since an image size is read to two decimals and the other architectures compress a little differently. A red size gate stops the `image` job's edge push, the chart and any release. The owner accepted a larger image size budget for these features.
 
