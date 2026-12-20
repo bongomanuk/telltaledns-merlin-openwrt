@@ -1856,6 +1856,7 @@ The **Devices** tab of the Clients page has a sortable **Last seen** column: whe
 - A shared address (a NAT, a proxy) shows the latest query of everyone behind it. The seen table holds 4,096 addresses; more are not tracked. A device with one address and a MAC counts the address only, and a MAC device is followed only while its MAC is recognized.
 - The times are kept in `clients-seen.json`. A crash loses at most the last hour of times. The file is not in a backup, so a restored node starts counting again. A node with no data directory (a resolver pod of the Helm chart) counts from its start each time: on a chart install the latest over the running nodes still shows, but after a pod restart a quiet device reads "no query counted since …" again until it has counted 30 days. Downgrading to a version without this column drops the times (the older version rewrites the file without them): counting starts again at the next upgrade.
 - A node whose clock was not set when it started (a Pi without a clock) takes the start of counting from the clock once it is set.
+- At most 4,096 devices are tracked; a device past that is not counted, and reads "no query counted in 30 days" until a slot frees at the hourly expiry.
 - A removed or renamed device keeps its stored time until 30 days pass; a renamed device starts afresh under its new name.
 
 ### What is this device?

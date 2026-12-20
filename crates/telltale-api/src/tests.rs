@@ -6559,7 +6559,7 @@ async fn obs_046_clients_route_shows_last_seen_to_who_may_read_analytics() {
     assert!(by_name(&v, "phone").get("lastSeen").is_none(), "{v}");
     assert!(by_name(&v, "tv").get("lastSeenState").is_none(), "{v}");
     assert_eq!(reads(), 3, "opted out: not read");
-    // A token restricted to a group: only its devices, and their times.
+    // An API token restricted to a group: only its devices, and their times.
     let (s, _, v) = send(
         &app,
         app.signed_in(
@@ -6613,8 +6613,37 @@ async fn obs_046_clients_fills_missing_nodes() {
     assert!(tv.get("lastSeenSince").is_none(), "{v}");
 }
 
+// REQ: OBS-046 (ADR-300; review should 5) — `lastSeen` is a boolean like the other query
+// parameters: `true` and `false` are read (the default is true), and anything else is a 400 that
+// names the parameter, with no read of the activity.
+#[tokio::test]
+async fn obs_046_last_seen_is_a_boolean_parameter() {
+    let (app, fake) = app();
+    seed_activity(&fake);
+    let reads = || {
+        fake.activity_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let (s, _, v) = get(&app, "/api/v1/clients?lastSeen=true").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["items"][0].get("lastSeen").is_some() || v["items"][1].get("lastSeen").is_some());
+    assert_eq!(reads(), 1);
+    let (s, _, _) = get(&app, "/api/v1/clients?lastSeen=false").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(reads(), 1, "false: not read");
+    for bad in ["False", "0", "no", "", "%66alse"] {
+        let (s, _, v) = get(&app, &format!("/api/v1/clients?lastSeen={bad}")).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "lastSeen={bad}: {v}");
+        assert!(v["detail"].to_string().contains("lastSeen"), "{v}");
+    }
+    assert_eq!(reads(), 1, "a refused value reads nothing");
+    let (s, _, _) = get(&app, "/api/v1/clients?other=1&lastSeen=false").await;
+    assert_eq!(s, StatusCode::OK, "beside another parameter");
+    assert_eq!(reads(), 1);
+}
+
 // REQ: OBS-046 (ADR-300) — who may see the times: a display session never, an agent token with the
-// scope the Last hour list needs (`analytics:read`), whatever its group; a signed-in person or an
+// permission the Last hour list needs (`analytics:read`), whatever its group; a signed-in person or an
 // API token of any role.
 #[test]
 fn obs_046_may_read_activity_follows_the_last_hour_list() {

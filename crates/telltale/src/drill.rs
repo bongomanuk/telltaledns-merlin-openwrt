@@ -1982,12 +1982,19 @@ pub(crate) fn save_seen(src: &Sources) {
         let mut agg = src.pipeline.telemetry.aggregates();
         let seen = agg.seen_mut();
         seen.expire(now_ms() / 1000);
-        // REQ: OBS-046 — what is saved is final: a later step of the clock no longer moves it.
-        seen.since_provisional = false;
         agg.seen().clone()
     };
     if let Err(e) = write_json(&path, &seen) {
         warn!("drill: seen table not saved to {}: {e}", path.display());
+        return;
+    }
+    // REQ: OBS-046 — what is on disk is final: a later step of the clock no longer moves it. Only
+    // once the write worked (a failed first save leaves the start provisional), and only if the
+    // start is still the one that was written.
+    let mut agg = src.pipeline.telemetry.aggregates();
+    let now = agg.seen_mut();
+    if now.since_s == seen.since_s {
+        now.since_provisional = false;
     }
 }
 

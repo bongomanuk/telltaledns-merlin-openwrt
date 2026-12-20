@@ -1176,7 +1176,11 @@ pub struct ClientInfo {
     pub last_seen_since: Option<String>,
 }
 
-/// REQ: OBS-046 (ADR-300) — why a device has no `lastSeen`.
+/// REQ: OBS-046 (ADR-300) — why a device has no `lastSeen`. `none_in_30_days`: every node answered
+/// and none counted a query of the device in 30 days. `incomplete`: not known (a node counted for
+/// less than 30 days, did not answer, or cannot say). `not_applicable`: the device is matched by a
+/// network only, or has nothing to count by. `mac_not_recognized`: the device is named by its MAC
+/// only, and no address recognizes that MAC now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub enum LastSeenState {
     /// Every node answered and has counted for 30 days or more, and none counted a query of this

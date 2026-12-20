@@ -135,18 +135,15 @@ impl Seen {
             .filter(move |(_, e)| e.last_s >= from_s && e.first_s <= to_s)
     }
 
-    /// Drops clients unseen for [`EXPIRY_S`]. REQ: OBS-046 — the same for the device counter, and a
-    /// time after `now_s` (a clock that was set back) reads as `now_s`, so it cannot outlast the
-    /// real time; so does the start of counting.
+    /// Drops clients unseen for [`EXPIRY_S`]. REQ: OBS-046 — the same for the device counter. A
+    /// time after `now_s` stays as it is, and so does the start of counting: a clock that is behind
+    /// the saved data (a node that starts without a clock) must not rewrite them; the reads show a
+    /// time after now as now.
     pub fn expire(&mut self, now_s: u64) {
         self.clients
             .retain(|_, e| e.last_s.saturating_add(EXPIRY_S) >= now_s);
         self.devices
             .retain(|_, t| t.saturating_add(EXPIRY_S) >= now_s);
-        for t in self.devices.values_mut() {
-            *t = (*t).min(now_s);
-        }
-        self.since_s = self.since_s.min(now_s);
     }
 
     /// Folds a saved table in (after a restart): earliest first, latest last, counts added.
@@ -402,7 +399,7 @@ mod tests {
     // REQ: OBS-046 (ADR-300, AC 2; review must 1) — the counter holds at most MAX_DEVICES entries (a
     // new key past it is not counted, a known key still moves), nothing is pruned against any
     // list of devices (only the cap and the 30-day expiry bound it), the expiry drops what is
-    // older than 30 days, and a time after "now" (a clock that was set back) reads as now.
+    // older than 30 days, and a time after "now" (a clock behind the saved data) is kept as it is.
     #[test]
     fn obs_046_the_counter_is_capped_and_expires_and_clamps() {
         let t = 20_000 * 86_400;
@@ -424,7 +421,7 @@ mod tests {
         assert_eq!(s.devices[&first], t + 7, "never backwards");
         assert_eq!(s.clients.len(), 0, "the seen table is not touched");
 
-        // Expiry: 30 days since the last query; a future time is clamped to now.
+        // Expiry: 30 days since the last query; a time after now is kept (the reads clamp it).
         let mut s = Seen::default();
         let (old, edge, fresh, future) = (device(1), device(2), device(3), device(4));
         s.touch_device(old, t);
@@ -437,8 +434,29 @@ mod tests {
         assert!(!s.devices.contains_key(&old), "30 days and a second old");
         assert_eq!(s.devices[&edge], t + 100, "exactly 30 days stays");
         assert_eq!(s.devices[&fresh], t + EXPIRY_S + 50);
-        assert_eq!(s.devices[&future], now, "after now reads as now");
-        assert_eq!(s.since_s, now, "the start of counting is never after now");
+        // A time after now is kept as it is (the reads show it as now): a clock that is behind
+        // the saved data, as at the start of a node without a clock, must not rewrite history.
+        assert_eq!(s.devices[&future], t + EXPIRY_S + 5_000);
+        assert_eq!(s.since_s, t + EXPIRY_S + 9_000, "nor the start of counting");
+    }
+
+    // REQ: OBS-046 (ADR-300) — a node that starts with its clock behind the saved data (a Pi without
+    // a clock) keeps every stored time and the start of counting through the expiry, so that when
+    // the clock is right again the devices read as last seen when they were, not as quiet.
+    #[test]
+    fn obs_046_a_clock_behind_the_saved_data_leaves_the_times_and_the_start_alone() {
+        let yesterday = 20_000 * 86_400;
+        let mut s = Seen::default();
+        s.touch_device(device(1), yesterday + 3_600);
+        s.touch_device(device(2), yesterday + 7_200);
+        s.since_s = yesterday - 10 * 86_400;
+        let before = s.clone();
+        // The boot clock reads 1970 plus a minute.
+        s.expire(60);
+        assert_eq!(s, before, "nothing is pulled back to the clock");
+        s.expire(yesterday + 86_400);
+        assert_eq!(s.devices, before.devices);
+        assert_eq!(s.since_s, before.since_s);
     }
 
     // REQ: OBS-046 (ADR-300, AC 1) — the saved file: the new fields round trip, `since_provisional`

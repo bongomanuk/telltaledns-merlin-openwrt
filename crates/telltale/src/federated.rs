@@ -1335,6 +1335,15 @@ impl Federated {
         *self.missing.lock().unwrap_or_else(PoisonError::into_inner) = missing;
     }
 
+    /// Adds a peer, whose answer could not be read, to the nodes that didn't answer.
+    fn add_missing(&self, peer: &str) {
+        let label = self.label_of(peer);
+        let mut m = self.missing.lock().unwrap_or_else(PoisonError::into_inner);
+        m.push(label);
+        m.sort();
+        m.dedup();
+    }
+
     /// Asks every reachable peer the same read; decoded answers with each peer's label.
     fn everyone_labelled<T: serde::de::DeserializeOwned>(
         &self,
@@ -2268,15 +2277,29 @@ impl Backend for Federated {
     }
     // REQ: OBS-046, CLU-002 (ADR-300) — each device's latest counted query over this node and the
     // peers that answer (a peer that holds back answers `null`: the times are then incomplete; one
-    // that does not answer, or does not know the read, is in `missing_nodes`).
+    // that does not answer, does not know the read, or answers what cannot be read is in
+    // `missing_nodes`). A node that holds back itself (privacy level 2 and above) shows none, not
+    // the peers' times.
     fn device_activity(&self) -> Option<telltale_api::model::DeviceActivity> {
         let mut parts = Vec::new();
         if self.with_me() {
-            parts.push(self.local.device_activity());
+            parts.push(Some(self.local.device_activity()?));
         }
-        parts.extend(
-            self.everyone::<Option<telltale_api::model::DeviceActivity>>(|| Read::DeviceActivity),
-        );
+        let reads = self
+            .peers()
+            .into_iter()
+            .map(|p| (p, Read::DeviceActivity))
+            .collect();
+        for (peer, body) in self.gather(reads) {
+            match serde_json::from_slice(&body) {
+                Ok(part) => parts.push(part),
+                Err(e) => {
+                    tracing::debug!(peer, error = %e, "undecodable federated answer");
+                    self.add_missing(&peer);
+                    parts.push(None);
+                }
+            }
+        }
         telltale_api::client_activity::merge(parts, self.local.now_unix_seconds())
     }
     // REQ: OBS-025 — every node identifies the devices it sees; one per device, the most
@@ -5135,8 +5158,12 @@ mod bridge_tests {
     use super::*;
 
     /// The asking node's own backend: nothing but a configuration version no peer has (and, for the
-    /// witness tests, a pause that pauses nothing and an empty support part).
-    struct Local;
+    /// witness tests, a pause that pauses nothing and an empty support part). `held_back`: it
+    /// counts no device times, as at privacy level 2 and above.
+    #[derive(Default)]
+    struct Local {
+        held_back: bool,
+    }
 
     impl Backend for Local {
         fn system_info(&self) -> SystemInfo {
@@ -5209,7 +5236,7 @@ mod bridge_tests {
         }
         // REQ: OBS-046 — what this node counted itself.
         fn device_activity(&self) -> Option<telltale_api::model::DeviceActivity> {
-            Some(obs_046_own(obs_046_now()))
+            (!self.held_back).then(|| obs_046_own(obs_046_now()))
         }
     }
 
@@ -5333,7 +5360,7 @@ mod bridge_tests {
         }
         Nodes {
             rt,
-            fed: Arc::new(Federated::new(Arc::new(Local), replica)),
+            fed: Arc::new(Federated::new(Arc::new(Local::default()), replica)),
             primary: primary_node,
             _stop: stop_tx,
             _dirs: (a, b),
@@ -5489,6 +5516,66 @@ mod bridge_tests {
         let a = nodes.fed.device_activity().expect("this node's own part");
         assert!(a.incomplete, "a node held back");
         assert_eq!(nodes.fed.missing_nodes(), Vec::<String>::new());
+    }
+
+    /// REQ: OBS-046, CLU-002 (ADR-300; review should 1) — a peer whose answer cannot be read (a
+    /// different shape) is named in `missing_nodes` and the times are incomplete, as for a peer that
+    /// does not answer: it is not dropped as if it had counted nothing.
+    #[test]
+    fn obs_046_an_answer_that_cannot_be_read_counts_the_node_as_missing() {
+        let handler: RpcHandler = Arc::new(|_peer, _kind, body| {
+            Box::pin(async move {
+                match serde_json::from_slice::<Read>(&body) {
+                    Ok(Read::DeviceActivity) => {
+                        Ok(br#"{"a":"shape this node does not know"}"#.to_vec())
+                    }
+                    _ => Err("a read this test doesn't ask".to_owned()),
+                }
+            })
+        });
+        let nodes = two_nodes_answering(handler);
+        let _in = nodes.rt.enter();
+        let a = nodes.fed.device_activity().expect("this node's own part");
+        assert!(
+            a.incomplete,
+            "a part that cannot be read leaves it incomplete"
+        );
+        assert_eq!(
+            nodes.fed.missing_nodes(),
+            [nodes.fed.label_of(&nodes.primary)]
+        );
+    }
+
+    /// REQ: OBS-046, CLU-002 (ADR-300; review should 2) — a node that holds back its own times
+    /// (privacy level 2 and above) shows none for the cluster, though a peer at a lower level
+    /// answers with times.
+    #[test]
+    fn obs_046_a_node_at_privacy_level_two_shows_no_peer_times() {
+        let now = obs_046_now();
+        let handler: RpcHandler = Arc::new(move |_peer, _kind, body| {
+            Box::pin(async move {
+                match serde_json::from_slice::<Read>(&body) {
+                    Ok(Read::DeviceActivity) => {
+                        serde_json::to_vec(&Some(obs_046_own(now))).map_err(|e| e.to_string())
+                    }
+                    _ => Err("a read this test doesn't ask".to_owned()),
+                }
+            })
+        });
+        let nodes = two_nodes_answering(handler);
+        let _in = nodes.rt.enter();
+        assert!(
+            nodes.fed.device_activity().is_some(),
+            "the control: it shows"
+        );
+        let held = Federated::new(
+            Arc::new(Local { held_back: true }),
+            Arc::clone(&nodes.fed.cluster),
+        );
+        assert!(
+            held.device_activity().is_none(),
+            "the peer's times are not shown"
+        );
     }
 
     /// REQ: FLT-004, CLU-002 (ADR-206) — a replica sends Check now and Refresh now to the primary,
@@ -6647,7 +6734,7 @@ mod bridge_tests {
     fn with_limiter(n: &Nodes, limiter: &'static bridge::Limiter) -> Federated {
         Federated {
             limiter,
-            ..Federated::new(Arc::new(Local), Arc::clone(&n.fed.cluster))
+            ..Federated::new(Arc::new(Local::default()), Arc::clone(&n.fed.cluster))
         }
     }
 
@@ -6783,7 +6870,7 @@ mod bridge_tests {
         fn federated(&self, limiter: &'static bridge::Limiter) -> Federated {
             Federated {
                 limiter,
-                ..Federated::new(Arc::new(Local), Arc::clone(&self.primary))
+                ..Federated::new(Arc::new(Local::default()), Arc::clone(&self.primary))
             }
         }
 
@@ -6971,7 +7058,11 @@ mod bridge_tests {
         let replica_node = replica.identity.meta.node_id.clone();
         let witness_node = witness.identity.meta.node_id.clone();
         let src = Arc::new(crate::http::tests::sources_in(dirs[3].path()));
-        primary.set_rpc_handler(rpc_handler(src, Arc::new(Local), Arc::clone(&primary)));
+        primary.set_rpc_handler(rpc_handler(
+            src,
+            Arc::new(Local::default()),
+            Arc::clone(&primary),
+        ));
         replica.set_rpc_handler(replica_answers());
         let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         witness.set_rpc_handler(slow_witness(Arc::clone(&asked)));

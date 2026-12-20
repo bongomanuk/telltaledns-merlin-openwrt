@@ -2853,6 +2853,23 @@ fn restricted_group(ext: &axum::http::Extensions) -> Option<String> {
         .and_then(|a| a.group.clone())
 }
 
+/// REQ: OBS-046 — the `lastSeen` query parameter of `GET /api/v1/clients`: `true` (the default) or
+/// `false`, and a 400 for anything else, as for the other boolean parameters.
+fn last_seen_param(query: Option<&str>) -> Result<bool, Problem> {
+    let mut wants = true;
+    for kv in query.unwrap_or_default().split('&') {
+        let (key, value) = kv.split_once('=').unwrap_or((kv, ""));
+        if key == "lastSeen" {
+            wants = match value {
+                "true" => true,
+                "false" => false,
+                _ => return Err(Problem::invalid("`lastSeen`: must be `true` or `false`")),
+            };
+        }
+    }
+    Ok(wants)
+}
+
 /// Configured clients (devices) and how they're recognized.
 ///
 /// Each device's name, the IPs, CIDRs, MACs, or client IDs that identify it, and its groups in
@@ -2866,7 +2883,7 @@ fn restricted_group(ext: &axum::http::Extensions) -> Option<String> {
 /// the cluster read behind them. `missingNodes` names the nodes that did not answer.
 #[utoipa::path(get, path = "/api/v1/clients", tag = "config",
     params(("lastSeen" = Option<bool>, Query,
-        description = "`false`: leave out `lastSeen`, `lastSeenState` and `lastSeenSince`, and the cluster read behind them. Default: `true`.")),
+        description = "`false`: leave out `lastSeen`, `lastSeenState` and `lastSeenSince`, and the cluster read behind them. `true` (the default) or `false`; any other value is a 400.")),
     responses((status = 200, body = Items<ClientInfo>, description = "The result.")))]
 async fn clients(
     State(b): State<Shared>,
@@ -2877,9 +2894,10 @@ async fn clients(
     let group = restricted_group(&ext);
     // REQ: OBS-046 (ADR-300) — the times go to whoever may read the Last hour list; for anyone else
     // (and when the caller opts out) the cluster read behind them is not made.
-    // (`lastSeen=false` is the only value that matters: read from the raw query, so the one
-    // parameter needs no derived parser of its own.)
-    let shows = !query.is_some_and(|q| q.split('&').any(|kv| kv == "lastSeen=false"))
+    // (Read from the raw query, so the one parameter needs no derived parser of its own: `true` or
+    // `false`, as for every boolean parameter; any other value is a 400.)
+    let wants = last_seen_param(query.as_deref())?;
+    let shows = wants
         && auth::routes::principal(&ext).is_ok_and(|who| auth::agent::may_read_activity(&who));
     // REQ: CLU-004 (ADR-174) — all the reads can wait for the cluster (a replica asks the primary
     // for the version, and every node for the identities and the times): off the runtime's worker,
