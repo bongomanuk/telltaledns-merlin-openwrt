@@ -3,7 +3,7 @@
 //! nothing here sits on the query path.
 
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -1353,6 +1353,22 @@ impl ApiBackend {
         truncated
     }
 
+    /// REQ: CLU-007 — query logs other nodes shipped here are searched too (ADR-055): all of them,
+    /// none (this node's own rows), one node's (that node's rows kept here), or (ADR-303) those of
+    /// the nodes of one site.
+    fn shipped_dirs_for(&self, data_dir: &str, logs: Logs<'_>) -> Vec<(String, PathBuf)> {
+        let all = crate::ship::shipped_dirs(data_dir);
+        match logs {
+            Logs::All => all,
+            Logs::Own => Vec::new(),
+            Logs::ShippedFrom(node) => all.into_iter().filter(|(id, _)| id == node).collect(),
+            Logs::ShippedSite(site) => all
+                .into_iter()
+                .filter(|(id, dir)| self.in_site(id, dir, site))
+                .collect(),
+        }
+    }
+
     /// A page of this node's query logs: `logs` says which (REQ: CLU-007, ADR-055; OBS-028,
     /// ADR-219).
     fn search_logs(
@@ -1364,21 +1380,7 @@ impl ApiBackend {
         logs: Logs<'_>,
     ) -> Result<QueryPage, Problem> {
         let data_dir = self.src.config.load().node.data_dir.to_string();
-        // REQ: CLU-007 — query logs other nodes shipped here are searched too (ADR-055): all of
-        // them, none (this node's own rows), or one node's (that node's rows kept here).
-        let shipped = match logs {
-            Logs::All => crate::ship::shipped_dirs(&data_dir),
-            Logs::Own => Vec::new(),
-            Logs::ShippedFrom(node) => crate::ship::shipped_dirs(&data_dir)
-                .into_iter()
-                .filter(|(id, _)| id == node)
-                .collect(),
-            // REQ: CLU-007 (ADR-303) — the logs the nodes of a site delivered here.
-            Logs::ShippedSite(site) => crate::ship::shipped_dirs(&data_dir)
-                .into_iter()
-                .filter(|(id, dir)| self.in_site(id, dir, site))
-                .collect(),
-        };
+        let shipped = self.shipped_dirs_for(&data_dir, logs);
         let delivered = matches!(logs, Logs::ShippedFrom(_) | Logs::ShippedSite(_));
         if delivered && shipped.is_empty() {
             // It shipped nothing here: nothing to read, and nothing missing.
