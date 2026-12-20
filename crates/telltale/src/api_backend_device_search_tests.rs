@@ -672,7 +672,7 @@ async fn obs_003_a_history_with_too_many_pieces_is_refused_whole_and_a_shorter_r
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     let (s, _, body) = ask(&n, &n.admin, "10.0.0.7").await;
     assert_eq!(s, StatusCode::OK, "{body}");
-    // A minute and a bit of the history: a few pieces, the row is found. The window is fixed from
+    // A minute and a bit of the history: 27 pieces (three spans of nine device numbers), the row is found. The window is fixed from
     // `t0`, where the row was written, not counted back from the time of this request, so a slow
     // run (a loaded machine, many spans written above) does not move the row out of it.
     let window = format!(

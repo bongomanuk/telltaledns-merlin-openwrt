@@ -234,6 +234,10 @@ pub fn replaced_local_anomaly(local: &Config, shared: &Value) -> Vec<&'static st
 /// whole. Unknown sections in `shared` (a newer primary) are an error, so a replica never
 /// silently drops settings it doesn't understand.
 ///
+/// The one exception: of `[telemetry.anomaly]` only `disabled_kinds` and `volume_floor` are taken
+/// (REQ: OBS-047, ADR-305); any other key inside that table, known to this version or not, is
+/// ignored and this node keeps its own values.
+///
 /// REQ: UPS-011 (ADR-251) — the result is the configuration as it was received, plugin upstreams
 /// included: it is what a primary publishes. What a node runs of it is [`withhold_plugins`].
 pub fn with_shared(local: &Config, shared: &Value) -> Result<Config, Vec<ConfigError>> {
