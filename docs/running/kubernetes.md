@@ -259,7 +259,8 @@ the chart's schema rejects a mistyped value with its path.
   - **its groups:** the groups with `nodes` that select it;
   - **staged rollouts:** a canary `site:<name>` in `cluster.rollout.canaries` matches the pods of
     that site;
-  - **reads of the cluster:** `scope=site:<name>` of the API's cluster reads, and the pods listed
+  - **reads of the cluster:** `scope=site:<name>` of the API's cluster reads (a query-log read also
+    lists what the site's pods delivered to the nodes that keep their logs), and the pods listed
     under each site on the Cluster page (in place of "k8s: 3 resolver pods");
   - **the shipped query log:** a `to` that names a site;
   - **alerts and metrics:** the `site` label of the alerts and of the cluster metrics.

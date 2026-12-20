@@ -2703,13 +2703,16 @@ mode = "ship"
   may keep part of that node's log). On the target itself, it reads only the target's own rows,
   not the logs others shipped to it. While the target runs an older version (a rolling upgrade),
   it still answers with the logs shipped to it too; those rows keep the node they came from.
-  A search scoped to a site (`scope=site:<name>`) reads what that site's nodes hold
-  themselves, not what they delivered, and what it returns also depends on whether the node that
-  keeps the shipped logs is in that site: read the history of a node in ship mode with
-  `scope=node:` or with no scope.
+  A search scoped to a site (`scope=site:<name>`) reads the rows of that site's nodes wherever
+  they are, in up to two steps (each waits 2 s at most): the nodes answer what they hold, then
+  each node that keeps delivered logs answers what that site's nodes delivered to it, and no
+  row that nodes of other sites delivered. A member that keeps delivered logs and isn't
+  connected is listed in `missingNodes`, in the site or not. A node that has left the cluster
+  is in no site: read its history with `scope=node:<ID>` or with no scope.
 - Every row lives in one place at a time: the sender's buffer until it's delivered, then the
-  target. So cluster-wide searches never count a row twice, and recent rows are searchable
-  from the sender through the cluster until they're delivered.
+  target. So cluster-wide searches don't count a row twice (a row that both copies show in the
+  instant a part is delivered is listed once), and recent rows are searchable from the sender
+  through the cluster until they're delivered.
 - If the target is down, files wait in the buffer and go out when it's back; beyond
   `buffer_bytes` the oldest are dropped. A part over 256 MiB is never sent (logged once); the
   parts behind it still go. Metrics: `telltale_qlog_ship_pending_segments`,
