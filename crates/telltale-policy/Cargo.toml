@@ -30,3 +30,7 @@ harness = false
 [[bench]]
 name = "ratelimit"
 harness = false
+
+[[bench]]
+name = "zone_view"
+harness = false
