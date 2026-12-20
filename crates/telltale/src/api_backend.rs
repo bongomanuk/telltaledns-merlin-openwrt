@@ -971,6 +971,33 @@ thread_local! {
     pub(crate) static SEARCH_DIR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// REQ: CLU-007 (ADR-303) — how many times [`ApiBackend::known_sites`] read the member list and the
+    /// registry on this thread: a test counts them to show that one read of delivered logs reads them
+    /// once, however many directories there are.
+    pub(crate) static SITE_MAPS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// REQ: CLU-007 (ADR-303) — node ID to site, as the cluster knows it now: built once for a read.
+pub(crate) type Sites = std::collections::HashMap<String, String>;
+
+/// A cluster node's site (else its ID), for labelling shipped rows.
+fn site_of(sites: &Sites, id: &str) -> String {
+    sites.get(id).cloned().unwrap_or_else(|| id.to_owned())
+}
+
+/// REQ: CLU-007 (ADR-303) — whether the logs node `id` delivered here (to `dir`) belong to `site`: the
+/// cluster's membership and registry as they are now say so (a node that moved takes its history with
+/// it); for a node they no longer list, the site this node noted when it stored the node's last parts.
+/// Never a value the sender put in its data.
+fn in_site(sites: &Sites, id: &str, dir: &Path, site: &str) -> bool {
+    match sites.get(id) {
+        Some(s) => s == site,
+        None => crate::ship::marked_site(dir).as_deref() == Some(site),
+    }
+}
+
 /// The query-log filter of `q`; without `with_client`, `client` is left to the caller (a device's
 /// name or a workload is not an address).
 fn qlog_filter(
@@ -1356,17 +1383,27 @@ impl ApiBackend {
     /// REQ: CLU-007 — query logs other nodes shipped here are searched too (ADR-055): all of them,
     /// none (this node's own rows), one node's (that node's rows kept here), or (ADR-303) those of
     /// the nodes of one site.
-    fn shipped_dirs_for(&self, data_dir: &str, logs: Logs<'_>) -> Vec<(String, PathBuf)> {
+    ///
+    /// The member list and the registry are read once for the whole read (the second value), however
+    /// many directories there are, and only when there is a directory.
+    fn shipped_dirs_for(&self, data_dir: &str, logs: Logs<'_>) -> (Vec<(String, PathBuf)>, Sites) {
+        if matches!(logs, Logs::Own) {
+            return (Vec::new(), Sites::new());
+        }
         let all = crate::ship::shipped_dirs(data_dir);
-        match logs {
-            Logs::All => all,
-            Logs::Own => Vec::new(),
+        if all.is_empty() {
+            return (all, Sites::new());
+        }
+        let sites = self.known_sites();
+        let dirs = match logs {
+            Logs::All | Logs::Own => all,
             Logs::ShippedFrom(node) => all.into_iter().filter(|(id, _)| id == node).collect(),
             Logs::ShippedSite(site) => all
                 .into_iter()
-                .filter(|(id, dir)| self.in_site(id, dir, site))
+                .filter(|(id, dir)| in_site(&sites, id, dir, site))
                 .collect(),
-        }
+        };
+        (dirs, sites)
     }
 
     /// A page of this node's query logs: `logs` says which (REQ: CLU-007, ADR-055; OBS-028,
@@ -1380,7 +1417,7 @@ impl ApiBackend {
         logs: Logs<'_>,
     ) -> Result<QueryPage, Problem> {
         let data_dir = self.src.config.load().node.data_dir.to_string();
-        let shipped = self.shipped_dirs_for(&data_dir, logs);
+        let (shipped, sites) = self.shipped_dirs_for(&data_dir, logs);
         let delivered = matches!(logs, Logs::ShippedFrom(_) | Logs::ShippedSite(_));
         if delivered && shipped.is_empty() {
             // It shipped nothing here: nothing to read, and nothing missing.
@@ -1461,13 +1498,19 @@ impl ApiBackend {
             // REQ: CLU-007 (ADR-303) — what the site's nodes delivered here, one directory at a time
             // folded into one page (the asker keeps its own end for it: no cursor of ours).
             Logs::ShippedSite(_) => {
-                self.search_site_dirs(&filter, limit, shipped, SHIPPED_SITE_BUDGET)?
+                self.search_site_dirs(&filter, limit, shipped, &sites, SHIPPED_SITE_BUDGET)?
             }
             _ if shipped.is_empty() => {
                 let rows = self.own_row_names();
                 self.search_dir(&dir, &filter, limit, plain_cursor()?, None, rows.as_ref())?
             }
-            _ => self.search_with_shipped(&filter, limit, q.cursor.as_deref(), dir, shipped)?,
+            _ => self.search_with_shipped(
+                &filter,
+                limit,
+                q.cursor.as_deref(),
+                (dir, shipped),
+                &sites,
+            )?,
         };
         page.client_truncated = client_truncated;
         // REQ: FLT-017 — an address another workload held at the row's time isn't this one's.
@@ -1497,6 +1540,7 @@ impl ApiBackend {
         filter: &qlog::Filter,
         limit: usize,
         dirs: Vec<(String, std::path::PathBuf)>,
+        sites: &Sites,
         budget: std::time::Duration,
     ) -> Result<QueryPage, Problem> {
         let started = std::time::Instant::now();
@@ -1508,7 +1552,7 @@ impl ApiBackend {
                         .hint("Give a shorter time range."),
                 );
             }
-            let label = self.site_of(&id);
+            let label = site_of(sites, &id);
             let page = self.search_dir(&dir, filter, limit, None, Some(label.as_str()), None)?;
             folded.items.extend(page.items);
             folded
@@ -1824,8 +1868,8 @@ impl ApiBackend {
         filter: &qlog::Filter,
         limit: usize,
         cursor: Option<&str>,
-        own: std::path::PathBuf,
-        shipped: Vec<(String, std::path::PathBuf)>,
+        (own, shipped): (std::path::PathBuf, Vec<(String, std::path::PathBuf)>),
+        sites: &Sites,
     ) -> Result<QueryPage, Problem> {
         use telltale_api::federation::{self, Bounds, NodePage};
         let prev: Bounds = match cursor {
@@ -1834,7 +1878,7 @@ impl ApiBackend {
         };
         let mut sources = vec![("self".to_owned(), own, None)];
         for (id, dir) in shipped {
-            let label = self.site_of(&id);
+            let label = site_of(sites, &id);
             sources.push((format!("shipped:{id}"), dir, Some(label)));
         }
         let mut pages = Vec::new();
@@ -1857,39 +1901,27 @@ impl ApiBackend {
         Ok(federation::merge_queries(pages, limit, &prev, filter.to_us))
     }
 
-    /// A cluster node's site (else its ID), for labelling shipped rows.
-    fn site_of(&self, id: &str) -> String {
-        self.site_known(id).unwrap_or_else(|| id.to_owned())
-    }
-
-    /// A cluster node's site as the cluster knows it now (its member record, else its registry
-    /// record), or none.
-    fn site_known(&self, id: &str) -> Option<String> {
-        let c = self.src.cluster.as_ref()?;
-        c.members()
+    /// REQ: CLU-007 (ADR-303) — every cluster node's site as the cluster knows it now: its member
+    /// record, else its registry record. One read of the member list and of the registry file, for
+    /// one read of delivered logs.
+    pub(crate) fn known_sites(&self) -> Sites {
+        #[cfg(test)]
+        SITE_MAPS_BUILT.with(|n| n.set(n.get() + 1));
+        let Some(c) = self.src.cluster.as_ref() else {
+            return Sites::new();
+        };
+        let mut sites: Sites = c
+            .members()
             .into_iter()
-            .find(|m| m.node_id == id)
-            .map(|m| m.site)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                c.identity
-                    .registry()
-                    .into_iter()
-                    .find(|n| n.node_id == id)
-                    .map(|n| n.site)
-                    .filter(|s| !s.is_empty())
-            })
-    }
-
-    /// REQ: CLU-007 (ADR-303) — whether the logs node `id` delivered here (to `dir`) belong to `site`:
-    /// the cluster's membership and registry as they are now say so (a node that moved takes its
-    /// history with it); for a node they no longer list, the site this node noted when it stored the
-    /// node's last parts. Never a value the sender put in its data.
-    fn in_site(&self, id: &str, dir: &Path, site: &str) -> bool {
-        match self.site_known(id) {
-            Some(s) => s == site,
-            None => crate::ship::marked_site(dir).as_deref() == Some(site),
+            .filter(|m| !m.site.is_empty())
+            .map(|m| (m.node_id, m.site))
+            .collect();
+        for n in c.identity.registry() {
+            if !n.site.is_empty() {
+                sites.entry(n.node_id).or_insert(n.site);
+            }
         }
+        sites
     }
 
     /// This node's own site (else its ID; empty outside a cluster).

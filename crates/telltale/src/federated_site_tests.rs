@@ -593,6 +593,31 @@ fn obs_003_a_shipped_site_read_folds_directories_into_one_page() {
     assert_eq!(names(&page), names(&all)[4..]);
 }
 
+// REQ: CLU-007, CLU-004 (ADR-303) — the member list and the registry are read once for a read of the
+// delivered logs, not once for every directory: the work before the time budget starts does not grow
+// with the number of directories (nodes that left the cluster, whose directories are only filtered).
+#[test]
+fn clu_007_a_shipped_site_read_reads_the_registry_once_however_many_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cluster, ids) = registry_of(dir.path(), &["r"]);
+    let root = dir.path().join("qlog-nodes");
+    write_log(&root.join(&ids[0]), "member", 1, 0);
+    for i in 0..40 {
+        let gone = root.join(format!("0f{i:02x}"));
+        write_log(&gone, "gone", 1, 0);
+        std::fs::write(gone.join(".site"), "r").unwrap();
+    }
+    let b = keeper_backend(dir.path(), cluster);
+    let q = QueryParams::default();
+    crate::api_backend::SITE_MAPS_BUILT.with(|n| n.set(0));
+    let page = b.shipped_site_queries("r", &q, 0, 0, 100).unwrap();
+    assert_eq!(page.items.len(), 41, "every directory of the site is read");
+    assert_eq!(
+        crate::api_backend::SITE_MAPS_BUILT.with(std::cell::Cell::get),
+        1
+    );
+}
+
 // REQ: AGT-004, CLU-007 (ADR-303) — the filters of the read reach the keeper's search of the delivered
 // rows: a group the keeper does not have is an error (the asker lists the keeper as missing), a group it
 // has narrows the rows to that group's, and a range of time with no row gives an empty page.
@@ -644,11 +669,12 @@ fn clu_004_a_shipped_site_read_stops_at_its_budget_with_an_error() {
         .collect();
     let b = keeper_backend(dir.path(), cluster);
     let filter = telltale_store::qlog::Filter::default();
-    let over = b.search_site_dirs(&filter, 10, dirs.clone(), Duration::ZERO);
+    let sites = b.known_sites();
+    let over = b.search_site_dirs(&filter, 10, dirs.clone(), &sites, Duration::ZERO);
     assert!(over.is_err(), "the second directory is past the budget");
-    let one = b.search_site_dirs(&filter, 10, dirs[..1].to_vec(), Duration::ZERO);
+    let one = b.search_site_dirs(&filter, 10, dirs[..1].to_vec(), &sites, Duration::ZERO);
     assert_eq!(one.unwrap().items.len(), 2);
-    let ok = b.search_site_dirs(&filter, 10, dirs, Duration::from_secs(60));
+    let ok = b.search_site_dirs(&filter, 10, dirs, &sites, Duration::from_secs(60));
     assert_eq!(ok.unwrap().items.len(), 4);
 }
 
