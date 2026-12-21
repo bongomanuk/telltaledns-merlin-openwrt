@@ -318,11 +318,19 @@ async fn obs_005_config_drift_on_a_promoted_primary_counts_against_the_inherited
 async fn obs_005_config_drift_is_absent_on_a_replica_and_a_witness() {
     let replica = Node::member(OWN, Role::Replica);
     with_one_of_each_state(&replica);
+    // Absent at once, not "pending": a replica never starts a comparison that a first answer would end.
+    assert!(matches!(
+        replica.src.drift.sample(&replica.src),
+        Sample::Absent
+    ));
     let text = replica.text();
     assert!(!text.contains("telltale_config_file_"), "{text}");
-    assert_eq!(replica.src.drift.computes(), 0);
     // An emergency primary follows the manifest it last applied as a replica does.
     let emergency = Node::member(OWN, Role::Emergency);
+    assert!(matches!(
+        emergency.src.drift.sample(&emergency.src),
+        Sample::Absent
+    ));
     assert!(!emergency.text().contains("telltale_config_file_"));
     // A witness: no state.db behind `auth`.
     let witness = {
@@ -330,7 +338,13 @@ async fn obs_005_config_drift_is_absent_on_a_replica_and_a_witness() {
         crate::http::tests::sources_in(dir.path())
     };
     assert!(witness.auth.get().is_none());
+    assert!(matches!(witness.drift.sample(&witness), Sample::Absent));
     assert!(!crate::http::render(&witness).contains("telltale_config_file_"));
+    // Nothing was started, so nothing runs after a moment either.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(replica.src.drift.computes(), 0);
+    assert_eq!(emergency.src.drift.computes(), 0);
+    assert!(!replica.text().contains("telltale_config_file_"));
     // The primary of the same cluster does.
     let primary = Node::member(OWN, Role::Primary);
     assert!(
