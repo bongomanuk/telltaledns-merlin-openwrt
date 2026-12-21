@@ -2087,18 +2087,35 @@ lists = ["rw"]
     // the rewrite, a modifier rule (the rewriting one, as far as the explanation can tell) is not.
     let e = ask(&p, &sources, "both.example", "10.0.6.5");
     assert_eq!(e.decided_by, Some(DecidedBy::ListRewrite));
-    let (rule, over) = winner_of(&e).expect("a winner");
+    let rows = &e.filter.as_ref().expect("the filter's rules").rules;
     assert_eq!(
-        over,
-        rule.kind != telltale_filter::explain::RuleKind::Modifier,
-        "{rule:?}"
+        rows.iter().filter(|r| r.winner).count(),
+        1,
+        "one winner: {rows:?}"
     );
+    for r in rows {
+        // Only the winning row can be marked, and not when it is the rewriting (modifier) rule.
+        let want = r.winner && r.kind != telltale_filter::explain::RuleKind::Modifier;
+        assert_eq!(overridden(e.decided_by, r), want, "{r:?}");
+    }
+    // A name only a modifier rule matches: whatever the explanation lists, none of it is marked.
     let e = ask(&p, &sources, "www.rw.example", "10.0.6.5");
     assert_eq!(e.decided_by, Some(DecidedBy::ListRewrite));
-    // A winning modifier rule, if the explanation lists one, is not marked.
-    if let Some((rule, over)) = winner_of(&e) {
-        assert_eq!(rule.kind, telltale_filter::explain::RuleKind::Modifier);
-        assert!(!over, "a winning modifier rule is not marked");
+    assert!(
+        e.filter
+            .as_ref()
+            .is_none_or(|f| f.rules.iter().all(|r| !overridden(e.decided_by, r))),
+        "a rule that rewrites is what decides, not overridden"
+    );
+    // A schedule supersedes the lists too: its winner (if a list matched) is the marked one.
+    let e = ask(&p, &sources, "ads.example.com", "10.0.3.5");
+    if let Some(f) = e.filter.as_ref() {
+        assert!(
+            f.rules
+                .iter()
+                .all(|r| overridden(Some(DecidedBy::Schedule), r) == r.winner),
+            "{f:?}"
+        );
     }
 }
 

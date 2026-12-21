@@ -126,80 +126,6 @@ async fn flt_018_keep_and_end_now_are_writes_by_id() {
     assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
 }
 
-/// REQ: FLT-018, CLU-002 — what a replica sends the primary is the person's write with the end as
-/// asked (`forMinutes`), not an absolute time: the primary computes the end once, when it takes
-/// the write, and every node compares it with its own clock.
-#[test]
-fn flt_018_a_replica_forwards_a_short_rule_and_the_end_is_set_once() {
-    use crate::forward::Write;
-    use telltale_api::{ManagedKind, ManagedWrite};
-    let sent: Write = ManagedWrite {
-        kind: ManagedKind::Rule,
-        name: "r-five".into(),
-        body: Some(body(Some(5))),
-        dry_run: false,
-        expect: None,
-        by: "olga".into(),
-        simulate: None,
-        by_admin: false,
-    }
-    .into();
-    let wire = serde_json::to_vec(&sent).unwrap();
-    let back: Write = serde_json::from_slice(&wire).unwrap();
-    let Write::Managed {
-        kind, name, body, ..
-    } = back
-    else {
-        panic!("expected a managed write")
-    };
-    assert_eq!((kind, name.as_str()), (ManagedKind::Rule, "r-five"));
-    let body = body.expect("the rule travels");
-    assert_eq!(
-        body["forMinutes"], 5,
-        "the end is still the person's: {body}"
-    );
-    assert!(
-        body.get("expires").is_none_or(serde_json::Value::is_null),
-        "{body}"
-    );
-}
-
-/// REQ: FLT-018, CLU-002 — End now and Keep are rule writes like any other, so they forward the
-/// same way: a delete carries no body, a keep carries the saved rule with only its end changed.
-#[test]
-fn flt_018_end_and_keep_forward_from_a_replica() {
-    use crate::forward::Write;
-    use telltale_api::{ManagedKind, ManagedWrite};
-    for (what, b, want_minutes) in [
-        ("keep for 1 hour", Some(body(Some(60))), Some(60)),
-        ("keep until removed", Some(body(None)), None),
-        ("end now", None, None),
-    ] {
-        let sent: Write = ManagedWrite {
-            kind: ManagedKind::Rule,
-            name: "r-keep".into(),
-            body: b.clone(),
-            dry_run: false,
-            expect: None,
-            by: "olga".into(),
-            simulate: None,
-            by_admin: false,
-        }
-        .into();
-        let back: Write = serde_json::from_slice(&serde_json::to_vec(&sent).unwrap()).unwrap();
-        let Write::Managed { body, name, .. } = back else {
-            panic!("{what}: expected a managed write")
-        };
-        assert_eq!(name, "r-keep", "{what}");
-        assert_eq!(body, b, "{what}");
-        assert_eq!(
-            body.as_ref().and_then(|b| b["forMinutes"].as_u64()),
-            want_minutes,
-            "{what}"
-        );
-    }
-}
-
 /// REQ: OBS-048 — through the real route, a quick allow is the deciding rule, with what the Quick
 /// rules page shows of it (its end, `created`, where it is kept) and no `createdBy`; `decidedBy`
 /// says so; a standalone node names no node; and a name no rule covers has none of the three.
@@ -294,6 +220,11 @@ async fn flt_018_explain_on_a_replica_before_apply_has_no_deciding_rule() {
         .await;
     assert_eq!(v["decidingRule"]["id"], "r-wait", "{v}");
 }
+
+// What a replica forwards (the person's write, with `forMinutes` as asked, so the primary sets the
+// one end) is the existing `Write` of a rule, covered with the other forwarded writes; the cluster
+// end-to-end step "a 5-minute quick rule made on the replica" checks one end on both nodes, and
+// that a replica's explanation names its node (`evaluatedOn`) and the rule.
 
 /// REQ: OBS-048 — `evaluatedOn` names the node, and the site only when it has one.
 #[test]

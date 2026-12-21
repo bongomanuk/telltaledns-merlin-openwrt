@@ -680,6 +680,17 @@ for _ in $(seq 50); do
 done
 [ -n "$pend" ] || fail "the 5-minute rule has no end on the primary"
 [ "$pend" = "$rend" ] || fail "the 5-minute rule's end differs between the primary ($pend) and the replica ($rend)"
+# REQ: OBS-048 — the replica's explanation names the node that worked it out and, once it has applied the rule, the rule.
+dec=""
+for _ in $(seq 50); do
+  dec=$(curl -sf -b "$E/rjar" "$RAPI/api/v1/explain?name=qr5.e2e.test&client=10.9.9.9" | field '(d.get("evaluatedOn") or {}).get("node", "") + "/" + (d.get("decidingRule") or {}).get("id", "")')
+  case "$dec" in */e2e-short) break ;; esac
+  sleep 0.1
+done
+case "$dec" in
+  ?*/e2e-short) ;;
+  *) fail "the replica's explanation names '$dec', not its node and the rule e2e-short" ;;
+esac
 code=$(curl -s -o /dev/null -w '%{http_code}' -b "$E/rjar" -X DELETE -H "x-csrf-token: $CSRF" "$RAPI/api/v1/rules/e2e-short")
 [ "$code" = 200 ] || fail "ending the 5-minute rule through the replica answered $code"
 for _ in $(seq 50); do [ -z "$(end_of "$API" "$E/jar")" ] && break; sleep 0.1; done
