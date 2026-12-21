@@ -167,6 +167,47 @@ pub(crate) fn shipped_dirs(data_dir: &str) -> Vec<(String, PathBuf)> {
     v
 }
 
+/// REQ: CLU-007 (ADR-303) — the longest site name a marker holds, and the most that is read of one.
+const SITE_MAX: usize = 256;
+
+/// REQ: CLU-007 (ADR-303) — notes in the directory of the logs node `node` delivered here which site
+/// that node is in, as `site`: the caller's own view of the node (the cluster's registry), never
+/// anything the node sent. Only a directory that exists (a part was stored), and only when the
+/// marker changes; a write goes through a temporary file of its own name, so deliveries of one node
+/// that run together never share one.
+pub(crate) fn note_site(data_dir: &str, node: &str, site: &str) {
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    if !valid_node_id(node) || site.is_empty() || site.len() > SITE_MAX {
+        return;
+    }
+    let dir = shipped_root(data_dir).join(node);
+    if !dir.is_dir() || marked_site(&dir).as_deref() == Some(site) {
+        return;
+    }
+    let tmp = dir.join(format!(
+        ".site.{}.{}.tmp",
+        std::process::id(),
+        WRITES.fetch_add(1, Ordering::Relaxed)
+    ));
+    if std::fs::write(&tmp, site).is_err()
+        || std::fs::rename(&tmp, dir.join(telltale_store::qlog::SITE_MARKER)).is_err()
+    {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// REQ: CLU-007 (ADR-303) — the site named in a delivered node's directory, or none: no file, an
+/// empty one, one longer than [`SITE_MAX`] (at most that many bytes are read), or one that isn't a
+/// single line of text.
+pub(crate) fn marked_site(dir: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(dir.join(telltale_store::qlog::SITE_MARKER)).ok()?;
+    let text = io::read_to_string(file.take(SITE_MAX as u64 + 1)).ok()?;
+    let site = text.trim();
+    (!site.is_empty() && site.len() <= SITE_MAX && !site.chars().any(char::is_control))
+        .then(|| site.to_owned())
+}
+
 /// Node IDs are lowercase hex; anything else never becomes a path.
 fn valid_node_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
@@ -1200,6 +1241,86 @@ mod tests {
 
     fn sender_dir(dd: &str) -> PathBuf {
         shipped_root(dd).join("abc123")
+    }
+
+    fn marker(dd: &str) -> Option<String> {
+        std::fs::read_to_string(sender_dir(dd).join(".site")).ok()
+    }
+
+    // REQ: CLU-007 (ADR-303) — the keeping node notes the site of a node beside its parts: not before a
+    // part is stored (no directory is made for it), not again when it is the same, and rewritten when
+    // the node's site changed; the write leaves no temporary file behind.
+    #[test]
+    fn clu_007_the_site_marker_is_written_beside_the_parts_and_only_when_it_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dd = tmp.path().to_str().unwrap();
+        note_site(dd, "abc123", "r");
+        assert!(
+            !sender_dir(dd).exists(),
+            "no directory for a node with no part"
+        );
+        deliver(dd, &Stats::default(), 0, b"part").unwrap();
+        assert_eq!(marker(dd), None, "storing a part notes no site by itself");
+        note_site(dd, "abc123", "r");
+        assert_eq!(marker(dd).as_deref(), Some("r"));
+        note_site(dd, "abc123", "r");
+        note_site(dd, "abc123", "k8s");
+        assert_eq!(marker(dd).as_deref(), Some("k8s"));
+        for bad in ["", &"x".repeat(SITE_MAX + 1)] {
+            note_site(dd, "abc123", bad);
+        }
+        note_site(dd, "../x", "r");
+        assert_eq!(marker(dd).as_deref(), Some("k8s"));
+        let names: Vec<String> = std::fs::read_dir(sender_dir(dd))
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|n| n == ".site" || n == ".incoming" || n.chars().all(|c| c.is_ascii_digit())),
+            "{names:?}"
+        );
+        assert!(shipped_dirs(dd).iter().all(|(id, _)| id == "abc123"));
+    }
+
+    // REQ: CLU-007 (ADR-303) — the marker is read for at most as many bytes as a site name may have, and
+    // an empty file, a file of several lines and a file that is not text name no site.
+    #[test]
+    fn clu_007_a_site_marker_is_read_to_a_bound_and_odd_files_name_no_site() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let put = |bytes: &[u8]| std::fs::write(dir.join(".site"), bytes).unwrap();
+        assert_eq!(marked_site(dir), None, "no file");
+        put(b"k8s\n");
+        assert_eq!(marked_site(dir).as_deref(), Some("k8s"));
+        for odd in [
+            &b""[..],
+            b"  \n",
+            b"a\nb",
+            b"\xff\xfe",
+            &[b'x'; SITE_MAX + 1],
+        ] {
+            put(odd);
+            assert_eq!(marked_site(dir), None, "{odd:?}");
+        }
+        put(&[b'x'; SITE_MAX]);
+        assert_eq!(marked_site(dir).map(|s| s.len()), Some(SITE_MAX));
+        std::fs::remove_file(dir.join(".site")).unwrap();
+        std::fs::create_dir(dir.join(".site")).unwrap();
+        assert_eq!(marked_site(dir), None, "not a file");
+    }
+
+    // REQ: CLU-007 (ADR-303) — `receive` takes no site: nothing a chunk says puts a marker in a node's
+    // directory; it is noted by the caller from its own registry, once the part is stored.
+    #[test]
+    fn clu_007_a_marker_is_not_taken_from_the_chunk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dd = tmp.path().to_str().unwrap();
+        deliver(dd, &Stats::default(), 0, b"site: other").unwrap();
+        deliver(dd, &Stats::default(), 1, b".site").unwrap();
+        assert_eq!(marker(dd), None);
     }
 
     // REQ: CLU-007 (ADR-299) — acknowledging a part does no retention work: an expired file

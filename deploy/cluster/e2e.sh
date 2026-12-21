@@ -350,15 +350,13 @@ echo "ok (pushed in ${pushed} s; a new replica pulled it in ${pulled} s; a stopp
 
 # REQ: AGT-011, CLU-002 (T7.3) — a read scoped to a site or a node reads only those nodes.
 echo "== scoped reads (AGT-011)"
-# REQ: AGT-011, CLU-007 (ADR-302) — the replica ships its query log (ship mode), and a node that was
+# REQ: AGT-011, CLU-007 (ADR-303) — the replica ships its query log (ship mode), and a node that was
 # stopped and started again sends the file it closed on the way down right after the start (docs:
 # "Keeping a node's query log on another node"), so fed1.r.test, asked before the restart above, soon
-# lives on the primary, under the replica's ID. A read scoped to the node finds it there (ADR-219); a
-# read scoped to the site reads the site's nodes only, not what they delivered (ADR-302), and finds
-# only what the replica holds itself. So the query that both scopes must find is one asked now: it is
-# in the part the replica has open, which is not shipped while it is open. Here that part closes after
-# interval_secs = 10 and rows show after the 1 s flush, so a row can be read for about 8 s; the poll
-# below takes about 1 s, and if the window did end, the step asks again under a new name.
+# lives on the primary, under the replica's ID. A read scoped to the node or to the site finds it
+# wherever it is: on the replica (the site's nodes answer their own rows first) or on the primary (the
+# node that keeps delivered logs answers what the site delivered, after the first step), and a new
+# query is found in the part the replica has open. The primary's own site does not list it.
 scoped_has() { # scope name: whether a read scoped to `scope` finds a row of `name` (waits up to 10 s)
   local n=0 _
   for _ in $(seq 40); do
@@ -368,21 +366,31 @@ scoped_has() { # scope name: whether a read scoped to `scope` finds a row of `na
   done
   return 1
 }
-scoped_name=scope1.r.test
-q 25302 "$scoped_name" >/dev/null || fail "the replica didn't answer $scoped_name"
+q 25302 scope1.r.test >/dev/null || fail "the replica didn't answer scope1.r.test"
 for s in site:r node:r; do
-  if ! scoped_has "$s" "$scoped_name"; then
-    # The part the query is in may have closed and been delivered while a slow runner waited (above):
-    # a node scope still finds it; ask once more, in a part that is open now.
-    scoped_name=scope2.r.test
-    q 25302 "$scoped_name" >/dev/null || fail "the replica didn't answer $scoped_name"
-    scoped_has "$s" "$scoped_name" \
-      || fail "scope=$s missed the replica's query (answer: $(get "/api/v1/queries?name=$scoped_name&scope=$s" | head -c 300))"
-  fi
+  scoped_has "$s" scope1.r.test \
+    || fail "scope=$s missed the replica's new query (answer: $(get "/api/v1/queries?name=scope1.r.test&scope=$s" | head -c 300))"
+  scoped_has "$s" fed1.r.test \
+    || fail "scope=$s missed what the replica asked before it restarted (answer: $(get "/api/v1/queries?name=fed1.r.test&scope=$s" | head -c 300))"
 done
-# The history of a node is wherever it is kept, before the restart's delivery and after it.
-scoped_has node:r fed1.r.test \
-  || fail "scope=node:r missed what the replica asked before it restarted (answer: $(get '/api/v1/queries?name=fed1.r.test&scope=node:r' | head -c 300))"
+# The old row is on the primary once the replica has delivered its part: only then does the primary's
+# own site have to leave it out (before that it is on the replica, which is not in that site either).
+rid=$(get '/api/v1/cluster' | field 'next(n["nodeId"] for n in d["nodes"] if n["site"] == "r")')
+psite=$(get '/api/v1/cluster' | field 'next(n["site"] for n in d["nodes"] if n.get("role") == "primary")')
+# Parts the primary has received (a part is whole and stored when it is counted), and what the replica
+# has delivered (its own counter) and still has to deliver.
+recv() { curl -s http://127.0.0.1:29001/metrics | awk '/^telltale_qlog_received_segments_total/ {s+=$2} END {print s+0}'; }
+sent() { curl -s http://127.0.0.1:29002/metrics | awk '/^telltale_qlog_ship_segments_total/ {s+=$2} END {print s+0}'; }
+pending() { curl -s http://127.0.0.1:29002/metrics | awk '/^telltale_qlog_ship_pending_segments/ {s+=$2} END {print s+0}'; }
+for _ in $(seq 120); do
+  [ "$(recv)" -gt 0 ] && ls "$E/p/qlog-nodes/$rid/" >/dev/null 2>&1 && break
+  sleep 0.5
+done
+[ "$(recv)" -gt 0 ] || fail "the primary never received a part from the replica"
+scoped_has site:r fed1.r.test \
+  || fail "scope=site:r lost fed1.r.test once the replica delivered it"
+n=$(get "/api/v1/queries?name=fed1.r.test&scope=site:$psite" | field 'len(d["items"])')
+[ "$n" = 0 ] || fail "scope=site:$psite listed the replica's row ($n rows): another site's delivered logs"
 # The replica restarted above: its own totals start over, and with Kubernetes on (FLT-017) its
 # analytics take a query from an address no workload holds up to 2 s late.
 for _ in $(seq 20); do
@@ -621,24 +629,32 @@ names=$(curl -sf -b "$E/rjar" "$RAPI/api/v1/cache/entries?limit=5" | field '" ".
 echo "ok ($names)"
 
 echo "== query-log ship mode (CLU-007)"
+# Parts that closed before the query this step looks for are delivered first (nothing pending), so that
+# a delivery counted after it can only be the part that holds it.
+for _ in $(seq 60); do [ "$(pending)" = 0 ] && break; sleep 0.5; done
+[ "$(pending)" = 0 ] || fail "the replica still had parts to deliver before ship1.r.test was asked"
+sent0=$(sent); recv0=$(recv)
 q 25302 ship1.r.test >/dev/null
 # The replica's node ID, as the primary knows it.
 rid=$(get '/api/v1/cluster' | field 'next(n["nodeId"] for n in d["nodes"] if n["site"] == "r")')
-# A part closes after interval_secs (on the next query), then the shipper delivers it and drops its
-# own copy. Wait until the replica no longer holds ship1 (`scope=site:r` on the replica: the only
-# node of site r, answering from its own log) and the primary finds it through the replica's scope
-# (REQ: OBS-028, ADR-219: a node's scope reads its rows wherever they are kept).
+# A part closes after interval_secs (10 s here, on the next query), then the shipper delivers it and
+# drops its own copy. The part that holds ship1 has closed 12 s after it was asked; then wait until the
+# replica has delivered a part since (its own counter, nothing pending), the primary has stored one
+# (its counter) and the primary lists ship1 once, as the replica's, through the replica's scope (REQ:
+# OBS-028, ADR-219: a node's scope reads its rows wherever they are kept). A read of `node:local` on
+# the replica is not a probe of its own log: it reads the parts the replica shipped as well.
 shipped="" held="" node=""
 for i in $(seq 60); do
   q 25302 "tick$i.r.test" >/dev/null
-  held=$(curl -sf -b "$E/rjar" "$RAPI/api/v1/queries?name=ship1.r.test&scope=site:r" | field 'len(d["items"])')
+  held=1
+  [ "$i" -ge 12 ] && [ "$(sent)" -gt "$sent0" ] && [ "$(pending)" = 0 ] && [ "$(recv)" -gt "$recv0" ] && held=0
   node=$(get "/api/v1/queries?name=ship1.r.test&scope=node:$rid" | field '" ".join(r.get("node","") for r in d["items"])')
   [ "$held" = 0 ] && [ "$node" = r ] && break; sleep 1
 done
-shipped=$(curl -s http://127.0.0.1:29001/metrics | awk '/^telltale_qlog_received_segments_total/ {print $2}')
-[ "${shipped:-0}" -gt 0 ] || fail "the primary never received the replica's query log"
+shipped=$(recv)
+[ "${shipped:-0}" -gt "$recv0" ] || fail "the primary never received the part that holds ship1.r.test"
 ls "$E/p/qlog-nodes/$rid/" >/dev/null 2>&1 || fail "no shipped query log under the primary's qlog-nodes/$rid"
-[ "$held" = 0 ] || fail "the replica still holds ship1.r.test: it was never shipped (got $held rows)"
+[ "$held" = 0 ] || fail "the replica never delivered the part that holds ship1.r.test"
 [ "$node" = r ] || fail "the replica's scope on the primary doesn't show its shipped row as the replica's (got '$node')"
 # The primary's own rows (`node:local`) don't include what the replica shipped to it, and the whole
 # cluster's log lists the row once, as the replica's: nothing lost, nothing counted twice.
@@ -646,6 +662,16 @@ own=$(get '/api/v1/queries?name=ship1.r.test&scope=node:local' | field 'len(d["i
 [ "$own" = 0 ] || fail "scope=node:local on the primary listed the replica's shipped row ($own rows)"
 all=$(get '/api/v1/queries?name=ship1.r.test' | field '" ".join(r.get("node","") for r in d["items"])')
 [ "$all" = r ] || fail "the cluster's query log doesn't list the shipped row once, as the replica's (got '$all')"
+# REQ: AGT-011, CLU-007 (ADR-303) — the site's scope lists it once, as the replica's, from the primary
+# and from the replica (an entry node that does not keep the delivered logs), and the primary's own
+# site does not list it.
+for api in "$API" "$RAPI"; do
+  jar="$E/jar"; [ "$api" = "$RAPI" ] && jar="$E/rjar"
+  site_row=$(curl -sf -b "$jar" "$api/api/v1/queries?name=ship1.r.test&scope=site:r" | field '" ".join(r.get("node","") for r in d["items"])')
+  [ "$site_row" = r ] || fail "scope=site:r on $api doesn't list the shipped row once, as the replica's (got '$site_row')"
+  other=$(curl -sf -b "$jar" "$api/api/v1/queries?name=ship1.r.test&scope=site:$psite" | field 'len(d["items"])')
+  [ "$other" = 0 ] || fail "scope=site:$psite on $api listed the replica's shipped row ($other rows)"
+done
 # REQ: CLU-007 (T9.3) — and its per-minute counts (dashboard history that outlives the node).
 minutes=0
 for _ in $(seq 90); do

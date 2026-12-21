@@ -41,7 +41,7 @@ def copy_fixture(dst: Path) -> Path:
         "deploy/unraid/telltale.png",
         "deploy/compose/telltale.toml",
         "deploy/compose/compose.yaml",
-        "docs/running.md",
+        "docs/running/install-and-operate.md",
         "crates/telltale-config/src/schema.rs",
         "crates/telltale/src/main.rs",
         "crates/telltale/src/auth_setup.rs",
@@ -179,7 +179,7 @@ class UnraidTemplateCheckTests(unittest.TestCase):
 
     def test_ops_004_running_md_port_removed_causes_drift(self) -> None:
         self._replace(
-            "docs/running.md",
+            "docs/running/install-and-operate.md",
             "-p 53:53/udp -p 53:53/tcp -p 8053:8053 -p 9153:9153",
             "-p 53:53/udp -p 53:53/tcp -p 8053:8053",
         )

@@ -50,7 +50,7 @@ the chart's schema rejects a mistyped value with its path.
   - **Staged rollouts** (off by default): `cluster.rollout.canaries: [ephemeral]` gives each change
     to the resolver pods (with the controller) first and to a node outside Kubernetes after a
     5-minute bake, pinning the cluster back if the pods start failing. See
-    [Rolling a change out in stages](../running.md#rolling-a-change-out-in-stages).
+    [Rolling a change out in stages](safe-changes.md#rolling-a-change-out-in-stages).
   - With Argo CD (which can't keep a generated Secret stable), create the join Secret yourself and set `cluster.bootstrapSecret.existingSecret`. A changed secret applies without restarting the controller.
   - **One resolver pod on every node:** `resolvers.kind: DaemonSet` runs the resolver pods as a
     DaemonSet (one on every node that `resolvers.nodeSelector`, `resolvers.affinity` and
@@ -130,7 +130,7 @@ the chart's schema rejects a mistyped value with its path.
     raise the count. With the DaemonSet a node that joins the cluster gets its resolver pod,
     and one that leaves loses it, without a values change. Stay with the Deployment when a few
     pods are enough for a cluster of many nodes. The controller accepts 30 joins a minute
-    ([Joins](../running.md#clusters)), so where a DaemonSet starts more than 30 pods at once
+    ([Joins](cluster.md#clusters)), so where a DaemonSet starts more than 30 pods at once
     (an install, a kind switch, a grown node pool), the rest join over the following minutes:
     stage a large cluster with `resolvers.nodeSelector`.
   - **Which nodes.** Every node that `resolvers.nodeSelector`, `resolvers.affinity` and
@@ -153,7 +153,7 @@ the chart's schema rejects a mistyped value with its path.
   - **Node maintenance.** `kubectl drain --ignore-daemonsets` leaves DaemonSet pods in place
     (without the flag drain stops at them), so a drained node keeps its resolver pod and keeps
     answering until it goes down. To take a node's DNS away first, put its pod in
-    [maintenance](../running.md#taking-a-node-down-for-maintenance), or label the node out of
+    [maintenance](safe-changes.md#taking-a-node-down-for-maintenance), or label the node out of
     `resolvers.nodeSelector`.
   - **A LoadBalancer address per site with `externalTrafficPolicy: Local`.** With `Local` a
     load balancer announces the DNS Service's address only from nodes that have a ready pod of
@@ -252,14 +252,15 @@ the chart's schema rejects a mistyped value with its path.
   Groups with `nodes = ["site:<name>"]` then apply to the devices whose queries reach that site's
   pods: give each site its own LoadBalancer with `externalTrafficPolicy: Local`, announced from
   that site's nodes (see *Several sites on one cluster* under Groups and devices in
-  [the running guide](../running.md#several-sites-on-one-cluster), which also covers groups for
+  [the running guide](devices-and-groups.md#several-sites-on-one-cluster), which also covers groups for
   two sites that reuse one network). Only the resolver pods get it: the controller keeps
   `cluster.site`, and it is a member like the others. A pod's site decides all of these, so
   choose it knowing each effect:
   - **its groups:** the groups with `nodes` that select it;
   - **staged rollouts:** a canary `site:<name>` in `cluster.rollout.canaries` matches the pods of
     that site;
-  - **reads of the cluster:** `scope=site:<name>` of the API's cluster reads, and the pods listed
+  - **reads of the cluster:** `scope=site:<name>` of the API's cluster reads (a query-log read also
+    lists what the site's pods delivered to the nodes that keep their logs), and the pods listed
     under each site on the Cluster page (in place of "k8s: 3 resolver pods");
   - **the shipped query log:** a `to` that names a site;
   - **alerts and metrics:** the `site` label of the alerts and of the cluster metrics.
@@ -378,7 +379,7 @@ chart writes that table.
 **Pods should ask TelltaleDNS directly.** If they ask CoreDNS and CoreDNS forwards to
 TelltaleDNS, every query comes from CoreDNS's address, unless CoreDNS sends the pod's address
 and TelltaleDNS trusts it (`[clients] trust_edns_ecs_from`, with its conditions: see
-[Groups and devices](../running.md#groups-and-devices)). Two ways to ask directly:
+[Groups and devices](devices-and-groups.md#groups-and-devices)). Two ways to ask directly:
 1. **The whole cluster (recommended).** Point the kubelet's cluster DNS at TelltaleDNS's DNS
    Service first and CoreDNS second. On k3s, in `/etc/rancher/k3s/config.yaml` on every
    node, then restart k3s:

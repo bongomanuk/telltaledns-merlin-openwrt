@@ -3,7 +3,8 @@
 //! [`enforce`] serves one directory (the node's own log). [`scan`] and [`Scan::execute`] serve
 //! the logs other nodes shipped here (`qlog-nodes/*`) as one set: expire by age, then keep the
 //! total within one byte limit, oldest first across every sender. Both only ever delete files
-//! `list_segments` recognizes; unfinished transfers and other files are never touched.
+//! `list_segments` recognizes; unfinished transfers and other files are never touched, except a
+//! sender's site marker (ADR-303), which goes with the sender's directory once nothing else is in it.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -350,11 +351,37 @@ impl Scan {
                 if live == 0 {
                     // An unfinished transfer keeps `.incoming`, and so the sender directory.
                     let _ = std::fs::remove_dir(dir.join(".incoming"));
+                    remove_site_marker_if_alone(dir);
                     r.removed_dirs += u64::from(std::fs::remove_dir(dir).is_ok());
                 }
             }
         }
         r
+    }
+}
+
+/// REQ: CLU-007 (ADR-303) — takes the site marker (and the temporary file of a write of it that was
+/// cut short) out of a sender directory in which there is nothing else, so that the directory is empty
+/// and goes with its last part. A directory with anything else in it is left as it is.
+fn remove_site_marker_if_alone(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let names: Vec<PathBuf> = rd
+        .flatten()
+        .filter(|e| {
+            e.file_type().is_ok_and(|t| t.is_file())
+                && e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n == super::SITE_MARKER || n.starts_with(".site."))
+        })
+        .map(|e| e.path())
+        .collect();
+    let all = std::fs::read_dir(dir).map_or(0, |d| d.flatten().count());
+    if !names.is_empty() && names.len() == all {
+        for p in names {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 

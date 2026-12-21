@@ -46,6 +46,112 @@ pub struct Not {
     pub rcode: bool,
 }
 
+/// REQ: OBS-003 (ADR-301) — one stretch of time in which a node's history gives `client_ref` the key
+/// of the device searched for. Both ends are inclusive (a clean stop at `to_us` still names a row at
+/// `to_us`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientPiece {
+    pub client_ref: u32,
+    pub from_us: u64,
+    pub to_us: u64,
+}
+
+/// REQ: OBS-003 (ADR-301) — most pieces one search carries. A history this node wrote gives at most
+/// one piece per span, at most 256; the rest is room for a hand-edited file.
+pub const MAX_PIECES: usize = 1_024;
+
+/// REQ: OBS-003 (ADR-301) — the pieces of a device's search (after merging) are more than
+/// [`MAX_PIECES`]: the search is refused, never cut (cut pieces would return fewer rows than the log
+/// names as the device).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooManyPieces(pub usize);
+
+#[cfg(test)]
+thread_local! {
+    /// How many times a row or a block was tested against a [`ClientSpans`] on this thread: a test
+    /// shows that a search without the filter never gets here.
+    pub(crate) static SPAN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// REQ: OBS-003 (ADR-301) — the rows a search keeps by `client_ref` and time: a list of
+/// [`ClientPiece`]s, sorted by `(client_ref, from_us)` and merged where one `client_ref`'s pieces
+/// overlap or touch, so that a row is matched by one binary search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientSpans {
+    pieces: Vec<ClientPiece>,
+    /// The earliest start and the latest end of the pieces; `None` when there are none.
+    hull: Option<(u64, u64)>,
+}
+
+impl ClientSpans {
+    /// The filter for `pieces`: pieces of `client_ref` 0 (no device) and empty ones are dropped.
+    /// More than [`MAX_PIECES`] after merging is an error.
+    pub fn new(mut pieces: Vec<ClientPiece>) -> Result<Self, TooManyPieces> {
+        pieces.retain(|p| p.client_ref != 0 && p.from_us <= p.to_us);
+        pieces.sort_unstable_by_key(|p| (p.client_ref, p.from_us));
+        let mut merged: Vec<ClientPiece> = Vec::with_capacity(pieces.len());
+        for p in pieces {
+            match merged.last_mut() {
+                Some(last)
+                    if last.client_ref == p.client_ref
+                        && p.from_us <= last.to_us.saturating_add(1) =>
+                {
+                    last.to_us = last.to_us.max(p.to_us);
+                }
+                _ => merged.push(p),
+            }
+        }
+        if merged.len() > MAX_PIECES {
+            return Err(TooManyPieces(merged.len()));
+        }
+        let hull = merged
+            .iter()
+            .map(|p| p.from_us)
+            .min()
+            .zip(merged.iter().map(|p| p.to_us).max());
+        Ok(Self {
+            pieces: merged,
+            hull,
+        })
+    }
+
+    /// No piece: the filter matches no row.
+    pub fn is_empty(&self) -> bool {
+        self.pieces.is_empty()
+    }
+
+    /// The pieces, sorted and merged.
+    pub fn pieces(&self) -> &[ClientPiece] {
+        &self.pieces
+    }
+
+    /// The earliest start and the latest end of the pieces.
+    pub fn hull(&self) -> Option<(u64, u64)> {
+        self.hull
+    }
+
+    /// Whether a row of `client_ref` at `ts_us` is in a piece: at most ten comparisons.
+    pub fn contains(&self, client_ref: u32, ts_us: u64) -> bool {
+        #[cfg(test)]
+        SPAN_CALLS.with(|n| n.set(n.get() + 1));
+        let i = self
+            .pieces
+            .partition_point(|p| (p.client_ref, p.from_us) <= (client_ref, ts_us));
+        i.checked_sub(1)
+            .and_then(|i| self.pieces.get(i))
+            .is_some_and(|p| p.client_ref == client_ref && ts_us <= p.to_us)
+    }
+
+    /// Whether any piece meets the closed time range `[from_us, to_us]` (a block's header).
+    pub fn meets(&self, from_us: u64, to_us: u64) -> bool {
+        #[cfg(test)]
+        SPAN_CALLS.with(|n| n.set(n.get() + 1));
+        self.pieces
+            .iter()
+            .any(|p| p.from_us <= to_us && from_us <= p.to_us)
+    }
+}
+
 /// Which rows to return. Empty lists and `None` mean "any".
 #[derive(Debug, Clone, Default)]
 pub struct Filter {
@@ -66,6 +172,10 @@ pub struct Filter {
     pub min_total_us: Option<u32>,
     /// Invert the name, client, status, type, or response-code predicate (see [`Not`]).
     pub not: Not,
+    /// REQ: OBS-003 (ADR-301) — only rows whose `client_ref` and time are in one of these pieces (the
+    /// stretches in which a node's history names a device). `None` is "any"; `Some` of no pieces
+    /// matches no row. Applied after the time range has chosen segments and blocks.
+    pub client_spans: Option<ClientSpans>,
 }
 
 /// One logged query.
@@ -314,6 +424,11 @@ pub fn search_with(
     opts: &Options,
 ) -> io::Result<Page> {
     let name = f.name.as_ref().map(NamePred::new).transpose()?;
+    // REQ: OBS-003 (ADR-301) — no piece, no row: nothing is listed or opened.
+    if f.client_spans.as_ref().is_some_and(ClientSpans::is_empty) {
+        return Ok(Page::default());
+    }
+    let hull = f.client_spans.as_ref().and_then(ClientSpans::hull);
     let (keys, any_keys) = bloom_keys(f, name.as_ref());
     let plan = Plan {
         f,
@@ -329,7 +444,11 @@ pub fn search_with(
             // Rows can be up to an hour older than their segment's hour (late events).
             let seg_from = id.hour.saturating_sub(1) * 3_600_000_000;
             let seg_to = (id.hour + 1) * 3_600_000_000;
-            cursor.is_none_or(|c| *id <= c.segment) && seg_to > f.from_us && seg_from < plan.to_us
+            cursor.is_none_or(|c| *id <= c.segment)
+                && seg_to > f.from_us
+                && seg_from < plan.to_us
+                // REQ: OBS-003 (ADR-301) — a segment no piece reaches is not opened.
+                && hull.is_none_or(|(first, last)| seg_to > first && seg_from <= last)
         })
         .collect();
     segments.sort_by_key(|s| std::cmp::Reverse(s.0));
@@ -450,6 +569,11 @@ pub struct Estimate {
 /// Estimates what searching `dir` with `f` would read (see [`Estimate`]).
 pub fn estimate(dir: &Path, f: &Filter) -> io::Result<Estimate> {
     let name = f.name.as_ref().map(NamePred::new).transpose()?;
+    // REQ: OBS-003 (ADR-301) — no piece, no row: nothing would be read.
+    if f.client_spans.as_ref().is_some_and(ClientSpans::is_empty) {
+        return Ok(Estimate::default());
+    }
+    let hull = f.client_spans.as_ref().and_then(ClientSpans::hull);
     let name_key = name
         .as_ref()
         .filter(|_| !f.not.name)
@@ -461,6 +585,9 @@ pub fn estimate(dir: &Path, f: &Filter) -> io::Result<Estimate> {
         let seg_from = id.hour.saturating_sub(1) * 3_600_000_000;
         let seg_to = (id.hour + 1) * 3_600_000_000;
         if seg_to <= f.from_us || seg_from >= to_us {
+            continue;
+        }
+        if hull.is_some_and(|(first, last)| seg_to <= first || seg_from > last) {
             continue;
         }
         let Ok(seg) = Segment::open(&path) else {
@@ -779,12 +906,29 @@ fn select(
             return Ok(false);
         }
     }
+    // REQ: OBS-003 (ADR-301) — a device searched by the name the node's history gives its numbers: the
+    // row's `client_ref` and time must be in a piece. Last, so that the cheaper predicates have
+    // already ruled out what they can; `Ts` is read once even in a block the time range straddles.
+    if let Some(spans) = &f.client_spans {
+        seg.load(i, cols, &[Col::ClientRef, Col::Ts])?;
+        let mut alive = false;
+        for (r, s) in sel.iter_mut().enumerate() {
+            if *s {
+                *s = u32::try_from(cols.get(Col::ClientRef, r))
+                    .is_ok_and(|c| spans.contains(c, min_ts + cols.get(Col::Ts, r)));
+                alive |= *s;
+            }
+        }
+        if !alive {
+            return Ok(false);
+        }
+    }
     Ok(true)
 }
 
 /// Value columns that filters other than time, name, and client need, cheapest and most
 /// selective first.
-fn predicate_columns(f: &Filter) -> Vec<Col> {
+pub(super) fn predicate_columns(f: &Filter) -> Vec<Col> {
     let mut v = Vec::new();
     let mut add = |on: bool, c: Col| {
         if on {
@@ -854,7 +998,11 @@ fn block_may_match(h: &BlockHeader, f: &Filter, to_us: u64) -> bool {
             return false;
         }
     }
+    // REQ: OBS-003 (ADR-301) — a block whose time range meets no piece holds no row of the device.
     f.min_total_us.is_none_or(|m| h.max_total_us >= m)
+        && f.client_spans
+            .as_ref()
+            .is_none_or(|s| s.meets(h.min_ts, h.max_ts))
 }
 
 #[allow(clippy::cast_possible_truncation)] // columns were written from these widths

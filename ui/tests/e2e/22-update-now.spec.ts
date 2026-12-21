@@ -131,7 +131,7 @@ test('ops_014 the button is for an administrator of a standalone native node wit
   await info(page, { cluster: true });
   await page.reload();
   await expect(page.getByTestId('update-cluster-note')).toContainText('telltale ctl upgrade');
-  await expect(page.getByTestId('update-cluster-note').getByRole('link', { name: 'Upgrading from the cluster' })).toHaveAttribute('href', /running\.md#upgrading-from-the-cluster$/);
+  await expect(page.getByTestId('update-cluster-note').getByRole('link', { name: 'Upgrading from the cluster' })).toHaveAttribute('href', /running\/cluster\.md#upgrading-from-the-cluster$/);
   await expect(page.getByTestId('update-now')).toHaveCount(0);
 
   // An operator (the session is the admin's, but the page is told it is an operator's): neither, and no read of the node's state for it.

@@ -17,7 +17,7 @@
 # which the node reads.
 [Unit]
 Description=TelltaleDNS: install a version the cluster asked for
-Documentation=https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#upgrading-from-the-cluster
+Documentation=https://github.com/paimonsoror/telltaledns/blob/main/docs/running/cluster.md#upgrading-from-the-cluster
 Wants=network-online.target
 After=network-online.target
 

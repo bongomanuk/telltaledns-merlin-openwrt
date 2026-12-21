@@ -247,7 +247,7 @@
     try {
       // REQ: API-010 (T8.6) — suggest the name the device gave DHCP, the router, or mDNS.
       const [c, g, leases, id] = await Promise.all([
-        api.clients(),
+        api.clients(false),
         api.groups(),
         api.dhcpLeases().catch(() => null),
         api.identity(ip).catch(() => null),

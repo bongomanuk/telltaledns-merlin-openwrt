@@ -3,8 +3,9 @@
 //! Such a device (`[[client]] match = ["id:…"]`) has a key of its own in the per-device analytics
 //! and is given by its name wherever a `client` takes an address. An ID never names a device here
 //! (an `id:` value gets the same refusal whatever it is and whether or not a device has it, so it
-//! can't be used to test IDs). The query log's rows name such a device (ADR-231), but a read that
-//! takes a device by its name from the query log still refuses it, with the reason.
+//! can't be used to test IDs). The query log's rows name such a device (ADR-231), and `GET /queries`
+//! searches by its name through each node's history (ADR-301); the other reads that take a device by
+//! its name from the query log still refuse it, with the reason.
 
 use std::net::IpAddr;
 
@@ -45,6 +46,33 @@ pub fn query_log_refused(name: &str) -> Problem {
          these devices often a proxy's): search by that address, or use the device's heatmap \
          and rhythm.",
     )
+}
+
+/// REQ: API-010, OBS-003 (ADR-301) — the refusal of a negated search (`clientNot`) by the name of a
+/// device recognized by client ID: the rows that did not come from it are not what a node's history
+/// can name, so the search is not offered rather than answered with the wrong rows. No name in it:
+/// the same text from the route and the backend.
+pub fn query_log_negated_refused() -> Problem {
+    Problem::new(
+        Code::ClientIdDeviceUnsupported,
+        "a search for the queries that did not come from a device recognized by client ID isn't \
+         available",
+    )
+    .hint(
+        "Drop `clientNot` to search the device's own queries by its name, or search by an address \
+         with `clientNot`.",
+    )
+}
+
+/// REQ: API-010, OBS-003 (ADR-301) — a device's history holds more pieces than one search carries
+/// (only a hand-made history file does): refused whole, never cut. A shorter time range carries
+/// fewer.
+pub fn history_too_long_refused() -> Problem {
+    Problem::new(
+        Code::ClientIdDeviceUnsupported,
+        "the device's history is too long to search by name",
+    )
+    .hint("Give a shorter time range, or search by an address.")
 }
 
 /// REQ: API-010, OBS-003, OBS-009 (ADR-218 condition 5; ADR-231) — the refusal of a read of the
@@ -111,24 +139,30 @@ pub fn analytics_for(
     Ok(found.filter(|(_, name)| shown.iter().any(|c| c.name == *name && c.in_group(group))))
 }
 
-/// REQ: API-010, OBS-003, OBS-009, AGT-004 (ADR-218 condition 9; ADR-231) — for `GET /queries`: a
-/// device recognized by client ID given by its name is refused (with the reason, or `privacy_level`
-/// at level 2 and above) when the principal may know it exists. For a principal restricted to a
-/// group that isn't shown the device, and for anything that is no such device, it passes, and the
-/// read answers as it does for a string that is no device. An `id:` value is refused.
+/// REQ: API-010, OBS-003, OBS-009, AGT-004 (ADR-218 condition 9; ADR-231; ADR-301) — for
+/// `GET /queries`: a device recognized by client ID given by its name is searched by the backend
+/// (through each node's history), so this passes it, except at privacy level 2 and above, where it is
+/// refused (`privacy_level`), and with `negated` (`clientNot`), which is refused with its own words.
+/// This is so when the principal may know the device exists: for a principal restricted to a group
+/// that isn't shown the device, and for anything that is no such device, it passes, and the read
+/// answers as it does for a string that is no device. An `id:` value is refused.
 pub fn queries(
     b: &dyn Backend,
     client: &str,
     restricted: Option<GroupDevices<'_>>,
+    negated: bool,
 ) -> Result<(), Problem> {
-    let Some((_, name)) = analytics_for(b, client, restricted)? else {
+    if analytics_for(b, client, restricted)?.is_none() {
         return Ok(());
-    };
+    }
     let privacy = b.qlog_privacy_level();
     if privacy >= 2 {
         return Err(privacy_refused(privacy));
     }
-    Err(query_log_refused(&name))
+    if negated {
+        return Err(query_log_negated_refused());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -146,6 +180,9 @@ mod tests {
             groups_by_site: Vec::new(),
             kind: None,
             identity: None,
+            last_seen: None,
+            last_seen_state: None,
+            last_seen_since: None,
         }
     }
 

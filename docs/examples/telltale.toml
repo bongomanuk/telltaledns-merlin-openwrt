@@ -7,7 +7,7 @@ config_version = 1
 role = "all"            # all | resolver | controller
 workers = 0             # 0 = one per available core (respects cgroup CPU limits)
 data_dir = "/var/lib/telltale"
-post_quantum_key_exchange = true   # false: classic TLS key-exchange groups only (see docs/running.md)
+post_quantum_key_exchange = true   # false: classic TLS key-exchange groups only (see docs/running/encrypted-dns-and-upstreams.md)
 
 [cluster]
 name = "home"
@@ -57,7 +57,7 @@ match_suffix = ["corp.example.com", "168.192.in-addr.arpa"]
 upstream_group = "ad-only"
 dnssec_nta = true
 
-# Filter lists (downloaded in the background; see docs/running.md).
+# Filter lists (downloaded in the background; see docs/running/blocking.md).
 [[list]]
 name = "hagezi-pro"
 url = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.txt"
@@ -95,7 +95,7 @@ auto_ptr = true
 # Device names from the lease file of a dnsmasq on this host (this node's own file only: it is
 # never shared, and an older build refuses the key). identify = true lets its MAC addresses
 # identify devices too, while the file is owned by root or this node's user and nobody else can
-# write it. See docs/running.md, "Names from dnsmasq's lease file".
+# write it. See docs/running/routers.md, "Names from dnsmasq's lease file".
 # [[dnsmasq_leases]]
 # path = "/var/lib/misc/dnsmasq.leases"
 # name = "dnsmasq"

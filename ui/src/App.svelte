@@ -209,7 +209,7 @@
 />
 
 {#snippet strong(x: string)}<strong>{x}</strong>{/snippet}
-{#snippet fix(x: string)}<a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#seeing-real-client-ips" target="_blank" rel="noreferrer">{x}</a>{/snippet}
+{#snippet fix(x: string)}<a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/install-and-operate.md#seeing-real-client-ips" target="_blank" rel="noreferrer">{x}</a>{/snippet}
 {#snippet cluster(x: string)}<a href="#/cluster">{x}</a>{/snippet}
 
 {#if !session.loaded}

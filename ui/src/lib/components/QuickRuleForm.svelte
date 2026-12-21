@@ -174,7 +174,7 @@
   $effect(() => {
     void refreshGitops();
     api.groups().then((g) => (groups = g.items)).catch(() => {});
-    if (!known) api.clients().then((c) => (devices = c.items)).catch(() => {});
+    if (!known) api.clients(false).then((c) => (devices = c.items)).catch(() => {});
   });
 
   const durations = [

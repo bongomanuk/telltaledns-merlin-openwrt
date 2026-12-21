@@ -219,7 +219,7 @@
       { "name": "GitHub Actions", "why": "Clippy, tests, fuzzing, kind clusters, a Pi-hole and Technitium import, OIDC against Keycloak and Authentik, upgrade tests." },
       { "name": "cargo-deny", "why": "License and advisory checks on every dependency (no copyleft code)." },
       { "name": "cargo-fuzz", "why": "Fuzzes the query and response parsers, list parsing, and query-log segments." },
-      { "name": "musl + FROM scratch", "why": "A static binary in a compressed image under 16.25 MiB per architecture for amd64, arm64 and armv7 (ADR-285)." },
+      { "name": "musl + FROM scratch", "why": "A static binary in a compressed image under 16.40 MiB per architecture for amd64, arm64 and armv7 (ADR-285, ADR-304)." },
       { "name": "Helm (OCI)", "why": "The chart, published to ghcr.io on every build." },
       { "name": "minisign", "why": "Signed release binaries and a signed release index." }
     ]}

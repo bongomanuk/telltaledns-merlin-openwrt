@@ -174,11 +174,11 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "search_queries",
-            description: "Read-only. Search the query log, newest first: who asked for what, the answer, and timings. Filter by client, group, name (substring), status (blocked, cached, forwarded, local, ...), qtype, rcode, minimum latency, and time, or find the one query a trace ID names (from an exemplar or an exported trace). Each of name, client, status, qtype, and rcode can be turned around with its Not flag (name with nameNot: every query whose name does not contain the text; on a long log give a time range too). Pages with `cursor` (from the previous result's nextCursor). Needs the querylog:read scope; subject to the privacy level. A row of a device recognized by client ID (DoT/DoH) shows the device's name in clientName, with byClientId true, and the address the query came from in client (rows this node wrote only, and not at privacy level 2 and above: a row another node shipped here, and a row read at level 2, show the address, and a row written at level 2 holds none). Searching by such a device's name isn't available yet: it is refused with the reason (client_id_device_unsupported); search by the address its queries came from instead.",
+            description: "Read-only. Search the query log, newest first: who asked for what, the answer, and timings. Filter by client, group, name (substring), status (blocked, cached, forwarded, local, ...), qtype, rcode, minimum latency, and time, or find the one query a trace ID names (from an exemplar or an exported trace). Each of name, client, status, qtype, and rcode can be turned around with its Not flag (name with nameNot: every query whose name does not contain the text; on a long log give a time range too). Pages with `cursor` (from the previous result's nextCursor). With `scope` of `site:<name>` or `node:<id>` the rows are those of that site's or node's nodes, wherever kept: on the node, or delivered to another node (a site read takes up to two steps; missingNodes lists a node that did not answer). Needs the querylog:read scope; subject to the privacy level. A row of a device recognized by client ID (DoT/DoH) shows the device's name in clientName, with byClientId true, and the address in client (rows this node wrote only, and not at privacy level 2 and above: a row written at level 2 holds none). Such a device is found by its name too (`client`): the rows the log names as it, on this node's own rows through its history of the device list. Not found: rows another node shipped here (shippedNotSearched says so; a resolver pod's rows are found only until the pod delivers them, so the result shrinks as parts ship), rows from before this node's history, and a renamed or removed device's old rows: search the address, and give a time range on a long log. A node that cannot answer by name is in missingNodes. clientNot with such a name is refused (client_id_device_unsupported).",
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "name": {"type": "string", "description": "Part of the queried name."},
-                "client": {"type": "string", "description": "Client IP address, device name (searched at every address the device has, up to 64; `clientTruncated` in the answer says when more were left out), or Kubernetes workload (namespace/kind/name). With `group`, a device is found by its name only if it is in that group. A device with no address to search at (a network alone, or a MAC recognized nowhere now) is a 404 (not_found); at query-log privacy level 2 and above a device's name is refused (privacy_level). A device recognized by client ID can't be given by its name yet (client_id_device_unsupported): its rows show the name in clientName (byClientId true) and the address its queries came from in client."},
+                "client": {"type": "string", "description": "Client IP address, device name (searched at every address the device has, up to 64; `clientTruncated` in the answer says when more were left out), or Kubernetes workload (namespace/kind/name). With `group`, a device is found by its name only if it is in that group. A device with no address to search at (a network alone, or a MAC recognized nowhere now) is a 404 (not_found); at query-log privacy level 2 and above a device's name is refused (privacy_level). A device recognized by client ID is searched by its name too (this node's own rows); with clientNot it is refused (client_id_device_unsupported)."},
                 "group": {"type": "string", "description": "Client group."},
                 "status": {"type": "string", "description": "blocked, cached, forwarded, local, refused, error, ..."},
                 "qtype": {"type": "string", "description": "A, AAAA, HTTPS, ..."},
@@ -258,7 +258,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "get_client_profile",
-            description: "Read-only. A device's profile: its identity, groups, top domains this hour, its rhythm (per tracked domain, how regularly it's queried: the dominant period such as 'every 2.5 s' and its share), and its most recent and slowest queries (with latency and status), from every address the device has (up to 64; for a device named only by its MAC, where that MAC is recognized now; `clientTruncated` says when more were left out). Give a device name or IP. Recent queries need the querylog:read scope; without it that part is reported as not allowed. A device recognized by client ID (DoT/DoH) is given by its name: its rhythm is its own, whatever addresses its queries came from; its recent queries are reported as not available yet (the query log can't be read by such a name yet), and its IDs are never shown.",
+            description: "Read-only. A device's profile: its identity, groups, top domains this hour, its rhythm (per tracked domain, how regularly it's queried: the dominant period such as 'every 2.5 s' and its share), and its most recent and slowest queries (with latency and status), from every address the device has (up to 64; for a device named only by its MAC, where that MAC is recognized now; `clientTruncated` says when more were left out). Give a device name or IP. The device object says when it last asked (`lastSeen`, the latest query a node counted within 30 days; when there is none, `lastSeenState` says why: none counted in 30 days, not known yet, nothing to count by); both need analytics:read as well as config:read, and are left out without it. Recent queries need the querylog:read scope; without it that part is reported as not allowed. A device recognized by client ID (DoT/DoH) is given by its name: its rhythm is its own, whatever addresses its queries came from; its recent queries are the rows the log names as it (this node's own rows, through its history of the device list), and its IDs are never shown.",
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "client": {"type": "string", "description": "Device name (as in the device list) or IP."},
@@ -315,7 +315,7 @@ pub fn tools() -> Vec<Tool> {
             calls: |a| {
                 s(a, "name").ok_or("`name` is required")?;
                 Ok(vec![
-                    ("devices".into(), "/api/v1/clients".into()),
+                    ("devices".into(), "/api/v1/clients?lastSeen=false".into()),
                     ("workloads".into(), "/api/v1/kubernetes/workloads".into()),
                 ])
             },
@@ -2381,7 +2381,7 @@ pub fn resources() -> Vec<Resource> {
             description: "The running configuration as the API shows it, without secrets (a header's value, a plugin's argument, and the password and query values in an address read `(hidden)`): upstreams, upstream groups, lists, and groups (with where each comes from), devices, local names, forwarded domains, and quick rules. The sections only an administrator changes (access, agent settings, updates, probe, drill, client identification) are not part of it.",
             reads: &[
                 ("entries", "/api/v1/config/entries"),
-                ("devices", "/api/v1/clients"),
+                ("devices", "/api/v1/clients?lastSeen=false"),
                 ("localNames", "/api/v1/records"),
                 ("forwards", "/api/v1/forwards"),
                 ("rules", "/api/v1/rules"),
@@ -2839,7 +2839,9 @@ impl Mcp {
             return Ok(());
         };
         if kind == "client" {
-            let (ok, list) = self.get("/api/v1/clients", auth, client).await;
+            let (ok, list) = self
+                .get("/api/v1/clients?lastSeen=false", auth, client)
+                .await;
             if !ok {
                 return Err(format!("reading the devices failed: {list}"));
             }
@@ -3284,8 +3286,8 @@ impl Mcp {
             out.remove("devices");
             // REQ: OBS-001, API-010 (ADR-218, conditions 1 and 9) — a device recognized by client
             // ID: its IDs stay in the configuration views (never in a profile), and its queries are
-            // asked for by its name, which the query log refuses with the reason (it keeps the
-            // addresses they came from).
+            // asked for by its name, which the query log searches through the node's history
+            // (ADR-301: the rows it names as the device, beside the addresses they came from).
             let mut by_client_id = false;
             if let Some(m) = found
                 .as_mut()
@@ -3298,7 +3300,7 @@ impl Mcp {
             }
             // The query log is searched by the IP given; a Kubernetes workload (`ns/kind/name`) by
             // its name (FLT-017); a device recognized by client ID by its name (which the query log
-            // refuses, with the reason); any other configured device by its name too (REQ: OBS-003,
+            // searches through the node's history: ADR-301); any other configured device by its name too (REQ: OBS-003,
             // OBS-025, AGT-005, ADR-229): the query log searches every address it is looked up at,
             // not the first of its keys alone. A device whose name reads as an address would be
             // searched as that address: it keeps the first of its address keys, as it had.
@@ -3694,13 +3696,32 @@ mod tests {
         assert!(!capped(&json!({"a": 1})).1);
     }
 
-    // REQ: AGT-006, API-010, OBS-003 (ADR-229, ADR-231) — what `search_queries` tells an agent about
-    // `client`: an address, the name of a configured device (searched at every address it has, up to
-    // 64) or a workload; the name of a device recognized by client ID is the one name that can't be
-    // given yet, and its rows carry that name (`clientName`, `byClientId`) beside the address in
-    // `client`.
+    // REQ: AGT-011, CLU-007 (ADR-303) — what `search_queries` and the REST parameter tell a caller a
+    // site scope reads: the rows of the site's nodes, wherever kept, and no other site's.
     #[test]
-    fn agt_006_search_queries_text_says_where_a_client_id_device_is_named() {
+    fn agt_011_search_queries_text_says_what_a_site_scope_reads() {
+        let t = tools();
+        let tool = t.iter().find(|x| x.name == "search_queries").unwrap();
+        assert!(
+            tool.description
+                .contains("`scope` of `site:<name>` or `node:<id>`"),
+            "{}",
+            tool.description
+        );
+        assert!(
+            tool.description.contains("delivered to another node"),
+            "{}",
+            tool.description
+        );
+    }
+
+    // REQ: AGT-006, API-010, OBS-003 (ADR-229, ADR-231, ADR-301) — what `search_queries` tells a
+    // caller about `client`: an address, the name of a configured device (searched at every address it
+    // has, up to 64) or a workload; the name of a device recognized by client ID is searched through
+    // this node's history (its rows carry that name, `clientName` and `byClientId`, beside the
+    // address in `client`), with what such a search does not find, and the one refusal left.
+    #[test]
+    fn agt_006_search_queries_text_says_what_client_takes_including_a_client_id_device() {
         let t = tools();
         let tool = t.iter().find(|x| x.name == "search_queries").unwrap();
         for word in ["byClientId", "clientName"] {
@@ -3731,16 +3752,67 @@ mod tests {
         assert!(client.contains("up to 64"), "{client}");
         assert!(client.contains("workload"), "{client}");
         assert!(client.contains("address"), "{client}");
-        // The name of a device recognized by client ID is the one that is refused, with the reason,
-        // and the rows say where to find its name.
+        // The name of a device recognized by client ID is searched by (this node's own rows, by the
+        // history); only a negated search is refused, with the reason, and a privacy level hides it.
         for word in [
             "recognized by client ID",
-            "can't be given by its name yet",
+            "searched by its name",
             "client_id_device_unsupported",
+            "privacy_level",
+        ] {
+            assert!(client.contains(word), "{word}: {client}");
+        }
+        assert!(
+            !client.contains("can't be given by its name yet"),
+            "the search is no longer refused: {client}"
+        );
+        // The tool text says what a search by the name does not find, in plain words: a pod's rows
+        // are found only while the pod has not delivered them (the log shrinks as parts ship), and
+        // `shippedNotSearched` says that rows shipped here were not searched.
+        for word in [
+            "found by its name too",
+            "shippedNotSearched",
+            "before this node's history",
+            "until the pod delivers",
+            "give a time range",
             "clientName",
             "byClientId",
         ] {
-            assert!(client.contains(word), "{word}: {client}");
+            assert!(
+                tool.description.contains(word),
+                "{word}: {}",
+                tool.description
+            );
+        }
+        assert!(
+            !tool.description.contains("isn't available yet"),
+            "{}",
+            tool.description
+        );
+    }
+
+    // REQ: AGT-006, OBS-003 (ADR-301) — the profile tool asks `/queries` by the device's name, so a
+    // device recognized by client ID shows its recent and slow queries: this node's rows the log
+    // names as it. The text says that, and no longer says they are "not available yet".
+    #[test]
+    fn agt_006_the_profile_text_says_a_client_id_devices_recent_queries_are_its_rows() {
+        let t = tools();
+        let tool = t.iter().find(|x| x.name == "get_client_profile").unwrap();
+        assert!(
+            !tool.description.contains("not available yet"),
+            "{}",
+            tool.description
+        );
+        for word in [
+            "recognized by client ID",
+            "rows the log names as it",
+            "its IDs are never shown",
+        ] {
+            assert!(
+                tool.description.contains(word),
+                "{word}: {}",
+                tool.description
+            );
         }
     }
 

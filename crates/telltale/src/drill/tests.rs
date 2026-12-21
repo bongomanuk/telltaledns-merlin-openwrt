@@ -520,6 +520,157 @@ fn clu_014_seen_table_persists() {
     assert!(page.caveat.contains("Run a drill"));
 }
 
+/// The data directory of `src`, and the seen file in it.
+fn seen_file(src: &crate::http::Sources) -> std::path::PathBuf {
+    std::path::Path::new(src.config.load().node.data_dir.as_str()).join(SEEN_FILE)
+}
+
+// REQ: OBS-046 (ADR-300, AC 1; review must 1 and 2) — the saved per-device times: they are saved
+// and read back whatever the configured devices are now (nothing prunes them against the device
+// list: a list that is short for an hour must not lose them), the start of counting is stamped
+// when the file has none (a missing, unreadable, or older file) and then only moved by a step
+// of the clock until the first save, and a start read from the file stays.
+#[test]
+fn obs_046_load_seen_sets_the_start_once_and_keeps_the_times() {
+    let now_s = now_ms() / 1000;
+    let dev = |n: &str| telltale_telemetry::client_id::key(n);
+    // A first start: no file.
+    let src = crate::http::tests::sources_in(&tmp());
+    load_seen(&src);
+    {
+        let agg = src.pipeline.telemetry.aggregates();
+        let s = agg.seen();
+        assert!(
+            s.since_s >= now_s && s.since_s <= now_s + 5,
+            "{}",
+            s.since_s
+        );
+        assert!(
+            s.since_provisional,
+            "stamped from a clock that may be unset"
+        );
+    }
+    // Times are saved whatever the configuration lists (this one lists no device), and the first
+    // save makes the start final.
+    {
+        let mut agg = src.pipeline.telemetry.aggregates();
+        let s = agg.seen_mut();
+        s.touch_device(dev("kitchen"), now_s - 30 * 86_400 + 600);
+        s.touch_device(dev("stale"), now_s - 31 * 86_400);
+        s.touch_device(dev("gone-for-now"), now_s - 3_600);
+        s.since_s = now_s - 40 * 86_400;
+    }
+    assert_eq!(
+        src.config.load().client.len(),
+        0,
+        "this configuration lists no device"
+    );
+    save_seen(&src);
+    assert!(!src.pipeline.telemetry.aggregates().seen().since_provisional);
+    let dir = std::path::PathBuf::from(src.config.load().node.data_dir.as_str());
+    let again = crate::http::tests::sources_in(&dir);
+    load_seen(&again);
+    {
+        let agg = again.pipeline.telemetry.aggregates();
+        let s = agg.seen();
+        assert_eq!(s.since_s, now_s - 40 * 86_400, "read from the file: kept");
+        assert!(!s.since_provisional);
+        assert_eq!(s.devices.get(&dev("gone-for-now")), Some(&(now_s - 3_600)));
+        assert!(s.devices.contains_key(&dev("kitchen")), "30 days not over");
+        assert!(
+            !s.devices.contains_key(&dev("stale")),
+            "31 days: expired at the save"
+        );
+    }
+    // A file from before this change: no `devices`, no `since_s`.
+    let old = crate::http::tests::sources_in(&tmp());
+    let old_dir = std::path::PathBuf::from(old.config.load().node.data_dir.as_str());
+    std::fs::create_dir_all(&old_dir).unwrap();
+    std::fs::write(seen_file(&old), br#"{"clients":[],"overflow":2}"#).unwrap();
+    load_seen(&old);
+    {
+        let agg = old.pipeline.telemetry.aggregates();
+        let s = agg.seen();
+        assert!(s.since_s >= now_s && s.since_s <= now_s + 5);
+        assert!(s.since_provisional);
+        assert_eq!(s.overflow, 2, "the rest of the file is read");
+    }
+    // An unreadable file (a power cut on an SD card): the same, and nothing else.
+    let bad = crate::http::tests::sources_in(&tmp());
+    std::fs::create_dir_all(std::path::Path::new(
+        bad.config.load().node.data_dir.as_str(),
+    ))
+    .unwrap();
+    std::fs::write(seen_file(&bad), b"").unwrap();
+    load_seen(&bad);
+    let agg = bad.pipeline.telemetry.aggregates();
+    assert!(agg.seen().since_s >= now_s && agg.seen().since_provisional);
+    assert!(agg.seen().devices.is_empty());
+}
+
+// REQ: OBS-046 (ADR-300; review must 1) — a node that starts with its clock behind the saved data
+// (a Pi without a clock reads 1970 plus its uptime) keeps the saved device times and the start of
+// counting through the load and through the save, so that when the clock is right the devices
+// read as last seen when they were. The file's times are in the future of this test's clock, which
+// is what a clock that is behind looks like.
+#[test]
+fn obs_046_a_clock_behind_the_saved_file_loses_nothing_at_load_or_save() {
+    let now_s = now_ms() / 1000;
+    let dev = |n: &str| telltale_telemetry::client_id::key(n);
+    let (since, tv, phone) = (now_s + 20 * 86_400, now_s + 86_400, now_s + 2 * 86_400);
+    let src = crate::http::tests::sources_in(&tmp());
+    std::fs::create_dir_all(std::path::Path::new(
+        src.config.load().node.data_dir.as_str(),
+    ))
+    .unwrap();
+    let mut saved = telltale_telemetry::seen::Seen::default();
+    saved.touch_device(dev("tv"), tv);
+    saved.touch_device(dev("phone"), phone);
+    saved.since_s = since;
+    std::fs::write(seen_file(&src), serde_json::to_vec(&saved).unwrap()).unwrap();
+    load_seen(&src);
+    {
+        let agg = src.pipeline.telemetry.aggregates();
+        let s = agg.seen();
+        assert_eq!(
+            s.devices.get(&dev("tv")),
+            Some(&tv),
+            "not pulled back to now"
+        );
+        assert_eq!(s.devices.get(&dev("phone")), Some(&phone));
+        assert_eq!(s.since_s, since, "the start of counting stays");
+        assert!(!s.since_provisional, "it came from the file");
+    }
+    // The next save writes what was read, not the clock.
+    save_seen(&src);
+    let back: telltale_telemetry::seen::Seen =
+        serde_json::from_slice(&std::fs::read(seen_file(&src)).unwrap()).unwrap();
+    assert_eq!(back.devices.get(&dev("tv")), Some(&tv));
+    assert_eq!(back.devices.get(&dev("phone")), Some(&phone));
+    assert_eq!(back.since_s, since);
+}
+
+// REQ: OBS-046 (ADR-300; review should 4) — the start stays provisional until a save has worked: a
+// first save that fails (here the file's place is a directory) leaves it, so a step of the clock
+// still moves it; the save that works makes it final.
+#[test]
+fn obs_046_the_start_is_final_only_after_a_save_that_worked() {
+    let src = crate::http::tests::sources_in(&tmp());
+    load_seen(&src);
+    assert!(src.pipeline.telemetry.aggregates().seen().since_provisional);
+    let path = seen_file(&src);
+    std::fs::create_dir_all(&path).unwrap();
+    save_seen(&src);
+    assert!(
+        src.pipeline.telemetry.aggregates().seen().since_provisional,
+        "the write failed: still provisional"
+    );
+    std::fs::remove_dir_all(&path).unwrap();
+    save_seen(&src);
+    assert!(path.is_file());
+    assert!(!src.pipeline.telemetry.aggregates().seen().since_provisional);
+}
+
 // REQ: CLU-014 — reports page newest first with a cursor; IDs are checked before they name a
 // file.
 #[test]

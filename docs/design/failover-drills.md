@@ -67,7 +67,7 @@ Three ingredients, all off the query path:
 **a. The seen table** (new, `crates/telltale-telemetry/src/seen.rs`, on the telemetry thread): per
 client key → `{ first_s, last_s, queries }`, capped at 4,096 clients (beyond it, `overflow` counts and
 new clients aren't tracked; the report says so), persisted to `<data_dir>/clients-seen.json` hourly and
-at shutdown, loaded at start, 30-day expiry. It gives the **baseline**: who used this node in the hour
+at shutdown, loaded at start, 30-day expiry (and two fields for the per-device last-seen counter: OBS-046). It gives the **baseline**: who used this node in the hour
 before the drill. With T15.1 built, pods are keyed by their workload.
 
 **b. The drill window map** (same module): while a drill is active **anywhere in the cluster** (every

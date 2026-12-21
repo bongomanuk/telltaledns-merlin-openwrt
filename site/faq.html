@@ -103,7 +103,7 @@ addr = "192.168.1.2:53"   # this machine's LAN address
 proto = "tcp"
 addr = "192.168.1.2:53"</code></pre>
       <p>Only the listed addresses answer then. The machine itself on <code>127.0.0.1</code>, and a device that reaches the machine on another of its addresses, such as a virtual machine network, get no answer, so list every address that should answer. The address must exist when TelltaleDNS starts (a static address, or a DHCP reservation in your router).</p>
-      <p>With published ports (<code>docker run -p</code>) instead of host networking, that address doesn't exist inside the container: leave <code>[[listen]]</code> as it is and publish on the one address instead, <code>-p 192.168.1.2:53:53/udp -p 192.168.1.2:53:53/tcp</code>. <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#raspberry-pi-and-linux">Details</a>.</p>
+      <p>With published ports (<code>docker run -p</code>) instead of host networking, that address doesn't exist inside the container: leave <code>[[listen]]</code> as it is and publish on the one address instead, <code>-p 192.168.1.2:53:53/udp -p 192.168.1.2:53:53/tcp</code>. <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/install-and-operate.md#raspberry-pi-and-linux">Details</a>.</p>
     </dd>
   </dl>
 </section>
@@ -122,18 +122,18 @@ url = "recursive://"
 name = "default"
 members = ["recursive"]</code></pre>
       <p>No public resolver then sees your lookups. Each server is asked only as much of the name as it needs (so the root servers see <code>com</code>, not the whole name), answers can be checked with DNSSEC, and delegations are remembered, so only the first lookup in a new zone takes a few round trips.</p>
-      <p>The trade-off: the authoritative servers see your address, and your ISP still sees the traffic. You can mix it with a forwarder as a fallback in a failover group (note that hedging and error retries still send slow or failed names to another regular member), or list a forwarder under <code>backup = [...]</code> on the upstream group so no hedge, retry, or second opinion reaches it while the recursive member's circuit breaker is closed. Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#recursive-resolution-no-forwarder">recursive resolution</a> and <a href="guide-encrypted.html#choose">backup upstreams</a>.</p>
+      <p>The trade-off: the authoritative servers see your address, and your ISP still sees the traffic. You can mix it with a forwarder as a fallback in a failover group (note that hedging and error retries still send slow or failed names to another regular member), or list a forwarder under <code>backup = [...]</code> on the upstream group so no hedge, retry, or second opinion reaches it while the recursive member's circuit breaker is closed. Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/encrypted-dns-and-upstreams.md#recursive-resolution-no-forwarder">recursive resolution</a> and <a href="guide-encrypted.html#choose">backup upstreams</a>.</p>
     </dd>
 
     <dt id="q-stub">My domain's servers are authoritative-only (BIND with recursion off, NSD, Knot). How do I send the domain to them?</dt>
     <dd>
-      <p>Use a stub zone. In <b>Names on my network → Send a domain to another server</b>, tick <b>These servers only know this domain</b> (or set <code>stub_zone</code> and <code>stub_servers</code> on a <code>recursive://</code> upstream). Names under the domain then start at those servers, without asking them to recurse, and delegations to sub-domains are followed. Health checks ask the zone's SOA instead of <code>. NS</code>, which servers like these refuse. Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#stub-zones-the-zones-own-servers">stub zones</a>.</p>
+      <p>Use a stub zone. In <b>Names on my network → Send a domain to another server</b>, tick <b>These servers only know this domain</b> (or set <code>stub_zone</code> and <code>stub_servers</code> on a <code>recursive://</code> upstream). Names under the domain then start at those servers, without asking them to recurse, and delegations to sub-domains are followed. Health checks ask the zone's SOA instead of <code>. NS</code>, which servers like these refuse. Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/encrypted-dns-and-upstreams.md#stub-zones-the-zones-own-servers">stub zones</a>.</p>
     </dd>
 
     <dt id="q-zones">Can it serve my own names and zones?</dt>
     <dd>
       <p>Yes, at two levels. <b>Local records</b> answer single names (A, AAAA, CNAME, PTR, TXT, MX, SRV, with wildcards), PTR records for your A and AAAA records are made for you, and a CNAME to a name outside your list is looked up for the device. <b>Local zones</b> make TelltaleDNS the authority for a whole domain, from an RFC 1035 zone file or written inline, and a zone can be limited to some groups for split-horizon DNS. Manage local records and inline zones in the web UI (<b>Names on my network</b>) or the API, or import a zone export with <code>telltale import zone</code>; zone files (<code>zone.file</code>) are set in the configuration file.</p>
-      <p>It is built for home and office zones, not as a public authoritative server: there are no zone transfers or secondary zones. Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#local-records">local records and zones</a>, and <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#different-answers-per-network-split-horizon">different answers per network</a>.</p>
+      <p>It is built for home and office zones, not as a public authoritative server: there are no zone transfers or secondary zones. Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/devices-and-groups.md#local-records">local records and zones</a>, and <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/devices-and-groups.md#different-answers-per-network-split-horizon">different answers per network</a>.</p>
     </dd>
 
     <dt id="q-ptr">How do reverse (PTR) lookups of my LAN addresses work?</dt>
@@ -151,7 +151,7 @@ members = ["home-router"]
 match_suffix = ["home.arpa", "168.192.in-addr.arpa"]
 upstream_group = "lan"</code></pre>
       <p>The same thing is a few clicks in <b>Send a domain to another server</b>.</p>
-      <p>A group's own upstream servers don't get these lookups: only a route does. If a group's servers are your own resolver that knows these names, add a route with <code>match_group = ["Office"]</code>, <code>match_qtype = ["PTR"]</code> and <code>upstream_group</code> set to the group's upstream group, and <code>telltale config check</code> warns about a group whose servers are all at private addresses without one. With <code>[dnssec] mode = "validate"</code>, use a route for your reverse zone with <code>dnssec_nta = true</code> instead (or list the zone under <code>negative_trust_anchors</code>): a route without <code>match_suffix</code> can't carry a trust anchor. Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#special-names">special names</a>.</p>
+      <p>A group's own upstream servers don't get these lookups: only a route does. If a group's servers are your own resolver that knows these names, add a route with <code>match_group = ["Office"]</code>, <code>match_qtype = ["PTR"]</code> and <code>upstream_group</code> set to the group's upstream group, and <code>telltale config check</code> warns about a group whose servers are all at private addresses without one. With <code>[dnssec] mode = "validate"</code>, use a route for your reverse zone with <code>dnssec_nta = true</code> instead (or list the zone under <code>negative_trust_anchors</code>): a route without <code>match_suffix</code> can't carry a trust anchor. Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/how-queries-are-answered.md#special-names">special names</a>.</p>
     </dd>
 
     <dt id="q-scripts">Can a script add DNS records, for example when a container starts?</dt>
@@ -211,7 +211,7 @@ upstream_group = "lan"</code></pre>
         <li><b>Kubernetes with <code>externalTrafficPolicy: Cluster</code>:</b> use <code>Local</code> (the chart's default) or <code>hostNetwork: true</code>.</li>
         <li><b>Docker with a proxy or bridge:</b> use <code>network_mode: host</code>.</li>
       </ul>
-      <p>Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#seeing-real-client-ips">seeing real client IPs</a>.</p>
+      <p>Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/install-and-operate.md#seeing-real-client-ips">seeing real client IPs</a>.</p>
     </dd>
   </dl>
 </section>
@@ -237,7 +237,7 @@ upstream_group = "lan"</code></pre>
 
     <dt id="q-pigit">Can a Raspberry Pi be the primary, with the configuration coming from Git?</dt>
     <dd>
-      <p>Yes. Any eligible node that has the same <code>[cluster.git]</code> section can take over and keep following the repository, so the Pi can follow your repository directly while Argo CD or Flux keeps managing the Kubernetes side. Join the Pi with a token made for eligible nodes. Details under "Where configuration comes from" in the <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#clusters">cluster documentation</a>.</p>
+      <p>Yes. Any eligible node that has the same <code>[cluster.git]</code> section can take over and keep following the repository, so the Pi can follow your repository directly while Argo CD or Flux keeps managing the Kubernetes side. Join the Pi with a token made for eligible nodes. Details under "Where configuration comes from" in the <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/cluster.md#clusters">cluster documentation</a>.</p>
     </dd>
 
     <dt id="q-k8sdns">Isn't DNS in Kubernetes risky when Kubernetes needs DNS itself?</dt>
@@ -258,13 +258,13 @@ upstream_group = "lan"</code></pre>
     <dt id="q-support">How do I report a problem without sharing my network?</dt>
     <dd>
       <p>Make a <b>support package</b>: one file with your build, your settings without secrets, health, upstream state, a metrics snapshot, and the node's recent log. By default every address and name in it is replaced by a pseudonym (<code>device-1</code>, <code>10.4.7.9</code>) that is the same all through the file, a subnet stays a subnet, and nothing you searched for is included. It's made on your machine and nothing is uploaded: you read it, then attach it to your issue.</p>
-      <p>In the web UI it's <b>Settings → Backup &amp; restore → Support package</b>. From a shell it's <code>telltale support-package</code>, or <code>telltale support-package --offline</code> when the node won't start. The page lists every file and what was replaced before you make it. <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#support-package">Details</a>.</p>
+      <p>In the web UI it's <b>Settings → Backup &amp; restore → Support package</b>. From a shell it's <code>telltale support-package</code>, or <code>telltale support-package --offline</code> when the node won't start. The page lists every file and what was replaced before you make it. <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/install-and-operate.md#support-package">Details</a>.</p>
     </dd>
 
     <dt id="q-hang">What if the service says it's running but nothing answers?</dt>
     <dd>
       <p>A built-in <b>watchdog</b> looks for exactly that. Every 5 seconds a thread of its own checks that the node can still run a task and that its own listener answers a probe question. If either one hasn't worked for a minute (<code>[watchdog] stall_secs</code>, 60 seconds by default), it writes a <b>dump</b> (which check failed, every thread and what it waits on, where each one is stuck, and the last log lines) under <code>&lt;data_dir&gt;/watchdog/</code> and ends the process, so systemd, Docker, or Kubernetes starts it again. That's a restart of a few seconds instead of an outage until someone notices. It has limits: it restarts a node at most six times an hour (after that a node that is still stuck stays stuck, and the watchdog says so in its dump and its log: <code>restart cap reached; not restarting</code>), it doesn't see a partial stall where one worker is blocked and the rest still run, and it takes about a minute to act.</p>
-      <p>The dump holds no client data. Every release publishes the matching debug file, so the stacks in it can be turned into function names. Attach the dump, or a support package (which includes it), to an issue. <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#when-a-node-stops-answering-the-watchdog">Details</a>.</p>
+      <p>The dump holds no client data. Every release publishes the matching debug file, so the stacks in it can be turned into function names. Attach the dump, or a support package (which includes it), to an issue. <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/install-and-operate.md#when-a-node-stops-answering-the-watchdog">Details</a>.</p>
     </dd>
 
     <dt id="q-breaker">Why do upstream health labels say "open", "closed", and "half_open"?</dt>

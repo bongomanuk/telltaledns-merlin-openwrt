@@ -24,4 +24,4 @@ A change, and a removal, is named in the release notes of the version that makes
 Fixes ship in a new release of the latest stable line. The [supported-versions policy](../SECURITY.md#supported-versions) says which builds the project looks after.
 
 ## Upgrading and going back
-In a cluster, upgrade the replicas first and the primary last ([Upgrading from the cluster](running.md#upgrading-from-the-cluster)). To go back, see [Recovery and rollback](recovery.md).
+In a cluster, upgrade the replicas first and the primary last ([Upgrading from the cluster](running/cluster.md#upgrading-from-the-cluster)). To go back, see [Recovery and rollback](recovery.md).

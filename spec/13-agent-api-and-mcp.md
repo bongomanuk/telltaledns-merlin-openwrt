@@ -33,9 +33,9 @@ Implement with the official Rust MCP SDK (`rmcp`) or a minimal compliant impleme
 |---|---|
 | `get_overview` | KPIs for a window: queries, blocked %, cache hit %, latency p50/p95/p99, active clients, node health |
 | `top_items` | Top domains / blocked domains / clients / NXDOMAIN / upstreams for a window, optionally per client or group |
-| `search_queries` | Query-log search (client, group, qname pattern, status, qtype, rcode, upstream, min latency, node, time range; each of qname, client, status, qtype, and rcode can be negated with its `...Not` flag), paginated; or the one query a trace ID names (`trace`, OBS-017) |
+| `search_queries` | Query-log search (client, group, qname pattern, status, qtype, rcode, upstream, min latency, node, time range; each of qname, client, status, qtype, and rcode can be negated with its `...Not` flag; `client` is an address, the name of a device (a device recognized by client ID too: this node's own rows, ADR-301) or a workload), paginated; or the one query a trace ID names (`trace`, OBS-017) |
 | `explain_decision` | `explain` for name + client + qtype: rules matched, winner, upstream route |
-| `get_client_profile` | Device profile: identity, groups, traffic, top/new domains, latency, protocols |
+| `get_client_profile` | Device profile: identity, groups, traffic, top/new domains, latency, protocols, when it last asked |
 | `latency_breakdown` | Percentiles by stage / upstream / client / qtype |
 | `upstream_health` | Per-upstream health, breaker history, latency percentiles |
 | `list_effectiveness` | Hits, unique contribution, overlap, dead lists |

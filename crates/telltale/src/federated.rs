@@ -43,6 +43,10 @@ mod health_cluster;
 #[path = "federated_guard_tests.rs"]
 mod guard_tests;
 
+#[cfg(test)]
+#[path = "federated_site_tests.rs"]
+mod site_tests;
+
 /// How long a replica waits for the primary's configuration version before using its own.
 const VERSION_DEADLINE: Duration = Duration::from_secs(1);
 
@@ -89,6 +93,9 @@ enum Read {
     },
     /// REQ: OBS-025 — what each device looks like (older peers don't know it).
     Identities,
+    /// REQ: OBS-046 (ADR-300) — each configured device's latest counted query on the peer, and
+    /// the start of its counting (older peers don't know it: they are listed as missing).
+    DeviceActivity,
     /// REQ: OBS-025 — one device, with the evidence.
     Identity {
         client: String,
@@ -132,11 +139,32 @@ enum Read {
         to_us: u64,
         limit: usize,
     },
+    /// REQ: OBS-003, CLU-002 (ADR-301) — `Queries` for the name of a device recognized by client ID:
+    /// the answering node reads its own rows through its own history of the device list. A separate
+    /// read, so an older peer (which would search the name as a string, or by the addresses of a
+    /// device it does not key) is listed as missing instead of answering rows that are not the
+    /// device's; a peer whose list does not key the name refuses it, and is listed as missing too.
+    QueriesByDevice {
+        params: Box<QueryParams>,
+        from_us: u64,
+        to_us: u64,
+        limit: usize,
+    },
     /// REQ: OBS-028, CLU-007 (ADR-219) — `Queries` over only what node `node` (its ID) shipped to
     /// the answering node: a node's rows where they are kept (older peers don't know it, and are
     /// listed as missing).
     QueriesShipped {
         node: String,
+        params: Box<QueryParams>,
+        from_us: u64,
+        to_us: u64,
+        limit: usize,
+    },
+    /// REQ: CLU-007, OBS-028 (ADR-303) — `Queries` over only what the nodes of `site` delivered to
+    /// the answering node: the second step of a read scoped to a site (older peers don't know it,
+    /// and are listed as missing).
+    QueriesShippedSite {
+        site: String,
         params: Box<QueryParams>,
         from_us: u64,
         to_us: u64,
@@ -263,35 +291,54 @@ fn pod_may_read(r: &Read) -> bool {
 
 /// REQ: OBS-028, CLU-007 (ADR-219) — what `node_log` asks peer `peer` for `node`'s rows: the node
 /// itself its own log (`params` with `node:local`, as `Queries`, or `QueriesNegated` for a negated
-/// filter), every other peer what `node` shipped to it.
+/// filter), every other peer what `node` shipped to it. REQ: OBS-003 (ADR-301) — a search by a
+/// device's name (`by_device`) is only the node's own log, read by that node through its own history:
+/// the peer that is not the node is not asked at all (the caller leaves it out).
 fn node_read(
     peer: &str,
     node: &str,
     params: &QueryParams,
-    from_us: u64,
-    to_us: u64,
-    limit: usize,
+    at: (u64, u64, usize),
+    by_device: bool,
 ) -> Read {
-    let boxed = Box::new(params.clone());
-    if peer != node {
+    if peer != node && !by_device {
+        let (from_us, to_us, limit) = at;
         return Read::QueriesShipped {
             node: node.to_owned(),
-            params: boxed,
+            params: Box::new(params.clone()),
             from_us,
             to_us,
             limit,
         };
     }
-    if params.negates() {
+    own_read(params, at, by_device)
+}
+
+/// REQ: OBS-003, CLU-002 (ADR-171, ADR-301) — the read that asks a node for its own rows: by a
+/// device's name, with a negation (a read an older node doesn't know), or plain.
+fn own_read(
+    params: &QueryParams,
+    (from_us, to_us, limit): (u64, u64, usize),
+    by_device: bool,
+) -> Read {
+    let params = Box::new(params.clone());
+    if by_device {
+        Read::QueriesByDevice {
+            params,
+            from_us,
+            to_us,
+            limit,
+        }
+    } else if params.negates() {
         Read::QueriesNegated {
-            params: boxed,
+            params,
             from_us,
             to_us,
             limit,
         }
     } else {
         Read::Queries {
-            params: boxed,
+            params,
             from_us,
             to_us,
             limit,
@@ -303,6 +350,19 @@ fn node_read(
 #[allow(clippy::too_many_lines)] // one arm per kind of read
 fn answer(b: &dyn Backend, r: Read) -> Result<Vec<u8>, String> {
     let text = |p: Problem| p.detail;
+    // REQ: OBS-003, CLU-002 (ADR-301) — a read by a device's name is answered only if THIS node's
+    // list has a device recognized by client ID of that name (in the group, when one is given): else
+    // the node says so, and the asking node lists it as missing, as it does a node that does not know
+    // the read. Never an answer by the addresses of a device this node does not key. No name in the
+    // text: it reaches the asking node's debug log.
+    if let Read::QueriesByDevice { params, .. } = &r
+        && !b.searches_by_client_id(
+            params.client.as_deref().unwrap_or_default(),
+            params.group.as_deref(),
+        )
+    {
+        return Err("not a device recognized by client ID on this node".to_owned());
+    }
     match r {
         Read::Timeseries { step, from_s, to_s } => {
             serde_json::to_vec(&b.timeseries(step, from_s, to_s))
@@ -333,6 +393,8 @@ fn answer(b: &dyn Backend, r: Read) -> Result<Vec<u8>, String> {
         Read::LatencyHist { by, hour } => serde_json::to_vec(&b.latency_hists(by, hour)),
         Read::NewDevices { since_s } => serde_json::to_vec(&b.new_devices(since_s)),
         Read::Identities => serde_json::to_vec(&b.identities()),
+        // REQ: OBS-046 — `null` when this node holds back (privacy level 2 and above).
+        Read::DeviceActivity => serde_json::to_vec(&b.device_activity()),
         // REQ: FLT-006, CLU-002 (ADR-183) — no `recognition` for a peer: the entry node keeps its own.
         Read::Identity { client } => serde_json::to_vec(&b.identity_for_peer(&client).ok()),
         Read::ClientRhythm { client } => serde_json::to_vec(&b.client_rhythm(&client).ok()),
@@ -355,6 +417,12 @@ fn answer(b: &dyn Backend, r: Read) -> Result<Vec<u8>, String> {
             from_us,
             to_us,
             limit,
+        }
+        | Read::QueriesByDevice {
+            params,
+            from_us,
+            to_us,
+            limit,
         } => {
             // REQ: OBS-003 — at most the API's own page (the asking node sends the API's `limit`).
             let limit = limit.min(telltale_api::MAX_QUERY_PAGE);
@@ -370,6 +438,19 @@ fn answer(b: &dyn Backend, r: Read) -> Result<Vec<u8>, String> {
             let limit = limit.min(telltale_api::MAX_QUERY_PAGE);
             serde_json::to_vec(
                 &b.shipped_queries(&node, &params, from_us, to_us, limit)
+                    .map_err(text)?,
+            )
+        }
+        Read::QueriesShippedSite {
+            site,
+            params,
+            from_us,
+            to_us,
+            limit,
+        } => {
+            let limit = limit.min(telltale_api::MAX_QUERY_PAGE);
+            serde_json::to_vec(
+                &b.shipped_site_queries(&site, &params, from_us, to_us, limit)
                     .map_err(text)?,
             )
         }
@@ -577,31 +658,41 @@ pub(crate) fn rpc_handler(
                 }
                 return crate::simulate::handle(src, body).await;
             }
+            let mut known_site = String::new();
             if kind == crate::ship::KIND || kind == crate::ship::ROLLUP_KIND {
                 // REQ: CLU-007 (T10.7) — only from a member the registry lists: a pod that
                 // expired and came back with its certificate rejoins first.
-                let known = cluster
+                let site = cluster
                     .identity
                     .registry()
-                    .iter()
-                    .any(|n| n.node_id == peer);
-                if !known {
+                    .into_iter()
+                    .find(|n| n.node_id == peer)
+                    .map(|n| n.site);
+                let Some(site) = site else {
                     return Err("this node isn't in the cluster's registry".into());
-                }
+                };
+                known_site = site;
             }
             if kind == crate::ship::KIND {
                 // REQ: CLU-007 — a node in ship mode delivering its query log.
                 return tokio::task::spawn_blocking(move || {
                     let cfg = src.config.load();
                     let q = &cfg.telemetry.qlog;
-                    crate::ship::receive(
-                        cfg.node.data_dir.as_str(),
+                    let dd = cfg.node.data_dir.as_str();
+                    let done = crate::ship::receive(
+                        dd,
                         &peer,
                         &body,
                         q.retention_days,
                         q.retention_bytes.bytes(),
                         &src.ship,
-                    )
+                    )?;
+                    // REQ: CLU-007 (ADR-303) — which site the node is in, as this node's registry
+                    // lists it (the value above), noted beside its parts once a part is whole.
+                    if done == b"done" {
+                        crate::ship::note_site(dd, &peer, &known_site);
+                    }
+                    Ok(done)
                 })
                 .await
                 .map_err(|e| format!("receive worker failed: {e}"))?;
@@ -1029,6 +1120,19 @@ impl Federated {
         })
     }
 
+    /// REQ: OBS-003, CLU-002 (ADR-301) — whether a search of the query log is by the name of a device
+    /// recognized by client ID on THIS node's list (in `group`, when one is given), and so goes to
+    /// the nodes as [`Read::QueriesByDevice`]. `clientNot` is the one negation that is left out: it
+    /// is refused for such a name before it gets here; `nameNot`, `statusNot`, `qtypeNot` and
+    /// `rcodeNot` still go by device, so an older peer is listed as missing instead of answering the
+    /// device's addresses.
+    fn by_device(&self, q: &QueryParams) -> bool {
+        q.client_not != Some(true)
+            && q.client
+                .as_deref()
+                .is_some_and(|c| self.local.searches_by_client_id(c, q.group.as_deref()))
+    }
+
     fn label_of(&self, node: &str) -> String {
         self.cluster
             .members()
@@ -1081,14 +1185,20 @@ impl Federated {
         // as it always did (its own rows, and on a node others ship to, theirs too).
         let mut own = params.clone();
         own.scope = Some("node:local".to_owned());
+        // REQ: OBS-003, CLU-002 (ADR-301) — a search by the name of a device recognized by client ID
+        // is a read of the node's own log by that node, through its own history: no other peer is
+        // asked (what the node shipped to them is not searched by name), and what this node keeps of
+        // a node that shipped here is not either.
+        let by_device = self.by_device(q);
         let reads: Vec<(String, Read)> = self
             .cluster
             .serving_peers()
             .into_iter()
+            .filter(|p| !by_device || *p == node)
             .filter_map(|p| {
                 let to = until(&p)?;
                 let ask = if p == node { &own } else { &params };
-                let read = node_read(&p, &node, ask, from_us, to, limit);
+                let read = node_read(&p, &node, ask, (from_us, to, limit), by_device);
                 Some((p, read))
             })
             .collect();
@@ -1112,7 +1222,9 @@ impl Federated {
             }
         }
         let mut missing = self.missing_nodes();
-        if let Some(to) = until(&me) {
+        // A search by a device's name never reads what another node shipped here (ADR-301): the
+        // node asked is the only reader, so there is no local part when it is another node.
+        if let Some(to) = until(&me).filter(|_| node == me || !by_device) {
             let local = if node == me {
                 self.local.queries(&own, from_us, to, limit)
             } else {
@@ -1137,6 +1249,80 @@ impl Federated {
         missing.dedup();
         page.missing_nodes = missing;
         Ok(page)
+    }
+
+    /// REQ: CLU-007, OBS-028, CLU-002 (ADR-303) — the second step of a read scoped to a site, after the
+    /// site's nodes answered their own rows: every node that keeps delivered logs (a connected serving
+    /// member that is not known to be ephemeral, and this node if it is not) answers what the nodes of
+    /// `site` delivered to it, one page each, under the cursor key `held:<ID>`. `missingNodes` is the
+    /// union of both steps and every such member that is not connected, in the site or not.
+    fn held_pages(
+        &self,
+        site: &str,
+        params: &QueryParams,
+        (from_us, to_us, limit): (u64, u64, usize),
+        prev: &Bounds,
+        pages: &mut Vec<NodePage>,
+    ) {
+        let registry = self.cluster.identity.registry();
+        let keeps = |id: &str| !registry.iter().any(|n| n.node_id == id && n.ephemeral);
+        let key = |id: &str| format!("{}{id}", federation::HELD_PREFIX);
+        let reads: Vec<(String, Read)> = self
+            .cluster
+            .serving_peers()
+            .into_iter()
+            .filter(|p| keeps(p))
+            .filter_map(|p| {
+                let to = federation::until(prev, &key(&p), to_us)?;
+                let read = Read::QueriesShippedSite {
+                    site: site.to_owned(),
+                    params: Box::new(params.clone()),
+                    from_us,
+                    to_us: to,
+                    limit,
+                };
+                Some((p, read))
+            })
+            .collect();
+        let mut missing = self.missing_nodes();
+        for (peer, body) in self.gather(reads) {
+            if let Ok(page) = serde_json::from_slice::<QueryPage>(&body) {
+                pages.push(NodePage {
+                    node: key(&peer),
+                    label: String::new(),
+                    page,
+                    asked: limit,
+                });
+            }
+        }
+        // The answers of this step replaced the list: the first step's join it again.
+        missing.extend(self.missing_nodes());
+        let me = self.cluster.identity.meta.node_id.clone();
+        if !self.cluster.is_ephemeral()
+            && let Some(to) = federation::until(prev, &key(&me), to_us)
+        {
+            match self
+                .local
+                .shipped_site_queries(site, params, from_us, to, limit)
+            {
+                Ok(page) => pages.push(NodePage {
+                    node: key(&me),
+                    label: String::new(),
+                    page,
+                    asked: limit,
+                }),
+                Err(_) => missing.push(self.own_label()),
+            }
+        }
+        let witnesses = self.cluster.witnesses();
+        missing.extend(
+            self.cluster
+                .members()
+                .into_iter()
+                .filter(|m| !m.connected && keeps(&m.node_id) && !witnesses.contains(&m.node_id))
+                .map(|m| if m.site.is_empty() { m.node_id } else { m.site }),
+        );
+        self.record_missing(missing);
     }
 
     /// Where this node's configuration writes go.
@@ -1258,6 +1444,15 @@ impl Federated {
         missing.sort();
         missing.dedup();
         *self.missing.lock().unwrap_or_else(PoisonError::into_inner) = missing;
+    }
+
+    /// Adds a peer, whose answer could not be read, to the nodes that didn't answer.
+    fn add_missing(&self, peer: &str) {
+        let label = self.label_of(peer);
+        let mut m = self.missing.lock().unwrap_or_else(PoisonError::into_inner);
+        m.push(label);
+        m.sort();
+        m.dedup();
     }
 
     /// Asks every reachable peer the same read; decoded answers with each peer's label.
@@ -1492,7 +1687,9 @@ impl Backend for Federated {
     // REQ: AGT-011, CLU-002 (T7.3) — the same reads over some of the nodes.
     fn scoped(&self, scope: &str) -> Result<Shared, Problem> {
         let only = self.narrow(scope)?;
-        if only.me && only.peers.is_empty() {
+        // REQ: CLU-007 (ADR-303) — a site of this node alone is still read through the cluster: the
+        // nodes that keep what the site delivered are asked, this node among them.
+        if only.me && only.peers.is_empty() && !scope.starts_with("site:") {
             return Ok(Arc::clone(&self.local));
         }
         Ok(Arc::new(Self {
@@ -2087,28 +2284,25 @@ impl Backend for Federated {
         let until = |node: &str| federation::until(&prev, node, to_us);
         let mut params = q.clone();
         params.cursor = None;
+        // REQ: CLU-007 (ADR-303) — a site's nodes answer their own rows (this step), and the nodes
+        // that keep delivered logs answer what the site delivered (the step after, `held_pages`).
+        let site = q.scope.as_deref().and_then(|s| s.strip_prefix("site:"));
+        if site.is_some() {
+            params.scope = Some("node:local".to_owned());
+        }
         let me = self.cluster.identity.meta.node_id.clone();
+        // REQ: OBS-003, CLU-002 (ADR-301) — the name of a device recognized by client ID on this
+        // node's list (and `clientNot` not given): every node searches its own rows through its own
+        // history, with a read an older node does not know (it is listed as missing, never asked as an
+        // address). The other negations travel in `params`, which the peer applies to the search
+        // by the device (a peer that gets them without the read would drop the device).
+        let by_device = self.by_device(q);
         let reads: Vec<(String, Read)> = self
             .peers()
             .into_iter()
             .filter_map(|p| {
                 let to = until(&p)?;
-                let (params, from_us, to_us) = (Box::new(params.clone()), from_us, to);
-                let read = if params.negates() {
-                    Read::QueriesNegated {
-                        params,
-                        from_us,
-                        to_us,
-                        limit,
-                    }
-                } else {
-                    Read::Queries {
-                        params,
-                        from_us,
-                        to_us,
-                        limit,
-                    }
-                };
+                let read = own_read(&params, (from_us, to, limit), by_device);
                 Some((p, read))
             })
             .collect();
@@ -2135,18 +2329,20 @@ impl Backend for Federated {
                 Err(e) => local_error = Some(e),
             }
         }
-        let mut page = match local_error {
+        if let Some(e) = local_error {
             // Only this node can say why its own log is unavailable; peers' rows still help.
-            Some(e) if pages.is_empty() => return Err(e),
-            Some(_) => {
-                self.missing
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(self.own_label());
-                federation::merge_queries(pages, limit, &prev, to_us)
+            if pages.is_empty() {
+                return Err(e);
             }
-            None => federation::merge_queries(pages, limit, &prev, to_us),
-        };
+            self.missing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(self.own_label());
+        }
+        if let Some(site) = site {
+            self.held_pages(site, &params, (from_us, to_us, limit), &prev, &mut pages);
+        }
+        let mut page = federation::merge_queries(pages, limit, &prev, to_us);
         name_rows(&mut page.items, |ip| self.local.client_name(ip));
         Ok(page)
     }
@@ -2225,6 +2421,33 @@ impl Backend for Federated {
             }
         }
         rows
+    }
+    // REQ: OBS-046, CLU-002 (ADR-300) — each device's latest counted query over this node and the
+    // peers that answer (a peer that holds back answers `null`: the times are then incomplete; one
+    // that does not answer, does not know the read, or answers what cannot be read is in
+    // `missing_nodes`). A node that holds back itself (privacy level 2 and above) shows none, not
+    // the peers' times.
+    fn device_activity(&self) -> Option<telltale_api::model::DeviceActivity> {
+        let mut parts = Vec::new();
+        if self.with_me() {
+            parts.push(Some(self.local.device_activity()?));
+        }
+        let reads = self
+            .peers()
+            .into_iter()
+            .map(|p| (p, Read::DeviceActivity))
+            .collect();
+        for (peer, body) in self.gather(reads) {
+            match serde_json::from_slice(&body) {
+                Ok(part) => parts.push(part),
+                Err(e) => {
+                    tracing::debug!(peer, error = %e, "undecodable federated answer");
+                    self.add_missing(&peer);
+                    parts.push(None);
+                }
+            }
+        }
+        telltale_api::client_activity::merge(parts, self.local.now_unix_seconds())
     }
     // REQ: OBS-025 — every node identifies the devices it sees; one per device, the most
     // confident (`identify::merge`), labelled with its node.
@@ -3605,6 +3828,9 @@ mod mac_only_clients_tests {
             groups_by_site: Vec::new(),
             kind: None,
             identity,
+            last_seen: None,
+            last_seen_state: None,
+            last_seen_since: None,
         }
     }
 
@@ -4626,6 +4852,8 @@ mod ephemeral_tests {
             Read::ConfigEntries { kind: None },
             Read::ConfigVersion,
             Read::ClusterNodes,
+            // REQ: OBS-046 — a pod is answered no device times, and has no use for them.
+            Read::DeviceActivity,
             Read::Health,
             Read::Anomalies { since_s: 0 },
             Read::CacheStats,
@@ -4879,7 +5107,15 @@ mod ephemeral_tests {
         );
         let fed = methods(include_str!("federated.rs"), "impl Backend for Federated");
         // REQ: OBS-028 (ADR-219) — `shipped_queries` too: `node_log` asks each node's own backend.
-        let peer_only = ["latency_hists", "shipped_timeseries", "shipped_queries"];
+        // REQ: OBS-003 (ADR-301) — and `searches_by_client_id`: the entry node asks its own list
+        // (`self.local`) and each node answers a search by device from its own.
+        let peer_only = [
+            "latency_hists",
+            "shipped_timeseries",
+            "shipped_queries",
+            "shipped_site_queries",
+            "searches_by_client_id",
+        ];
         let missing: Vec<&String> = api
             .iter()
             .filter(|m| !fed.contains(*m) && !peer_only.contains(&m.as_str()))
@@ -5070,8 +5306,12 @@ mod bridge_tests {
     use super::*;
 
     /// The asking node's own backend: nothing but a configuration version no peer has (and, for the
-    /// witness tests, a pause that pauses nothing and an empty support part).
-    struct Local;
+    /// witness tests, a pause that pauses nothing and an empty support part). `held_back`: it
+    /// counts no device times, as at privacy level 2 and above.
+    #[derive(Default)]
+    struct Local {
+        held_back: bool,
+    }
 
     impl Backend for Local {
         fn system_info(&self) -> SystemInfo {
@@ -5142,14 +5382,47 @@ mod bridge_tests {
                 },
             )])
         }
+        // REQ: OBS-046 — what this node counted itself.
+        fn device_activity(&self) -> Option<telltale_api::model::DeviceActivity> {
+            (!self.held_back).then(|| obs_046_own(obs_046_now()))
+        }
+    }
+
+    /// The real time, in Unix seconds (the merge reads a time after now as now).
+    fn obs_046_now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    }
+
+    /// REQ: OBS-046 — what this node counted itself: `tv` asked 3,000 s before `now`, `phone`
+    /// never, counting since 40 days before `now`.
+    fn obs_046_own(now: u64) -> telltale_api::model::DeviceActivity {
+        use telltale_api::model::{CountBasis, DeviceTime};
+        telltale_api::model::DeviceActivity {
+            since_unix_seconds: now - 40 * 86_400,
+            incomplete: false,
+            devices: vec![
+                DeviceTime {
+                    name: "tv".into(),
+                    last_seen_unix_seconds: now - 3_000,
+                    basis: CountBasis::Counted,
+                },
+                DeviceTime {
+                    name: "phone".into(),
+                    last_seen_unix_seconds: 0,
+                    basis: CountBasis::Counted,
+                },
+            ],
+        }
     }
 
     /// A replica's federated backend, and the primary it asks (which answers one read: its
     /// configuration version, 4242).
-    struct Nodes {
-        rt: tokio::runtime::Runtime,
-        fed: Arc<Federated>,
-        primary: String,
+    pub(super) struct Nodes {
+        pub(super) rt: tokio::runtime::Runtime,
+        pub(super) fed: Arc<Federated>,
+        pub(super) primary: String,
         _stop: tokio::sync::watch::Sender<bool>,
         _dirs: (tempfile::TempDir, tempfile::TempDir),
     }
@@ -5169,7 +5442,7 @@ mod bridge_tests {
     }
 
     /// As [`two_nodes`], with the primary answering with `handler`.
-    fn two_nodes_answering(handler: RpcHandler) -> Nodes {
+    pub(super) fn two_nodes_answering(handler: RpcHandler) -> Nodes {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -5235,7 +5508,7 @@ mod bridge_tests {
         }
         Nodes {
             rt,
-            fed: Arc::new(Federated::new(Arc::new(Local), replica)),
+            fed: Arc::new(Federated::new(Arc::new(Local::default()), replica)),
             primary: primary_node,
             _stop: stop_tx,
             _dirs: (a, b),
@@ -5309,6 +5582,147 @@ mod bridge_tests {
         assert_eq!(
             nodes.fed.missing_nodes(),
             [nodes.fed.label_of(&nodes.primary)]
+        );
+    }
+
+    /// REQ: OBS-046, CLU-002 (ADR-300, AC 5) — a device's time is the latest over this node and the
+    /// peers (here the peer saw `tv` later and `phone` once, and started counting later), the
+    /// start of counting is the latest of the nodes', and no node is missing.
+    #[test]
+    fn obs_046_the_cluster_takes_the_latest_time_over_the_nodes() {
+        let now = obs_046_now();
+        let handler: RpcHandler = Arc::new(move |_peer, _kind, body| {
+            Box::pin(async move {
+                match serde_json::from_slice::<Read>(&body) {
+                    Ok(Read::DeviceActivity) => {
+                        let mut peer = obs_046_own(now);
+                        peer.since_unix_seconds = now - 2 * 86_400;
+                        peer.devices[0].last_seen_unix_seconds = now - 60;
+                        peer.devices[1].last_seen_unix_seconds = now - 7_000;
+                        serde_json::to_vec(&Some(peer)).map_err(|e| e.to_string())
+                    }
+                    _ => Err("a read this test doesn't ask".to_owned()),
+                }
+            })
+        });
+        let nodes = two_nodes_answering(handler);
+        let _in = nodes.rt.enter();
+        let a = nodes.fed.device_activity().expect("both nodes answered");
+        let get = |n: &str| a.devices.iter().find(|d| d.name == n).unwrap();
+        assert_eq!(
+            get("tv").last_seen_unix_seconds,
+            now - 60,
+            "the peer's, later"
+        );
+        assert_eq!(
+            get("phone").last_seen_unix_seconds,
+            now - 7_000,
+            "only the peer saw it"
+        );
+        assert_eq!(a.since_unix_seconds, now - 2 * 86_400, "the later start");
+        assert!(!a.incomplete);
+        assert_eq!(nodes.fed.missing_nodes(), Vec::<String>::new());
+    }
+
+    /// REQ: OBS-046, CLU-002 (ADR-300, AC 5) — a peer that does not know the read (an older one
+    /// replies `bad read`) is named in `missing_nodes`, and the times are this node's own, not an
+    /// error; a peer that held back (privacy level 2 and above) answers `null`: the times are
+    /// incomplete, and nobody is missing.
+    #[test]
+    fn obs_046_a_peer_that_does_not_know_the_read_is_missing_and_the_devices_incomplete() {
+        let handler: RpcHandler = Arc::new(|_peer, _kind, body| {
+            Box::pin(async move {
+                match serde_json::from_slice::<Read>(&body) {
+                    Ok(Read::DeviceActivity) => {
+                        Err("bad read: unknown variant `device_activity`".to_owned())
+                    }
+                    _ => Err("a read this test doesn't ask".to_owned()),
+                }
+            })
+        });
+        let nodes = two_nodes_answering(handler);
+        let _in = nodes.rt.enter();
+        let a = nodes.fed.device_activity().expect("this node's own part");
+        assert_eq!(a.devices.len(), 2);
+        assert_eq!(
+            nodes.fed.missing_nodes(),
+            [nodes.fed.label_of(&nodes.primary)]
+        );
+        let held_back: RpcHandler = Arc::new(|_peer, _kind, body| {
+            Box::pin(async move {
+                match serde_json::from_slice::<Read>(&body) {
+                    Ok(Read::DeviceActivity) => {
+                        serde_json::to_vec(&None::<telltale_api::model::DeviceActivity>)
+                            .map_err(|e| e.to_string())
+                    }
+                    _ => Err("a read this test doesn't ask".to_owned()),
+                }
+            })
+        });
+        let nodes = two_nodes_answering(held_back);
+        let _in = nodes.rt.enter();
+        let a = nodes.fed.device_activity().expect("this node's own part");
+        assert!(a.incomplete, "a node held back");
+        assert_eq!(nodes.fed.missing_nodes(), Vec::<String>::new());
+    }
+
+    /// REQ: OBS-046, CLU-002 (ADR-300; review should 1) — a peer whose answer cannot be read (a
+    /// different shape) is named in `missing_nodes` and the times are incomplete, as for a peer that
+    /// does not answer: it is not dropped as if it had counted nothing.
+    #[test]
+    fn obs_046_an_answer_that_cannot_be_read_counts_the_node_as_missing() {
+        let handler: RpcHandler = Arc::new(|_peer, _kind, body| {
+            Box::pin(async move {
+                match serde_json::from_slice::<Read>(&body) {
+                    Ok(Read::DeviceActivity) => {
+                        Ok(br#"{"a":"shape this node does not know"}"#.to_vec())
+                    }
+                    _ => Err("a read this test doesn't ask".to_owned()),
+                }
+            })
+        });
+        let nodes = two_nodes_answering(handler);
+        let _in = nodes.rt.enter();
+        let a = nodes.fed.device_activity().expect("this node's own part");
+        assert!(
+            a.incomplete,
+            "a part that cannot be read leaves it incomplete"
+        );
+        assert_eq!(
+            nodes.fed.missing_nodes(),
+            [nodes.fed.label_of(&nodes.primary)]
+        );
+    }
+
+    /// REQ: OBS-046, CLU-002 (ADR-300; review should 2) — a node that holds back its own times
+    /// (privacy level 2 and above) shows none for the cluster, though a peer at a lower level
+    /// answers with times.
+    #[test]
+    fn obs_046_a_node_at_privacy_level_two_shows_no_peer_times() {
+        let now = obs_046_now();
+        let handler: RpcHandler = Arc::new(move |_peer, _kind, body| {
+            Box::pin(async move {
+                match serde_json::from_slice::<Read>(&body) {
+                    Ok(Read::DeviceActivity) => {
+                        serde_json::to_vec(&Some(obs_046_own(now))).map_err(|e| e.to_string())
+                    }
+                    _ => Err("a read this test doesn't ask".to_owned()),
+                }
+            })
+        });
+        let nodes = two_nodes_answering(handler);
+        let _in = nodes.rt.enter();
+        assert!(
+            nodes.fed.device_activity().is_some(),
+            "the control: it shows"
+        );
+        let held = Federated::new(
+            Arc::new(Local { held_back: true }),
+            Arc::clone(&nodes.fed.cluster),
+        );
+        assert!(
+            held.device_activity().is_none(),
+            "the peer's times are not shown"
         );
     }
 
@@ -5614,6 +6028,7 @@ mod bridge_tests {
                 missing_nodes: Vec::new(),
                 client_truncated: false,
                 client_unresolved: false,
+                shipped_not_searched: false,
             })
         }
         fn explain(&self, _: &ExplainParams) -> Result<Explanation, Problem> {
@@ -5727,7 +6142,18 @@ mod bridge_tests {
     /// A query log in `dir` (a `qlog` directory, or one under `qlog-nodes`): `n` queries named
     /// `<prefix><i>.example.com`, one every 3 s from midnight UTC two days ago plus `offset_s` (so
     /// no two logs share a microsecond).
-    fn write_log(dir: &std::path::Path, prefix: &str, n: u64, offset_s: u64) {
+    pub(super) fn write_log(dir: &std::path::Path, prefix: &str, n: u64, offset_s: u64) {
+        write_log_ref(dir, prefix, n, offset_s, 0);
+    }
+
+    /// [`write_log`], with every row's `client_ref` (the device number a node's history names).
+    pub(super) fn write_log_ref(
+        dir: &std::path::Path,
+        prefix: &str,
+        n: u64,
+        offset_s: u64,
+        client_ref: u32,
+    ) {
         use telltale_store::qlog::{Builder, Settings};
         let now_s = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -5758,7 +6184,7 @@ mod bridge_tests {
                 client_ip: std::net::Ipv4Addr::new(10, 0, 0, 7)
                     .to_ipv6_mapped()
                     .octets(),
-                client_ref: 0,
+                client_ref,
                 group: 0,
                 qtype: 1,
                 qclass: 1,
@@ -5781,7 +6207,7 @@ mod bridge_tests {
     }
 
     /// A node's own backend over its data directory `dir`, with the query log on.
-    fn backend_in(dir: &std::path::Path) -> crate::api_backend::ApiBackend {
+    pub(super) fn backend_in(dir: &std::path::Path) -> crate::api_backend::ApiBackend {
         let mut src = crate::http::tests::sources_in(dir);
         src.qlog = Some(Arc::new(telltale_store::qlog::Stats::default()));
         crate::api_backend::ApiBackend { src: Arc::new(src) }
@@ -6462,7 +6888,7 @@ mod bridge_tests {
     fn with_limiter(n: &Nodes, limiter: &'static bridge::Limiter) -> Federated {
         Federated {
             limiter,
-            ..Federated::new(Arc::new(Local), Arc::clone(&n.fed.cluster))
+            ..Federated::new(Arc::new(Local::default()), Arc::clone(&n.fed.cluster))
         }
     }
 
@@ -6598,7 +7024,7 @@ mod bridge_tests {
         fn federated(&self, limiter: &'static bridge::Limiter) -> Federated {
             Federated {
                 limiter,
-                ..Federated::new(Arc::new(Local), Arc::clone(&self.primary))
+                ..Federated::new(Arc::new(Local::default()), Arc::clone(&self.primary))
             }
         }
 
@@ -6786,7 +7212,11 @@ mod bridge_tests {
         let replica_node = replica.identity.meta.node_id.clone();
         let witness_node = witness.identity.meta.node_id.clone();
         let src = Arc::new(crate::http::tests::sources_in(dirs[3].path()));
-        primary.set_rpc_handler(rpc_handler(src, Arc::new(Local), Arc::clone(&primary)));
+        primary.set_rpc_handler(rpc_handler(
+            src,
+            Arc::new(Local::default()),
+            Arc::clone(&primary),
+        ));
         replica.set_rpc_handler(replica_answers());
         let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         witness.set_rpc_handler(slow_witness(Arc::clone(&asked)));
@@ -7050,5 +7480,547 @@ mod bridge_tests {
         assert_eq!(all[0].client, "192.168.1.20", "{all:?}");
         assert_eq!(all[0].class, "streaming", "the rest is kept: {all:?}");
         assert!(all[0].recognition.is_none(), "{all:?}");
+    }
+
+    // ---- REQ: OBS-003, CLU-002 (ADR-301) — a search by the name of a device recognized by client ID,
+    // in a cluster: each node reads its own rows through its own history, with a read an older node
+    // does not know; no node is ever asked as an address. Every address and ID here is made up. ----
+
+    /// A node's list: the device `phone-a` (`MATCH` is its ID or an address), a group `kids` it is not in.
+    const DEVICE_LIST: &str = "[[group]]\nname = \"default\"\nlists = []\n\n[[group]]\nname = \
+        \"kids\"\nlists = []\n\n[[client]]\nname = \"phone-a\"\nmatch = [\"MATCH\"]\ngroups = \
+        [\"default\"]\n\n[[client]]\nname = \"tv\"\nmatch = [\"10.0.0.20\"]\ngroups = [\"default\"]\n";
+
+    /// Midnight UTC two days ago, in microseconds: where [`write_log`] starts its rows.
+    fn log_start_us() -> u64 {
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        (now_s / 86_400 - 2) * 86_400 * 1_000_000
+    }
+
+    /// A node's own backend over `dir`: the query log on at `privacy`, the device `phone-a` (keyed
+    /// by an `id:` when `keyed`, else by an address), and, when `history`, this node's history naming
+    /// `client_ref` 1 as it from before any row `write_log` wrote.
+    fn device_backend(
+        dir: &std::path::Path,
+        keyed: bool,
+        privacy: u8,
+        history: bool,
+    ) -> crate::api_backend::ApiBackend {
+        device_backend_in(dir, keyed, privacy, history, None)
+    }
+
+    /// [`device_backend`] in a cluster (`cluster`): the registry names the sites of the nodes.
+    pub(super) fn device_backend_in(
+        dir: &std::path::Path,
+        keyed: bool,
+        privacy: u8,
+        history: bool,
+        cluster: Option<Arc<Cluster>>,
+    ) -> crate::api_backend::ApiBackend {
+        let toml = DEVICE_LIST.replace("MATCH", if keyed { "id:fake-alpha-1" } else { "10.0.0.9" });
+        let mut cfg: telltale_config::Config = telltale_config::Loader::new()
+            .toml_str("t.toml", &toml)
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        cfg.node.data_dir = telltale_config::SafeString::new(dir.to_str().unwrap()).unwrap();
+        cfg.telemetry.qlog.privacy_level = privacy;
+        let mut src = crate::http::tests::sources_in(dir);
+        src.qlog = Some(Arc::new(telltale_store::qlog::Stats::default()));
+        src.file_config = arc_swap::ArcSwap::from_pointee(cfg.clone());
+        src.config = arc_swap::ArcSwap::from_pointee(cfg.clone());
+        src.cluster = cluster;
+        let src = Arc::new(src);
+        src.pipeline.reload(
+            Arc::new(telltale_upstream::Router::default()),
+            crate::pipeline::Policy {
+                allowed: crate::pipeline::Policy::open().allowed,
+                ..crate::pipeline::Policy::from_config(&cfg, telltale_policy::LocalData::default())
+            },
+        );
+        if history {
+            crate::client_ids::record_change(
+                &src.client_history,
+                dir,
+                log_start_us() - 10_000_000,
+                crate::client_ids::refs(&src.pipeline.current().policy.clients),
+                30,
+            );
+        }
+        crate::api_backend::ApiBackend { src }
+    }
+
+    /// The name of a peer's read, as the tests below tell them apart.
+    fn read_name(r: &Read) -> &'static str {
+        match r {
+            Read::Queries { .. } => "queries",
+            Read::QueriesNegated { .. } => "queries_negated",
+            Read::QueriesShipped { .. } => "queries_shipped",
+            Read::QueriesShippedSite { .. } => "queries_shipped_site",
+            Read::QueriesByDevice { .. } => "queries_by_device",
+            _ => "other",
+        }
+    }
+
+    pub(super) type Seen = Arc<Mutex<Vec<&'static str>>>;
+
+    /// The peer: answers query-log reads as any node does (`answer`) and records which read each was;
+    /// `older` is a build before this change, which does not know `QueriesByDevice`.
+    pub(super) fn device_peer(
+        b: Arc<crate::api_backend::ApiBackend>,
+        seen: Seen,
+        older: bool,
+    ) -> RpcHandler {
+        Arc::new(move |_peer, _kind, body| {
+            let (b, seen) = (Arc::clone(&b), Arc::clone(&seen));
+            Box::pin(async move {
+                let r = serde_json::from_slice::<Read>(&body).map_err(|e| e.to_string())?;
+                seen.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(read_name(&r));
+                if older && matches!(r, Read::QueriesByDevice { .. }) {
+                    return Err("bad read: unknown variant `queries_by_device`".to_owned());
+                }
+                tokio::task::spawn_blocking(move || answer(b.as_ref(), r))
+                    .await
+                    .map_err(|e| e.to_string())?
+            })
+        })
+    }
+
+    struct DeviceCluster {
+        n: Nodes,
+        fed: Federated,
+        seen: Seen,
+        _dirs: (tempfile::TempDir, tempfile::TempDir),
+    }
+
+    /// This node (rows `mine…`, five, named by its own history) and one peer (rows `theirs…`, seven,
+    /// named by the peer's): the peer is `older`, or does not key the device (`peer_keyed`), or has
+    /// the query log at `peer_privacy`.
+    fn device_cluster(older: bool, peer_keyed: bool, peer_privacy: u8) -> DeviceCluster {
+        let (mine, theirs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write_log_ref(&mine.path().join("qlog"), "mine", 5, 0, 1);
+        write_log_ref(&theirs.path().join("qlog"), "theirs", 7, 1, 1);
+        let peer = Arc::new(device_backend(
+            theirs.path(),
+            peer_keyed,
+            peer_privacy,
+            true,
+        ));
+        let seen = Seen::default();
+        let n = two_nodes_answering(device_peer(peer, Arc::clone(&seen), older));
+        let fed = Federated::new(
+            Arc::new(device_backend(mine.path(), true, 0, true)),
+            Arc::clone(&n.fed.cluster),
+        );
+        DeviceCluster {
+            n,
+            fed,
+            seen,
+            _dirs: (mine, theirs),
+        }
+    }
+
+    pub(super) fn by(name: &str) -> QueryParams {
+        QueryParams {
+            client: Some(name.to_owned()),
+            ..QueryParams::default()
+        }
+    }
+
+    pub(super) fn reads(seen: &Seen) -> Vec<&'static str> {
+        seen.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn count(page: &QueryPage, prefix: &str) -> usize {
+        page.items
+            .iter()
+            .filter(|r| r.name.starts_with(prefix))
+            .count()
+    }
+
+    // REQ: OBS-003, CLU-002 (ADR-301) — a peer that knows the read answers a search by the device's
+    // name from its own rows through its own history: both nodes' rows are listed, each named as the
+    // device (`byClientId`), and nobody is missing; the one read every node was asked is
+    // `QueriesByDevice`, in any case of the name.
+    #[test]
+    fn obs_003_a_new_peer_answers_by_device_through_its_own_history() {
+        let d = device_cluster(false, true, 0);
+        let _in = d.n.rt.enter();
+        for name in ["phone-a", "PHONE-A", "  Phone-A "] {
+            let page = d.fed.queries(&by(name), 0, 0, 100).unwrap();
+            assert_eq!(
+                (count(&page, "mine"), count(&page, "theirs")),
+                (5, 7),
+                "{name}"
+            );
+            assert!(
+                page.items
+                    .iter()
+                    .all(|r| r.by_client_id && r.client_name.as_deref() == Some("phone-a")),
+                "{name}: {:?}",
+                page.items
+            );
+            assert!(page.items.iter().all(|r| r.client == "10.0.0.7"));
+            assert!(d.fed.missing_nodes().is_empty(), "{name}");
+        }
+        assert!(
+            reads(&d.seen).iter().all(|r| *r == "queries_by_device"),
+            "{:?}",
+            reads(&d.seen)
+        );
+    }
+
+    // REQ: OBS-003, CLU-002 (ADR-301) — a peer of an older build does not know the read: it is listed
+    // in `missingNodes` and never asked as an address (it would search the name as a string, or by a
+    // device's addresses it does not key). The page is this node's rows, or empty, with the peer
+    // missing.
+    #[test]
+    fn obs_003_an_older_peer_is_missing_from_a_search_by_device() {
+        let d = device_cluster(true, true, 0);
+        let _in = d.n.rt.enter();
+        let page = d.fed.queries(&by("phone-a"), 0, 0, 100).unwrap();
+        assert_eq!((count(&page, "mine"), count(&page, "theirs")), (5, 0));
+        assert_eq!(d.fed.missing_nodes(), [d.fed.label_of(&d.n.primary)]);
+        assert_eq!(
+            reads(&d.seen),
+            ["queries_by_device"],
+            "never asked as an address"
+        );
+        // An empty page, with the node that could not answer listed: not "no queries".
+        let none = QueryParams {
+            name: Some("theirs".into()),
+            ..by("phone-a")
+        };
+        let page = d.fed.queries(&none, 0, 0, 100).unwrap();
+        assert!(page.items.is_empty(), "{:?}", page.items);
+        assert_eq!(d.fed.missing_nodes(), [d.fed.label_of(&d.n.primary)]);
+    }
+
+    // REQ: OBS-003, CLU-002 (ADR-301) — the other negations (`nameNot`, `statusNot`, `qtypeNot`,
+    // `rcodeNot`) still go by device, with the filter inside the parameters: an older peer is not
+    // downgraded to an address answer without a flag (a peer that got `QueriesNegated` with the name
+    // would search the string), and a new peer applies the negation to the device's rows. Only
+    // `clientNot` leaves the by-device read (the route refuses it before it gets here).
+    #[test]
+    fn obs_003_a_search_by_device_with_another_negated_filter_still_goes_by_device_and_an_older_peer_is_missing()
+     {
+        let negated = [
+            QueryParams {
+                name: Some("nomatch".into()),
+                name_not: Some(true),
+                ..by("phone-a")
+            },
+            QueryParams {
+                status: Some("blocked".into()),
+                status_not: Some(true),
+                ..by("phone-a")
+            },
+            QueryParams {
+                qtype: Some("AAAA".into()),
+                qtype_not: Some(true),
+                ..by("phone-a")
+            },
+            QueryParams {
+                rcode: Some("NOERROR".into()),
+                rcode_not: Some(true),
+                ..by("phone-a")
+            },
+        ];
+        let older = device_cluster(true, true, 0);
+        let new = device_cluster(false, true, 0);
+        let _a = older.n.rt.enter();
+        let _b = new.n.rt.enter();
+        for (i, q) in negated.iter().enumerate() {
+            assert!(q.negates(), "{i}");
+            older
+                .seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+            let page = older.fed.queries(q, 0, 0, 100).unwrap();
+            assert_eq!(count(&page, "theirs"), 0, "{i}");
+            assert_eq!(
+                older.fed.missing_nodes(),
+                [older.fed.label_of(&older.n.primary)],
+                "{i}: the older peer is listed"
+            );
+            assert_eq!(
+                reads(&older.seen),
+                ["queries_by_device"],
+                "{i}: not an address read"
+            );
+            new.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+            let page = new.fed.queries(q, 0, 0, 100).unwrap();
+            assert_eq!(reads(&new.seen), ["queries_by_device"], "{i}");
+            // Each negation keeps every row of this log (a name that matches none, a status that is
+            // not `blocked`, a type that is not AAAA, a response code that is not NOERROR).
+            assert_eq!(count(&page, "theirs"), 7, "{i}");
+        }
+        // `clientNot` is the one that leaves the by-device read.
+        let not = QueryParams {
+            client_not: Some(true),
+            ..by("phone-a")
+        };
+        new.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        let _ = new.fed.queries(&not, 0, 0, 100);
+        assert_eq!(reads(&new.seen), ["queries_negated"]);
+    }
+
+    // REQ: OBS-003, CLU-002 (ADR-301) — a peer whose own list does not key the name (or whose query
+    // log is at privacy level 2 and above) refuses the read and is listed as missing, never
+    // answered by addresses: a mismatch between two nodes' lists costs rows, not a wrong answer.
+    #[test]
+    fn obs_003_a_peer_that_does_not_key_the_name_refuses_the_read() {
+        for (what, keyed, privacy) in [("an address-only device", false, 0), ("level 2", true, 2)] {
+            let d = device_cluster(false, keyed, privacy);
+            let _in = d.n.rt.enter();
+            let page = d.fed.queries(&by("phone-a"), 0, 0, 100).unwrap();
+            assert_eq!(
+                (count(&page, "mine"), count(&page, "theirs")),
+                (5, 0),
+                "{what}"
+            );
+            assert_eq!(
+                d.fed.missing_nodes(),
+                [d.fed.label_of(&d.n.primary)],
+                "{what}"
+            );
+            assert_eq!(reads(&d.seen), ["queries_by_device"], "{what}");
+        }
+    }
+
+    // REQ: OBS-003, OBS-028, CLU-002 (ADR-301) — with `scope=node:<id>` a search by a device's name
+    // asks only that node, with the same read, and never `QueriesShipped` (a copy of its log kept
+    // elsewhere is not searched by name); `node:local` is this node's own rows, and asks nobody.
+    #[test]
+    fn obs_003_a_node_scoped_search_by_device_asks_only_that_node() {
+        let d = device_cluster(false, true, 0);
+        let _in = d.n.rt.enter();
+        let scoped = |scope: &str| QueryParams {
+            scope: Some(scope.to_owned()),
+            ..by("phone-a")
+        };
+        let peer = format!("node:{}", d.n.primary);
+        let page = d
+            .fed
+            .node_queries(&peer, &scoped(&peer), 0, 0, 100)
+            .expect("a cluster reads a node's scope itself")
+            .unwrap();
+        assert_eq!((count(&page, "mine"), count(&page, "theirs")), (0, 7));
+        assert_eq!(reads(&d.seen), ["queries_by_device"]);
+        assert!(page.items.iter().all(|r| r.by_client_id));
+        d.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        let page = d
+            .fed
+            .node_queries("node:local", &scoped("node:local"), 0, 0, 100)
+            .expect("a cluster reads a node's scope itself")
+            .unwrap();
+        assert_eq!((count(&page, "mine"), count(&page, "theirs")), (5, 0));
+        assert!(reads(&d.seen).is_empty(), "{:?}", reads(&d.seen));
+        assert!(page.items.iter().all(|r| r.by_client_id));
+    }
+
+    // REQ: OBS-003 (ADR-301) — a peer answers a search by device with at most the API's own page,
+    // whatever `limit` it names, as every query-log read does; and it refuses a name it does not key.
+    #[test]
+    fn obs_003_a_search_by_device_has_the_page_clamp() {
+        let dir = tempfile::tempdir().unwrap();
+        write_log_ref(&dir.path().join("qlog"), "many", 1_100, 0, 1);
+        let b = device_backend(dir.path(), true, 0, true);
+        let ask = |name: &str, limit: usize| {
+            answer(
+                &b,
+                Read::QueriesByDevice {
+                    params: Box::new(by(name)),
+                    from_us: 0,
+                    to_us: 0,
+                    limit,
+                },
+            )
+        };
+        for limit in [usize::MAX, 1_000_000, telltale_api::MAX_QUERY_PAGE + 1] {
+            let page: QueryPage = serde_json::from_slice(&ask("phone-a", limit).unwrap()).unwrap();
+            assert_eq!(
+                page.items.len(),
+                telltale_api::MAX_QUERY_PAGE,
+                "limit {limit}"
+            );
+            assert!(page.next_cursor.is_some(), "limit {limit}");
+        }
+        for name in ["tv", "10.0.0.7", "nobody", "id:fake-alpha-1"] {
+            let e = ask(name, 10).unwrap_err();
+            assert!(
+                e.contains("not a device recognized by client ID") && !e.contains(name),
+                "{name}: {e} (a peer's refusal reaches the asking node's debug log: no name in it)"
+            );
+        }
+    }
+
+    // REQ: AGT-004, OBS-003, CLU-002 (ADR-301, ADR-229) — a group-restricted principal that is not
+    // shown the device gets the answer of a string that is no device, in a cluster too: the search is
+    // not sent by device, and what it gets is what `nobody` gets.
+    #[test]
+    fn agt_004_a_hidden_device_in_a_cluster_is_answered_like_an_unknown_string() {
+        let d = device_cluster(false, true, 0);
+        let _in = d.n.rt.enter();
+        let hidden = QueryParams {
+            group: Some("kids".into()),
+            ..by("phone-a")
+        };
+        let unknown = QueryParams {
+            group: Some("kids".into()),
+            ..by("nobody")
+        };
+        let (a, b) = (
+            d.fed.queries(&hidden, 0, 0, 100).unwrap_err(),
+            d.fed.queries(&unknown, 0, 0, 100).unwrap_err(),
+        );
+        // The whole problem (status, code, title, text, hint), the queried name masked.
+        let masked =
+            |p: &Problem, name: &str| serde_json::to_string(p).unwrap().replace(name, "<name>");
+        assert_eq!(masked(&a, "phone-a"), masked(&b, "nobody"));
+        assert!(
+            !reads(&d.seen).contains(&"queries_by_device"),
+            "{:?}",
+            reads(&d.seen)
+        );
+    }
+
+    // REQ: OBS-003, CLU-002 (ADR-301) — a search by device paged across two nodes whose rows
+    // interleave in time: every page is the federated one (a cursor of per-node bounds), each node is
+    // asked by device every time, and the pages together list every row of both nodes once, newest
+    // first, at every page size.
+    #[test]
+    fn obs_003_paging_a_search_by_device_across_two_nodes_lists_every_row_once() {
+        let d = device_cluster(false, true, 0);
+        let _in = d.n.rt.enter();
+        let all = d.fed.queries(&by("phone-a"), 0, 0, 100).unwrap();
+        let want: Vec<u64> = all.items.iter().map(|r| r.ts_unix_micros).collect();
+        assert_eq!(
+            want.len(),
+            12,
+            "five of this node's and seven of the peer's"
+        );
+        assert!(want.windows(2).all(|w| w[0] > w[1]), "newest first");
+        for limit in [1, 2, 3, 5] {
+            let (mut got, mut cursor, mut pages) = (Vec::new(), None, 0);
+            loop {
+                let q = QueryParams {
+                    cursor: cursor.take(),
+                    ..by("phone-a")
+                };
+                let page = d.fed.queries(&q, 0, 0, limit).unwrap();
+                assert!(page.missing_nodes.is_empty(), "limit {limit}");
+                got.extend(page.items.iter().map(|r| r.ts_unix_micros));
+                pages += 1;
+                assert!(pages < 40, "limit {limit}: the walk ends");
+                match page.next_cursor {
+                    Some(c) => cursor = Some(c),
+                    None => break,
+                }
+            }
+            assert_eq!(got, want, "limit {limit}");
+        }
+        assert!(
+            reads(&d.seen).iter().all(|r| *r == "queries_by_device"),
+            "{:?}",
+            reads(&d.seen)
+        );
+    }
+
+    // REQ: OBS-003, CLU-002 (ADR-301) — the wire tag of the read is pinned: an older build, which
+    // does not know it, fails to decode it (so the peer is listed as missing, as the tests above
+    // simulate), and a body with a read of no known kind fails the way a real node's decode does.
+    #[test]
+    fn obs_003_the_read_by_device_has_its_own_wire_tag_and_an_unknown_tag_does_not_decode() {
+        let read = Read::QueriesByDevice {
+            params: Box::new(by("phone-a")),
+            from_us: 1,
+            to_us: 2,
+            limit: 3,
+        };
+        let v = serde_json::to_value(&read).unwrap();
+        assert_eq!(v["read"], "queries_by_device", "{v}");
+        let back: Read = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(read_name(&back), "queries_by_device");
+        let mut unknown = v;
+        unknown["read"] = "queries_by_device_of_the_future".into();
+        assert!(
+            serde_json::from_slice::<Read>(&serde_json::to_vec(&unknown).unwrap()).is_err(),
+            "a read of an unknown kind decodes as none"
+        );
+        assert!(serde_json::from_slice::<Read>(br#"{"read":"queries_by_name"}"#).is_err());
+    }
+
+    // REQ: OBS-003, CLU-002, CLU-007 (ADR-301) — a deployment whose resolver pods ship their log to
+    // the primary: through the primary, a search by name finds the primary's own rows and what a pod
+    // has not delivered yet (the primary asks every serving peer, and a pod answers from its own
+    // buffer, naming rows by its own history), and never the rows a pod delivered, which sit in a
+    // shipped directory on the primary and are named by no history there. The page says shipped rows
+    // were not searched; the same rows are found by their address. (This node is the primary, the
+    // peer the pod.)
+    #[test]
+    fn obs_003_a_pods_undelivered_rows_are_found_by_name_and_delivered_ones_are_not() {
+        let (primary_dir, pod_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write_log_ref(&primary_dir.path().join("qlog"), "own", 3, 0, 1);
+        write_log_ref(&pod_dir.path().join("qlog"), "buffer", 6, 1, 1);
+        let pod = Arc::new(device_backend(pod_dir.path(), true, 0, true));
+        let seen = Seen::default();
+        let n = two_nodes_answering(device_peer(pod, Arc::clone(&seen), false));
+        // What the pod delivered earlier: on the primary, under the pod's node ID.
+        write_log_ref(
+            &primary_dir.path().join("qlog-nodes").join(&n.primary),
+            "shipped",
+            4,
+            2,
+            1,
+        );
+        let fed = Federated::new(
+            Arc::new(device_backend(primary_dir.path(), true, 0, true)),
+            Arc::clone(&n.fed.cluster),
+        );
+        let _in = n.rt.enter();
+        let page = fed.queries(&by("phone-a"), 0, 0, 100).unwrap();
+        assert_eq!(
+            (
+                count(&page, "own"),
+                count(&page, "buffer"),
+                count(&page, "shipped")
+            ),
+            (3, 6, 0),
+            "{:?}",
+            page.items.iter().map(|r| &r.name).collect::<Vec<_>>()
+        );
+        assert!(
+            page.shipped_not_searched,
+            "the page says shipped rows were left out"
+        );
+        assert_eq!(fed.missing_nodes(), Vec::<String>::new());
+        // The address those rows came from finds all of them, the delivered ones too.
+        let page = fed.queries(&by("10.0.0.7"), 0, 0, 100).unwrap();
+        assert_eq!(
+            (
+                count(&page, "own"),
+                count(&page, "buffer"),
+                count(&page, "shipped")
+            ),
+            (3, 6, 4)
+        );
+        assert!(!page.shipped_not_searched);
     }
 }

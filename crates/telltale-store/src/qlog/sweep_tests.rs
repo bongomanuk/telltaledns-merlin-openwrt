@@ -581,3 +581,33 @@ fn obs_003_sweep_ignores_a_name_that_is_not_text() {
     assert_eq!((r.expired.files, r.failed), (1, 0));
     assert!(odd.exists() && odd.parent().unwrap().exists());
 }
+
+// REQ: CLU-007 (ADR-303) — the file that says which site a sender belonged to goes with the sender's
+// directory: once the last part has expired, a directory left with nothing but that file (or the
+// temporary file of a write that was cut short) is taken away whole; one that still holds a part
+// keeps its file, and so does one with an unfinished transfer.
+#[test]
+fn clu_007_a_sender_directory_with_only_the_site_marker_goes_with_its_last_part() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (gone, cut, live, stuck) = (
+        tmp.path().join("aa"),
+        tmp.path().join("bb"),
+        tmp.path().join("cc"),
+        tmp.path().join("dd"),
+    );
+    for d in [&gone, &cut, &live, &stuck] {
+        put(d, NOW - 40 * 24, 0, 0, 10);
+        std::fs::write(d.join(SITE_MARKER), b"r").unwrap();
+    }
+    put(&live, NOW - 1, 0, 0, 10);
+    std::fs::write(cut.join(".site.4242.tmp"), b"r").unwrap();
+    std::fs::create_dir_all(stuck.join(".incoming")).unwrap();
+    std::fs::write(stuck.join(".incoming/1-0-0.seg.part"), b"half").unwrap();
+    let dirs = [gone.clone(), cut.clone(), live.clone(), stuck.clone()];
+    let r = sweep(&dirs, &plan(30, u64::MAX));
+    assert_eq!((r.expired.files, r.failed), (4, 0));
+    assert!(!gone.exists(), "the directory goes with its marker");
+    assert!(!cut.exists(), "and with a marker's temporary file");
+    assert_eq!(std::fs::read(live.join(SITE_MARKER)).unwrap(), b"r");
+    assert_eq!(std::fs::read(stuck.join(SITE_MARKER)).unwrap(), b"r");
+}

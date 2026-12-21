@@ -16,6 +16,7 @@ pub mod attribution;
 pub mod auth;
 pub mod blocking_api;
 pub mod cache_api;
+pub mod client_activity;
 pub mod client_ids;
 pub mod cluster_nodes_api;
 pub mod compare;
@@ -388,6 +389,19 @@ pub trait Backend: Send + Sync + 'static {
         let _ = (node, q, from_us, to_us, limit);
         Ok(QueryPage::default())
     }
+    /// REQ: CLU-007, OBS-028 (ADR-303) — the query-log rows the nodes of `site` delivered to this
+    /// node, and no others: an empty page when none did.
+    fn shipped_site_queries(
+        &self,
+        site: &str,
+        q: &QueryParams,
+        from_us: u64,
+        to_us: u64,
+        limit: usize,
+    ) -> Result<QueryPage, Problem> {
+        let _ = (site, q, from_us, to_us, limit);
+        Ok(QueryPage::default())
+    }
     fn explain(&self, p: &ExplainParams) -> Result<Explanation, Problem>;
     /// Configured lists; `GET /api/v1/lists` fills each one's `hits` from
     /// [`Backend::list_hits`].
@@ -440,6 +454,13 @@ pub trait Backend: Send + Sync + 'static {
         Option<std::collections::HashMap<String, Vec<String>>>,
     ) {
         (self.clients(), None)
+    }
+    /// REQ: OBS-046 (ADR-300) — each configured device's latest counted query within 30 days and
+    /// what it is counted by, over the nodes this backend reads (in a cluster, every node's, merged
+    /// by [`client_activity::merge`]); `None` when the backend cannot say (query-log privacy
+    /// level 2 and above, or no counter): then `GET /api/v1/clients` shows none of the fields.
+    fn device_activity(&self) -> Option<model::DeviceActivity> {
+        None
     }
     fn upstreams(&self) -> Vec<UpstreamInfo>;
     /// The configuration version (bumped by every change made through the API; ADR-040).
@@ -737,6 +758,15 @@ pub trait Backend: Send + Sync + 'static {
     fn client_id_device(&self, client: &str) -> Option<(IpAddr, String)> {
         let _ = client;
         None
+    }
+    /// REQ: OBS-003, CLU-002 (ADR-301) — whether a search of the query log for `client` (and `group`,
+    /// when the search is for one) is a search by the name of a device recognized by client ID on
+    /// THIS node's list: the node then answers it from its own rows through its own history, and a
+    /// cluster sends it as `QueriesByDevice`. False for an address, a workload, a name no keyed
+    /// device has, and a keyed device outside `group`.
+    fn searches_by_client_id(&self, client: &str, group: Option<&str>) -> bool {
+        let _ = (client, group);
+        false
     }
     /// REQ: FLT-017 — the Kubernetes workloads, from the table this node holds (every node
     /// gets the watcher's), with this node's counts (a cluster sums every node's).
@@ -1837,7 +1867,7 @@ async fn fallback(
         Problem, problem::Code, model::NodeUpdate, model::NodeUpdateRequest, model::NodeUpdatePending, model::NodeUpdateRun, model::NodeUpdateHeld, SystemInfo, MaskedClients, ClusterInfo, ClusterPeer, ClusterView, ClusterNode, ClusterEvent, ClusterCheck, ClusterConflict, ClusterFailover, ClusterSource, HostReport, HostInfo, HostPoint, model::RuleInput, model::RuleInfo, model::CacheNodeStats, model::AnswerRecord, model::ExplainChainHop, model::CacheEntry, model::CacheLookup, model::CacheFlushRequest, model::CacheFlushNode, model::CacheFlushResult, model::CacheSettings, model::CacheWarmStart, model::CachePoint, model::CacheSizing, model::CacheSizingStep, model::CacheMakeup, model::CacheTopEntry, model::CacheNodeEntries, model::BlockingRequest, model::BlockingNode, model::PauseInfo, model::ConfigEntry, plans::Plan, model::ServiceInfo, model::UpstreamPresets, model::UpstreamPresetSet, model::UpstreamPresetProvider, model::UpstreamPresetProtocol, model::UpstreamPresetEntry, PromoteRequest, model::PromotePlan, Summary, TimeBucket, TopItem, model::ClientStatusCounts, LatencyRow, QueryPage, QueryRow,
         TailDropped,
         ScanStats, Explanation, ExplainClient, ExplainBlock, ExplainFilter, ExplainRule,
-        ExplainLine, ExplainRoute, ListPreset, ListInfo, GroupInfo, ClientInfo, ClientInput, ClientChange, LocalName, RecordInput, RecordsInput, ForwardInfo, ForwardInput, ConfigChange, model::SettingsImport, model::SettingsImportEntry, model::SettingsDiff, model::SettingsDiffEntry, model::SettingsDiffNotCompared, model::SettingsDiffLeftOut, AnomalyFinding, model::AnomalyAckInfo, model::AnomalyAckRequest, model::AnomalyAckResult, model::Annotation, model::AnnotationPage, model::NoteRequest, model::Health, model::HealthReason, health_overview::OverviewAnswer, health_overview::HealthOverview, health_overview::HealthSummary, health_overview::SummaryEvent, health_overview::SummaryText, health_overview::Coded, health_overview::CodedParam, health_overview::OverviewStatus, health_overview::OverviewIncident, health_overview::OverviewSignals, health_overview::ResolutionSignal, health_overview::LatencySignal, health_overview::NodesSignal, health_overview::UpstreamsSignal, health_overview::ClientsSignal, health_overview::OverviewSeries, health_overview::CauseSeries, health_overview::NodeRow, health_overview::NodeRun, health_overview::UpstreamRow, health_overview::OverviewEvent, health_overview::OverviewCheck, health_overview::MissingNode, model::NodeMaintenance, model::MaintenanceRequest, model::MaintenanceResult, model::DrillAll, model::DrillTargets, model::DrillRequest, model::DrillMode, model::DrillCheck, model::DrillTargetDevice, model::DrillStart, model::ActiveDrill, model::DrillDevice, model::DrillNodeCount, model::DrillSummary, model::DrillReport, model::DrillPage, model::AffinityNode, model::AffinityRow, model::AffinityPage, model::FailoverTestRequest, model::FailoverTestCheck, model::FailoverTestStart, model::FailoverTestProbe, model::ActiveFailoverTest, model::FailoverTestUpstream, model::FailoverTestResult, model::FailoverTestState, model::GuardReadings, model::ClusterPin, model::ClusterRollout, model::RolloutFailure, model::RolloutNode, model::RolloutStatus, model::ClusterVersion, model::ClusterVersions, model::PinRequest, model::RolloutAction, model::NodeRemoval, model::SupportPackageRequest, model::DeviceIdentity, model::IdentityEvidence, model::WorkloadEvidence, model::ExplainWorkload, model::WorkloadInfo, model::WorkloadPod, model::WorkloadPage, model::KubernetesStatus, model::MatchedDomain, model::IdentityRunnerUp, model::Simulation, model::SimulatedClass, model::SimulatedName, model::SimulatedDevice, model::SimulatedGroup, model::SimulateRequest, model::SloStatus, attribution::SloAttribution, attribution::AttributionBudget, attribution::AttributionPoint, attribution::AttributionRow, attribution::AttributionCoverage, heatmap::Heatmap, flow::QueryFlow, flow::FlowNode, flow::FlowLink, compare::NodeCompare, compare::NodeNumbers, compare::NodeSeries, compare::NodeFinding, rhythm_api::ClientRhythm, rhythm_api::RhythmDomain, timeline::DeviceTimeline, timeline::TimelineLane, timeline::TimelineEvent, latency_heatmap::LatencyHeatmap, latency_heatmap::LatencyExemplar, latency_heatmap::LatencyExemplars, model::SloObjective, model::SloBurn, model::ProbeResult, model::NetworkInterface, model::UpstreamChecks, model::UpstreamQuality, model::EdeCount, model::UpstreamDisagreement, model::ShadowListStats, model::NameCount, model::OverblockSuspect, NewDomain, VqlogResult, VqlogCost, ZoneInfo, model::RewriteInfo, model::AlertsStatus, model::FiringAlert, model::AlertDelivery, model::AlertTest, model::SinkTest, model::SystemSinkRow, model::SystemSinksView, model::CheckResult, model::ListNowResult, ListShare, DhcpLease, model::DhcpLeasePush, model::DhcpLeaseIn, model::DhcpLeasePushed, UpstreamInfo, Step, TopKind,
+        ExplainLine, ExplainRoute, ListPreset, ListInfo, GroupInfo, ClientInfo, ClientInput, ClientChange, model::LastSeenState, LocalName, RecordInput, RecordsInput, ForwardInfo, ForwardInput, ConfigChange, model::SettingsImport, model::SettingsImportEntry, model::SettingsDiff, model::SettingsDiffEntry, model::SettingsDiffNotCompared, model::SettingsDiffLeftOut, AnomalyFinding, model::AnomalyAckInfo, model::AnomalyAckRequest, model::AnomalyAckResult, model::Annotation, model::AnnotationPage, model::NoteRequest, model::Health, model::HealthReason, health_overview::OverviewAnswer, health_overview::HealthOverview, health_overview::HealthSummary, health_overview::SummaryEvent, health_overview::SummaryText, health_overview::Coded, health_overview::CodedParam, health_overview::OverviewStatus, health_overview::OverviewIncident, health_overview::OverviewSignals, health_overview::ResolutionSignal, health_overview::LatencySignal, health_overview::NodesSignal, health_overview::UpstreamsSignal, health_overview::ClientsSignal, health_overview::OverviewSeries, health_overview::CauseSeries, health_overview::NodeRow, health_overview::NodeRun, health_overview::UpstreamRow, health_overview::OverviewEvent, health_overview::OverviewCheck, health_overview::MissingNode, model::NodeMaintenance, model::MaintenanceRequest, model::MaintenanceResult, model::DrillAll, model::DrillTargets, model::DrillRequest, model::DrillMode, model::DrillCheck, model::DrillTargetDevice, model::DrillStart, model::ActiveDrill, model::DrillDevice, model::DrillNodeCount, model::DrillSummary, model::DrillReport, model::DrillPage, model::AffinityNode, model::AffinityRow, model::AffinityPage, model::FailoverTestRequest, model::FailoverTestCheck, model::FailoverTestStart, model::FailoverTestProbe, model::ActiveFailoverTest, model::FailoverTestUpstream, model::FailoverTestResult, model::FailoverTestState, model::GuardReadings, model::ClusterPin, model::ClusterRollout, model::RolloutFailure, model::RolloutNode, model::RolloutStatus, model::ClusterVersion, model::ClusterVersions, model::PinRequest, model::RolloutAction, model::NodeRemoval, model::SupportPackageRequest, model::DeviceIdentity, model::IdentityEvidence, model::WorkloadEvidence, model::ExplainWorkload, model::WorkloadInfo, model::WorkloadPod, model::WorkloadPage, model::KubernetesStatus, model::MatchedDomain, model::IdentityRunnerUp, model::Simulation, model::SimulatedClass, model::SimulatedName, model::SimulatedDevice, model::SimulatedGroup, model::SimulateRequest, model::SloStatus, attribution::SloAttribution, attribution::AttributionBudget, attribution::AttributionPoint, attribution::AttributionRow, attribution::AttributionCoverage, heatmap::Heatmap, flow::QueryFlow, flow::FlowNode, flow::FlowLink, compare::NodeCompare, compare::NodeNumbers, compare::NodeSeries, compare::NodeFinding, rhythm_api::ClientRhythm, rhythm_api::RhythmDomain, timeline::DeviceTimeline, timeline::TimelineLane, timeline::TimelineEvent, latency_heatmap::LatencyHeatmap, latency_heatmap::LatencyExemplar, latency_heatmap::LatencyExemplars, model::SloObjective, model::SloBurn, model::ProbeResult, model::NetworkInterface, model::UpstreamChecks, model::UpstreamQuality, model::EdeCount, model::UpstreamDisagreement, model::ShadowListStats, model::NameCount, model::OverblockSuspect, NewDomain, VqlogResult, VqlogCost, ZoneInfo, model::RewriteInfo, model::AlertsStatus, model::FiringAlert, model::AlertDelivery, model::AlertTest, model::SinkTest, model::SystemSinkRow, model::SystemSinksView, model::CheckResult, model::ListNowResult, ListShare, DhcpLease, model::DhcpLeasePush, model::DhcpLeaseIn, model::DhcpLeasePushed, UpstreamInfo, Step, TopKind,
         Hour, model::TopHour, LatencyBy, NameMatch, auth::Role, auth::Scope, auth::routes::Me,
         auth::routes::AuthStatus, auth::routes::SetupRequest, auth::routes::LoginRequest,
         auth::routes::LoginResponse, auth::routes::PasswordChange, auth::routes::TotpSetup,
@@ -2720,13 +2750,16 @@ pub const MAX_QUERY_PAGE: usize = 1_000;
 /// name does not contain `doubleclick`. A negated search reads every block the time range and
 /// the other filters leave, so give a time range or another filter on a long log. A row of a
 /// device recognized by client ID shows the device's name as `clientName`, with `byClientId`
-/// true, and the address the query came from as `client`: only for a row this node wrote (not
-/// one another node shipped here), and not at query-log privacy level 2 and above; searching
-/// by such a device's name isn't available yet.
+/// true, and the address the query came from as `client`: only for a row this node wrote, and
+/// not at query-log privacy level 2 and above. Searching by such a device's name works too:
+/// `?client=Kids%20phone` returns the rows each node's history names as that device, on each
+/// node's own rows (`shippedNotSearched` says when rows shipped to a node were left out). Older
+/// rows and renamed devices are not found: search the address, and give a time range. A node
+/// that can't answer by name is in `missingNodes`. `clientNot` with such a name is refused.
 #[utoipa::path(get, path = "/api/v1/queries", tag = "queries", params(QueryParams),
     responses((status = 200, body = QueryPage, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
         (status = 404, body = Problem, description = "`client` names a device that no node has an address to search at (named by a network alone, or by a MAC recognized nowhere now)."),
-        (status = 422, body = Problem, description = "`client_id_device_unsupported`: `client` names a device recognized by client ID (the query log can't be read by such a name yet: its rows show the device's name, and the address each query came from); `client_id_given`: a client ID was given; `privacy_level`: `client` names a device and the query log's privacy level (2 and above) hides clients, where no row is named."),
+        (status = 422, body = Problem, description = "`client_id_device_unsupported`: `clientNot` with the name of a device recognized by client ID, or the device's history is too long to search by name (give a shorter time range); `client_id_given`: a client ID was given; `privacy_level`: `client` names a device and the query log's privacy level (2 and above) hides clients, where no row is named."),
         (status = 503, body = Problem, description = "The query log is off.")))]
 async fn queries(
     State(b): State<Shared>,
@@ -2759,22 +2792,24 @@ async fn queries(
         ("qtypeNot", p.qtype_not, "qtype", listed(p.qtype.as_ref())),
         ("rcodeNot", p.rcode_not, "rcode", listed(p.rcode.as_ref())),
     ])?;
-    // REQ: API-010, OBS-003, AGT-004 (ADR-218, condition 9; ADR-229, ADR-231) — the query log can't be
-    // searched by a device recognized by client ID's name yet (its rows show the name): refused with
-    // the reason, or `privacy_level` at level 2 and above. An ID names nothing. This check comes
-    // before the backend, which finds any other device by its name (ADR-229: all of its address keys).
-    // A group-restricted principal is told this only of a device `/clients` shows it: any other name
-    // answers as a string that is no device does, so the answer doesn't say that the device exists
-    // (the list is read only in that case).
+    // REQ: API-010, OBS-003, AGT-004 (ADR-218, condition 9; ADR-229, ADR-231, ADR-301) — a device
+    // recognized by client ID is searched by its name through each node's history, so only the
+    // refusals are made here: `privacy_level` at level 2 and above, `clientNot` (a negated search by
+    // such a name), and an ID, which names nothing. This check comes before the backend, which finds
+    // any other device by its name (ADR-229: all of its address keys). A group-restricted principal
+    // is told this only of a device `/clients` shows it: any other name answers as a string that is
+    // no device does, so the answer doesn't say that the device exists (the list is read only in that
+    // case).
+    let negated = p.client_not == Some(true);
     if let Some(c) = &p.client {
         match group {
-            None => client_ids::queries(b.as_ref(), c, None)?,
+            None => client_ids::queries(b.as_ref(), c, None, negated)?,
             Some(g) => {
                 let (bk, c) = (Arc::clone(&b), c.clone());
                 blocking(move || {
                     let list = || devices.clients();
                     let shown: &dyn Fn() -> Vec<model::ClientInfo> = &list;
-                    client_ids::queries(bk.as_ref(), &c, Some((g.as_str(), shown)))
+                    client_ids::queries(bk.as_ref(), &c, Some((g.as_str(), shown)), negated)
                 })
                 .await?;
             }
@@ -2995,36 +3030,80 @@ fn restricted_group(ext: &axum::http::Extensions) -> Option<String> {
         .and_then(|a| a.group.clone())
 }
 
+/// REQ: OBS-046 — the `lastSeen` query parameter of `GET /api/v1/clients`: `true` (the default) or
+/// `false`, and a 400 for anything else, as for the other boolean parameters.
+fn last_seen_param(query: Option<&str>) -> Result<bool, Problem> {
+    let mut wants = true;
+    for kv in query.unwrap_or_default().split('&') {
+        let (key, value) = kv.split_once('=').unwrap_or((kv, ""));
+        if key == "lastSeen" {
+            wants = match value {
+                "true" => true,
+                "false" => false,
+                _ => return Err(Problem::invalid("`lastSeen`: must be `true` or `false`")),
+            };
+        }
+    }
+    Ok(wants)
+}
+
 /// Configured clients (devices) and how they're recognized.
 ///
 /// Each device's name, the IPs, CIDRs, MACs, or client IDs that identify it, and its groups in
 /// priority order (the first group's settings apply). Unknown devices use the `default` group.
+///
+/// For a caller who may read the Last hour list (and not at query-log privacy level 2 and above)
+/// each device also says when it last asked: `lastSeen` (the latest query a node counted within 30
+/// days, over every node), and, when there is none, `lastSeenState` and `lastSeenSince` say why
+/// (none counted in 30 days, not known yet, nothing to count by). A caller who may not gets none
+/// of the three, which means hidden, not "never seen". `lastSeen=false` leaves them out and skips
+/// the cluster read behind them. `missingNodes` names the nodes that did not answer.
 #[utoipa::path(get, path = "/api/v1/clients", tag = "config",
+    params(("lastSeen" = Option<bool>, Query,
+        description = "`false`: leave out `lastSeen`, `lastSeenState` and `lastSeenSince`, and the cluster read behind them. `true` (the default) or `false`; any other value is a 400.")),
     responses((status = 200, body = Items<ClientInfo>, description = "The result.")))]
 async fn clients(
     State(b): State<Shared>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     ext: axum::http::Extensions,
 ) -> Result<impl IntoResponse, Problem> {
     // REQ: AGT-004 — a group-restricted agent sees its group's devices only.
     let group = restricted_group(&ext);
-    // REQ: CLU-004 (ADR-174) — both reads can wait for the cluster (a replica asks the primary
-    // for the version, and every node for the identities): off the runtime's worker, in one
-    // closure so they hold one pool thread.
-    let (version, items) = blocking(move || {
+    // REQ: OBS-046 (ADR-300) — the times go to whoever may read the Last hour list; for anyone else
+    // (and when the caller opts out) the cluster read behind them is not made.
+    // (Read from the raw query, so the one parameter needs no derived parser of its own: `true` or
+    // `false`, as for every boolean parameter; any other value is a 400.)
+    let wants = last_seen_param(query.as_deref())?;
+    let shows = wants
+        && auth::routes::principal(&ext).is_ok_and(|who| auth::agent::may_read_activity(&who));
+    // REQ: CLU-004 (ADR-174) — all the reads can wait for the cluster (a replica asks the primary
+    // for the version, and every node for the identities and the times): off the runtime's worker,
+    // in one closure so they hold one pool thread.
+    let (version, items, missing_nodes) = blocking(move || {
         // The config version for `If-Match` on writes (ADR-040).
         let version = b.config_version();
         let mut items = b.clients();
         if let Some(g) = &group {
             items.retain(|c| c.in_group(g));
         }
-        Ok((version, items))
+        // REQ: CLU-002 — every read of a node leaves the list of nodes that did not answer it,
+        // so the list is the union of what each read named (the last read alone would drop one
+        // that failed only the first).
+        let mut missing = b.missing_nodes();
+        if shows && let Some(act) = b.device_activity() {
+            missing.extend(b.missing_nodes());
+            missing.sort();
+            missing.dedup();
+            client_activity::apply(&mut items, &act, b.now_unix_seconds(), !missing.is_empty());
+        }
+        Ok((version, items, missing))
     })
     .await?;
     Ok((
         [(axum::http::header::ETAG, format!("\"{version}\""))],
         Json(Items {
-            missing_nodes: Vec::new(),
             items,
+            missing_nodes,
         }),
     ))
 }

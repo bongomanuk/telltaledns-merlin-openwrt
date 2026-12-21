@@ -45,12 +45,14 @@ heading = "Error responses"
 [[page]]
 file = "install-and-operate"
 title = "Installing and operating"
-description = "The container image, Raspberry Pi and Linux, moving in from Pi-hole or Technitium, updates, backups, the support package, reload and stop."
+description = "The container image, Raspberry Pi and Linux, Unraid and OpenWrt, moving in from Pi-hole or Technitium, updates, backups, the support package, reload and stop."
 order = 1
-moved = false
+moved = true
 sections = [
   "Container image",
   "Raspberry Pi and Linux",
+  "Unraid",
+  "OpenWrt",
   "Seeing real client IPs",
   "Moving from Pi-hole",
   "Moving from Technitium",
@@ -76,7 +78,7 @@ file = "encrypted-dns-and-upstreams"
 title = "Encrypted DNS, upstreams and DNSSEC"
 description = "Encrypted DNS for your devices, upstream servers and presets, recursive resolution, routing and DNSSEC validation."
 order = 3
-moved = false
+moved = true
 sections = [
   "Upstream presets",
   "Encrypted DNS for your devices (DoT, DoH, and DoQ)",
@@ -91,7 +93,7 @@ file = "how-queries-are-answered"
 title = "How queries are answered"
 description = "The path of a query, special names, who can query, the cache and what clients get when a query fails."
 order = 4
-moved = false
+moved = true
 sections = [
   "How a query is answered",
   "Special names",
@@ -106,33 +108,40 @@ file = "blocking"
 title = "Blocking and allowing"
 description = "Filter lists, quick rules, and finding out why a name was blocked."
 order = 5
-moved = false
+moved = true
 sections = ["Filter lists", "Quick rules", "Why was it blocked? (explain)"]
 
 [[page]]
 file = "devices-and-groups"
 title = "Devices, groups and local names"
-description = "Local records, groups of devices, per-group settings and naming the devices on your network."
+description = "Local records, groups of devices, per-group settings, when a device last asked and what it is."
 order = 6
-moved = false
-# The router sections ("Supported routers", "Names from your router", "Names devices announce (mDNS)")
-# are sub-sections of "Groups and devices" and go to their own page, `routers`, in a later step.
-sections = ["Local records", "Groups and devices"]
+moved = true
+# The sections that name devices (the router page's) were sub-sections of "Groups and devices" and went
+# up a level, so each is a section of its own; docs/index.py's EDITED list says so for --lossless.
+sections = ["Local records", "Groups and devices", "When did a device last ask?", "What is this device?"]
 
 [[page]]
 file = "routers"
-title = "Names from your router"
-description = "Reading device names from UniFi, OPNsense, MikroTik and FRITZ!Box routers, and mDNS."
+title = "Naming your devices"
+description = "Reading device names from UniFi, OPNsense, MikroTik and FRITZ!Box routers, dnsmasq leases, mDNS and reverse DNS, and naming devices in the UI."
 order = 7
-moved = false
-sections = []
+moved = true
+sections = [
+  "Supported routers",
+  "Names from your router (UniFi, OPNsense, MikroTik, FRITZ!Box)",
+  "Names from dnsmasq's lease file",
+  "Names devices announce (mDNS)",
+  "Names from reverse DNS",
+  "Naming devices in the UI",
+]
 
 [[page]]
 file = "cluster"
 title = "Running a cluster"
 description = "Clusters, failover and upgrading a cluster."
 order = 8
-moved = false
+moved = true
 sections = ["Clusters", "Upgrading from the cluster"]
 
 [[page]]
@@ -140,7 +149,7 @@ file = "safe-changes"
 title = "Changing things safely"
 description = "Trying a change against past traffic, staged rollouts, pinning a version, maintenance and failover drills."
 order = 9
-moved = false
+moved = true
 sections = [
   "Trying a change against yesterday's traffic",
   "Rolling a change out in stages",

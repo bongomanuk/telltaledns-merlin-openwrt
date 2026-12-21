@@ -687,10 +687,9 @@ pub struct QueryParams {
     /// a device in that group is found by its name. A device that no node has an address to search
     /// at (a network alone, or a MAC recognized nowhere now) is a 404; at query-log privacy level 2
     /// and above every device's name is a 422 (`privacy_level`). A device recognized by client ID
-    /// (keyed: an `id:` key and no wide network) can't be given by its name yet: that is refused
-    /// with the reason (`client_id_device_unsupported`; `privacy_level` at privacy level 2 and
-    /// above), and its rows show its name in `clientName` (`byClientId`) and the address the query
-    /// came from in `client`. A client ID itself is refused too (`client_id_given`).
+    /// (keyed: an `id:` key and no wide network) is searched by its name through each node's
+    /// history of the device list (`byClientId`); with `clientNot` it is refused
+    /// (`client_id_device_unsupported`). A client ID itself is refused too (`client_id_given`).
     pub client: Option<String>,
     /// Keep the rows from every client except `client`. Needs `client`. Default: false.
     pub client_not: Option<bool>,
@@ -726,7 +725,9 @@ pub struct QueryParams {
     /// `cluster` (default, every node), `site:<name>`, `node:<name or ID>`, or `node:local`
     /// (this node). Federated reads list nodes that didn't answer in `missingNodes`. A node's
     /// scope is that node's rows wherever they are kept: what a node in ship mode delivered to
-    /// another node is included, and what other nodes delivered to it is not (ADR-219).
+    /// another node is included, and what other nodes delivered to it is not (ADR-219). A site's
+    /// scope is the same over the nodes of the site, read in two steps (the nodes' own rows, then
+    /// what they delivered to the nodes that keep logs, ADR-303).
     pub scope: Option<String>,
     /// REQ: OBS-017 (ADR-110) — the query a trace ID names (32 hex digits, from an exemplar
     /// on `/metrics` or an exported trace). Replaces `from` and `to`.
@@ -825,6 +826,10 @@ pub struct QueryPage {
     /// are missing too, and the page is then empty.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub client_unresolved: bool,
+    /// REQ: OBS-003, AGT-006 (ADR-301) — a search by a client-ID device's name left out rows that
+    /// another node shipped to a node that answered. Merged across nodes with OR.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shipped_not_searched: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, ToSchema, Deserialize)]
@@ -1327,6 +1332,133 @@ pub struct ClientInfo {
     /// has it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<DeviceIdentity>,
+    /// REQ: OBS-046 (ADR-300) — the latest query this device made that a node counted, within the
+    /// last 30 days (RFC 3339; the latest over the nodes). It is in `GET /api/v1/clients` only,
+    /// for a caller who may read the Last hour list and not at query-log privacy level 2 and above:
+    /// without it, with no `lastSeenState` either, the answer is hidden from the caller, not
+    /// "never seen". A query left out of the statistics (an exclusion, a probe, an event dropped
+    /// under overload) is not counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = "2026-12-19T08:30:00Z")]
+    pub last_seen: Option<String>,
+    /// REQ: OBS-046 (ADR-300) — why `lastSeen` is absent, when the caller may see it: no counted
+    /// query in 30 days, or not known (yet), or nothing to count by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_state: Option<LastSeenState>,
+    /// REQ: OBS-046 (ADR-300) — with `incomplete`: when counting began (RFC 3339), because the
+    /// node counts from its start and has not counted 30 days yet; absent when a node did not
+    /// answer or cannot say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = "2026-12-19T08:30:00Z")]
+    pub last_seen_since: Option<String>,
+}
+
+/// REQ: OBS-046 (ADR-300) — why a device has no `lastSeen`. `none_in_30_days`: every node answered
+/// and none counted a query of the device in 30 days. `incomplete`: not known (a node counted for
+/// less than 30 days, did not answer, or cannot say). `not_applicable`: the device is matched by a
+/// network only, or has nothing to count by. `mac_not_recognized`: the device is named by its MAC
+/// only, and no address recognizes that MAC now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub enum LastSeenState {
+    /// Every node answered and has counted for 30 days or more, and none counted a query of this
+    /// device in that time.
+    #[serde(rename = "none_in_30_days")]
+    NoneIn30Days,
+    /// Not known: a node counted for less than 30 days (`lastSeenSince` says when counting
+    /// began), did not answer, or cannot say (privacy level 2 and above).
+    #[serde(rename = "incomplete")]
+    Incomplete,
+    /// The device is matched by a network only, or has nothing to count by.
+    #[serde(rename = "not_applicable")]
+    NotApplicable,
+    /// The device is named by its MAC only, and no address recognizes that MAC now.
+    #[serde(rename = "mac_not_recognized")]
+    MacNotRecognized,
+}
+
+/// REQ: OBS-046 (ADR-300) — what one node can count a device by (peer wire only; sent as a number
+/// so the read needs no derived (de)serialiser of its own).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CountBasis {
+    /// A client-ID key, or an address the device is looked up at.
+    Counted,
+    /// Named by a MAC that no address recognizes now.
+    MacNotRecognized,
+    /// Matched by a network only.
+    NotApplicable,
+}
+
+impl CountBasis {
+    fn code(self) -> u8 {
+        match self {
+            Self::Counted => 0,
+            Self::MacNotRecognized => 1,
+            Self::NotApplicable => 2,
+        }
+    }
+    /// An unknown code (a newer node) counts as nothing to count by.
+    fn from_code(c: u8) -> Self {
+        match c {
+            0 => Self::Counted,
+            1 => Self::MacNotRecognized,
+            _ => Self::NotApplicable,
+        }
+    }
+}
+
+/// REQ: OBS-046 (ADR-300) — one device's latest counted query on one node (peer wire only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceTime {
+    pub name: String,
+    /// Unix seconds of the latest counted query within 30 days; `0`: none.
+    pub last_seen_unix_seconds: u64,
+    pub basis: CountBasis,
+}
+
+/// The wire form of [`DeviceActivity`]: `(since, incomplete, [(name, last seen, basis code)])`, a
+/// tuple of standard types, so no (de)serialiser is derived for the three structs of this read.
+type ActivityWire = (u64, bool, Vec<(String, u64, u8)>);
+
+/// REQ: OBS-046 (ADR-300) — what a node knows of its devices' last queries, for the cluster read
+/// `GET /api/v1/clients` merges (peer wire only, never in the API's schema).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "ActivityWire", into = "ActivityWire")]
+pub struct DeviceActivity {
+    /// The Unix second from which the node's times are complete (`0`: not known).
+    pub since_unix_seconds: u64,
+    /// Set by the merge: some node held back or counted for less than the others.
+    pub incomplete: bool,
+    pub devices: Vec<DeviceTime>,
+}
+
+impl From<ActivityWire> for DeviceActivity {
+    fn from((since_unix_seconds, incomplete, devices): ActivityWire) -> Self {
+        Self {
+            since_unix_seconds,
+            incomplete,
+            devices: devices
+                .into_iter()
+                .map(|(name, last_seen_unix_seconds, basis)| DeviceTime {
+                    name,
+                    last_seen_unix_seconds,
+                    basis: CountBasis::from_code(basis),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<DeviceActivity> for ActivityWire {
+    fn from(a: DeviceActivity) -> Self {
+        (
+            a.since_unix_seconds,
+            a.incomplete,
+            a.devices
+                .into_iter()
+                .map(|d| (d.name, d.last_seen_unix_seconds, d.basis.code()))
+                .collect(),
+        )
+    }
 }
 
 /// REQ: FLT-005 (ADR-220) — the groups a device gets at one site: the one a node of that site

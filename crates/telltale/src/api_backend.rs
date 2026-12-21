@@ -3,7 +3,7 @@
 //! nothing here sits on the query path.
 
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -966,7 +966,49 @@ fn stale_days(
 /// REQ: FLT-017 — most pod addresses one workload's query-log search covers.
 const MAX_WORKLOAD_ADDRESSES: usize = 64;
 
-fn qlog_filter(q: &QueryParams, from_us: u64, to_us: u64) -> Result<qlog::Filter, Problem> {
+#[cfg(test)]
+thread_local! {
+    /// REQ: AGT-004, OBS-003 (ADR-301) — how many query-log directories [`ApiBackend::search_dir`]
+    /// opened on this thread: a test counts them to show that a name the caller is not shown reads
+    /// no segment (so how long the answer takes says nothing about whether the device exists).
+    pub(crate) static SEARCH_DIR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// REQ: CLU-007 (ADR-303) — how many times [`ApiBackend::known_sites`] read the member list and the
+    /// registry on this thread: a test counts them to show that one read of delivered logs reads them
+    /// once, however many directories there are.
+    pub(crate) static SITE_MAPS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// REQ: CLU-007 (ADR-303) — node ID to site, as the cluster knows it now: built once for a read.
+pub(crate) type Sites = std::collections::HashMap<String, String>;
+
+/// A cluster node's site (else its ID), for labelling shipped rows.
+fn site_of(sites: &Sites, id: &str) -> String {
+    sites.get(id).cloned().unwrap_or_else(|| id.to_owned())
+}
+
+/// REQ: CLU-007 (ADR-303) — whether the logs node `id` delivered here (to `dir`) belong to `site`: the
+/// cluster's membership and registry as they are now say so (a node that moved takes its history with
+/// it); for a node they no longer list, the site this node noted when it stored the node's last parts.
+/// Never a value the sender put in its data.
+fn in_site(sites: &Sites, id: &str, dir: &Path, site: &str) -> bool {
+    match sites.get(id) {
+        Some(s) => s == site,
+        None => crate::ship::marked_site(dir).as_deref() == Some(site),
+    }
+}
+
+/// The query-log filter of `q`; without `with_client`, `client` is left to the caller (a device's
+/// name or a workload is not an address).
+fn qlog_filter(
+    q: &QueryParams,
+    from_us: u64,
+    to_us: u64,
+    with_client: bool,
+) -> Result<qlog::Filter, Problem> {
     let name = q
         .name
         .clone()
@@ -977,7 +1019,7 @@ fn qlog_filter(q: &QueryParams, from_us: u64, to_us: u64) -> Result<qlog::Filter
             NameMatch::Glob => qlog::NameMatch::Glob(n),
             NameMatch::Regex => qlog::NameMatch::Regex(n),
         });
-    let client_ip = match &q.client {
+    let client_ip = match q.client.as_ref().filter(|_| with_client) {
         None => None,
         Some(c) => Some(mapped(c.parse::<IpAddr>().map_err(|_| {
             Problem::invalid(format!(
@@ -1210,9 +1252,7 @@ impl ApiBackend {
         let Some((keys, truncated)) = self.device_search(name, q.group.as_deref())? else {
             return Ok(None);
         };
-        let mut plain = q.clone();
-        plain.client = None;
-        let mut filter = qlog_filter(&plain, from_us, to_us)?;
+        let mut filter = qlog_filter(q, from_us, to_us, false)?;
         filter.client_any = keys;
         Ok(Some((filter, truncated)))
     }
@@ -1343,6 +1383,32 @@ impl ApiBackend {
         truncated
     }
 
+    /// REQ: CLU-007 — query logs other nodes shipped here are searched too (ADR-055): all of them,
+    /// none (this node's own rows), one node's (that node's rows kept here), or (ADR-303) those of
+    /// the nodes of one site.
+    ///
+    /// The member list and the registry are read once for the whole read (the second value), however
+    /// many directories there are, and only when there is a directory.
+    fn shipped_dirs_for(&self, data_dir: &str, logs: Logs<'_>) -> (Vec<(String, PathBuf)>, Sites) {
+        if matches!(logs, Logs::Own) {
+            return (Vec::new(), Sites::new());
+        }
+        let all = crate::ship::shipped_dirs(data_dir);
+        if all.is_empty() {
+            return (all, Sites::new());
+        }
+        let sites = self.known_sites();
+        let dirs = match logs {
+            Logs::All | Logs::Own => all,
+            Logs::ShippedFrom(node) => all.into_iter().filter(|(id, _)| id == node).collect(),
+            Logs::ShippedSite(site) => all
+                .into_iter()
+                .filter(|(id, dir)| in_site(&sites, id, dir, site))
+                .collect(),
+        };
+        (dirs, sites)
+    }
+
     /// A page of this node's query logs: `logs` says which (REQ: CLU-007, ADR-055; OBS-028,
     /// ADR-219).
     fn search_logs(
@@ -1354,17 +1420,9 @@ impl ApiBackend {
         logs: Logs<'_>,
     ) -> Result<QueryPage, Problem> {
         let data_dir = self.src.config.load().node.data_dir.to_string();
-        // REQ: CLU-007 — query logs other nodes shipped here are searched too (ADR-055): all of
-        // them, none (this node's own rows), or one node's (that node's rows kept here).
-        let shipped = match logs {
-            Logs::All => crate::ship::shipped_dirs(&data_dir),
-            Logs::Own => Vec::new(),
-            Logs::ShippedFrom(node) => crate::ship::shipped_dirs(&data_dir)
-                .into_iter()
-                .filter(|(id, _)| id == node)
-                .collect(),
-        };
-        if matches!(logs, Logs::ShippedFrom(_)) && shipped.is_empty() {
+        let (shipped, sites) = self.shipped_dirs_for(&data_dir, logs);
+        let delivered = matches!(logs, Logs::ShippedFrom(_) | Logs::ShippedSite(_));
+        if delivered && shipped.is_empty() {
             // It shipped nothing here: nothing to read, and nothing missing.
             return Ok(QueryPage::default());
         }
@@ -1381,6 +1439,23 @@ impl ApiBackend {
             .client
             .as_deref()
             .and_then(|c| crate::kubernetes::workload_ref(c, &self.src.pipeline.workloads.load()));
+        // REQ: OBS-001, OBS-003, AGT-004 (ADR-301) — `client` may name a device recognized by client
+        // ID in this node's list (in `group`, when one is given): this node's own rows, through its
+        // history of the device list.
+        if workload.is_none()
+            && let Some(name) = q.client.as_deref()
+        {
+            let names = self.id_names();
+            if self.keyed_in_group(&names, name, q.group.as_deref()) {
+                return self.search_by_client_id(
+                    q,
+                    (name, names),
+                    (from_us, to_us, limit),
+                    &data_dir,
+                    (delivered, !shipped.is_empty()),
+                );
+            }
+        }
         // REQ: OBS-003, OBS-025, AGT-004 (ADR-229) — `client` may name a configured device: the
         // search covers every address it is looked up at (up to `MAX_DEVICE_ADDRESSES`).
         let device = match &workload {
@@ -1390,12 +1465,8 @@ impl ApiBackend {
         let unresolved = device.as_ref().is_some_and(|d| d.0.client_any.is_empty());
         let (mut filter, mut client_truncated) = match (device, &workload) {
             (Some(found), _) => found,
-            (None, Some(_)) => {
-                let mut plain = q.clone();
-                plain.client = None;
-                (qlog_filter(&plain, from_us, to_us)?, false)
-            }
-            (None, None) => (qlog_filter(q, from_us, to_us)?, false),
+            (None, Some(_)) => (qlog_filter(q, from_us, to_us, false)?, false),
+            (None, None) => (qlog_filter(q, from_us, to_us, true)?, false),
         };
         if let Some(text) = &workload {
             client_truncated = self.workload_addresses(text, from_us, to_us, &mut filter);
@@ -1425,12 +1496,24 @@ impl ApiBackend {
                     return Ok(QueryPage::default());
                 };
                 // Another node's rows: never named by this node's history (ADR-231).
-                self.search_dir(&d, &filter, limit, plain_cursor()?, None, false)?
+                self.search_dir(&d, &filter, limit, plain_cursor()?, None, None)?
+            }
+            // REQ: CLU-007 (ADR-303) — what the site's nodes delivered here, one directory at a time
+            // folded into one page (the asker keeps its own end for it: no cursor of ours).
+            Logs::ShippedSite(_) => {
+                self.search_site_dirs(&filter, limit, shipped, &sites, SHIPPED_SITE_BUDGET)?
             }
             _ if shipped.is_empty() => {
-                self.search_dir(&dir, &filter, limit, plain_cursor()?, None, true)?
+                let rows = self.own_row_names();
+                self.search_dir(&dir, &filter, limit, plain_cursor()?, None, rows.as_ref())?
             }
-            _ => self.search_with_shipped(&filter, limit, q.cursor.as_deref(), dir, shipped)?,
+            _ => self.search_with_shipped(
+                &filter,
+                limit,
+                q.cursor.as_deref(),
+                (dir, shipped),
+                &sites,
+            )?,
         };
         page.client_truncated = client_truncated;
         // REQ: FLT-017 — an address another workload held at the row's time isn't this one's.
@@ -1450,9 +1533,133 @@ impl ApiBackend {
         Ok(page)
     }
 
-    /// One query-log directory, as an API page. `node` labels its rows (shipped logs). `own`: it is
-    /// this node's own `qlog/`, whose rows this node's history can name (REQ: OBS-001, API-010;
-    /// ADR-231); `node` isn't the signal, a log shipped here is read unlabelled too.
+    /// REQ: CLU-007, OBS-028, CLU-004 (ADR-303) — the rows the nodes of a site delivered here, newest
+    /// first: each directory is read in turn and folded into one page of `limit` rows (two pages in
+    /// memory, however many directories), labelled with the sender's site and never named by this
+    /// node's history (ADR-231). Past `budget` between two directories the read is refused, so the
+    /// asker lists this node as missing instead of showing a page that leaves some out.
+    pub(crate) fn search_site_dirs(
+        &self,
+        filter: &qlog::Filter,
+        limit: usize,
+        dirs: Vec<(String, std::path::PathBuf)>,
+        sites: &Sites,
+        budget: std::time::Duration,
+    ) -> Result<QueryPage, Problem> {
+        let started = std::time::Instant::now();
+        let mut folded = QueryPage::default();
+        for (i, (id, dir)) in dirs.into_iter().enumerate() {
+            if i > 0 && started.elapsed() > budget {
+                return Err(
+                    Problem::unavailable("too many delivered query logs to read in time")
+                        .hint("Give a shorter time range."),
+                );
+            }
+            let label = site_of(sites, &id);
+            let page = self.search_dir(&dir, filter, limit, None, Some(label.as_str()), None)?;
+            folded.items.extend(page.items);
+            folded
+                .items
+                .sort_by_key(|r| std::cmp::Reverse(r.ts_unix_micros));
+            folded.items.truncate(limit);
+            folded.scanned.segments += page.scanned.segments;
+            folded.scanned.blocks_read += page.scanned.blocks_read;
+            folded.scanned.blocks_total += page.scanned.blocks_total;
+            folded.scanned.rows_scanned += page.scanned.rows_scanned;
+        }
+        Ok(folded)
+    }
+
+    /// REQ: OBS-001, OBS-003, AGT-004, CLU-004 (ADR-301) — a search of this node's own query log by
+    /// the name of a device recognized by client ID: the rows this node's history names as the device
+    /// (a [`qlog::ClientSpans`] filter built from the history and the list in force, which also name
+    /// the rows of the page), never the address its rows came from, and never a log another node
+    /// shipped here (those rows are named by the node that wrote them, ADR-231): `shipped_present` says
+    /// some are kept here, and the page says they were not searched. `at` is (from, to, limit);
+    /// `shipped_only` is a read of one node's shipped copy, which holds nothing by this name.
+    fn search_by_client_id(
+        &self,
+        q: &QueryParams,
+        (name, names): (&str, crate::client_ids::Names),
+        at: (u64, u64, usize),
+        data_dir: &str,
+        (shipped_only, shipped_present): (bool, bool),
+    ) -> Result<QueryPage, Problem> {
+        let (from_us, to_us, limit) = at;
+        let privacy = self.src.config.load().telemetry.qlog.privacy_level;
+        // REQ: OBS-003, OBS-009 (ADR-231) — at level 2 and above no row is named: a page of no rows
+        // would read as "no queries".
+        if privacy >= 2 {
+            return Err(telltale_api::client_ids::privacy_refused(privacy));
+        }
+        if q.client_not == Some(true) {
+            return Err(telltale_api::client_ids::query_log_negated_refused());
+        }
+        let page = QueryPage {
+            shipped_not_searched: shipped_present,
+            ..QueryPage::default()
+        };
+        // A node's shipped copy holds nothing by this name; no history names no row.
+        let rows = crate::client_ids::RowNames::with(&self.src.client_history, names, privacy);
+        let (false, Some(rows)) = (shipped_only, rows) else {
+            return Ok(page);
+        };
+        let spans = rows
+            .device_spans(name, (from_us, to_us))
+            .map_err(|_| telltale_api::client_ids::history_too_long_refused())?;
+        let mut filter = qlog_filter(q, from_us, to_us, false)?;
+        filter.client_spans = Some(spans);
+        if let Some(g) = &q.group {
+            filter.group = Some(self.group_index(g)?);
+        }
+        // A federated cursor ("fed:") is not one of this search: it only reads this node's own log.
+        let cursor = match &q.cursor {
+            None => None,
+            Some(c) => Some(qlog::Cursor::decode(c).ok_or_else(bad_cursor)?),
+        };
+        let dir = Path::new(data_dir).join("qlog");
+        let mut page = self.search_dir(&dir, &filter, limit, cursor, None, Some(&rows))?;
+        page.shipped_not_searched = shipped_present;
+        Ok(page)
+    }
+
+    /// REQ: OBS-003, CLU-002, AGT-004 (ADR-301) — whether `client` names a device recognized by client
+    /// ID in `names` (and, with `group`, in that group). An address or an ID names none.
+    fn keyed_in_group(
+        &self,
+        names: &crate::client_ids::Names,
+        client: &str,
+        group: Option<&str>,
+    ) -> bool {
+        if client.trim().parse::<IpAddr>().is_ok() || crate::client_ids::is_id_value(client) {
+            return false;
+        }
+        let Some((_, name)) = names.device(client) else {
+            return false;
+        };
+        let Some(g) = group else {
+            return true;
+        };
+        let cfg = self.src.config.load();
+        cfg.client
+            .iter()
+            .find(|c| c.name.as_str() == name)
+            .is_some_and(|c| device_in_group(&self.src.pipeline.current().policy.clients, c, g))
+    }
+
+    /// REQ: OBS-001, API-010 (ADR-231) — what names this node's own rows now (its history and the
+    /// device list in force), or nothing.
+    fn own_row_names(&self) -> Option<crate::client_ids::RowNames> {
+        crate::client_ids::RowNames::of(
+            &self.src.client_history,
+            &self.src.pipeline.current().policy.clients,
+            self.src.config.load().telemetry.qlog.privacy_level,
+        )
+    }
+
+    /// One query-log directory, as an API page. `node` labels its rows (shipped logs). `row_names`:
+    /// what names the rows of this node's own `qlog/` by its history (REQ: OBS-001, API-010; ADR-231);
+    /// `node` isn't the signal, a log shipped here is read unlabelled too, and has none.
     fn search_dir(
         &self,
         dir: &Path,
@@ -1460,14 +1667,30 @@ impl ApiBackend {
         limit: usize,
         cursor: Option<qlog::Cursor>,
         node: Option<&str>,
-        own: bool,
+        row_names: Option<&crate::client_ids::RowNames>,
     ) -> Result<QueryPage, Problem> {
+        #[cfg(test)]
+        SEARCH_DIR_CALLS.with(|n| n.set(n.get() + 1));
         let opts = qlog::Options {
             threads: std::thread::available_parallelism().map_or(1, |n| n.get().min(4)),
             on_thread_start: Some(telltale_net::background_thread),
         };
         let page = qlog::search_with(dir, filter, limit, cursor, &opts)
             .map_err(|e| Problem::internal(format!("query log: {e}")))?;
+        let scanned = ScanStats {
+            segments: page.stats.segments,
+            blocks_read: page.stats.blocks_read,
+            blocks_total: page.stats.blocks_total,
+            rows_scanned: page.stats.rows_scanned,
+        };
+        // REQ: CLU-007 (ADR-303) — a directory with no row in range needs none of the names below.
+        if page.rows.is_empty() {
+            return Ok(QueryPage {
+                next_cursor: page.next.map(|c| c.encode()),
+                scanned,
+                ..QueryPage::default()
+            });
+        }
         let lists = self.list_names();
         let policy = &self.src.pipeline.current().policy;
         let groups = policy.clients.groups();
@@ -1476,25 +1699,14 @@ impl ApiBackend {
         // REQ: OBS-001, OBS-003, API-010 (ADR-231) — a row of this node's own log is named by the device
         // its `client_ref` was at its time (this node's history), then by that device's current name;
         // `client` stays the address the query came from. Not for a log shipped here, and not at privacy
-        // level 2 and above.
-        let row_names = if own && !page.rows.is_empty() {
-            crate::client_ids::RowNames::of(
-                &self.src.client_history,
-                &policy.clients,
-                self.src.config.load().telemetry.qlog.privacy_level,
-            )
-        } else {
-            None
-        };
+        // level 2 and above (`row_names` is then `None`).
         let upstreams = crate::rollups::upstream_names(&self.src.pipeline);
         let items = page
             .rows
             .iter()
             .map(|r| {
                 let (list, rule) = rule_labels(r.rule, &lists, &quick, &schedules);
-                let device = row_names
-                    .as_ref()
-                    .and_then(|n| n.name(r.client_ref, r.ts_us));
+                let device = row_names.and_then(|n| n.name(r.client_ref, r.ts_us));
                 // REQ: OBS-001, OBS-003 (ADR-244) — resolve the winning upstream ID to its name.
                 let upstream = upstreams
                     .get(usize::from(r.upstream))
@@ -1530,15 +1742,11 @@ impl ApiBackend {
         Ok(QueryPage {
             items,
             next_cursor: page.next.map(|c| c.encode()),
-            scanned: ScanStats {
-                segments: page.stats.segments,
-                blocks_read: page.stats.blocks_read,
-                blocks_total: page.stats.blocks_total,
-                rows_scanned: page.stats.rows_scanned,
-            },
+            scanned,
             missing_nodes: Vec::new(),
             client_truncated: false,
             client_unresolved: false,
+            shipped_not_searched: false,
         })
     }
 
@@ -1663,8 +1871,8 @@ impl ApiBackend {
         filter: &qlog::Filter,
         limit: usize,
         cursor: Option<&str>,
-        own: std::path::PathBuf,
-        shipped: Vec<(String, std::path::PathBuf)>,
+        (own, shipped): (std::path::PathBuf, Vec<(String, std::path::PathBuf)>),
+        sites: &Sites,
     ) -> Result<QueryPage, Problem> {
         use telltale_api::federation::{self, Bounds, NodePage};
         let prev: Bounds = match cursor {
@@ -1673,7 +1881,7 @@ impl ApiBackend {
         };
         let mut sources = vec![("self".to_owned(), own, None)];
         for (id, dir) in shipped {
-            let label = self.site_of(&id);
+            let label = site_of(sites, &id);
             sources.push((format!("shipped:{id}"), dir, Some(label)));
         }
         let mut pages = Vec::new();
@@ -1684,7 +1892,8 @@ impl ApiBackend {
             let mut f = filter.clone();
             f.to_us = to;
             // The first source is this node's own log; the others were shipped here (ADR-231).
-            let page = self.search_dir(&dir, &f, limit, None, label.as_deref(), key == "self")?;
+            let rows = (key == "self").then(|| self.own_row_names()).flatten();
+            let page = self.search_dir(&dir, &f, limit, None, label.as_deref(), rows.as_ref())?;
             pages.push(NodePage {
                 node: key,
                 label: self.own_site(),
@@ -1695,25 +1904,27 @@ impl ApiBackend {
         Ok(federation::merge_queries(pages, limit, &prev, filter.to_us))
     }
 
-    /// A cluster node's site (else its ID), for labelling shipped rows.
-    fn site_of(&self, id: &str) -> String {
-        let Some(c) = &self.src.cluster else {
-            return id.to_owned();
+    /// REQ: CLU-007 (ADR-303) — every cluster node's site as the cluster knows it now: its member
+    /// record, else its registry record. One read of the member list and of the registry file, for
+    /// one read of delivered logs.
+    pub(crate) fn known_sites(&self) -> Sites {
+        #[cfg(test)]
+        SITE_MAPS_BUILT.with(|n| n.set(n.get() + 1));
+        let Some(c) = self.src.cluster.as_ref() else {
+            return Sites::new();
         };
-        c.members()
+        let mut sites: Sites = c
+            .members()
             .into_iter()
-            .find(|m| m.node_id == id)
-            .map(|m| m.site)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                c.identity
-                    .registry()
-                    .into_iter()
-                    .find(|n| n.node_id == id)
-                    .map(|n| n.site)
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_else(|| id.to_owned())
+            .filter(|m| !m.site.is_empty())
+            .map(|m| (m.node_id, m.site))
+            .collect();
+        for n in c.identity.registry() {
+            if !n.site.is_empty() {
+                sites.entry(n.node_id).or_insert(n.site);
+            }
+        }
+        sites
     }
 
     /// This node's own site (else its ID; empty outside a cluster).
@@ -1738,7 +1949,13 @@ enum Logs<'a> {
     Own,
     /// Only the log node `.0` (its ID) shipped here.
     ShippedFrom(&'a str),
+    /// REQ: CLU-007 (ADR-303) — only the logs the nodes of site `.0` delivered here.
+    ShippedSite(&'a str),
 }
+
+/// REQ: CLU-007, CLU-004 (ADR-303) — how long a keeper reads the directories of one site's delivered
+/// logs, between two directories, before it refuses the read.
+const SHIPPED_SITE_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
 
 fn bad_cursor() -> Problem {
     Problem::invalid("`cursor`: not a cursor from this API")
@@ -2864,7 +3081,11 @@ impl Backend for ApiBackend {
     ) -> Result<QueryPage, Problem> {
         // REQ: OBS-028, CLU-007 (ADR-219) — `node:local` is this node's own rows, not what other
         // nodes shipped here (the node asking for a node's rows reads those where they are kept).
-        let logs = if q.scope.as_deref() == Some("node:local") {
+        // REQ: CLU-007 (ADR-303) — and so is a site's: its nodes answer their own rows, and the nodes
+        // that keep delivered logs answer what the site delivered (`shipped_site_queries`).
+        let logs = if q.scope.as_deref() == Some("node:local")
+            || q.scope.as_deref().is_some_and(|s| s.starts_with("site:"))
+        {
             Logs::Own
         } else {
             Logs::All
@@ -2882,6 +3103,18 @@ impl Backend for ApiBackend {
         limit: usize,
     ) -> Result<QueryPage, Problem> {
         self.search_logs(q, from_us, to_us, limit, Logs::ShippedFrom(node))
+    }
+
+    // REQ: CLU-007, OBS-028 (ADR-303) — only what the nodes of `site` delivered here.
+    fn shipped_site_queries(
+        &self,
+        site: &str,
+        q: &QueryParams,
+        from_us: u64,
+        to_us: u64,
+        limit: usize,
+    ) -> Result<QueryPage, Problem> {
+        self.search_logs(q, from_us, to_us, limit, Logs::ShippedSite(site))
     }
 
     #[allow(clippy::too_many_lines)] // the explanation's fields, one by one
@@ -3280,6 +3513,66 @@ impl Backend for ApiBackend {
         out
     }
 
+    // REQ: OBS-046 (ADR-300) — each configured device's latest query this node counted within 30
+    // days, and what it can count the device by. `None` at query-log privacy level 2 and above (no
+    // client is recorded there, the hub's level is the one the drain uses). The counter is read
+    // under the key of the device's name for every device (a device that gains or loses an ID
+    // keeps its history), the seen table under each of its single addresses, or, for a device
+    // named only by a MAC, under the addresses where the MAC table recognizes it now; the lookups
+    // come first (one pass over the MAC table), then one lock of the aggregates for all devices.
+    fn device_activity(&self) -> Option<telltale_api::model::DeviceActivity> {
+        use telltale_api::model::{CountBasis, DeviceActivity, DeviceTime};
+        let telemetry = &self.src.pipeline.telemetry;
+        if telemetry.privacy() >= 2 {
+            return None;
+        }
+        let now = self.now_unix_seconds();
+        let floor = now.saturating_sub(telltale_telemetry::seen::EXPIRY_S);
+        let cfg = self.src.config.load();
+        let lookup = DeviceLookup::new(&self.src, cfg.client.iter());
+        let looked: Vec<Vec<[u8; 16]>> = cfg.client.iter().map(|c| lookup.keys(c)).collect();
+        let agg = telemetry.aggregates();
+        let seen = agg.seen();
+        let devices = cfg
+            .client
+            .iter()
+            .zip(&looked)
+            .map(|(c, addresses)| {
+                let counted = seen
+                    .devices
+                    .get(&telltale_telemetry::client_id::key(c.name.as_str()))
+                    .copied()
+                    .into_iter()
+                    .chain(
+                        addresses
+                            .iter()
+                            .filter_map(|a| seen.clients.get(a).map(|e| e.last_s)),
+                    )
+                    .max()
+                    .unwrap_or(0);
+                let basis = if telltale_config::client_id_keyed(c) || !addresses.is_empty() {
+                    CountBasis::Counted
+                } else if device_macs(c).next().is_some() {
+                    CountBasis::MacNotRecognized
+                } else {
+                    CountBasis::NotApplicable
+                };
+                DeviceTime {
+                    name: c.name.to_string(),
+                    // A time older than 30 days is no time; one after now (a clock that was set
+                    // back) is now.
+                    last_seen_unix_seconds: if counted < floor { 0 } else { counted.min(now) },
+                    basis,
+                }
+            })
+            .collect();
+        Some(DeviceActivity {
+            since_unix_seconds: seen.since_s,
+            incomplete: false,
+            devices,
+        })
+    }
+
     // REQ: OBS-025 (T13.3)
     fn identities(&self) -> Vec<telltale_api::model::DeviceIdentity> {
         self.src.identify.list()
@@ -3391,6 +3684,13 @@ impl Backend for ApiBackend {
         self.id_names()
             .device(client)
             .map(|(k, n)| (IpAddr::V6(std::net::Ipv6Addr::from(k)), n.to_owned()))
+    }
+
+    // REQ: OBS-003, CLU-002 (ADR-301) — a search by the name of a device recognized by client ID in
+    // THIS node's list (and, with `group`, in that group): the answer comes from the node's own rows
+    // through its own history.
+    fn searches_by_client_id(&self, client: &str, group: Option<&str>) -> bool {
+        self.workload(client).is_none() && self.keyed_in_group(&self.id_names(), client, group)
     }
 
     fn kubernetes_workloads(&self) -> Result<Vec<telltale_api::model::WorkloadInfo>, Problem> {
@@ -5573,6 +5873,9 @@ fn client_info(
         groups_by_site: Vec::new(),
         kind: c.kind.map(|k| k.as_str().to_owned()),
         identity: None,
+        last_seen: None,
+        last_seen_state: None,
+        last_seen_since: None,
     }
 }
 
@@ -11920,6 +12223,17 @@ mod site_write_tests;
 #[cfg(test)]
 #[path = "api_backend_client_rows_tests.rs"]
 mod client_rows_tests;
+
+// REQ: OBS-001, OBS-003, API-010, AGT-004 (ADR-301) — `GET /queries?client=<name>` of a device
+// recognized by client ID: exactly the rows this node's own log names as it, through its history.
+#[cfg(test)]
+#[path = "api_backend_device_search_tests.rs"]
+mod device_search_tests;
+
+// REQ: OBS-046 (ADR-300) — when each configured device last asked, as this node counted it.
+#[cfg(test)]
+#[path = "api_backend_last_seen_tests.rs"]
+mod last_seen_tests;
 
 // REQ: T8.2 (issue 150) — what a node accepts when a DHCP server pushes its leases.
 #[cfg(test)]

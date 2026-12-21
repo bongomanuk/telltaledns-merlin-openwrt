@@ -123,9 +123,9 @@ pub enum Code {
     /// REQ: API-010 (ADR-218) — a `client` given as a client ID (`id:…`): a device recognized by
     /// client ID is given by its name. The same answer whether or not a device has that ID.
     ClientIdGiven,
-    /// REQ: API-010, OBS-034 (ADR-218) — a read from the query log for a device recognized by
-    /// client ID: the query log can't be read by such a device's name yet (its rows show the name, and
-    /// the address each query came from).
+    /// REQ: API-010, OBS-034 (ADR-218; ADR-301) — a read for a device recognized by client ID that
+    /// the query log can't answer by its name: its day, flow, timeline, live view and explain, and a
+    /// negated search (`clientNot`). `GET /queries` otherwise searches by the name (ADR-301).
     ClientIdDeviceUnsupported,
     /// REQ: AGT-001, API-002 (ADR-298) — a write to the node's state database was refused because
     /// the volume that holds the data directory is full, or the directory can't be written (507).

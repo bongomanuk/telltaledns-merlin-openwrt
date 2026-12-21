@@ -17,10 +17,14 @@ use std::path::{Path, PathBuf};
 
 pub use failing::{Cause, Failing};
 pub use search::{
-    Cursor, Estimate, Filter, NameMatch, Not, Options, Page, Row, SearchStats, estimate, search,
-    search_with,
+    ClientPiece, ClientSpans, Cursor, Estimate, Filter, MAX_PIECES, NameMatch, Not, Options, Page,
+    Row, SearchStats, TooManyPieces, estimate, search, search_with,
 };
 pub use writer::{Builder, Settings, Stats, hidden_name};
+
+/// REQ: CLU-007 (ADR-303) — the file in a delivered node's directory (`qlog-nodes/<node ID>/`) that
+/// names the site the receiving node knew it in. The sweep removes it with the empty directory.
+pub const SITE_MARKER: &str = ".site";
 
 /// Identifies a segment file. Orders oldest first (hour, then node, then part).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -156,6 +160,8 @@ fn list(dir: &Path, follow_links: bool) -> io::Result<Vec<(SegmentId, PathBuf)>>
     Ok(out)
 }
 
+#[cfg(test)]
+mod client_spans_tests;
 #[cfg(test)]
 mod sweep_tests;
 #[cfg(test)]

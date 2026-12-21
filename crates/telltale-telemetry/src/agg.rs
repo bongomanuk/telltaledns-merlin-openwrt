@@ -1045,6 +1045,10 @@ impl Aggregates {
         if level >= 2 {
             self.clients.hide_through(now_s / crate::last_hour::SLOT_S);
             self.clients.forget();
+            // REQ: OBS-046 (ADR-300) — no client is recorded at this level, so the per-device times
+            // are complete only from when the level is lowered: the count restarts at every tick
+            // here (a stored time is kept, and hidden on read).
+            self.seen.since_s = now_s;
             return;
         }
         self.clients.close(&self.last_hour, now_s, key, dropped);
@@ -1065,6 +1069,13 @@ impl Aggregates {
     /// slot it is in may be missing the clients stamped before the step, so it closes `partial`.
     pub fn client_slots_clock_step(&mut self, now_s: u64) {
         self.clients.mark_partial(now_s / crate::last_hour::SLOT_S);
+    }
+
+    /// REQ: OBS-046 (ADR-300) — the hub followed a step of the wall clock and the clock is at
+    /// `now_s`: the start of the per-device times, when this process took it from a clock that was
+    /// not set yet, moves with the step.
+    pub fn seen_clock_step(&mut self, now_s: u64) {
+        self.seen.clock_step(now_s);
     }
 
     /// REQ: OBS-041 — for a test, or a process that learns its clock was set after it started:
@@ -1101,13 +1112,18 @@ impl Aggregates {
                 // device's key and the forged-source value are no address a drill can hold back
                 // or a device asks a server by: they stay out of the drill's tables (REQ: OBS-001,
                 // ADR-218 condition 8).
-                if !matches!(
-                    crate::client_id::synthetic(&e.client_ip),
-                    Some(crate::client_id::Synthetic::Device | crate::client_id::Synthetic::Forged)
-                ) {
-                    self.seen.add(e.client_ip, ts_s);
-                    if let Some(w) = &mut self.window {
-                        w.add(e);
+                match crate::client_id::synthetic(&e.client_ip) {
+                    // REQ: OBS-046 (ADR-300) — a client-ID device's latest query goes to the
+                    // counter beside the table: one hash write, on this thread.
+                    Some(crate::client_id::Synthetic::Device) => {
+                        self.seen.touch_device(e.client_ip, ts_s);
+                    }
+                    Some(crate::client_id::Synthetic::Forged) => {}
+                    _ => {
+                        self.seen.add(e.client_ip, ts_s);
+                        if let Some(w) = &mut self.window {
+                            w.add(e);
+                        }
                     }
                 }
                 let slow_us = self.slo_latency_us;

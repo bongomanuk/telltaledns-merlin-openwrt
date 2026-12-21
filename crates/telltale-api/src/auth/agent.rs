@@ -733,6 +733,23 @@ pub(crate) fn may_read_clients(p: &Principal) -> bool {
     }
 }
 
+/// REQ: OBS-046 (ADR-300) — whether the caller may see when a device last asked: the rule of the
+/// Last hour list (`GET /api/v1/stats/top`), and so the one switch for the field. A signed-in
+/// person or an API token of any role may; an agent token only with the permission that list needs
+/// (a group-restricted one too: it sees its group's devices); a display session never does.
+pub(crate) fn may_read_activity(p: &Principal) -> bool {
+    if p.display.is_some() {
+        return false;
+    }
+    match &p.agent {
+        None => true,
+        Some(g) => matches!(
+            required(&Method::GET, "/api/v1/stats/top"),
+            Need::Scope(s) if g.scopes.contains(s)
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

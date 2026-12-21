@@ -843,6 +843,9 @@ fn shown_before(
             groups_by_site: Vec::new(),
             kind: None,
             identity: None,
+            last_seen: None,
+            last_seen_state: None,
+            last_seen_since: None,
         };
         c["before"] = serde_json::to_value(only_its_name).unwrap_or_default();
         c["recentQueries"] = serde_json::json!(0);

@@ -313,7 +313,7 @@
     if (r.byClientId) {
       if (can('operator')) {
         void api
-          .clients()
+          .clients(false)
           .then((c) => c.items)
           .catch(() => [] as S['ClientInfo'][])
           .then((items) => {
@@ -330,7 +330,7 @@
     const devices = can('operator')
       ? Promise.all([
           api
-            .clients()
+            .clients(false)
             .then((c) => c.items)
             .catch(() => [] as S['ClientInfo'][]),
           api

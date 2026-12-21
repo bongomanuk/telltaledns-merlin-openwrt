@@ -402,6 +402,9 @@ impl Hub {
                         let now_s = hub.ts_us(Instant::now()) / 1_000_000;
                         if clock_stepped {
                             agg.client_slots_clock_step(now_s);
+                            // REQ: OBS-046 — a start of per-device times taken from a clock that
+                            // was not set yet moves with it.
+                            agg.seen_clock_step(now_s);
                         }
                         agg.close_client_slots(now_s, level, || hub.dropped_total());
                     }

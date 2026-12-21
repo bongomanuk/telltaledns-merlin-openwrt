@@ -39,6 +39,10 @@ struct Fake {
     config_source: Mutex<(bool, Option<String>)>,
     /// REQ: API-005, CLU-002 — the cluster nodes the fake says it couldn't read (`missingNodes`).
     missing: Mutex<Vec<String>>,
+    /// REQ: OBS-046 — what the fake says of the devices' last queries (`None`: it cannot say), and
+    /// how many times that was asked.
+    activity: Mutex<Option<crate::model::DeviceActivity>>,
+    activity_reads: std::sync::atomic::AtomicUsize,
 }
 
 /// The one finding the fake reports.
@@ -340,6 +344,7 @@ impl Backend for Fake {
             client_truncated: false,
             // REQ: OBS-003 (ADR-229) — a device no node has an address for.
             client_unresolved: q.client.as_deref() == Some("ghost"),
+            shipped_not_searched: false,
         })
     }
     fn tail(
@@ -490,6 +495,14 @@ impl Backend for Fake {
         self.client_reads
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.devices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+    fn device_activity(&self) -> Option<crate::model::DeviceActivity> {
+        self.activity_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.activity
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -1371,6 +1384,9 @@ fn id_device(name: &str, groups: &[&str], effective: &[&str]) -> ClientInfo {
         groups_by_site: Vec::new(),
         kind: None,
         identity: None,
+        last_seen: None,
+        last_seen_state: None,
+        last_seen_since: None,
     }
 }
 
@@ -1436,12 +1452,9 @@ async fn agt_004_a_restricted_tokens_client_costs_one_device_list_read_whatever_
             "{route}: a device outside the group answers as a string that is no device"
         );
         if route.contains("queries") {
+            // REQ: OBS-003, API-010 (ADR-301) — a device the API token is shown is searched by its name.
             for visible in ["dev-a", "dev-c"] {
-                assert_eq!(
-                    statuses[visible],
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "{visible}"
-                );
+                assert_eq!(statuses[visible], StatusCode::OK, "{visible}");
             }
             assert_eq!(statuses["dev-b"], StatusCode::OK);
         }
@@ -1451,6 +1464,83 @@ async fn agt_004_a_restricted_tokens_client_costs_one_device_list_read_whatever_
         let (_, _, _) = ask(format!("{route}dev-b"), app.bearer.clone()).await;
         assert_eq!(reads() - before, 0, "{route}: an unrestricted token");
     }
+}
+
+// REQ: API-010, OBS-003 (ADR-301) — `GET /queries?client=<name>` takes the name of a device
+// recognized by client ID (the backend searches the log by it); a client ID is refused as ever, and
+// `clientNot` with such a name is refused with its own words. Every other negation passes with it
+// (`statusNot`, `nameNot`, `qtypeNot`, `rcodeNot` are the backend's, and the cluster read does not
+// depend on them: `Federated::queries`).
+#[tokio::test]
+async fn api_010_the_queries_route_passes_a_keyed_device_and_refuses_the_negated_one() {
+    let (app, fake) = app();
+    fake.devices
+        .lock()
+        .unwrap()
+        .push(id_device("dev-a", &["kids"], &["kids"]));
+    let get = |uri: &str| {
+        send(
+            &app,
+            Request::get(uri.to_owned())
+                .header("authorization", format!("Bearer {}", app.bearer))
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let (s, _, v) = get("/api/v1/queries?client=dev-a").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    for other in [
+        "&statusNot=true&status=blocked",
+        "&nameNot=true&name=ads",
+        "&qtypeNot=true&qtype=A",
+        "&rcodeNot=true&rcode=NXDOMAIN",
+    ] {
+        let (s, _, v) = get(&format!("/api/v1/queries?client=dev-a{other}")).await;
+        assert_eq!(s, StatusCode::OK, "{other}: {v}");
+    }
+    let (s, _, v) = get("/api/v1/queries?client=dev-a&clientNot=true").await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["code"], "client_id_device_unsupported", "{v}");
+    assert!(
+        v["detail"]
+            .as_str()
+            .is_some_and(|d| !d.contains("dev-a") && d.contains("did not come from")),
+        "{v}"
+    );
+    // Not a keyed device: a negated address search is as it was.
+    let (s, _, v) = get("/api/v1/queries?client=10.0.0.1&clientNot=true").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, _, v) = get("/api/v1/queries?client=id:fake-dev-a").await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["code"], "client_id_given", "{v}");
+}
+
+// REQ: OBS-003, AGT-006 (ADR-301) — the route's description says what `client` takes now: the name
+// of a device recognized by client ID too (this node's own rows, through its history), with the
+// refusal that is left (`clientNot`), and the page's `shippedNotSearched` flag.
+#[test]
+fn obs_003_the_queries_route_documents_its_422() {
+    use utoipa::OpenApi as _;
+    let doc = serde_json::to_value(crate::ApiDoc::openapi()).unwrap();
+    let op = &doc["paths"]["/api/v1/queries"]["get"];
+    let text = op["description"].as_str().unwrap_or_default();
+    assert!(
+        !text.contains("isn't available yet"),
+        "the description still says the search is not available: {text}"
+    );
+    for word in ["recognized by client ID", "history", "shippedNotSearched"] {
+        assert!(text.contains(word), "{word}: {text}");
+    }
+    let unprocessable = op["responses"]["422"]["description"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        unprocessable.contains("`clientNot`") && !unprocessable.contains("can't be read by such"),
+        "{unprocessable}"
+    );
+    assert!(unprocessable.contains("privacy_level"), "{unprocessable}");
+    let page = &doc["components"]["schemas"]["QueryPage"]["properties"];
+    assert!(page["shippedNotSearched"].is_object(), "{page}");
 }
 
 // REQ: AGT-004, AGT-005, AGT-009 — an agent token over HTTP: its scopes and nothing else,
@@ -6372,7 +6462,228 @@ fn device(
             .collect(),
         kind: None,
         identity: None,
+        last_seen: None,
+        last_seen_state: None,
+        last_seen_since: None,
     }
+}
+
+/// A GET as the holder of the API token `token`.
+async fn get_with(app: &TestApp, token: &str, uri: &str) -> (StatusCode, serde_json::Value) {
+    let req = Request::get(uri)
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, _, v) = send(app, req).await;
+    (s, v)
+}
+
+/// Two devices recognized by client ID, `phone` (group `kids`) asked an hour ago and `tv` (group
+/// `guests`) never, and a node that has counted for 40 days.
+fn seed_activity(fake: &Fake) {
+    *fake.devices.lock().unwrap() = vec![
+        id_device("phone", &["kids"], &["kids"]),
+        id_device("tv", &["guests"], &["guests"]),
+    ];
+    *fake.activity.lock().unwrap() = Some(crate::model::DeviceActivity {
+        since_unix_seconds: NOW - 40 * 86_400,
+        incomplete: false,
+        devices: vec![
+            crate::model::DeviceTime {
+                name: "phone".into(),
+                last_seen_unix_seconds: NOW - 3_600,
+                basis: crate::model::CountBasis::Counted,
+            },
+            crate::model::DeviceTime {
+                name: "tv".into(),
+                last_seen_unix_seconds: 0,
+                basis: crate::model::CountBasis::Counted,
+            },
+        ],
+    });
+}
+
+// REQ: OBS-046 (ADR-300, AC 3) — `GET /api/v1/clients` gives `lastSeen` to whoever may read the
+// Last hour list: a signed-in person or an API token of any role, an agent token with
+// `analytics:read` (and `config:read` to read the devices at all), on the devices the caller
+// already sees; an agent token without `analytics:read` gets none of the three fields and the
+// backend is not asked; `?lastSeen=false` is the opt-out; the activity is read once.
+#[tokio::test]
+async fn obs_046_clients_route_shows_last_seen_to_who_may_read_analytics() {
+    let (app, fake) = app();
+    seed_activity(&fake);
+    let reads = || {
+        fake.activity_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let by_name = |v: &serde_json::Value, name: &str| {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {name} in {v}"))
+    };
+    // An administrator: both devices, the time and the state.
+    let (s, _, v) = get(&app, "/api/v1/clients").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        by_name(&v, "phone")["lastSeen"],
+        crate::time::format_us((NOW - 3_600) * 1_000_000),
+        "{v}"
+    );
+    assert!(by_name(&v, "phone").get("lastSeenState").is_none(), "{v}");
+    assert_eq!(by_name(&v, "tv")["lastSeenState"], "none_in_30_days", "{v}");
+    assert!(by_name(&v, "tv").get("lastSeen").is_none(), "{v}");
+    assert_eq!(reads(), 1);
+    // A viewer: the same rule as the Last hour list.
+    let viewer = user_token(&app, "vic", auth::Role::Viewer);
+    let (s, v) = get_with(&app, &viewer, "/api/v1/clients").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(by_name(&v, "phone").get("lastSeen").is_some(), "{v}");
+    assert_eq!(reads(), 2);
+    // An agent token that reads the devices but not the statistics: none of the fields, no read.
+    let config_only = agent_token(&app, "config-reader", &["config:read"]).await;
+    let (s, v) = get_with(&app, &config_only, "/api/v1/clients").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    for d in v["items"].as_array().unwrap() {
+        for f in ["lastSeen", "lastSeenState", "lastSeenSince"] {
+            assert!(d.get(f).is_none(), "{f} in {d}");
+        }
+    }
+    assert_eq!(
+        reads(),
+        2,
+        "the activity is not read for a caller who may not see it"
+    );
+    // Both permissions: the fields.
+    let both = agent_token(&app, "both", &["config:read", "analytics:read"]).await;
+    let (_, v) = get_with(&app, &both, "/api/v1/clients").await;
+    assert!(by_name(&v, "phone").get("lastSeen").is_some(), "{v}");
+    assert_eq!(reads(), 3);
+    // The opt-out: no fields, no read, for anyone.
+    let (_, _, v) = get(&app, "/api/v1/clients?lastSeen=false").await;
+    assert!(by_name(&v, "phone").get("lastSeen").is_none(), "{v}");
+    assert!(by_name(&v, "tv").get("lastSeenState").is_none(), "{v}");
+    assert_eq!(reads(), 3, "opted out: not read");
+    // An API token restricted to a group: only its devices, and their times.
+    let (s, _, v) = send(
+        &app,
+        app.signed_in(
+            "POST",
+            "/api/v1/tokens",
+            serde_json::json!({"name": "kids-helper", "kind": "agent", "group": "kids",
+                "scopes": ["config:read", "analytics:read"]}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let kids = v["token"].as_str().unwrap().to_owned();
+    let (_, v) = get_with(&app, &kids, "/api/v1/clients").await;
+    let names: Vec<&str> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["phone"], "{v}");
+    assert!(by_name(&v, "phone").get("lastSeen").is_some(), "{v}");
+    // A backend that cannot say (privacy level 2 and above): hidden, not "never seen".
+    *fake.activity.lock().unwrap() = None;
+    let (_, _, v) = get(&app, "/api/v1/clients").await;
+    for d in v["items"].as_array().unwrap() {
+        for f in ["lastSeen", "lastSeenState", "lastSeenSince"] {
+            assert!(d.get(f).is_none(), "{f} in {d}");
+        }
+    }
+}
+
+// REQ: OBS-046, CLU-002 (ADR-300, AC 5) — `GET /api/v1/clients` names the nodes that did not
+// answer (it always said none), and a device with no time is then `incomplete`, not "none in 30
+// days".
+#[tokio::test]
+async fn obs_046_clients_fills_missing_nodes() {
+    let (app, fake) = app();
+    seed_activity(&fake);
+    let (_, _, v) = get(&app, "/api/v1/clients").await;
+    assert!(v.get("missingNodes").is_none(), "{v}");
+    *fake.missing.lock().unwrap() = vec!["pi".into()];
+    let (_, _, v) = get(&app, "/api/v1/clients").await;
+    assert_eq!(v["missingNodes"], serde_json::json!(["pi"]), "{v}");
+    let tv = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "tv")
+        .unwrap();
+    assert_eq!(tv["lastSeenState"], "incomplete", "{v}");
+    assert!(tv.get("lastSeenSince").is_none(), "{v}");
+}
+
+// REQ: OBS-046 (ADR-300; review should 5) — `lastSeen` is a boolean like the other query
+// parameters: `true` and `false` are read (the default is true), and anything else is a 400 that
+// names the parameter, with no read of the activity.
+#[tokio::test]
+async fn obs_046_last_seen_is_a_boolean_parameter() {
+    let (app, fake) = app();
+    seed_activity(&fake);
+    let reads = || {
+        fake.activity_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let (s, _, v) = get(&app, "/api/v1/clients?lastSeen=true").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["items"][0].get("lastSeen").is_some() || v["items"][1].get("lastSeen").is_some());
+    assert_eq!(reads(), 1);
+    let (s, _, _) = get(&app, "/api/v1/clients?lastSeen=false").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(reads(), 1, "false: not read");
+    for bad in ["False", "0", "no", "", "%66alse"] {
+        let (s, _, v) = get(&app, &format!("/api/v1/clients?lastSeen={bad}")).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "lastSeen={bad}: {v}");
+        assert!(v["detail"].to_string().contains("lastSeen"), "{v}");
+    }
+    assert_eq!(reads(), 1, "a refused value reads nothing");
+    let (s, _, _) = get(&app, "/api/v1/clients?other=1&lastSeen=false").await;
+    assert_eq!(s, StatusCode::OK, "beside another parameter");
+    assert_eq!(reads(), 1);
+}
+
+// REQ: OBS-046 (ADR-300) — who may see the times: a display session never, an agent token with the
+// permission the Last hour list needs (`analytics:read`), whatever its group; a signed-in person or an
+// API token of any role.
+#[test]
+fn obs_046_may_read_activity_follows_the_last_hour_list() {
+    use crate::auth::{AgentGrant, Principal, Role, Via};
+    let person = Principal {
+        user_id: 1,
+        username: "olga".into(),
+        role: Role::Viewer,
+        via: Via::Basic,
+        agent: None,
+        display: None,
+    };
+    let agent = |scopes: &[&str], group: Option<&str>| Principal {
+        agent: Some(AgentGrant {
+            token_name: "helper".into(),
+            scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+            group: group.map(str::to_owned),
+            rate_per_minute: None,
+            client: None,
+        }),
+        ..person.clone()
+    };
+    let may = crate::auth::agent::may_read_activity;
+    assert!(may(&person));
+    assert!(!may(&Principal {
+        display: Some("wall".into()),
+        ..person.clone()
+    }));
+    assert!(!may(&agent(&["config:read"], None)));
+    assert!(may(&agent(&["config:read", "analytics:read"], None)));
+    assert!(may(&agent(&["analytics:read"], Some("kids"))));
+    assert!(!may(&agent(&[], None)));
 }
 
 // REQ: AGT-004, FLT-005 (ADR-220) — a token restricted to a group sees a device whose group

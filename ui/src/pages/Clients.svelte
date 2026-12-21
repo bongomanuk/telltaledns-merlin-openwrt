@@ -3,7 +3,7 @@
   // minutes up to now, not the clock hour: ADR-158); name a device from either list.
   import { api, type S } from '../lib/api';
   import { href, navigate, route } from '../lib/router.svelte';
-  import { ago, num } from '../lib/format';
+  import { ago, monthDay, num } from '../lib/format';
   import { session } from '../lib/session.svelte';
   import { gitops, refreshGitops } from '../lib/gitops.svelte';
   import ErrorNote from '../lib/components/ErrorNote.svelte';
@@ -45,6 +45,8 @@
   // REQ: CLU-002 (ADR-158) — nodes that didn't answer (an older node doesn't know the
   // last-hour read): their clients aren't in the list, so say so.
   let seenMissing = $state<string[]>([]);
+  // REQ: OBS-046 — nodes that didn't answer the devices read: a time that is absent is then not known.
+  let deviceMissing = $state<string[]>([]);
   // REQ: T8.2, T8.3 (T8.6) — devices found by the routers' DHCP or mDNS.
   let found = $state<S['DhcpLease'][]>([]);
   const sourceText: Record<string, string> = { router: t('router'), mdns: t('mDNS') };
@@ -257,6 +259,7 @@
     Promise.all([api.clients(), api.top('clients', 100, undefined, undefined, undefined, 'rolling'), api.groups()])
       .then(([c, t, g]) => {
         configured = c.items;
+        deviceMissing = c.missingNodes ?? [];
         seen = t.items;
         seenMissing = t.missingNodes ?? [];
         groups = g.items;
@@ -389,17 +392,44 @@
     }),
   );
 
-  type DevCol = 'name' | 'match' | 'groups' | 'source';
+  type DevCol = 'name' | 'match' | 'groups' | 'source' | 'lastSeen';
   let devSort = $state<SortState<DevCol>>(null);
-  const onDevSort = (k: DevCol) => (devSort = toggleSort(devSort, k, 'asc'));
+  const onDevSort = (k: DevCol) => (devSort = toggleSort(devSort, k, k === 'lastSeen' ? 'desc' : 'asc'));
   const sortedConfigured = $derived(
     sortBy(configured, devSort, {
       name: (c) => c.name,
       match: (c) => c.match.join(', '),
       groups: (c) => (c.effectiveGroups ?? []).join(', '),
       source: (c) => c.source,
+      lastSeen: (c) => (c.lastSeen ? Date.parse(c.lastSeen) : 0),
     }),
   );
+  // REQ: OBS-046 (ADR-300) — the column is drawn only when the server gave some row one of the fields (a
+  // caller who may not read it, query-log privacy level 2 and above, and an older server get none).
+  const showLastSeen = $derived(configured.some((c) => c.lastSeen || c.lastSeenState));
+  const lastSeenWords = {
+    none: t('no query counted in 30 days'),
+    unknown: t('not known'),
+    unknownMissing: t("not known (a node didn't answer)"),
+    mac: t("its MAC isn't seen now"),
+  };
+  const dayOf = (rfc3339: string) => monthDay(Date.parse(rfc3339) / 1000);
+  function lastSeenText(c: S['ClientInfo']): string {
+    if (c.lastSeen) return ago(Date.parse(c.lastSeen) / 1000);
+    switch (c.lastSeenState) {
+      case 'none_in_30_days':
+        return lastSeenWords.none;
+      case 'incomplete':
+        if (c.lastSeenSince) return t('no query counted since {date}', { date: dayOf(c.lastSeenSince) });
+        return deviceMissing.length ? lastSeenWords.unknownMissing : lastSeenWords.unknown;
+      case 'mac_not_recognized':
+        return lastSeenWords.mac;
+      default:
+        return '';
+    }
+  }
+  const lastSeenTitle = (c: S['ClientInfo']): string | undefined =>
+    c.lastSeenState === 'incomplete' && c.lastSeenSince ? t('Counting began {date}; a quiet device is only certain after 30 days', { date: dayOf(c.lastSeenSince) }) : undefined;
 
   type WlCol = 'name' | 'group' | 'pods' | 'queries' | 'blocked' | 'lastSeen';
   let wlSort = $state<SortState<WlCol>>(null);
@@ -513,6 +543,7 @@
                 <SortTh key="match" label={t('Recognized by')} sort={devSort} onsort={onDevSort} />
                 <SortTh key="groups" label={t('Groups')} sort={devSort} onsort={onDevSort} />
                 <SortTh key="source" label={t('Defined in')} sort={devSort} onsort={onDevSort} />
+                {#if showLastSeen}<SortTh key="lastSeen" label={t('Last seen')} sort={devSort} onsort={onDevSort} />{/if}
                 <th></th>
               </tr>
             </thead>

@@ -1045,6 +1045,13 @@ export interface paths {
          * Configured clients (devices) and how they're recognized.
          * @description Each device's name, the IPs, CIDRs, MACs, or client IDs that identify it, and its groups in
          *     priority order (the first group's settings apply). Unknown devices use the `default` group.
+         *
+         *     For a caller who may read the Last hour list (and not at query-log privacy level 2 and above)
+         *     each device also says when it last asked: `lastSeen` (the latest query a node counted within 30
+         *     days, over every node), and, when there is none, `lastSeenState` and `lastSeenSince` say why
+         *     (none counted in 30 days, not known yet, nothing to count by). A caller who may not gets none
+         *     of the three, which means hidden, not "never seen". `lastSeen=false` leaves them out and skips
+         *     the cluster read behind them. `missingNodes` names the nodes that did not answer.
          */
         get: operations["clients"];
         put?: never;
@@ -2714,9 +2721,12 @@ export interface paths {
          *     name does not contain `doubleclick`. A negated search reads every block the time range and
          *     the other filters leave, so give a time range or another filter on a long log. A row of a
          *     device recognized by client ID shows the device's name as `clientName`, with `byClientId`
-         *     true, and the address the query came from as `client`: only for a row this node wrote (not
-         *     one another node shipped here), and not at query-log privacy level 2 and above; searching
-         *     by such a device's name isn't available yet.
+         *     true, and the address the query came from as `client`: only for a row this node wrote, and
+         *     not at query-log privacy level 2 and above. Searching by such a device's name works too:
+         *     `?client=Kids%20phone` returns the rows each node's history names as that device, on each
+         *     node's own rows (`shippedNotSearched` says when rows shipped to a node were left out). Older
+         *     rows and renamed devices are not found: search the address, and give a time range. A node
+         *     that can't answer by name is in `missingNodes`. `clientNot` with such a name is refused.
          */
         get: operations["queries"];
         put?: never;
@@ -5094,6 +5104,24 @@ export interface components {
              * @example camera
              */
             kind?: string | null;
+            /**
+             * @description REQ: OBS-046 (ADR-300) — the latest query this device made that a node counted, within the
+             *     last 30 days (RFC 3339; the latest over the nodes). It is in `GET /api/v1/clients` only,
+             *     for a caller who may read the Last hour list and not at query-log privacy level 2 and above:
+             *     without it, with no `lastSeenState` either, the answer is hidden from the caller, not
+             *     "never seen". A query left out of the statistics (an exclusion, a probe, an event dropped
+             *     under overload) is not counted.
+             * @example 2026-12-19T08:30:00Z
+             */
+            lastSeen?: string | null;
+            /**
+             * @description REQ: OBS-046 (ADR-300) — with `incomplete`: when counting began (RFC 3339), because the
+             *     node counts from its start and has not counted 30 days yet; absent when a node did not
+             *     answer or cannot say.
+             * @example 2026-12-19T08:30:00Z
+             */
+            lastSeenSince?: string | null;
+            lastSeenState?: components["schemas"]["LastSeenState"] | null;
             /** @description IPs, CIDRs, MACs, or `id:<client-id>` this device is recognized by. */
             match: string[];
             name: string;
@@ -7282,6 +7310,24 @@ export interface components {
                  * @example camera
                  */
                 kind?: string | null;
+                /**
+                 * @description REQ: OBS-046 (ADR-300) — the latest query this device made that a node counted, within the
+                 *     last 30 days (RFC 3339; the latest over the nodes). It is in `GET /api/v1/clients` only,
+                 *     for a caller who may read the Last hour list and not at query-log privacy level 2 and above:
+                 *     without it, with no `lastSeenState` either, the answer is hidden from the caller, not
+                 *     "never seen". A query left out of the statistics (an exclusion, a probe, an event dropped
+                 *     under overload) is not counted.
+                 * @example 2026-12-19T08:30:00Z
+                 */
+                lastSeen?: string | null;
+                /**
+                 * @description REQ: OBS-046 (ADR-300) — with `incomplete`: when counting began (RFC 3339), because the
+                 *     node counts from its start and has not counted 30 days yet; absent when a node did not
+                 *     answer or cannot say.
+                 * @example 2026-12-19T08:30:00Z
+                 */
+                lastSeenSince?: string | null;
+                lastSeenState?: components["schemas"]["LastSeenState"] | null;
                 /** @description IPs, CIDRs, MACs, or `id:<client-id>` this device is recognized by. */
                 match: string[];
                 name: string;
@@ -8086,6 +8132,15 @@ export interface components {
             /** Format: int64 */
             workloads: number;
         };
+        /**
+         * @description REQ: OBS-046 (ADR-300) — why a device has no `lastSeen`. `none_in_30_days`: every node answered
+         *     and none counted a query of the device in 30 days. `incomplete`: not known (a node counted for
+         *     less than 30 days, did not answer, or cannot say). `not_applicable`: the device is matched by a
+         *     network only, or has nothing to count by. `mac_not_recognized`: the device is named by its MAC
+         *     only, and no address recognizes that MAC now.
+         * @enum {string}
+         */
+        LastSeenState: "none_in_30_days" | "incomplete" | "not_applicable" | "mac_not_recognized";
         /**
          * @description What `GET /stats/latency` groups by.
          * @enum {string}
@@ -9502,6 +9557,11 @@ export interface components {
             nextCursor?: string | null;
             /** @description How much of the log this page looked at. */
             scanned: components["schemas"]["ScanStats"];
+            /**
+             * @description REQ: OBS-003, AGT-006 (ADR-301) — a search by a client-ID device's name left out rows that
+             *     another node shipped to a node that answered. Merged across nodes with OR.
+             */
+            shippedNotSearched?: boolean;
         };
         /** @description One logged query. */
         QueryRow: {
@@ -13428,7 +13488,10 @@ export interface operations {
     };
     clients: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description `false`: leave out `lastSeen`, `lastSeenState` and `lastSeenSince`, and the cluster read behind them. `true` (the default) or `false`; any other value is a 400. */
+                lastSeen?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -17983,10 +18046,9 @@ export interface operations {
                  *     a device in that group is found by its name. A device that no node has an address to search
                  *     at (a network alone, or a MAC recognized nowhere now) is a 404; at query-log privacy level 2
                  *     and above every device's name is a 422 (`privacy_level`). A device recognized by client ID
-                 *     (keyed: an `id:` key and no wide network) can't be given by its name yet: that is refused
-                 *     with the reason (`client_id_device_unsupported`; `privacy_level` at privacy level 2 and
-                 *     above), and its rows show its name in `clientName` (`byClientId`) and the address the query
-                 *     came from in `client`. A client ID itself is refused too (`client_id_given`).
+                 *     (keyed: an `id:` key and no wide network) is searched by its name through each node's
+                 *     history of the device list (`byClientId`); with `clientNot` it is refused
+                 *     (`client_id_device_unsupported`). A client ID itself is refused too (`client_id_given`).
                  */
                 client?: string;
                 /** @description Keep the rows from every client except `client`. Needs `client`. Default: false. */
@@ -18030,7 +18092,9 @@ export interface operations {
                  * @description `cluster` (default, every node), `site:<name>`, `node:<name or ID>`, or `node:local`
                  *     (this node). Federated reads list nodes that didn't answer in `missingNodes`. A node's
                  *     scope is that node's rows wherever they are kept: what a node in ship mode delivered to
-                 *     another node is included, and what other nodes delivered to it is not (ADR-219).
+                 *     another node is included, and what other nodes delivered to it is not (ADR-219). A site's
+                 *     scope is the same over the nodes of the site, read in two steps (the nodes' own rows, then
+                 *     what they delivered to the nodes that keep logs, ADR-303).
                  */
                 scope?: string;
                 /**
@@ -18072,7 +18136,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `client_id_device_unsupported`: `client` names a device recognized by client ID (the query log can't be read by such a name yet: its rows show the device's name, and the address each query came from); `client_id_given`: a client ID was given; `privacy_level`: `client` names a device and the query log's privacy level (2 and above) hides clients, where no row is named. */
+            /** @description `client_id_device_unsupported`: `clientNot` with the name of a device recognized by client ID, or the device's history is too long to search by name (give a shorter time range); `client_id_given`: a client ID was given; `privacy_level`: `client` names a device and the query log's privacy level (2 and above) hides clients, where no row is named. */
             422: {
                 headers: {
                     [name: string]: unknown;

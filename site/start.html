@@ -156,7 +156,7 @@ dig @192.168.1.2 doubleclick.net      # 0.0.0.0 or NXDOMAIN: the blocklist works
   ghcr.io/paimonsoror/telltale:latest
 docker exec telltale telltale auth setup-token</code></pre>
       <p class="muted">The web UI and API use plain HTTP by default. Before using them beyond a network you trust, <a href="guide-users.html#https">turn on HTTPS</a>.</p>
-      <p class="muted">amd64, arm64, and arm/v7; about 16 MiB compressed (under the 16.25 MiB limit), web UI included; runs as a non-root user. Published ports can hide each device's own address behind Docker's (the UI warns if they do): on a home network, <code>--network host</code> (or the Compose bundle above) makes sure each device shows up as itself. A starter config is in <a href="#configure">step 2</a>.</p>
+      <p class="muted">amd64, arm64, and arm/v7; about 16 MiB compressed (under the 16.40 MiB limit), web UI included; runs as a non-root user. Published ports can hide each device's own address behind Docker's (the UI warns if they do): on a home network, <code>--network host</code> (or the Compose bundle above) makes sure each device shows up as itself. A starter config is in <a href="#configure">step 2</a>.</p>
       <p class="muted"><strong>Unraid:</strong> a Docker template with its own LAN address (<code>br0</code>), appdata folders for the config, data, and secrets, and the same locked-down settings is in <a href="https://github.com/paimonsoror/telltaledns/tree/main/deploy/unraid"><code>deploy/unraid</code></a>, with install steps.</p>
     </div>
 
@@ -218,7 +218,7 @@ dig @127.0.0.1 example.com</code></pre>
 <pre><code>cosign verify ghcr.io/paimonsoror/telltale:&lt;version&gt; \
   --certificate-identity-regexp '^https://github\.com/paimonsoror/telltaledns/\.github/workflows/image\.yml@' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com</code></pre>
-    <p>Each binary carries its dependency list (<code>cargo audit bin telltale</code> reads it), every release has a CycloneDX SBOM per binary, and two builds of the same commit are byte for byte identical. <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#versions-and-updates">How to rebuild and compare</a>.</p>
+    <p>Each binary carries its dependency list (<code>cargo audit bin telltale</code> reads it), every release has a CycloneDX SBOM per binary, and two builds of the same commit are byte for byte identical. <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/install-and-operate.md#versions-and-updates">How to rebuild and compare</a>.</p>
   </div>
 </section>
 
@@ -336,7 +336,7 @@ strategy = "fastest"</code></pre>
     <dt>A site is broken</dt>
     <dd>Find it in the <b>Query log</b> and press <b>Why?</b>: it names the list and line that blocked it. Then allow it with a quick rule, or add an allow line (<code>@@||name^</code>) to a list.</dd>
     <dt>Every query shows the same address</dt>
-    <dd>Something in between rewrites addresses: a router forwarding DNS, Docker without host networking, or Kubernetes with <code>externalTrafficPolicy: Cluster</code>. The UI's banner says which address; the <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#seeing-real-client-ips">client IP guide</a> has the fixes.</dd>
+    <dd>Something in between rewrites addresses: a router forwarding DNS, Docker without host networking, or Kubernetes with <code>externalTrafficPolicy: Cluster</code>. The UI's banner says which address; the <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/install-and-operate.md#seeing-real-client-ips">client IP guide</a> has the fixes.</dd>
     <dt>Lost the setup token</dt>
     <dd><code>telltale auth setup-token</code> prints it again until the first admin exists.</dd>
   </dl>

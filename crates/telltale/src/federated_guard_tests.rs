@@ -91,6 +91,8 @@ const FEDERATED_OWN_PARTS: &[(&str, &str, usize)] = &[
     // merge on unfiltered reads, and local fallback).
     ("config_entries", "config_entries", 3),
     ("config_version", "config_version", 1),
+    // REQ: OBS-046 (ADR-300) — this node's own times, merged with every peer's.
+    ("device_activity", "device_activity", 1),
     ("exemplars", "exemplars", 1),
     ("group_counts", "group_counts", 1),
     ("health", "cluster", 1),
@@ -214,10 +216,10 @@ const ALLOWED: &[Allowed] = &[
         file: "telltale/src/federated.rs",
         in_fn: "answer",
         method: "*",
-        count: 34,
+        count: 35,
         why: "`answer` runs a peer's read on this node's own backend (`b` is the local \
-              `ApiBackend`): one call for each kind of read. A new kind of read adds a call, and \
-              has to be looked at. (`Read::Identity` calls `identity_for_peer`, which asks the \
+              `ApiBackend`): one call for each kind of read (`QueriesByDevice` shares the arm of \
+              `Queries`: it answers from this node's own rows, ADR-301). A new kind of read adds a call, and has to be looked at. (`Read::Identity` calls `identity_for_peer`, which asks the \
               local backend alone and never federates, so it isn't counted: ADR-183)",
     },
     Allowed {
