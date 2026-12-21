@@ -440,6 +440,10 @@ for _ in $(seq 20); do
   python3 "$E/q.py" one 25302 a.p.test >/dev/null 2>&1 || true
   sleep 0.5
 done
+# The cluster's total is read again, after the site's: every query asked since the first read (the
+# Gateway API polling above among them) is counted by now, and the replica's count can only have
+# grown since `site_r`, so the primary's own queries keep it above the site's.
+both=$(get '/api/v1/stats/summary' | field 'd["queries"]')
 { [ "$site_r" -gt 0 ] && [ "$site_r" -lt "$both" ]; } || fail "site:r totals ($site_r) aren't a part of the cluster's ($both)"
 code=$(curl -s -o /dev/null -w '%{http_code}' -b "$E/jar" "$API/api/v1/stats/summary?scope=site:nowhere")
 [ "$code" = 400 ] || fail "an unknown site answered $code"
