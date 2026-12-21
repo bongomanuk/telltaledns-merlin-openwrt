@@ -5141,7 +5141,7 @@ REQ: OBS-001, OBS-003, OBS-011, API-005.
 
 **Verification:** `ui` E2E (`flt_005 one-click Allow and Undo on a blocked query log row`, plus updated `Explain & rule` selectors across `1-ui.spec.ts` and `10-quick-rule-mac.spec.ts`), `npm run check`, `npm run check:i18n`, `npm run build`.
 
-**Amended by ADR-308 (Proposed):** points 2 and 3 (the one-click global Allow and its Undo) are replaced by Allow…, which opens the drawer; point 1 stays.
+**Amended by ADR-308 (Accepted):** points 2 and 3 (the one-click global Allow and its Undo) are replaced by Allow…, which opens the drawer; point 1 stays.
 
 REQ: FLT-005, FLT-013, API-005.
 
@@ -6543,7 +6543,7 @@ REQ: NFR-001, API-001.
 2. **Additive API.** `GET /api/v1/explain` gains `chain` (omitted when empty) and `chainNote`: a hop is `{name, target, outcome, list, rule, note}` with `outcome` one of `blocked`, `allowed`, `resolved`, `not_checked`. The explanation's `outcome` is unchanged (it is about the asked name); `summary` starts with a blocked hop ("the name is allowed, but the name it points to, X, is blocked by list Y ..."). At most eight hops are listed, the blocking one always (earlier names left out are said in the note of the last one listed). Line text is read from a list's source only for the blocking hop. The `explain_decision` tool proxies the route and its description says so.
 3. **Node-local, cache-based, privacy-friendly.** The chain comes from this node's shared cache: in a cluster another node may hold another answer. With no cached answer (not asked here, evicted), one that is no longer fresh (Explain reads only fresh answers, while the pipeline may still serve a stale one and run the CNAME check on it), an outcome that reads no answer (blocked, refused, local, rewritten), or an answer with no CNAME, `chain` is empty and `chainNote` says why. At query-log privacy level 1 and above, which hash names, no chain is shown. Nothing is added to the event or the query log. The offline `telltale explain` has no cache, so its chain is always empty and says so. The answer filter (FLT-015) can also replace an answer and is not part of the chain; the documentation says so.
 4. **The Allow on a blocking hop allows the target, by name.** In the query log's Explain & rule drawer the list of names offers **Allow {name} for everyone** on a name a list blocks: the same global quick allow as ADR-245's one-click Allow (action `allow`, no devices, no groups, no expiry), of the target, with its name in the button and an Undo kept by the target's name. This amends point 2 of ADR-245 for a `cname` row: the row's own button is replaced by **Which name?**, which opens the drawer, and the rule text `cname` gets a hint. A name a quick rule blocks links to Quick rules instead.
-**Amended by ADR-308 (Proposed):** the button of the chain card is **Allow {name}…**, which opens the quick rule form for the target name (device, 1 hour); it no longer writes at once.
+**Amended by ADR-308 (Accepted):** the button of the chain card is **Allow {name}…**, which opens the quick rule form for the target name (device, 1 hour); it no longer writes at once.
 
 **Alternatives considered:**
 - *Record the target in the event and the query log:* rejected; the outcome record is `Copy` and fixed-size, the log format would need a new version, and at privacy level 1 and above the target name would have to be hashed or dropped like the asked name.
@@ -6917,7 +6917,7 @@ REQ: CLU-007, CLU-002, AGT-011, OBS-028.
 
 REQ: NFR-001, OPS-001.
 
-## ADR-305 — A switch per kind of device anomaly finding and a floor for volume findings, shared by the cluster (Proposed)
+## ADR-305 — A switch per kind of device anomaly finding and a floor for volume findings, shared by the cluster (Accepted)
 
 **Context:** OBS-013, OBS-038, ADR-043, ADR-161, ADR-186, ADR-292; GitHub issue #237. The volume detectors compare a device with its own baseline for the hour of the day; a device that is off at night has a near-empty baseline, so its start-up is a finding. The only remedy was a mute (recorded, listed, not counted; per device), and the engine's minimums of 300 and 200 queries per hour were fixed in code. `[telemetry.anomaly]` was node-local and not editable through the API.
 
@@ -6937,7 +6937,7 @@ REQ: NFR-001, OPS-001.
 
 REQ: OBS-047, OBS-013, OBS-038, CLU-003.
 
-## ADR-306 — A zone may take its names from Gateway API routes the controller reads; the table is node-local state merged away from the query path; a zone without its first table answers SERVFAIL for names it does not hold (Proposed)
+## ADR-306 — A zone may take its names from Gateway API routes the controller reads; the table is node-local state merged away from the query path; a zone without its first table answers SERVFAIL for names it does not hold (Accepted)
 
 **Context:** DNS-018, DNS-023, FLT-017, ADR-120, ADR-150, ADR-249, ADR-284, ADR-293, ADR-307, CLU-004. GitHub issue #234 asks for what a CoreDNS with `k8s_gateway` does: answer the hostnames of accepted routes with their Gateway's address, per network. The controller already reads the Kubernetes API read-only and sends a table to every node; zones already differ per group. The image has about 0.10 MiB of room under the 16.40 MiB cap of ADR-304; ADR-307 (Accepted) raises the cap to 16.50 MiB for this feature, measured first (below).
 
@@ -6996,7 +6996,7 @@ The cap of ADR-304 does not hold this feature. The owner chose to spend the room
 
 REQ: NFR-001, OPS-001, DNS-023.
 
-## ADR-308 — The query log's Allow opens the Explain & rule drawer, a rule that has an end can be ended or kept from where it was made, and Explain says what was recorded and what it decides now (Proposed)
+## ADR-308 — The query log's Allow opens the Explain & rule drawer, a rule that has an end can be ended or kept from where it was made, and Explain says what was recorded and what it decides now (Accepted)
 
 **Context:** FLT-005, FLT-007, FLT-013, ADR-024, ADR-231, ADR-245 (Proposed), ADR-291 (Accepted), CLU-002; owner decisions of 2026-12-20 after a design review. ADR-245 made the Allow button of a blocked row write an exception for everyone with no end at one click, with an Undo, because a row's address may be a proxy's, an unconfigured address or a pod's. The form beside it already starts for one device for one hour, but it is behind another button. ADR-291 gave the chain card the same global button for a target name. Separately, Explain computes the star from the lists only: after a quick allow the list rule that no longer decides keeps the star, and the drawer does not say which of its statements are in the log row and which are worked out now. Several labels of a row (list, rule, group, upstream, device) are looked up when the row is read, not recorded.
 
@@ -7006,9 +7006,9 @@ REQ: NFR-001, OPS-001, DNS-023.
 
 **Consequences:** a person who wants the old one click makes a rule from the form in a few more steps, or uses the Quick rules page; an exception made from the log is for one device and ends by default; the log's Undo is replaced by End now; the e2e tests that pinned ADR-245 are rewritten; about 28 new web UI messages (French in the same commits; Russian and Chinese fall back to English); the core UI budget rises to 430 KiB (ADR-309), because deleting what the one-click flow needed does not make room for the two features. Amends ADR-245 (points 2 and 3; point 1, the rename to Explain & rule, stays) and ADR-291 (point 4). REQ: FLT-018, OBS-048, FLT-005, FLT-007, FLT-013, CLU-002.
 
-## ADR-309 — The core web UI bundle budget rises from 425 KiB to 430 KiB gzipped, for the Allow drawer and the Explain cards (Proposed)
+## ADR-309 — The core web UI bundle budget rises from 425 KiB to 430 KiB gzipped, for the Allow drawer and the Explain cards (Accepted)
 
-**Context:** API-005, FLT-018, OBS-048, NFR-001, ADR-283 (Accepted; it raised the budget from 400 KiB to 425 KiB), ADR-307 (Accepted; image cap 16.50 MiB), ADR-308 (Proposed). The core UI (everything outside `assets/locales/`, lazy chunks included, counted by `ui/scripts/postbuild.mjs`) was 424.8 KiB gzipped, 0.2 KiB under the budget. ADR-308's work measured against it: the Allow flow (a drawer form that writes nothing until Save, 5 minutes, the saved rule's End now and keep options, the Quick rules page's End now) costs about 0.8 KiB after the one-click code it deletes gives back 0.2 KiB; the Explain cards (Recorded and Decision now, the starred quick rule, the node that worked it out) cost about 1.1 KiB more. The tip measured 426.5 KiB; the stripped binary, gzipped, is 5,982 B larger than the base (12,416 B stripped), of which about 1.7 KiB is the embedded UI. The cuts the design note lists first (a hint, a note prefix, the flow's group box, a second sentence, two table rows) save about 0.3 KiB together, and the remaining ones delete tested hint text. The lazy brand-glyph chunk alone is about 37 KiB gzipped, and the owner prefers to keep the logos.
+**Context:** API-005, FLT-018, OBS-048, NFR-001, ADR-283 (Accepted; it raised the budget from 400 KiB to 425 KiB), ADR-307 (Accepted; image cap 16.50 MiB), ADR-308 (Accepted). The core UI (everything outside `assets/locales/`, lazy chunks included, counted by `ui/scripts/postbuild.mjs`) was 424.8 KiB gzipped, 0.2 KiB under the budget. ADR-308's work measured against it: the Allow flow (a drawer form that writes nothing until Save, 5 minutes, the saved rule's End now and keep options, the Quick rules page's End now) costs about 0.8 KiB after the one-click code it deletes gives back 0.2 KiB; the Explain cards (Recorded and Decision now, the starred quick rule, the node that worked it out) cost about 1.1 KiB more. The tip measured 426.5 KiB; the stripped binary, gzipped, is 5,982 B larger than the base (12,416 B stripped), of which about 1.7 KiB is the embedded UI. The cuts the design note lists first (a hint, a note prefix, the flow's group box, a second sentence, two table rows) save about 0.3 KiB together, and the remaining ones delete tested hint text. The lazy brand-glyph chunk alone is about 37 KiB gzipped, and the owner prefers to keep the logos.
 
 **Decision:**
 1. **Raise the core UI budget from 425 KiB to 430 KiB gzipped** (`ui/scripts/postbuild.mjs`, `spec/07-api-and-ui.md`, `ui/README.md`, `ui/DESIGN-HANDOFF.md`, the site's budget, gates, icons, Svelte and architecture pages). The other three budgets stay: each language 80 KiB, all languages together 400 KiB, the translator template 64 KiB.
