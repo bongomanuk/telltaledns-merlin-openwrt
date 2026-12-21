@@ -210,7 +210,7 @@
       { "name": "clap", "crate": "clap", "why": "The command line." }
     ]},
     { "group": "Web UI", "items": [
-      { "name": "Svelte 5 + Vite", "why": "A small, compiled UI; the core bundle budget is 425 KiB gzipped (ADR-283), plus optional language packs." },
+      { "name": "Svelte 5 + Vite", "why": "A small, compiled UI; the core bundle budget is 430 KiB gzipped (ADR-283), plus optional language packs." },
       { "name": "uPlot", "why": "Fast canvas charts with a table view for each." },
       { "name": "openapi-typescript", "why": "TypeScript types generated from the API's OpenAPI document." },
       { "name": "Playwright", "why": "End-to-end tests against a real server, and the screenshots on this site." }
