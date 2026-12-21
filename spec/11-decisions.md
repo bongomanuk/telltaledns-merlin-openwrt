@@ -7020,3 +7020,26 @@ REQ: NFR-001, OPS-001, DNS-023.
 **Consequences:** the build fails over 430.0 KiB; the pages that quote the budget say 430 KiB; the ADR-283 text stays as it was. Supersedes in part ADR-283 (its number) once this ADR is accepted.
 
 REQ: API-005, FLT-018, OBS-048, NFR-001.
+
+## ADR-310 — rustls stays at 0.23.48 until the choice of key-exchange group in 0.23.49 is decided (Proposed)
+
+**Context:** DNS-002, DNS-003, DNS-004, FLT-004, UPS-001, CLU-001, NFR-005, ADR-247. The dependency update bot proposed rustls 0.23.49 together with six other Rust patch updates. Two things in it matter. First, `ClientConfig::builder()` and `ServerConfig::builder()` are deprecated in favour of `builder_with_provider()`, which CI turns into errors (`-D warnings`). Second, a server now picks the key-exchange group by a fixed rank among the groups it shares with the client (the hybrid post-quantum group first, then secp384r1, secp521r1 and X448, then X25519 and secp256r1); it no longer follows the client's order or its own. A client that offers X25519 first and also lists secp384r1, but not the hybrid group, now gets secp384r1 and a HelloRetryRequest: one more round trip for each new connection and a slower key exchange. ADR-247 sets the order of the groups itself so that this does not happen. Seven tests that say "without post-quantum negotiates a classic group" (DoT, DoH, DoQ, list downloads, upstreams, the cluster channel) fail against 0.23.49 with "got secp384r1, want X25519".
+
+**Decision:**
+1. The lockfiles keep `rustls` at 0.23.48. `Cargo.toml` still allows newer versions (ADR-247 asks for `>= 0.23.48`); the seven tests are what stops a manual update to 0.23.49.
+2. The update bot ignores exactly 0.23.49 for the root workspace and for `fuzz/`; a later version is proposed again.
+3. The test configurations call `builder_with_provider(aws_lc_rs::default_provider())` with the default protocol versions, which is what `builder()` did in 0.23.48, so they build on both versions. The product code is unchanged.
+4. The other updates of that group (`aws-lc-rs` 1.20.0, `aws-lc-sys` 0.48.0, `tokio` 1.54.2, `socket2` 0.6.7, `tracing` 0.1.45, `tracing-subscriber` 0.3.24, `roxmltree` 0.21.3) are taken: the full test run passes with them on rustls 0.23.48.
+5. This is revisited when a later rustls release lets a server keep its own order, or when the owner decides to accept the retry or to stop offering secp384r1. Each of those is its own ADR: the second changes the group list of ADR-247, and the third would stop peers that only speak P-384 from connecting.
+
+**Alternatives considered:**
+- *Take 0.23.49 and accept the retry.* Seven tests are rewritten to expect secp384r1, and every client that lists both groups pays a round trip on each new connection.
+- *Take 0.23.49 and stop offering secp384r1.* X25519 is chosen again with no retry, but a peer that only speaks P-384 can no longer connect, and ADR-247's group list changes.
+- *Pin with an upper bound in `Cargo.toml`.* A hard bound would also hold back later versions that may not have this change; the lockfile and the tests say the same thing with less to undo.
+
+**Consequences:**
+- The other changes of rustls 0.23.49 wait for this decision.
+- A manual `cargo update` takes 0.23.49 and the seven tests fail, which is the intended alarm.
+- *Depends on ADR-247 (Proposed):* the group order set in `crypto_provider` of `telltale-net`.
+
+REQ: DNS-002, DNS-003, DNS-004, FLT-004, UPS-001, CLU-001, NFR-005.
