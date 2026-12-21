@@ -12,6 +12,8 @@
 #      the outside node gets the next change only after the bake.
 # REQ: DNS-023 (ADR-306). With the `Deployment` kind and an image that knows `gateway_api`: zone names from
 # Gateway API routes (9), kept while the controller is down (9a) and refreshed when it returns (9b).
+# That part installs a release of its own, with a volume for the controller: a controller that
+# comes back with an empty data directory is a new cluster, which the old pods cannot join.
 # REQ: OPS-002, OPS-003 (ADR-239, T35.1 AC 4). `KIND=DaemonSet`: the same with a resolver pod
 # on each of three nodes, plus a rollout (5) and switching the kind both ways (7, 8).
 #
@@ -453,7 +455,9 @@ fi
 # names the controller read, keep answering them while the controller is down, and follow it
 # when it comes back. The CRDs are installed here (the cluster has none); the Gateways' status is
 # written by hand, as a controller would write it.
-if [[ "$KIND" == Deployment ]] && "$B" config schema 2>/dev/null | grep -q '"gateway_api"'; then
+# (The schema goes to a file first: `grep -q` closing the pipe early would fail the pipeline under pipefail.)
+"$B" config schema > "$E/schema.json" 2>/dev/null || true
+if [[ "$KIND" == Deployment ]] && grep -q '"gateway_api"' "$E/schema.json"; then
   echo "== 9. Gateway API names, and the controller down"
   crds=${GATEWAY_API_CRDS:-https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.2.1/standard-install.yaml}
   for _ in 1 2 3; do curl -fsSL --max-time 60 -o "$E/crds.yaml" "$crds" && break; sleep 3; done
@@ -463,6 +467,9 @@ if [[ "$KIND" == Deployment ]] && "$B" config schema 2>/dev/null | grep -q '"gat
     crd/httproutes.gateway.networking.k8s.io --timeout 60s >/dev/null || fail "the CRDs never became established"
   cat > "$E/gw-values.yaml" <<'EOF'
 kubernetes: { gatewayApi: { enabled: true } }
+# The controller keeps its data directory when its pod is replaced (9a, 9b): without a volume
+# it would start a new cluster, and the resolver pods, which joined the old one, could not follow.
+persistence: { enabled: true }
 config: |
   [[upstream]]
   name = "nowhere"
@@ -483,9 +490,12 @@ config: |
   type = "A"
   value = "10.9.8.9"
 EOF
-  helm upgrade t deploy/helm/telltale -n "$ns" -f "$E/values.yaml" -f "$E/resolvers.yaml" -f "$E/gw-values.yaml" \
-    --wait --timeout 300s >/dev/null || fail "helm upgrade with gatewayApi.enabled"
-  k wait --for=condition=Ready pod -l app.kubernetes.io/component=resolver --timeout 180s >/dev/null \
+  # A new release, in a new namespace: it needs a volume for the controller, and an upgrade cannot add
+  # volume claims to a StatefulSet; and release `t` already exists in namespace `dns`.
+  ns=dnsgw
+  helm install t deploy/helm/telltale -n "$ns" --create-namespace -f "$E/values.yaml" -f "$E/resolvers.yaml" -f "$E/gw-values.yaml" \
+    --wait --timeout 300s >/dev/null || fail "helm install with gatewayApi.enabled"
+  k rollout status deploy/t-telltale-resolver --timeout 180s >/dev/null \
     || fail "the resolver pods never became ready with gatewayApi.enabled"
   [[ "$(k get clusterrole t-telltale-gateway-api -o jsonpath='{.rules[0].resources}')" == '["gateways","httproutes"]' ]] \
     || fail "the Gateway API ClusterRole: $(k get clusterrole t-telltale-gateway-api -o jsonpath='{.rules}')"
@@ -577,5 +587,9 @@ PY
   echo "ok (the new address after the controller came back)"
   [[ -n "${GW_FWD:-}" ]] && unforward "$GW_FWD"
   kubectl delete -f "$E/crds.yaml" --ignore-not-found >/dev/null 2>&1 || true
+elif [[ "$KIND" == Deployment ]]; then
+  # Not skipped quietly in CI: the build under test has to know `gateway_api`, or this part never ran.
+  echo "== 9. Gateway API names: SKIPPED, the binary's configuration schema has no gateway_api"
+  [[ -z "${GITHUB_ACTIONS:-}" ]] || fail "section 9 did not run: $B has no gateway_api in its configuration schema"
 fi
 echo PASS
