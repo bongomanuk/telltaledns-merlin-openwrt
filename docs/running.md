@@ -401,6 +401,9 @@ Moved to [Changing things safely](running/safe-changes.md#pinning-the-cluster-to
 ## Monitoring
 Moved to [Monitoring and alerts](running/monitoring.md#monitoring).
 
+### Saved settings that differ from the files
+Moved to [Monitoring and alerts](running/monitoring.md#saved-settings-that-differ-from-the-files).
+
 ### Service health page
 Moved to [Monitoring and alerts](running/monitoring.md#service-health-page).
 
