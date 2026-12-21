@@ -2057,8 +2057,33 @@ rules = ["||both.example^", "||both.example^$dnsrewrite=NOERROR;A;192.0.2.66", "
 name = "home"
 networks = ["10.0.6.0/24"]
 lists = ["rw"]
+
+[[group]]
+name = "night"
+networks = ["10.0.3.0/24"]
+schedules = ["always"]
+[[schedule]]
+name = "always"
+action = "block_all"
+tz = "UTC"
+window = [{ days = ["daily"], start = "00:00", end = "23:59" }]
 "#;
     let (p, sources) = setup_with(extra);
+    let cfg = telltale_config::Loader::new()
+        .toml_str("t.toml", format!("{CONFIG}{extra}"))
+        .env(Vec::<(String, String)>::new())
+        .load()
+        .unwrap()
+        .config;
+    let compiled = telltale_config::schedule::compile(&cfg);
+    let clients = telltale_policy::ClientTable::from_config(&cfg);
+    p.schedules
+        .store(Arc::new(crate::pipeline::ScheduleNow::compute(
+            &cfg,
+            &compiled,
+            clients.groups(),
+            1_791_237_600, // inside the window
+        )));
     // The tablet's list still matches, and still wins among the lists; the quick rule decides.
     let e = ask(&p, &sources, "ads.example.com", "10.0.0.5");
     assert_eq!(e.outcome, Outcome::Allowed);
@@ -2077,6 +2102,17 @@ lists = ["rw"]
             .rules
             .iter()
             .all(|r| !overridden(e.decided_by, r))
+    );
+    // A block-everything schedule decides for a name no list matches, and nothing is marked overridden.
+    let e = ask(&p, &sources, "www.example.net", "10.0.3.5");
+    assert_eq!(e.decided_by, Some(DecidedBy::Schedule));
+    assert!(
+        e.filter
+            .iter()
+            .flat_map(|f| f.rules.iter())
+            .all(|r| overridden(e.decided_by, r) == r.winner),
+        "{:?}",
+        e.filter
     );
     // Paused: the match is there, nothing decides, and the winner is marked.
     p.pause.pause_group("kids", unix_now() + 600);
@@ -2106,17 +2142,6 @@ lists = ["rw"]
             .as_ref()
             .is_none_or(|f| f.rules.iter().all(|r| !overridden(e.decided_by, r))),
         "a rule that rewrites is what decides, not overridden"
-    );
-    // A schedule supersedes the lists too: it decides, and a list's winner (if one matched) is the marked one.
-    let e = ask(&p, &sources, "ads.example.com", "10.0.3.5");
-    assert_eq!(e.decided_by, Some(DecidedBy::Schedule));
-    assert!(
-        e.filter
-            .iter()
-            .flat_map(|f| f.rules.iter())
-            .all(|r| overridden(e.decided_by, r) == r.winner),
-        "{:?}",
-        e.filter
     );
 }
 
