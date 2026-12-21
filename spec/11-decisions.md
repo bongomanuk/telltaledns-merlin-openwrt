@@ -6402,7 +6402,7 @@ REQ: API-002, API-005, OPS-005.
 - The next change of that size needs E first, or another decision.
 - *Amended by ADR-289 (Accepted):* the MAC vendor table's new layout gives back about 0.10 MiB of that room on amd64 (the size proxy: 108,518 B).
 - *Amended by ADR-304 (Accepted):* the gate rises from 16.25 to 16.40 MiB per architecture, for the features of T62.6, T63.1 and T63.2.
-- *Amended by ADR-307 (Proposed):* the gate rises from 16.40 to 16.50 MiB per architecture, for the zone names taken from Gateway API routes (DNS-023).
+- *Amended by ADR-307 (Accepted):* the gate rises from 16.40 to 16.50 MiB per architecture, for the zone names taken from Gateway API routes (DNS-023).
 
 REQ: NFR-001, OPS-001.
 
@@ -6910,7 +6910,7 @@ REQ: CLU-007, CLU-002, AGT-011, OBS-028.
 - Places that give 16.25 MiB as a past fact stay as they are: ADR-285 and the ADRs that quote it, the 0.12.0 release notes, the roadmap entries of T59.5 and T60.5, `docs/design/` notes, the measured figures on the performance and budget pages, and `docs/openwrt.md` (a measured size).
 - The next `image` run on `main` reads the real sizes; if amd64 reads more than 16.30 MiB the arithmetic above is wrong and this decision is revisited before the limit is used.
 - *Amends ADR-285 (Accepted):* the number in its decision 1 is 16.40 once this ADR is accepted.
-- *Superseded in part by ADR-307 (Proposed):* the cap is 16.50 MiB per architecture once that ADR is accepted; the reasoning above stays as it was for 16.40.
+- *Superseded in part by ADR-307 (Accepted):* the cap is 16.50 MiB per architecture; the reasoning above stays as it was for 16.40.
 
 REQ: NFR-001, OPS-001.
 
@@ -6936,7 +6936,7 @@ REQ: OBS-047, OBS-013, OBS-038, CLU-003.
 
 ## ADR-306 — A zone may take its names from Gateway API routes the controller reads; the table is node-local state merged away from the query path; a zone without its first table answers SERVFAIL for names it does not hold (Proposed)
 
-**Context:** DNS-018, DNS-023, FLT-017, ADR-120, ADR-150, ADR-249, ADR-284, ADR-293, ADR-307, CLU-004. GitHub issue #234 asks for what a CoreDNS with `k8s_gateway` does: answer the hostnames of accepted routes with their Gateway's address, per network. The controller already reads the Kubernetes API read-only and sends a table to every node; zones already differ per group. The image has about 0.10 MiB of room under the 16.40 MiB cap of ADR-304; ADR-307 (Proposed) raises the cap to 16.50 MiB for this feature, measured first (below).
+**Context:** DNS-018, DNS-023, FLT-017, ADR-120, ADR-150, ADR-249, ADR-284, ADR-293, ADR-307, CLU-004. GitHub issue #234 asks for what a CoreDNS with `k8s_gateway` does: answer the hostnames of accepted routes with their Gateway's address, per network. The controller already reads the Kubernetes API read-only and sends a table to every node; zones already differ per group. The image has about 0.10 MiB of room under the 16.40 MiB cap of ADR-304; ADR-307 (Accepted) raises the cap to 16.50 MiB for this feature, measured first (below).
 
 **Decision:**
 1. **`[kubernetes.gateway_api]` (`enabled`, `routes`) is a switch independent of `[kubernetes] enabled`.** A route-only install reads no pods and sets no analytics workload keys. `routes` lists `HTTPRoute`, `GRPCRoute` or both; `TLSRoute` is refused for now.
@@ -6965,11 +6965,11 @@ REQ: OBS-047, OBS-013, OBS-038, CLU-003.
 - An older node cannot read the new keys; upgrade every node before adding either.
 - A static wildcard in a zone with the table hides every cluster name beneath it.
 - A resolver pod replaced while its controller is down answers SERVFAIL for the names it does not hold, with `kubernetes_table_missing` shown, until a table arrives.
-- *Depends on ADR-307 (Proposed):* the image limit of 16.50 MiB.
+- *Depends on ADR-307 (Accepted):* the image limit of 16.50 MiB.
 
 REQ: DNS-023, DNS-018, FLT-017, CLU-004, NFR-001.
 
-## ADR-307 — The image size cap rises from 16.40 MiB to 16.50 MiB per architecture, for zone names from Gateway API routes (Proposed)
+## ADR-307 — The image size cap rises from 16.40 MiB to 16.50 MiB per architecture, for zone names from Gateway API routes (Accepted)
 
 **Context:** NFR-001, OPS-001, DNS-023, ADR-269, ADR-285, ADR-304. ADR-304 set the compressed image cap to 16.40 MiB per architecture. The `image` workflow's size gate measured amd64, the tightest architecture, at 16.28 MiB at `db2d6433`, and the one fix of the next batch (#237) adds about 16 KB, so about 0.10 MiB is left. The zone names taken from Gateway API routes (DNS-023, GitHub issue #234) are read by one more list-and-watch of the Kubernetes API, merged into a zone away from the query path, shown in the API, and shipped with a chart role. Their size was measured before the design was final, with the gate's size proxy (the stripped release binary, gzip -9, UI built first), base and tip built in the same job on one host (the second build VM) against `935f1cc6` (16,616,046 B):
 - The first reader (typed structs for each of the three kinds, one list-and-watch instantiation each): +102,626 B gzip (+258,176 B stripped). The same reader over `serde_json::Value`: +58,262 B, but a peak of 62.8 MB to parse 2,000 routes (the typed reader: 11.5 MB).
@@ -6989,6 +6989,6 @@ The cap of ADR-304 does not hold this feature. The owner chose to spend the room
 
 **Consequences:**
 - The next `image` run on `main` reads the real sizes; if amd64 reads more than 16.45 MiB the arithmetic above is wrong and this decision is revisited.
-- *Supersedes in part ADR-304 (Accepted):* its number, once this ADR is accepted. ADR-304's text stays as it was.
+- *Supersedes in part ADR-304 (Accepted):* its number. ADR-304's text stays as it was.
 
 REQ: NFR-001, OPS-001, DNS-023.
