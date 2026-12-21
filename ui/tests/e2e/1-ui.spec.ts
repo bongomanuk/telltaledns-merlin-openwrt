@@ -1735,7 +1735,7 @@ test('flt_005 edit a quick rule in place', async () => {
   await page.waitForTimeout(1100); // a refreshed start would differ by a second
 
   await page.goto('/#/rules');
-  await page.getByTestId('rules-table').getByRole('button', { name: 'Edit' }).click();
+  await page.getByTestId('rules-table').getByRole('button', { name: 'Edit', exact: true }).click();
   const form = page.getByTestId('quick-rule-edit-form');
   await expect(form.getByRole('textbox', { name: 'Domain' })).toHaveValue('ads.e2e.test');
   await expect(form.getByRole('textbox', { name: 'Note' })).toHaveValue('first');
@@ -1756,7 +1756,7 @@ test('flt_005 edit a quick rule in place', async () => {
   expect(await query('ads.e2e.test')).toBe(0); // the list blocks it again: the old rule is gone
 
   // Cancel leaves the rule alone.
-  await page.getByTestId('rules-table').getByRole('button', { name: 'Edit' }).click();
+  await page.getByTestId('rules-table').getByRole('button', { name: 'Edit', exact: true }).click();
   await page.getByTestId('quick-rule-edit-form').getByRole('button', { name: 'Cancel' }).click();
   await expect(page.getByTestId('rule-edit-row')).toHaveCount(0);
   // REQ: FLT-018 (ADR-308) — a rule that has an end is ended, not removed.
