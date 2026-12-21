@@ -2027,6 +2027,7 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
                 .map_or(0, |d| d.as_secs())
         }),
         stored_refused: ArcSwapOption::empty(),
+        drift: Arc::default(),
         config_files: files.clone(),
         update: Arc::new(std::sync::Mutex::new(crate::updates::initial(
             cfg.updates.check,
