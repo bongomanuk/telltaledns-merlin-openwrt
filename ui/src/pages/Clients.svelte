@@ -569,6 +569,7 @@
                   <td class="small">
                     {c.source === 'api' ? 'the UI / API' : c.source === 'router' ? 'the router' : 'config file'}
                   </td>
+                  {#if showLastSeen}<td class="small" data-testid="device-last-seen" title={lastSeenTitle(c)}>{lastSeenText(c)}</td>{/if}
                   <td class="num">
                     {#if c.source === 'api' && canEdit}
                       <button class="link small" onclick={() => remove(c.name)} aria-label={`Forget ${c.name}`}>Forget</button>
