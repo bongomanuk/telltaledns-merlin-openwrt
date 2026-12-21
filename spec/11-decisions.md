@@ -7043,3 +7043,31 @@ REQ: API-005, FLT-018, OBS-048, NFR-001.
 - *Depends on ADR-247 (Proposed):* the group order set in `crypto_provider` of `telltale-net`.
 
 REQ: DNS-002, DNS-003, DNS-004, FLT-004, UPS-001, CLU-001, NFR-005.
+
+## ADR-311 — The built-in recursor passes on the NSEC or NSEC3 proof of a wildcard-expanded positive answer (Proposed)
+
+**Context:** DNS-011, DNS-012, UPS-012, GitHub issue #247. With `recursive://` and `[dnssec] mode = "validate"`, a name that a signed wildcard serves (`nsfw.oisd.nl A`, answered from `*.oisd.nl`) fails with SERVFAIL and extended error 6, while the same name validates through a forwarder. The cause is in the recursor: for a positive answer it keeps the records of the CNAME chain and the final record set with their signatures, and nothing of the answer's authority section (`Outcome::Answer` has no authority field; `lookup` returns `authority: Vec::new()`). A record set made from a wildcard has a signature whose labels field is below the owner's label count; the validator (the validation library and our wildcard rule, ADR-188, ADR-195) then needs the NSEC or NSEC3 record in the authority section that shows the name itself does not exist (RFC 4035 section 5.3.4, RFC 5155 section 8.8), and refuses the answer as bogus without it. Failing closed there is right; the proof was thrown away before the validator saw it. The module comment of `telltale-recursor` said the opposite ("NSEC/NSEC3 proofs are passed through"), which was true for NODATA and NXDOMAIN answers only (spec gap; AGENTS.md rule 3). Forwarders pass the section through, and the offline DNSSEC tests (a forwarder-shaped fake) could not see the difference.
+
+**Decision:**
+1. When the question had DO set and a record of the answer chain (a CNAME, a DNAME or the final record set) has a signature that shows a wildcard expansion (its labels field is below the owner's label count, a leading `*` not counted, RFC 4035 section 5.3.2), the recursor keeps, from that answer's authority section, the NSEC and NSEC3 records of the signer's zone and the signatures over them, and returns them in the authority section of its answer. Otherwise nothing is added: every other positive answer is unchanged.
+2. What is kept is only what the validator's check reads: an NSEC3 record owned directly below the signer of a wildcard signature, an NSEC record owned at or below it, and a signature over such a record made by that same signer. No SOA, no NS, no record of a sibling or other zone, no unsigned record, nothing outside the answering server's zone.
+3. The proof records of every answer of a CNAME chain are collected, each once. At most 8 are kept from one answer and 32 for one question (a cap of its own, beside the 64 answer records); beyond that records are dropped, which makes the validator refuse the answer.
+4. The DO bit is passed to the answer classification. A server that sends proof records to a question without DO gets nothing added.
+5. The recursor does no validation. It adds records only; the validator verifies every one with the zone's keys and still requires the cover of the next closer name, so a stripped, forged or mismatched proof stays bogus, and an answer cannot become secure through this change.
+6. Text: the module comment now says what is passed through, and what is not.
+
+**Alternatives considered:**
+- *Keep every NSEC/NSEC3 and RRSIG of the authority section of every positive answer in the zone's bailiwick (the negative-answer filter).* Simpler, but it adds records to answers that are secure today. An NSEC3 record of a sibling zone, or the SOA, changes the zone the validation library derives from the response and can turn such an answer into a validator error; and it makes every positive answer to a DO client larger. The narrow filter limits the change to the answers that were broken.
+- *Patch or upgrade the validation library.* The library behaves correctly on what it is given; patching a validator for data lost before it is the riskiest place to be wrong.
+- *Ask for the proof again from the validator (a separate NSEC3 question).* The proof is not a record set one can ask for by name; it depends on the name asked, and one more round trip per wildcard answer is slower than keeping what the server already sent.
+- *A negative trust anchor for the zone.* Turns validation off for the name; a stopgap for operators, not a fix.
+
+**Consequences:**
+- Wildcard-expanded names of signed zones (NSEC and NSEC3) resolve and validate through `recursive://`; the same answer is as large as a forwarder's. Other answers, queries without DO, the cache-hit path and unsigned zones are unchanged. The work is a linear pass over the authority section of a positive answer that has a wildcard signature, on a cache miss; nothing on the query path.
+- When a CNAME chain crosses zones, the authority section holds the proofs of each zone; the validator checks a chain that starts with a CNAME link by link (ADR-188), so each link's own question carries its own proof.
+- A NODATA or NXDOMAIN answer that ends a chain whose earlier link was made from a wildcard does not carry that earlier proof; the link-by-link check asks for it.
+- Tests: `dns_012_wildcard_*` (the recursor against a fake tree), `dns_011_offline_recursive_upstream_wildcard_answers_*` (the offline DNSSEC suite with the fake root behind a `recursive://` upstream; the second one holds the answers that must stay bogus).
+
+**Not done:** the second report of #247 (`*.ip6.arpa PTR`) is a different path (the proof of no DS at a delegation for a name many labels deep, found by the validation library's walk) and not explained by this change; it needs the reporter's debug log or a capture. The limits of our own unsigned-zone rescue (`MAX_ZONE_LEVELS`, the opt-out rule) are not touched. Wildcard proofs in a NODATA or NXDOMAIN answer at the end of a chain are not collected.
+
+REQ: DNS-011, DNS-012, UPS-012.
