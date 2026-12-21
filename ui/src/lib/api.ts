@@ -104,7 +104,7 @@ function encodeEntryName(path: EntryPath, name: string): string {
   return path === 'kubernetes/map' ? name.split('/').map(encodeURIComponent).join('/') : encodeURIComponent(name);
 }
 
-const get = <T>(path: string, query?: Query) => call<T>('GET', path, { query });
+const get = <T>(path: string, query?: Query, signal?: AbortSignal) => call<T>('GET', path, { query, signal });
 const post = <T>(path: string, body?: unknown) => call<T>('POST', path, { body: body ?? {} });
 
 /** REQ: OPS-011 — a support package's manifest (`MANIFEST.json`). */

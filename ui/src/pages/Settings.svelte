@@ -3,7 +3,7 @@
   // and system information.
   import { api, type S, type RouterStatus, type RouterAction } from '../lib/api';
   import { can, session, refreshSession } from '../lib/session.svelte';
-  import { ago, bytes, dateTime, duration } from '../lib/format';
+  import { ago, bytes, dateTime, duration, num } from '../lib/format';
   import { poll } from '../lib/poll';
   import { appLink } from '../lib/routes';
   import ErrorNote from '../lib/components/ErrorNote.svelte';

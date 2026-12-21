@@ -28,17 +28,24 @@ install_page() {
     need_addons || { echo "firmware has no add-on menu support" >&2; return 1; }
     [ -d /www/user ] || { echo "/www/user is missing" >&2; return 1; }
 
-    page=""
-    for i in 1 2 3 4 5 6 7 8 9 10; do
-        if [ ! -f "/www/user/user$i.asp" ]; then
-            page="user$i.asp"
-            break
-        fi
-    done
-    # Remove an older TelltaleDNS entry and page first: a re-install can pick a
-    # different userN.asp, and leaving the old one would add a second tab.
     old=$(cat "$base/ui-page" 2>/dev/null || true)
-    [ -n "$old" ] && rm -f "/www/user/$old"
+    page=""
+    case "$old" in
+        user[1-9].asp|user10.asp)
+            page="$old"
+            ;;
+    esac
+    if [ -z "$page" ]; then
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            if [ ! -f "/www/user/user$i.asp" ]; then
+                page="user$i.asp"
+                break
+            fi
+        done
+    fi
+    # Remove the old page only when the slot changes: a re-install must keep the
+    # tab URL (and any cached bookmark) pointing at the same page.
+    [ -n "$old" ] && [ "$old" != "$page" ] && rm -f "/www/user/$old"
     [ -f "$tree" ] || cp "$target" "$tree"
     sed -i '/tabName: "TelltaleDNS"/d' "$tree"
 

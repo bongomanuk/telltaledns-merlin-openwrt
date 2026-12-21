@@ -39,8 +39,6 @@
     site: t('depends on the site of the node that answers'),
   };
   const siteWords = { at: (site: string) => t('at {site}', { site }), elsewhere: t('anywhere else') };
-  const byUi = t('the UI / API');
-  const byFile = t('config file');
   let seen = $state<S['TopItem'][]>([]);
   // REQ: CLU-002 (ADR-158) — nodes that didn't answer (an older node doesn't know the
   // last-hour read): their clients aren't in the list, so say so.
@@ -461,7 +459,6 @@
 </script>
 
 {#snippet strong(x: string)}<strong>{x}</strong>{/snippet}
-{#snippet cliententry()}<code translate="no">[[client]]</code>{/snippet}
 {#snippet routerentry()}<code translate="no">[[router]]</code>{/snippet}
 {#snippet mdnskey()}<code translate="no">[clients] mdns</code>{/snippet}
 {#snippet mdnson()}<code translate="no">[clients] mdns = true</code>{/snippet}
