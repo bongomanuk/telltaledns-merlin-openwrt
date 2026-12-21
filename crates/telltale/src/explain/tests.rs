@@ -2107,16 +2107,17 @@ lists = ["rw"]
             .is_none_or(|f| f.rules.iter().all(|r| !overridden(e.decided_by, r))),
         "a rule that rewrites is what decides, not overridden"
     );
-    // A schedule supersedes the lists too: its winner (if a list matched) is the marked one.
+    // A schedule supersedes the lists too: it decides, and a list's winner (if one matched) is the marked one.
     let e = ask(&p, &sources, "ads.example.com", "10.0.3.5");
-    if let Some(f) = e.filter.as_ref() {
-        assert!(
-            f.rules
-                .iter()
-                .all(|r| overridden(Some(DecidedBy::Schedule), r) == r.winner),
-            "{f:?}"
-        );
-    }
+    assert_eq!(e.decided_by, Some(DecidedBy::Schedule));
+    assert!(
+        e.filter
+            .iter()
+            .flat_map(|f| f.rules.iter())
+            .all(|r| overridden(e.decided_by, r) == r.winner),
+        "{:?}",
+        e.filter
+    );
 }
 
 /// REQ: OBS-048 (ADR-308) — the internal explanation keeps every field it had (the CLI's `--json`
