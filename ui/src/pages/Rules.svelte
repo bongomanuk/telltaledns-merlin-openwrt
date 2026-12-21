@@ -91,7 +91,7 @@
   {#if writable}
     <section class="card">
       <h2>{t('New rule')}</h2>
-      <QuickRuleForm onsaved={() => { keepInGit = null; void load(); }} />
+      <QuickRuleForm onsaved={() => { keepInGit = null; void load(); }} onwrote={() => void load()} />
     </section>
   {/if}
 

@@ -289,16 +289,38 @@ test('flt_018 End now deletes the saved rule and Keep writes it again without an
   const done = f.getByTestId('quick-rule-saved');
   await expect(done).toContainText('Ends at');
   const id = saved(writes)[0].id;
-  // The fields change after saving: Keep and End now still act on the rule as it was saved.
+  // The fields change after saving, the one that widens the rule too: Keep and End now still act on the rule as it was saved.
+  await f.getByRole('combobox', { name: 'Applies to' }).selectOption('everyone');
   await f.getByRole('combobox', { name: 'Duration' }).selectOption('always');
   await done.getByRole('button', { name: 'Keep for 1 hour' }).click();
   await expect.poll(() => saved(writes).length).toBe(2);
   expect(saved(writes)[1]).toMatchObject({ method: 'PUT', id });
-  expect(saved(writes)[1].body).toMatchObject({ domain: NAME, devices: [DEVICE], forMinutes: 60 });
+  expect(saved(writes)[1].body).toMatchObject({ domain: NAME, devices: [DEVICE], groups: [], forMinutes: 60 });
+  // Keep until I remove it: the same saved rule (still for the one device), with no end.
+  await done.getByRole('button', { name: 'Keep until I remove it' }).click();
+  await expect.poll(() => saved(writes).length).toBe(3);
+  expect(saved(writes)[2]).toMatchObject({ method: 'PUT', id });
+  expect(saved(writes)[2].body).toMatchObject({ domain: NAME, devices: [DEVICE], groups: [] });
+  expect(saved(writes)[2].body?.forMinutes).toBeUndefined();
+  await expect(done.getByRole('button', { name: /Keep|End now/ })).toHaveCount(0);
+});
+
+test('flt_018 End now deletes the rule as saved and the buttons go', async ({ page }) => {
+  await signIn(page);
+  await stubLog(page);
+  await stubExplain(page);
+  const writes = await stubRules(page);
+  await open(page);
+  const f = form(page);
+  await f.getByRole('combobox', { name: 'Duration' }).selectOption('5');
+  await f.getByRole('button', { name: 'Save rule' }).click();
+  const done = f.getByTestId('quick-rule-saved');
+  await expect(done).toContainText('Ends at');
+  const id = saved(writes)[0].id;
   await done.getByRole('button', { name: 'End now' }).click();
   await expect(done).toContainText('The rule has ended.');
-  expect(saved(writes)[2]).toMatchObject({ method: 'DELETE', id });
-  await expect(done.getByRole('button', { name: /Keep/ })).toHaveCount(0);
+  expect(saved(writes)[1]).toMatchObject({ method: 'DELETE', id });
+  await expect(done.getByRole('button', { name: /Keep|End now/ })).toHaveCount(0);
 });
 
 test('flt_018 a failed save is retried under one rule id', async ({ page }) => {
@@ -337,4 +359,171 @@ test('flt_018 the rules page ends a rule that has an end and removes one that ha
   await page.goto('/#/rules');
   await expect(page.getByRole('button', { name: 'End a.allow18.example now' })).toHaveText('End now');
   await expect(page.getByRole('button', { name: 'Remove' })).toHaveCount(1);
+});
+
+// REQ: FLT-018, OBS-048 (ADR-308) — a node of a cluster that has not applied a saved rule yet: the old verdict stays, marked, and
+// is asked for again; the check stops when the drawer is closed; it is made only when the saved rule would decide this row.
+const NODE = { node: 'n-2', site: 'home' };
+const decidedExplanation = (id: string, over: Record<string, unknown> = {}) =>
+  explanation({
+    evaluatedOn: NODE,
+    outcome: 'allowed',
+    summary: 'allowed by a quick rule',
+    block: undefined,
+    decidedBy: 'quick_rule',
+    decidingRule: { id, action: 'allow', domain: NAME, targets: [DEVICE], note: null, expires: '2099-01-01T12:00:00Z', expiresInSeconds: 3000, created: '2026-12-20T09:00:00Z', source: 'api' },
+    ...over,
+  });
+
+test('flt_018 a node that has not applied the rule says so, then catches up', async ({ page }) => {
+  await signIn(page);
+  await stubLog(page);
+  const writes = await stubRules(page);
+  let after = 0;
+  await stubExplain(page, () => {
+    const w = saved(writes)[0];
+    if (!w) return explanation({ evaluatedOn: NODE });
+    return ++after < 2 ? explanation({ evaluatedOn: NODE }) : decidedExplanation(w.id);
+  });
+  await open(page);
+  await form(page).getByRole('button', { name: 'Save rule' }).click();
+  const lag = page.getByTestId('explain-lag');
+  await expect(lag).toHaveText('Saved. This node has not applied it yet; checking again.');
+  await expect(page.getByRole('dialog').locator('div.dim')).toHaveCount(1);
+  // The next answer has the rule: the line goes, the rule is the starred row.
+  await expect(lag).toHaveCount(0, { timeout: 8_000 });
+  await expect(page.getByRole('dialog').locator('div.dim')).toHaveCount(0);
+  await expect(page.getByTestId('explain-deciding-rule')).toBeVisible();
+  expect(after).toBe(2);
+});
+
+test('flt_018 a node that never shows the rule ends at the primary line, after three more asks', async ({ page }) => {
+  await signIn(page);
+  await stubLog(page);
+  const writes = await stubRules(page);
+  let after = 0;
+  await stubExplain(page, () => {
+    if (saved(writes).length) after++;
+    return explanation({ evaluatedOn: NODE });
+  });
+  await open(page);
+  await form(page).getByRole('button', { name: 'Save rule' }).click();
+  await expect(page.getByTestId('explain-lag')).toHaveText('Saved on the primary. Other nodes can take longer.', { timeout: 12_000 });
+  expect(after).toBe(4);
+  await page.waitForTimeout(1500);
+  expect(after, 'it stops asking').toBe(4);
+});
+
+test('flt_018 closing the drawer stops the checks', async ({ page }) => {
+  await signIn(page);
+  await stubLog(page);
+  const writes = await stubRules(page);
+  let after = 0;
+  await stubExplain(page, () => {
+    if (saved(writes).length) after++;
+    return explanation({ evaluatedOn: NODE });
+  });
+  await open(page);
+  await form(page).getByRole('button', { name: 'Save rule' }).click();
+  await expect(page.getByTestId('explain-lag')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  const seen = after;
+  await page.waitForTimeout(4500);
+  expect(after, 'no explanation is asked for a drawer that is closed').toBe(seen);
+});
+
+test('flt_018 a rule that would not decide this row is not reported as unapplied', async ({ page }) => {
+  await signIn(page);
+  await stubLog(page);
+  const writes = await stubRules(page);
+  let after = 0;
+  await stubExplain(page, () => {
+    if (saved(writes).length) after++;
+    return explanation({ evaluatedOn: NODE });
+  });
+  await open(page);
+  const f = form(page);
+  await f.getByRole('combobox', { name: 'Device', exact: true }).fill('10.77.5.99');
+  await f.getByRole('button', { name: 'Save rule' }).click();
+  await expect(f.getByTestId('quick-rule-saved')).toBeVisible();
+  await expect.poll(() => after).toBe(1);
+  await page.waitForTimeout(1500);
+  await expect(page.getByTestId('explain-lag')).toHaveCount(0);
+  expect(after).toBe(1);
+});
+
+test('flt_018 End now of a chain rule on a node that still allows is not reported as applied', async ({ page }) => {
+  await signIn(page);
+  await stubLog(page, [row({ rule: 'cname' })]);
+  let ended = false;
+  let stale = 1;
+  const writes = await stubRules(page, (w) => {
+    if (!w.dry && w.method === 'DELETE') ended = true;
+    return undefined;
+  });
+  const hop = (outcome: string) => explanation({ ...CHAIN, evaluatedOn: NODE, chain: [{ ...CHAIN.chain[0], outcome }] });
+  await stubExplain(page, () => {
+    if (!saved(writes).length) return hop('blocked');
+    if (!ended) return hop('allowed');
+    return stale-- > 0 ? hop('allowed') : hop('blocked');
+  });
+  await open(page, 'quick-allow-cname');
+  await page.getByTestId('explain-chain').getByTestId('chain-allow').click();
+  const f = form(page);
+  await f.getByRole('button', { name: 'Save rule' }).click();
+  await expect(page.getByTestId('explain-chain').getByTestId('chain-allow')).toHaveCount(0);
+  await expect(page.getByTestId('explain-lag')).toHaveCount(0);
+  await f.getByTestId('quick-rule-saved').getByRole('button', { name: 'End now' }).click();
+  // The node still answers that the name is allowed: not applied yet, then it is.
+  await expect(page.getByTestId('explain-lag')).toHaveText('Saved. This node has not applied it yet; checking again.');
+  await expect(page.getByTestId('explain-lag')).toHaveCount(0, { timeout: 8_000 });
+  await expect(page.getByTestId('explain-chain').getByTestId('chain-allow')).toBeVisible();
+});
+
+test('flt_018 a client ID row with no device name starts with nothing chosen', async ({ page }) => {
+  await signIn(page);
+  await stubLog(page, [row({ byClientId: true, clientName: undefined, group: 'default' })]);
+  const asked = await stubExplain(page);
+  const writes = await stubRules(page);
+  await open(page);
+  const f = form(page);
+  await expect(f).toBeVisible();
+  await expect(f.getByRole('combobox', { name: 'Applies to' })).toHaveValue('device');
+  await expect(f.getByRole('combobox', { name: 'Device', exact: true })).toHaveValue('');
+  await expect(f.getByRole('button', { name: 'Save rule' })).toBeDisabled();
+  expect(asked).toEqual([]);
+  expect(saved(writes)).toEqual([]);
+});
+
+test('flt_018 a second save of a changed form says the first rule is still active', async ({ page }) => {
+  await signIn(page);
+  await stubLog(page);
+  await stubExplain(page);
+  const writes = await stubRules(page);
+  await open(page);
+  const f = form(page);
+  await f.getByRole('button', { name: 'Save rule' }).click();
+  const done = f.getByTestId('quick-rule-saved');
+  await expect(done).toContainText('Ends at');
+  await expect(f.getByTestId('quick-rule-earlier')).toHaveCount(0);
+  await f.getByRole('combobox', { name: 'Duration' }).selectOption('120');
+  await f.getByRole('button', { name: 'Save rule' }).click();
+  await expect.poll(() => saved(writes).length).toBe(2);
+  expect(saved(writes)[1].id).not.toBe(saved(writes)[0].id);
+  await expect(f.getByTestId('quick-rule-earlier')).toHaveText('The rule saved before is still active. It is listed on Quick rules.');
+});
+
+test('flt_018 a device that covers a network says so', async ({ page }) => {
+  await signIn(page);
+  await stubLog(page);
+  await page.route(/\/api\/v1\/clients(\?.*)?$/, (route) =>
+    route.request().method() === 'GET'
+      ? route.fulfill({ json: { items: [{ name: 'lan', match: ['10.77.5.0/24'], groups: ['default'] }] } })
+      : route.fallback(),
+  );
+  await stubExplain(page, () => explanation({ client: { ip: DEVICE, device: 'lan', identifiedBy: 'ip', groups: ['default'], groupsBySite: [] } }));
+  await stubRules(page);
+  await open(page);
+  await expect(form(page).getByTestId('quick-rule-seen-as')).toContainText(`${DEVICE} is part of the device “lan” (covers a network).`);
 });

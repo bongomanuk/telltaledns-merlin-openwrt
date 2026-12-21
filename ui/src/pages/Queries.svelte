@@ -3,6 +3,7 @@
   // cursor, a stage-timing bar per row, and "Why?" (explain, FLT-013) in a drawer.
   // REQ: FLT-018 (ADR-308) — Allow… and the chain button open the quick rule form in that drawer and
   // write nothing: who and for how long are chosen there.
+  import { onDestroy } from 'svelte';
   import { api, type S } from '../lib/api';
   import { route, navigate } from '../lib/router.svelte';
   import { logDate, logDateTimeTz, logDayKey, logDayLabel, logTime, ms, num } from '../lib/format';
@@ -20,6 +21,7 @@
   import { can } from '../lib/session.svelte';
   import { gitops } from '../lib/gitops.svelte';
   import { mayBeAt } from '../lib/deviceKeys';
+  import { sameIp } from '../lib/macKeys';
   import { relabelRows } from '../lib/queryRows';
   import DomainIcon from '../lib/icons/DomainIcon.svelte';
   import { tr } from '../lib/i18n';
@@ -157,6 +159,7 @@
   // After a save, Keep or End now: whether this node has applied it yet ('' once it has or when it can't differ).
   let lag = $state<'' | 'checking' | 'primary'>('');
   let reSeq = 0;
+  let reTimer: ReturnType<typeof setTimeout> | undefined;
   /** A query log row with no usable address (privacy level 2 zeroes it) has nothing to explain. */
   const unknownClient = (r: S['QueryRow']) => /^(::|0\.0\.0\.0)$/.test(r.client);
   const noExplain = (r: S['QueryRow']) => !!r.byClientId || unknownClient(r);
@@ -310,6 +313,20 @@
     else void load();
   }
 
+  /** REQ: FLT-018 (ADR-308) — closing the drawer (or leaving the page) stops every explanation still being asked for it. */
+  function closeWhy() {
+    whySeq++;
+    reSeq++;
+    clearTimeout(reTimer);
+    lag = '';
+    why = null;
+  }
+  onDestroy(() => {
+    whySeq++;
+    reSeq++;
+    clearTimeout(reTimer);
+  });
+
   async function explain(r: S['QueryRow'], toForm = false) {
     const mine = ++whySeq;
     reSeq++;
@@ -363,13 +380,16 @@
    * now. `id` is the saved rule (`gone`: it was ended); for a name the answer points to, `hop` is that name. A node of a
    * cluster may not have applied the change yet: the old verdict stays, marked, and the check is repeated three times.
    */
-  async function reexplain(id: string, gone = false, hop = '') {
+  async function reexplain(id: string, gone = false, hop = '', body?: S['RuleInput']) {
     const row = why;
     if (!row || noExplain(row)) return;
     const [mine, seq] = [++reSeq, whySeq];
     lag = '';
     for (const wait of [0, 1000, 2000, 4000]) {
-      if (wait) await new Promise((done) => setTimeout(done, wait));
+      if (wait)
+        await new Promise((done) => {
+          reTimer = setTimeout(done, wait);
+        });
       if (mine !== reSeq || seq !== whySeq) return;
       let x: S['Explanation'];
       try {
@@ -379,14 +399,41 @@
       }
       if (mine !== reSeq || seq !== whySeq) return;
       explained = x;
-      const seen = hop ? x.chain?.find((h) => h.target === hop)?.outcome !== 'blocked' : (x.decidingRule?.id === id) !== gone;
-      if (!x.evaluatedOn || seen) {
+      // Whether this node has applied the change: true or false when the explanation can tell, null when it can't (a name
+      // the cached answer no longer lists, or a rule that would not decide this row), which is never reported as applied or not.
+      const hit = hop ? x.chain?.find((h) => h.target === hop)?.outcome : undefined;
+      const applied: boolean | null = !decides(body, x, hop || row.name)
+        ? null
+        : hop
+          ? hit === undefined
+            ? null
+            : gone
+              ? hit === 'blocked'
+              : hit !== 'blocked'
+          : (x.decidingRule?.id === id) !== gone;
+      if (!x.evaluatedOn || applied !== false) {
         lag = '';
         return;
       }
       lag = 'checking';
     }
     lag = 'primary';
+  }
+
+  /** Whether a saved rule would decide this explained name for this client: only then can a node be told it has not applied it. */
+  function decides(body: S['RuleInput'] | undefined, x: S['Explanation'], name: string): boolean {
+    if (!body) return true;
+    const d = body.domain.toLowerCase().replace(/\.$/, '');
+    const n = name.toLowerCase();
+    if (n !== d && !n.endsWith(`.${d}`)) return false;
+    const [devs, grps] = [body.devices ?? [], body.groups ?? []];
+    if (!devs.length && !grps.length) return true;
+    const c = x.client;
+    return devs.some((k) => k === c.device || k.includes('/') || sameIp(k, c.ip)) || grps.some((g) => c.groups.includes(g));
+  }
+  function wrote(id: string, gone: boolean | undefined, body: S['RuleInput'] | undefined) {
+    const chain = !!ruleDomain && body?.domain.toLowerCase() === ruleDomain.toLowerCase();
+    void reexplain(id, !!gone, chain ? ruleDomain : '', body);
   }
 
   // Allow {name}… on the chain: the same form, for that name.
@@ -421,7 +468,8 @@
   function prefillOf(row: S['QueryRow'], x: S['Explanation'] | null, devices: S['ClientInfo'][]) {
     // REQ: FLT-018 (ADR-308) — a device recognized by client ID starts by its name; a row with no recorded address
     // starts empty, so a device is named (or everyone chosen) before Save.
-    if (row.byClientId) return { device: row.clientName ?? '', seenAs: '', workload: '', workloadFrom: '', group: row.group ?? '' };
+    // No name and no group: the form starts with nothing chosen, and Save waits for a device.
+    if (row.byClientId) return { device: row.clientName ?? '', seenAs: '', workload: '', workloadFrom: '', group: '' };
     if (unknownClient(row)) return { device: '', seenAs: '', workload: '', workloadFrom: '', group: '' };
     const pod = x?.client.workload ?? undefined;
     const logged = row.clientName ?? '';
@@ -689,7 +737,7 @@
 </div>
 
 {#if why}
-  <Drawer title={t('Explain & rule: {name}', { name: why.name })} onclose={() => (why = null)}>
+  <Drawer title={t('Explain & rule: {name}', { name: why.name })} onclose={closeWhy}>
     <ErrorNote error={whyError} />
     <!-- REQ: OBS-048 (ADR-308) — what the log has for this row, before what is worked out now. A name read from the current
          settings, not from the log, is marked. -->
@@ -739,7 +787,7 @@
         <h2 tabindex="-1" bind:this={formHead}>{t('Make a quick rule')}<HelpButton id="quick-rules" /></h2>
         {#if pre}
           {#key formKey}
-            <QuickRuleForm domain={ruleDomain || why.name} startNote={ruleDomain ? t('needed by {name}', { name: why.name }) : ''} address={why.client} sharedAddress={!!why.byClientId} {...pre} onwrote={(id, gone) => reexplain(id, gone, ruleDomain)} />
+            <QuickRuleForm domain={ruleDomain || why.name} startNote={ruleDomain ? t('needed by {name}', { name: why.name }) : ''} address={why.client} sharedAddress={!!why.byClientId} {...pre} onwrote={wrote} />
           {/key}
         {:else}
           <p class="muted small" role="status">{t('Loading devices…')}</p>

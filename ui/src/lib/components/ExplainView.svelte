@@ -150,7 +150,7 @@
     {:else if x.filter.rules.length === 0}
       <p class="muted">{t('No list has a rule for this name (snapshot {snapshot}).', { snapshot: x.filter.snapshot ?? '–' })}</p>
     {:else}
-      <p class="muted small">{t("Snapshot {snapshot}, in precedence order. ★ decides; dimmed lists aren't used by this client.", { snapshot: x.filter.snapshot ?? '–' })}</p>
+      <p class="muted small">{t("Snapshot {snapshot}, in precedence order. ★ decides; dimmed rules are overridden, or their list isn't used by this client.", { snapshot: x.filter.snapshot ?? '–' })}</p>
       <ul class="rules">
         {#each x.filter.rules as r, i (i)}
           <li class:winner={r.winner && !r.overridden} class:off={!r.enabled || r.overridden}>

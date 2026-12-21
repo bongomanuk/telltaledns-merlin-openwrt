@@ -94,7 +94,7 @@
     rule?: S['RuleInfo'];
     onsaved?: (message: string, keepInGit?: string) => void;
     /** REQ: FLT-018 (ADR-308) — a rule was written or ended (the query log's drawer asks Explain again). */
-    onwrote?: (id: string, gone?: boolean) => void;
+    onwrote?: (id: string, gone?: boolean, body?: S['RuleInput']) => void;
     oncancel?: () => void;
   } = $props();
 
@@ -147,6 +147,8 @@
   /** What was saved: Keep and End now act on this, never on the fields as they are now. */
   let snap = $state<{ id: string; body: S['RuleInput']; text: string; ends: string | null; long: boolean; ended: boolean } | null>(null);
   let acting = $state(false);
+  /** A rule saved earlier from this form that is still in force after a second save made another. */
+  let earlier = $state(false);
   let attempt: { id: string; key: string } | null = null;
   let keepInGit = $state<string | null>(null);
   let groups = $state<S['GroupInfo'][]>([]);
@@ -295,7 +297,7 @@
   // A configured device whose keys are several, or a network, covers more than one address.
   const covers = $derived.by(() => {
     const d = (known ?? devices).find((x) => x.name === who.trim());
-    return d && (d.match.length > 1 || d.match.some((k) => k.includes('/'))) ? d.match.length : 0;
+    return d && (d.match.length > 1 || d.match.some((k) => k.includes('/'))) ? d.match : [];
   });
   const isDevice = $derived(!!who.trim() && ((device !== address && who.trim() === device) || (!!namedAs && who.trim() === namedAs)));
   $effect(() => {
@@ -332,6 +334,7 @@
     if (gitops.locked || !gitops.known || !name.trim() || !scopeReady || !durationReady) return;
     saving = true;
     error = null;
+    const prev = snap;
     snap = null;
     keepInGit = null;
     const body = ruleBody();
@@ -346,9 +349,10 @@
       const ends = (c.after as { expires?: string | null } | null | undefined)?.expires ?? null;
       const minutes = body.forMinutes ?? (body.expires ? (Date.parse(body.expires) - Date.now()) / 60000 : Infinity);
       snap = { id, body, text, ends, long: minutes >= 60, ended: false };
+      earlier = !!prev && prev.id !== id && !prev.ended;
       keepInGit = c.keepInGit ?? null;
       onsaved?.(text, c.keepInGit ?? undefined);
-      onwrote?.(id);
+      onwrote?.(id, false, body);
     } catch (err) {
       error = err;
     } finally {
@@ -369,12 +373,12 @@
           if (!(err instanceof ApiError && err.status === 404)) throw err;
         });
         snap = { ...s, ended: true };
-        onwrote?.(s.id, true);
+        onwrote?.(s.id, true, s.body);
       } else {
         const body = { ...s.body, expires: undefined, forMinutes: how === 'hour' ? 60 : undefined };
         const c = await api.putRule(s.id, body);
         snap = { ...s, body, text: c.impact ?? s.text, ends: (c.after as { expires?: string | null } | null | undefined)?.expires ?? null, long: how === 'hour' };
-        onwrote?.(s.id);
+        onwrote?.(s.id, false, body);
       }
     } catch (err) {
       error = err;
@@ -502,8 +506,12 @@
       </p>
     {:else if scope === 'device' && isDevice}
       <p class="muted small seen" data-testid="quick-rule-seen-as">
-        {#if covers && !sharedAddress}
-          <T ctx="quickRuleForm" msg={'{address} is part of the device “<bdi>{device}</bdi>” (covers {n} addresses).'} params={{ address, device: who.trim(), n: covers }}>{#snippet bdi(text: string)}<bdi translate="no">{text}</bdi>{/snippet}</T>
+        {#if covers.length && !sharedAddress}
+          {#if covers.some((k) => k.includes('/'))}
+            <T ctx="quickRuleForm" msg={'{address} is part of the device “<bdi>{device}</bdi>” (covers a network).'} params={{ address, device: who.trim() }}>{#snippet bdi(text: string)}<bdi translate="no">{text}</bdi>{/snippet}</T>
+          {:else}
+            <T ctx="quickRuleForm" msg={'{address} is part of the device “<bdi>{device}</bdi>” (covers {n} addresses).'} params={{ address, device: who.trim(), n: covers.length }}>{#snippet bdi(text: string)}<bdi translate="no">{text}</bdi>{/snippet}</T>
+          {/if}
         {:else if sharedAddress}
           <!-- REQ: FLT-005, OBS-001 (ADR-231) — the device has a client ID (the row doesn't say how this query was recognized): the rule follows the device, not the address. -->
           <T
@@ -566,6 +574,7 @@
           <button type="button" class="link" disabled={acting} onclick={() => change('keep')}>{t('Keep until I remove it')}</button>
         </span>
       {/if}
+      {#if earlier}<span class="muted" data-testid="quick-rule-earlier">{t('The rule saved before is still active. It is listed on Quick rules.')}</span>{/if}
     </div>
   {/if}
   {#if keepInGit && !rule}<KeepInGit toml={keepInGit} />{/if}
