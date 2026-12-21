@@ -5,7 +5,8 @@
 //! records from several servers can go into one message.
 
 use telltale_proto::{
-    HEADER_LEN, Header, NameBuf, Section, rcode, read_name, records, rtype, summarize,
+    HEADER_LEN, Header, NameBuf, Section, rcode, read_name, read_name_uncompressed, records, rtype,
+    summarize,
 };
 
 /// One resource record, names uncompressed.
@@ -49,7 +50,61 @@ impl Rr {
         (self.rtype == rtype::RRSIG && self.rdata.len() >= 2)
             .then(|| u16::from_be_bytes([self.rdata[0], self.rdata[1]]))
     }
+
+    /// An RRSIG's labels field (RFC 4034 section 3.1.3): the owner's label count, without a
+    /// leading `*`, when the record set was signed.
+    fn rrsig_labels(&self) -> Option<usize> {
+        (self.rtype == rtype::RRSIG)
+            .then(|| self.rdata.get(3).copied().map(usize::from))
+            .flatten()
+    }
+
+    /// An RRSIG's signer name (never compressed, RFC 4034 section 3.1.7), lowercased.
+    fn rrsig_signer(&self) -> Option<NameBuf> {
+        if self.rtype != rtype::RRSIG {
+            return None;
+        }
+        let mut n = NameBuf::default();
+        read_name_uncompressed(&self.rdata, RRSIG_FIXED, &mut n).ok()?;
+        Some(n)
+    }
+
+    /// Whether this is an RRSIG made for a wildcard's record set: its labels field is below the
+    /// owner's label count (a leading `*` doesn't count, RFC 4035 section 5.3.2), so the owner
+    /// was made from a wildcard (RFC 4592) and the answer needs the proof that the name itself
+    /// doesn't exist (RFC 4035 section 5.3.4, RFC 5155 section 8.8).
+    fn is_wildcard_signature(&self) -> bool {
+        let Some(labels) = self.rrsig_labels() else {
+            return false;
+        };
+        let literal_star = self.name.as_wire().starts_with(&[1, b'*']);
+        let owner = self
+            .name
+            .label_count()
+            .saturating_sub(usize::from(literal_star));
+        labels < owner
+    }
 }
+
+/// The fixed part of RRSIG RDATA: type covered, algorithm, labels, original TTL, expiration,
+/// inception, key tag (RFC 4034 section 3.1); the signer's name follows.
+const RRSIG_FIXED: usize = 18;
+
+/// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — the most proof records kept from one server's answer.
+/// A wildcard's proof is one or two NSEC or NSEC3 records and their signatures; more is a server
+/// sending what it shouldn't, and what is left out makes the answer fail the validator's check
+/// (bogus), not pass it.
+pub const MAX_PROOF_PER_ANSWER: usize = 8;
+
+/// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — the most proof records kept for one client question,
+/// over all the answers of a CNAME chain.
+pub const MAX_PROOF: usize = 32;
+
+/// The signatures over proof records looked at in one answer; more are not read.
+const MAX_PROOF_SIGNATURES: usize = 32;
+
+/// The signers of wildcard signatures looked at in one answer.
+const MAX_SIGNERS: usize = 4;
 
 /// Appends `name` (possibly compressed in `msg` at `pos`) uncompressed to `out`.
 fn copy_name(msg: &[u8], pos: usize, out: &mut Vec<u8>) -> Option<usize> {
@@ -129,10 +184,14 @@ pub fn parse(msg: &[u8]) -> Option<Parsed> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// Records for the name (the CNAME chain from it and the final `RRset` with signatures);
-    /// `next` is a CNAME target the response didn't answer, to resolve from scratch.
+    /// `next` is a CNAME target the response didn't answer, to resolve from scratch. `proof`
+    /// (REQ: DNS-011, DNS-012, UPS-012; ADR-311): when `records` hold a record set made from a
+    /// wildcard and the query had DO set, the zone's NSEC or NSEC3 records that prove the name
+    /// itself doesn't exist, and their signatures; otherwise empty.
     Answer {
         records: Vec<Rr>,
         next: Option<NameBuf>,
+        proof: Vec<Rr>,
     },
     /// The name exists without that type (authority: SOA, NSEC*, signatures).
     NoData { chain: Vec<Rr>, authority: Vec<Rr> },
@@ -222,8 +281,85 @@ fn negative(authority: &[Rr], zone: &NameBuf) -> Vec<Rr> {
         .collect()
 }
 
-/// Classifies `p`, the answer of a server for `zone` to `qname`/`qtype`.
-pub fn classify(p: &Parsed, qname: &NameBuf, qtype: u16, zone: &NameBuf) -> Outcome {
+/// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — the proof that goes with a wildcard-made answer.
+///
+/// A signature whose labels field is below its owner's label count (RFC 4035 section 5.3.2) says
+/// the record set was made from a wildcard; the validator then needs the NSEC or NSEC3 record in
+/// the answer's authority section that shows the name itself doesn't exist (RFC 4035 section 5.3.4,
+/// RFC 5155 section 8.8), and refuses the answer without it. Returns those records and their
+/// signatures from `authority`, or nothing when no record of `records` was made from a wildcard.
+///
+/// What is kept is only what that check reads, so that an answer which validates today still does:
+/// an NSEC3 record owned directly below the signer of a wildcard signature, an NSEC record owned at
+/// or below it, and the signatures over those made by that signer, which each kept record needs.
+/// No SOA, no NS, nothing of another zone. Nothing is trusted: the validator verifies every
+/// record kept, so this can add records to an answer but never make a bogus one secure.
+fn wildcard_proof(authority: &[Rr], records: &[Rr]) -> Vec<Rr> {
+    let signers: Vec<NameBuf> = records
+        .iter()
+        .filter(|r| r.is_wildcard_signature())
+        .filter_map(Rr::rrsig_signer)
+        .take(MAX_SIGNERS)
+        .collect();
+    if signers.is_empty() {
+        return Vec::new();
+    }
+    // The signatures, in the authority section, over an NSEC or NSEC3 record of a signer's zone.
+    let signatures: Vec<usize> = authority
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            let Some(signer) = r.rrsig_signer() else {
+                return false;
+            };
+            signers.contains(&signer)
+                && match r.covered() {
+                    Some(rtype::NSEC3) => {
+                        r.name.label_count() == signer.label_count() + 1
+                            && r.name.is_subdomain_of(&signer)
+                    }
+                    Some(rtype::NSEC) => r.name.is_subdomain_of(&signer),
+                    _ => false,
+                }
+        })
+        .map(|(i, _)| i)
+        .take(MAX_PROOF_SIGNATURES)
+        .collect();
+    let signed = |r: &Rr| {
+        signatures
+            .iter()
+            .any(|&i| authority[i].name == r.name && authority[i].covered() == Some(r.rtype))
+    };
+    authority
+        .iter()
+        .enumerate()
+        .filter(|(i, r)| match r.rtype {
+            rtype::NSEC | rtype::NSEC3 => signed(r),
+            _ => signatures.contains(i),
+        })
+        .map(|(_, r)| r.clone())
+        .take(MAX_PROOF_PER_ANSWER)
+        .collect()
+}
+
+/// [`wildcard_proof`] for a query with DO set; nothing otherwise.
+fn proof_of(p: &Parsed, records: &[Rr], dnssec_ok: bool) -> Vec<Rr> {
+    if dnssec_ok {
+        wildcard_proof(&p.authority, records)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Classifies `p`, the answer of a server for `zone` to `qname`/`qtype`; `dnssec_ok` is whether
+/// the question carried DO (the proof of a wildcard's answer is kept only then).
+pub fn classify(
+    p: &Parsed,
+    qname: &NameBuf,
+    qtype: u16,
+    zone: &NameBuf,
+    dnssec_ok: bool,
+) -> Outcome {
     if p.rcode != rcode::NOERROR && p.rcode != rcode::NXDOMAIN {
         return Outcome::Lame;
     }
@@ -235,9 +371,11 @@ pub fn classify(p: &Parsed, qname: &NameBuf, qtype: u16, zone: &NameBuf) -> Outc
         };
     }
     if done {
+        let proof = proof_of(p, &records, dnssec_ok);
         return Outcome::Answer {
             records,
             next: None,
+            proof,
         };
     }
     if !records.is_empty() {
@@ -251,9 +389,11 @@ pub fn classify(p: &Parsed, qname: &NameBuf, qtype: u16, zone: &NameBuf) -> Outc
                 authority: negative(&p.authority, zone),
             }
         } else {
+            let proof = proof_of(p, &records, dnssec_ok);
             Outcome::Answer {
                 records,
                 next: Some(last),
+                proof,
             }
         };
     }
@@ -360,4 +500,92 @@ pub fn encode(query: &[u8], rc: u16, answer: &[Rr], authority: &[Rr]) -> Option<
         out.extend_from_slice(&0u16.to_be_bytes());
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn n(s: &str) -> NameBuf {
+        NameBuf::from_presentation(s).unwrap()
+    }
+
+    fn rr(owner: &str, t: u16, rdata: Vec<u8>) -> Rr {
+        Rr {
+            name: n(owner),
+            rtype: t,
+            class: 1,
+            ttl: 300,
+            rdata,
+        }
+    }
+
+    fn rrsig(owner: &str, covered: u16, labels: u8, signer: &str) -> Rr {
+        let mut d = covered.to_be_bytes().to_vec();
+        d.extend([15, labels]);
+        d.extend([0; 14]);
+        d.extend(n(signer).as_wire());
+        d.extend([1; 4]);
+        rr(owner, rtype::RRSIG, d)
+    }
+
+    /// An answer for `owner` A with a signature of `labels` labels, and a signed NSEC3 record of
+    /// `example.com` in the authority section.
+    fn answer(owner: &str, labels: u8) -> Parsed {
+        Parsed {
+            rcode: rcode::NOERROR,
+            aa: true,
+            answer: vec![
+                rr(owner, rtype::A, vec![10, 0, 0, 1]),
+                rrsig(owner, rtype::A, labels, "example.com"),
+            ],
+            authority: vec![
+                rr("abc.example.com", rtype::NSEC3, vec![1]),
+                rrsig("abc.example.com", rtype::NSEC3, 3, "example.com"),
+            ],
+            additional: Vec::new(),
+        }
+    }
+
+    fn proof(p: &Parsed, qname: &str, dnssec_ok: bool) -> Vec<Rr> {
+        match classify(p, &n(qname), rtype::A, &n("example.com"), dnssec_ok) {
+            Outcome::Answer { proof, .. } => proof,
+            o => panic!("not an answer: {o:?}"),
+        }
+    }
+
+    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-311, RFC 4035 section 5.3.2) — a signature's labels
+    /// field is the owner's label count without a leading `*`: three labels (or a literal
+    /// wildcard owner of three labels with a field of two) is not a wildcard's answer; two for
+    /// three labels is.
+    #[test]
+    fn dns_012_wildcard_signature_counts_labels_without_a_leading_star() {
+        let wild = answer("www.example.com", 2);
+        assert_eq!(proof(&wild, "www.example.com", true).len(), 2);
+        assert!(proof(&wild, "www.example.com", false).is_empty(), "no DO");
+        let own = answer("www.example.com", 3);
+        assert!(proof(&own, "www.example.com", true).is_empty());
+        let literal = answer("*.example.com", 2);
+        assert!(
+            proof(&literal, "*.example.com", true).is_empty(),
+            "the wildcard's own record set, queried by its name"
+        );
+        // Two labels below the wildcard's parent: an expansion too.
+        let deeper = answer("a.b.example.com", 2);
+        assert_eq!(proof(&deeper, "a.b.example.com", true).len(), 2);
+    }
+
+    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — a signature that is damaged (too short to hold a
+    /// signer, or a signer name that doesn't parse) is no reason to keep anything.
+    #[test]
+    fn dns_012_damaged_signature_keeps_no_proof() {
+        let mut p = answer("www.example.com", 2);
+        p.answer[1].rdata.truncate(10);
+        assert!(proof(&p, "www.example.com", true).is_empty());
+        let mut p = answer("www.example.com", 2);
+        let len = p.answer[1].rdata.len();
+        p.answer[1].rdata.truncate(len - 5);
+        p.answer[1].rdata.extend([0xc0, 0x00]);
+        assert!(proof(&p, "www.example.com", true).is_empty());
+    }
 }
