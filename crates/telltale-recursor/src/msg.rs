@@ -292,13 +292,14 @@ fn negative(authority: &[Rr], zone: &NameBuf) -> Vec<Rr> {
 /// What is kept is only what that check reads, so that an answer which validates today still does:
 /// an NSEC3 record owned directly below the signer of a wildcard signature, an NSEC record owned at
 /// or below it, and the signatures over those made by that signer, which each kept record needs.
-/// No SOA, no NS, nothing of another zone. Nothing is trusted: the validator verifies every
+/// No SOA, no NS, nothing of another zone or outside the answering server's `zone`. Nothing is trusted: the validator verifies every
 /// record kept, so this can add records to an answer but never make a bogus one secure.
-fn wildcard_proof(authority: &[Rr], records: &[Rr]) -> Vec<Rr> {
+fn wildcard_proof(authority: &[Rr], records: &[Rr], zone: &NameBuf) -> Vec<Rr> {
+    // The signer of a signature is the zone of the record set, so a name above or at its owner.
     let signers: Vec<NameBuf> = records
         .iter()
         .filter(|r| r.is_wildcard_signature())
-        .filter_map(Rr::rrsig_signer)
+        .filter_map(|r| r.rrsig_signer().filter(|s| r.name.is_subdomain_of(s)))
         .take(MAX_SIGNERS)
         .collect();
     if signers.is_empty() {
@@ -312,7 +313,9 @@ fn wildcard_proof(authority: &[Rr], records: &[Rr]) -> Vec<Rr> {
             let Some(signer) = r.rrsig_signer() else {
                 return false;
             };
-            signers.contains(&signer)
+            // In bailiwick: the server speaks for `zone` and below.
+            r.name.is_subdomain_of(zone)
+                && signers.contains(&signer)
                 && match r.covered() {
                     Some(rtype::NSEC3) => {
                         r.name.label_count() == signer.label_count() + 1
@@ -343,9 +346,9 @@ fn wildcard_proof(authority: &[Rr], records: &[Rr]) -> Vec<Rr> {
 }
 
 /// [`wildcard_proof`] for a query with DO set; nothing otherwise.
-fn proof_of(p: &Parsed, records: &[Rr], dnssec_ok: bool) -> Vec<Rr> {
+fn proof_of(p: &Parsed, records: &[Rr], zone: &NameBuf, dnssec_ok: bool) -> Vec<Rr> {
     if dnssec_ok {
-        wildcard_proof(&p.authority, records)
+        wildcard_proof(&p.authority, records, zone)
     } else {
         Vec::new()
     }
@@ -371,7 +374,7 @@ pub fn classify(
         };
     }
     if done {
-        let proof = proof_of(p, &records, dnssec_ok);
+        let proof = proof_of(p, &records, zone, dnssec_ok);
         return Outcome::Answer {
             records,
             next: None,
@@ -389,7 +392,7 @@ pub fn classify(
                 authority: negative(&p.authority, zone),
             }
         } else {
-            let proof = proof_of(p, &records, dnssec_ok);
+            let proof = proof_of(p, &records, zone, dnssec_ok);
             Outcome::Answer {
                 records,
                 next: Some(last),
@@ -547,11 +550,19 @@ mod tests {
         }
     }
 
-    fn proof(p: &Parsed, qname: &str, dnssec_ok: bool) -> Vec<Rr> {
-        match classify(p, &n(qname), rtype::A, &n("example.com"), dnssec_ok) {
+    fn none() -> Vec<Rr> {
+        Vec::new()
+    }
+
+    fn proof_in(p: &Parsed, qname: &str, zone: &NameBuf, dnssec_ok: bool) -> Vec<Rr> {
+        match classify(p, &n(qname), rtype::A, zone, dnssec_ok) {
             Outcome::Answer { proof, .. } => proof,
             o => panic!("not an answer: {o:?}"),
         }
+    }
+
+    fn proof(p: &Parsed, qname: &str, dnssec_ok: bool) -> Vec<Rr> {
+        proof_in(p, qname, &n("example.com"), dnssec_ok)
     }
 
     /// REQ: DNS-011, DNS-012, UPS-012 (ADR-311, RFC 4035 section 5.3.2) — a signature's labels
@@ -562,17 +573,42 @@ mod tests {
     fn dns_012_wildcard_signature_counts_labels_without_a_leading_star() {
         let wild = answer("www.example.com", 2);
         assert_eq!(proof(&wild, "www.example.com", true).len(), 2);
-        assert!(proof(&wild, "www.example.com", false).is_empty(), "no DO");
+        assert_eq!(proof(&wild, "www.example.com", false), none(), "no DO");
         let own = answer("www.example.com", 3);
-        assert!(proof(&own, "www.example.com", true).is_empty());
+        assert_eq!(proof(&own, "www.example.com", true), none());
         let literal = answer("*.example.com", 2);
-        assert!(
-            proof(&literal, "*.example.com", true).is_empty(),
+        assert_eq!(
+            proof(&literal, "*.example.com", true),
+            none(),
             "the wildcard's own record set, queried by its name"
         );
         // Two labels below the wildcard's parent: an expansion too.
         let deeper = answer("a.b.example.com", 2);
         assert_eq!(proof(&deeper, "a.b.example.com", true).len(), 2);
+    }
+
+    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — the proof is kept only in the answering server's
+    /// bailiwick, and only for a signer that is the owner's own zone (a name at or above it).
+    #[test]
+    fn dns_012_wildcard_proof_stays_in_bailiwick_and_with_the_owners_zone() {
+        // The signer is above the zone this server answers for: the NSEC3 record is outside it.
+        let p = answer("www.sub.example.com", 3);
+        let name = "www.sub.example.com";
+        assert_eq!(proof_in(&p, name, &n("sub.example.com"), true), none());
+        assert_eq!(
+            proof_in(&p, name, &n("example.com"), true).len(),
+            2,
+            "the same proof, in bailiwick"
+        );
+        // A signer that is not above the owner is no zone of it: nothing is kept.
+        let mut other = answer("www.example.com", 2);
+        other.answer[1] = rrsig("www.example.com", rtype::A, 2, "other.org");
+        other.authority = vec![
+            rr("abc.other.org", rtype::NSEC3, vec![1]),
+            rrsig("abc.other.org", rtype::NSEC3, 3, "other.org"),
+        ];
+        let root = NameBuf::default();
+        assert_eq!(proof_in(&other, "www.example.com", &root, true), none());
     }
 
     /// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — a signature that is damaged (too short to hold a
@@ -581,11 +617,11 @@ mod tests {
     fn dns_012_damaged_signature_keeps_no_proof() {
         let mut p = answer("www.example.com", 2);
         p.answer[1].rdata.truncate(10);
-        assert!(proof(&p, "www.example.com", true).is_empty());
+        assert_eq!(proof(&p, "www.example.com", true), none());
         let mut p = answer("www.example.com", 2);
         let len = p.answer[1].rdata.len();
         p.answer[1].rdata.truncate(len - 5);
         p.answer[1].rdata.extend([0xc0, 0x00]);
-        assert!(proof(&p, "www.example.com", true).is_empty());
+        assert_eq!(proof(&p, "www.example.com", true), none());
     }
 }

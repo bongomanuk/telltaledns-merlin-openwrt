@@ -87,6 +87,7 @@ fn under(name: &str, zone: &str) -> bool {
 }
 
 /// The response of `z` to `query`.
+#[allow(clippy::too_many_lines)] // one fake server, many quirks
 fn respond(z: &Zone, query: &[u8]) -> Vec<u8> {
     let mut n = NameBuf::default();
     let end = read_name(query, HEADER_LEN, &mut n).unwrap();
