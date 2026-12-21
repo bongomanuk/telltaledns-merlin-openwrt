@@ -483,9 +483,13 @@ fn pq_client_config(alpn: &[u8], classic_only: bool) -> Arc<rustls::ClientConfig
     roots
         .add(CertificateDer::from_pem_file(fixture("ca.crt")).unwrap())
         .unwrap();
-    let usual = rustls::ClientConfig::builder()
-        .with_root_certificates(roots.clone())
-        .with_no_client_auth();
+    let usual = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots.clone())
+    .with_no_client_auth();
     let mut cfg = if classic_only {
         let mut provider = (**usual.crypto_provider()).clone();
         provider
@@ -521,9 +525,13 @@ fn only_group_client_config(alpn: &[u8], group: NamedGroup) -> Arc<rustls::Clien
     roots
         .add(CertificateDer::from_pem_file(fixture("ca.crt")).unwrap())
         .unwrap();
-    let usual = rustls::ClientConfig::builder()
-        .with_root_certificates(roots.clone())
-        .with_no_client_auth();
+    let usual = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots.clone())
+    .with_no_client_auth();
     let mut provider = (**usual.crypto_provider()).clone();
     provider.kx_groups.retain(|g| g.name() == group);
     assert_eq!(provider.kx_groups.len(), 1, "{group:?}");
@@ -753,9 +761,13 @@ fn dns_002_listener_loads_every_supported_key_format_and_handshakes() {
         roots
             .add(CertificateDer::from_pem_file(&cert).unwrap())
             .unwrap();
-        let client = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         let server = store.server_config(&[b"dot"]).unwrap();
         let mut c = rustls::ClientConnection::new(
             Arc::new(client),
