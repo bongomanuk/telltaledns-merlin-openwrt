@@ -32,6 +32,9 @@ function host(s: string): string {
   return h.startsWith('::ffff:') && h.includes('.') ? h.slice(7) : h;
 }
 
+/** Whether a device's match key is a network (`10.0.0.0/24`): a key for one host (`/32`, `/128`) is not. */
+export const isNetworkKey = (key: string): boolean => host(key).includes('/');
+
 /** Whether the key names exactly the address `ip` (and no network, no MAC, no client ID). */
 export function sameIp(key: string, ip: string): boolean {
   return host(key) === host(ip);

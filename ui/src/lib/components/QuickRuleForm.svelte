@@ -31,7 +31,7 @@
   import { api, ApiError, type S } from '../api';
   import { endsAt } from '../format';
   import { gitops, refreshGitops } from '../gitops.svelte';
-  import { normMac, sameIp } from '../macKeys';
+  import { isNetworkKey, normMac, sameIp } from '../macKeys';
   import { currentMode } from '../mode.svelte';
   import ClientChip from './ClientChip.svelte';
   import ErrorNote from './ErrorNote.svelte';
@@ -297,7 +297,7 @@
   // A configured device whose keys are several, or a network, covers more than one address.
   const covers = $derived.by(() => {
     const d = (known ?? devices).find((x) => x.name === who.trim());
-    return d && (d.match.length > 1 || d.match.some((k) => k.includes('/'))) ? d.match : [];
+    return d && (d.match.length > 1 || d.match.some(isNetworkKey)) ? d.match : [];
   });
   const isDevice = $derived(!!who.trim() && ((device !== address && who.trim() === device) || (!!namedAs && who.trim() === namedAs)));
   $effect(() => {
@@ -349,7 +349,8 @@
       const ends = (c.after as { expires?: string | null } | null | undefined)?.expires ?? null;
       const minutes = body.forMinutes ?? (body.expires ? (Date.parse(body.expires) - Date.now()) / 60000 : Infinity);
       snap = { id, body, text, ends, long: minutes >= 60, ended: false };
-      earlier = !!prev && prev.id !== id && !prev.ended;
+      // Still in force: not ended by the person, and its own end (if it had one) not passed.
+      earlier = !!prev && prev.id !== id && !prev.ended && (!prev.ends || Date.parse(prev.ends) > Date.now());
       keepInGit = c.keepInGit ?? null;
       onsaved?.(text, c.keepInGit ?? undefined);
       onwrote?.(id, false, body);
@@ -507,7 +508,7 @@
     {:else if scope === 'device' && isDevice}
       <p class="muted small seen" data-testid="quick-rule-seen-as">
         {#if covers.length && !sharedAddress}
-          {#if covers.some((k) => k.includes('/'))}
+          {#if covers.some(isNetworkKey)}
             <T ctx="quickRuleForm" msg={'{address} is part of the device “<bdi>{device}</bdi>” (covers a network).'} params={{ address, device: who.trim() }}>{#snippet bdi(text: string)}<bdi translate="no">{text}</bdi>{/snippet}</T>
           {:else}
             <T ctx="quickRuleForm" msg={'{address} is part of the device “<bdi>{device}</bdi>” (covers {n} addresses).'} params={{ address, device: who.trim(), n: covers.length }}>{#snippet bdi(text: string)}<bdi translate="no">{text}</bdi>{/snippet}</T>

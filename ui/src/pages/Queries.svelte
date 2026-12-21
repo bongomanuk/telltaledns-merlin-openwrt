@@ -384,6 +384,7 @@
     const row = why;
     if (!row || noExplain(row)) return;
     const [mine, seq] = [++reSeq, whySeq];
+    const before = explained?.decidingRule ?? null;
     lag = '';
     for (const wait of [0, 1000, 2000, 4000]) {
       if (wait)
@@ -402,7 +403,7 @@
       // Whether this node has applied the change: true or false when the explanation can tell, null when it can't (a name
       // the cached answer no longer lists, or a rule that would not decide this row), which is never reported as applied or not.
       const hit = hop ? x.chain?.find((h) => h.target === hop)?.outcome : undefined;
-      const applied: boolean | null = !decides(body, x, hop || row.name)
+      const applied: boolean | null = !decides(body, x, hop || row.name) || (!hop && !gone && outranked(body, before, id, x))
         ? null
         : hop
           ? hit === undefined
@@ -430,6 +431,16 @@
     if (!devs.length && !grps.length) return true;
     const c = x.client;
     return devs.some((k) => k === c.device || k.includes('/') || sameIp(k, c.ip)) || grps.some((g) => c.groups.includes(g));
+  }
+  /**
+   * A quick rule made for the device beats one for its group, which beats one for everyone: a saved rule that is no more
+   * specific than the rule that decided this row before it will not decide it, so a node not showing it is not behind.
+   */
+  function outranked(body: S['RuleInput'] | undefined, before: S['ExplainQuickRule'] | null, id: string, x: S['Explanation']): boolean {
+    if (!body || !before || before.id === id) return false;
+    const rank = (devices: number, groups: number) => (devices ? 3 : groups ? 2 : 1);
+    const named = before.targets.filter((t) => x.client.groups.includes(t)).length;
+    return rank(before.targets.length - named, named) >= rank(body.devices?.length ?? 0, body.groups?.length ?? 0);
   }
   function wrote(id: string, gone: boolean | undefined, body: S['RuleInput'] | undefined) {
     const chain = !!ruleDomain && body?.domain.toLowerCase() === ruleDomain.toLowerCase();
@@ -781,8 +792,8 @@
       <p class="muted">{t('Loading…')}</p>
     {/if}
     {#if can('operator')}
-      <!-- REQ: FLT-005 (T6.12), FLT-018 (ADR-308) — act on it: a quick rule for this device or its group. The form does not wait
-           for Explain, and is offered when Explain fails. REQ: FLT-005, FLT-017 (issue #73) — what a rule can name; see prefillOf. -->
+      <!-- REQ: FLT-005 (T6.12), FLT-018 (ADR-308) — act on it: a quick rule for this device or its group. The form waits for
+           Explain to answer or fail, and is offered when Explain fails. REQ: FLT-005, FLT-017 (issue #73) — what a rule can name; see prefillOf. -->
       <section class="card quick-card">
         <h2 tabindex="-1" bind:this={formHead}>{t('Make a quick rule')}<HelpButton id="quick-rules" /></h2>
         {#if pre}

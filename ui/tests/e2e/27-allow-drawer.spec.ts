@@ -527,3 +527,86 @@ test('flt_018 a device that covers a network says so', async ({ page }) => {
   await open(page);
   await expect(form(page).getByTestId('quick-rule-seen-as')).toContainText(`${DEVICE} is part of the device “lan” (covers a network).`);
 });
+
+test('flt_018 a more specific rule that already decides the row is not reported as a node behind', async ({ page }) => {
+  await signIn(page);
+  await stubLog(page);
+  const writes = await stubRules(page);
+  let after = 0;
+  // The device's own rule decides before and after: a rule for everyone saved now cannot take its place.
+  await stubExplain(page, () => {
+    if (saved(writes).length) after++;
+    return decidedExplanation('r-older');
+  });
+  await open(page);
+  const f = form(page);
+  await f.getByRole('combobox', { name: 'Applies to' }).selectOption('everyone');
+  await f.getByRole('button', { name: 'Save rule' }).click();
+  await expect(f.getByTestId('quick-rule-saved')).toBeVisible();
+  await expect.poll(() => after).toBe(1);
+  await page.waitForTimeout(1500);
+  await expect(page.getByTestId('explain-lag')).toHaveCount(0);
+  expect(after).toBe(1);
+});
+
+test('flt_018 the earlier rule is not called active once its end has passed', async ({ page }) => {
+  await signIn(page);
+  await stubLog(page);
+  await stubExplain(page);
+  // The first answer carries an end that has already passed (a 1 minute rule saved a minute ago and swept).
+  let n = 0;
+  await page.route('**/api/v1/rules/*', async (route) => {
+    if (route.request().method() !== 'PUT') return route.fallback();
+    const dry = new URL(route.request().url()).searchParams.get('dryRun') === 'true';
+    const first = !dry && n++ === 0;
+    const body = route.request().postDataJSON();
+    return route.fulfill({
+      json: { applied: !dry, configVersion: 9, after: { ...body, expires: first ? new Date(Date.now() + 700).toISOString() : new Date(Date.now() + 3_600_000).toISOString() }, impact: 'Saved.', recentQueries: 0, warnings: [] },
+    });
+  });
+  await open(page);
+  const f = form(page);
+  await f.getByRole('button', { name: 'Save rule' }).click();
+  await expect(f.getByTestId('quick-rule-saved')).toContainText('Ends at');
+  await page.waitForTimeout(1000);
+  await f.getByRole('combobox', { name: 'Duration' }).selectOption('120');
+  await f.getByRole('button', { name: 'Save rule' }).click();
+  await expect.poll(() => n).toBe(2);
+  await expect(f.getByTestId('quick-rule-saved')).toContainText('Ends at');
+  await expect(f.getByTestId('quick-rule-earlier')).toHaveCount(0);
+});
+
+for (const key of ['10.77.5.5/32', '2001:db8::5/128']) {
+  test(`flt_018 a device keyed by the single host ${key} does not cover a network`, async ({ page }) => {
+    await signIn(page);
+    await stubLog(page);
+    await page.route(/\/api\/v1\/clients(\?.*)?$/, (route) =>
+      route.request().method() === 'GET' ? route.fulfill({ json: { items: [{ name: 'lan', match: [key], groups: ['default'] }] } }) : route.fallback(),
+    );
+    await stubExplain(page, () => explanation({ client: { ip: DEVICE, device: 'lan', identifiedBy: 'ip', groups: ['default'], groupsBySite: [] } }));
+    await stubRules(page);
+    await open(page);
+    const seen = form(page).getByTestId('quick-rule-seen-as');
+    await expect(seen).toBeVisible();
+    await expect(seen).not.toContainText('covers');
+  });
+}
+
+test('flt_018 End now from the new rule form on the rules page reloads the table', async ({ page }) => {
+  await signIn(page);
+  let gets = 0;
+  await page.route('**/api/v1/rules', (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    gets++;
+    return route.fulfill({ json: { items: [] } });
+  });
+  await stubRules(page);
+  await page.goto('/#/rules');
+  const f = form(page);
+  await f.getByRole('textbox', { name: 'Domain' }).fill('c.allow18.example');
+  await f.getByRole('button', { name: 'Save rule' }).click();
+  await expect(f.getByTestId('quick-rule-saved')).toBeVisible();
+  const seen = gets;
+  await f.getByTestId('quick-rule-saved').getByRole('button', { name: 'End now' }).click();
+  await expect.poll(() => gets).toBeGreaterThan(seen);
+});
