@@ -6453,7 +6453,7 @@ REQ: API-005, CLU-002.
 **Consequences:**
 - Binary growth is small: one generic comparison over JSON values, no new dependency (about 53 KB gzipped; the size before and after is in the roadmap entry).
 - ~~No MCP tool yet~~ **Superseded by ADR-298:** the MCP read tool exists, named `settings_diff` (the route's own name) in place of the pencilled `config_drift`, with the route's permission rules (`config:read` plus a permission that gives the operator role).
-- Not done: the web UI card (shared with T53.1), the gauge `telltale_config_file_differences{kind,state}` (T53.2d keeps only this), `detail=values`, and a TOML snippet of the overrides to move into a file.
+- Not done: the web UI card (shared with T53.1), ~~the gauge `telltale_config_file_differences{kind,state}`~~ (ADR-311, Proposed), `detail=values`, and a TOML snippet of the overrides to move into a file.
 
 REQ: OPS-005, API-014.
 
@@ -7043,3 +7043,32 @@ REQ: API-005, FLT-018, OBS-048, NFR-001.
 - *Depends on ADR-247 (Proposed):* the group order set in `crypto_provider` of `telltale-net`.
 
 REQ: DNS-002, DNS-003, DNS-004, FLT-004, UPS-001, CLU-001, NFR-005.
+
+## ADR-311 — A gauge for the saved settings that differ from the config files: `telltale_config_file_differences{kind,state}` and `telltale_config_file_compared` (Proposed)
+
+**Context:** OBS-005, OPS-005, ADR-287 (Accepted), ADR-280 (Accepted), CLU-004, NFR-001; GitHub issue #201 (T53.2d). ADR-287 compares the settings saved from the web UI or API with the config files, but only when asked (`GET /api/v1/settings/diff`, `telltale ctl config-diff`, the MCP tool `settings_diff`). A node run from the web UI always has some rows that the files do not have, and a monitoring system could not see the ones that matter: a row that replaces a file's entry, or one the file shadows. An independent review of the first design (which read the files and the cluster identity on each scrape) found that its helpers read the disk and merge configurations, so a scrape would have done file I/O.
+
+**Decision:**
+1. **Two gauges on `/metrics`.** `telltale_config_file_differences{kind,state}`: the saved rows by kind and state (`added`, `override`, `hidden`, `stale_hidden`, `shadowed`; `same` is not a difference), only the series that are not zero. `telltale_config_file_compared`: 1 when the node compared, 0 when it applies none of its saved settings (the files could not be read at start-up, the merge was refused, a primary that serves a pinned cluster version, a primary whose configuration comes from Git) or the comparison failed. No `reason` label (the route and the Health reason say why). The `compared 0` for a refused merge is a deliberate difference from the route, which still compares the rows then: a count of rows that are not in effect would read as a difference of what runs.
+2. **Absent where it does not apply.** A cluster replica or an emergency primary (it follows the manifest it last applied, as a replica does), and a witness or a node with no settings database, have neither series (not a 0). A primary promoted from a replica compares with the files plus the cluster version it builds on, as the route does. So the series moves with the primary at a failover, and an alert needs a `for:` longer than a failover.
+3. **Only memory is read on a scrape.** The role is the cluster channel's in-memory role; the reasons for `compared 0` are the flags a reload sets (`files_unread`, `stored_refused`, the held `[cluster] git`, the publish loop's status for a pin); the files are the ones the node holds (`file_config`, and `managed_base` on a promoted primary). None of `replication::identity`, `last_applied`, `pinned_manifest`, `merged` is called. The comparison itself (`settings_diff::build`, the route's own function) runs on a blocking thread, one at a time, never awaited by the scrape; the scrape serves the last answer meanwhile, says nothing before the first one, and says `compared 0` when the comparison failed (a database that cannot be read) or has not ended in 30 seconds, never an old count with `compared 1`. The lock around the cache is held for a few field accesses only.
+4. **The cache key is the identity of what the reload holds.** A reload replaces the running configuration, the files and the base, and every change to the saved rows (a write, an import, a cluster version) ends in one, so the key is those three values (compared by pointer, held by the cache so a freed one cannot be mistaken for a new one) and the cluster's applied sequence. The stored configuration version would be the obvious key but reading it is a database query on each scrape; as a safety net for a change that reaches the database without a reload, the answer is made again after five minutes whatever the key says.
+5. **The files are the ones the node holds.** An edit on disk that has not been reloaded is not seen; `telltale ctl config-diff` reads the files again and says `reloadPending`. The help text of the gauge and the documentation say so.
+6. **What it shows.** Counts and kind names only: no entry name, no value, no field name. The kinds that only an administrator reads (`access`, `agents`, `updates`, `probe`, `drill`, `clients_settings`, `telemetry_sink`) are left out, counts included, because the plain `/metrics` listener has no sign-in and the API port's copy needs only a viewer token: the gauge is deliberately coarser than the route. Cardinality is bounded by 39 kinds times 5 states, 195 series; normally fewer than 15.
+7. **No default alert.** `added` is the normal state of a node run from the web UI and would page every user of it, and `hidden` is a deliberate state. The monitoring page gives an example rule on `override` and `shadowed`. A chart value that turns an alert on, off by default, is a follow-up.
+8. **No new route, operation or MCP tool** (`settings_diff` gives the same counts to an agent), no new dependency, nothing on the DNS path or in `telltale-telemetry`.
+
+**Alternatives considered:**
+- *Compare on each scrape, as the route does:* rejected; it reads the files and parses them on every scrape.
+- *Key the cache on the stored configuration version:* rejected; a database read on each scrape, which a cluster node does not make today.
+- *Push: recompute in the reload path and after every managed write:* rejected; it touches many write paths for a number nobody needs within a scrape interval.
+- *Emit `0` on a replica:* rejected; a replica applies the primary's version and its files may legitimately differ, so a 0 would read as a clean bill.
+- *Count the kinds only an administrator reads:* rejected as above; the open question of whether to include the counts is the owner's.
+
+**Consequences:**
+- A new module `config_drift.rs`; one field on `Sources`; a few KB of code, no dependency.
+- A scrape right after a reload serves the previous count for the length of one comparison (milliseconds for a normal node).
+- Mixed versions: no wire change; an older node has no series.
+- *Open for the owner:* whether the counts of the administrator-only kinds belong on the unauthenticated listener (kept out here); whether `compared 0` should also cover a refused merge on a node outside a cluster (it does here).
+
+REQ: OBS-005, OPS-005, CLU-004, NFR-001.

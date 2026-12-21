@@ -180,7 +180,7 @@ telltale ctl export-settings --all-kinds -o everything.toml</code></pre>
     </div>
   </div>
   <div class="callout warn"><p><b>Treat the file like a backup.</b> It holds no user name or password in an address and no query value, fragment or header value (they are taken out, not hidden behind a marker, and the header lists which), but it names your devices with their MAC addresses and client IDs, local names, addresses and notes, and the rest of an address is written as it is (a DNS stamp whole), so a token or profile ID that stands in a web address's path or in a stamp is in it. Keep it private and delete it when it has been used.</p></div>
-  <p>To see how the rows saved in the node stand against your config files (added, replacing a file's entry, equal to it, or ignored because the file wins), run <code>telltale ctl config-diff</code>: it changes nothing, never shows a value or a credential, and ends with 3 when something differs.</p>
+  <p>To see how the rows saved in the node stand against your config files (added, replacing a file's entry, equal to it, or ignored because the file wins), run <code>telltale ctl config-diff</code>: it changes nothing, never shows a value or a credential, and ends with 3 when something differs. Prometheus can watch the same comparison: <code>telltale_config_file_differences{kind,state}</code> (against the files the node last loaded; a replica has none).</p>
   <p class="muted">Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/install-and-operate.md#exporting-settings">Exporting settings</a>.</p>
 </section>
 
