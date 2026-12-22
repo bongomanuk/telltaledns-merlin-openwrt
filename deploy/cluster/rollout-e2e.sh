@@ -247,6 +247,14 @@ fixed=
 for _ in 1 2 3; do
   code=$(api DELETE /cluster/pin)
   [ "$code" = 200 ] || fail "unpinning answered $code: $(cat "$E/out.json")"
+  # Unpinning publishes this node's configuration (still the bad upstream) on the publisher's
+  # next pass, and the status says `none` until then: fix it once that version is baking.
+  for _ in $(seq 40); do
+    stage=$(status 'd["stage"]')
+    { [ "$stage" = canary ] || [ "$stage" = pinned ]; } && break
+    sleep 0.25
+  done
+  { [ "$stage" = canary ] || [ "$stage" = pinned ]; } || fail "unpinning didn't publish: $(cat "$E/out.json")"
   code=$(api PUT /upstreams/stub '{"url":"udp://127.0.0.1:25690"}')
   [ "$code" = 200 ] && { fixed=1; break; }
   sleep 2
