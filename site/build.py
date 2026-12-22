@@ -16,7 +16,7 @@ No dependencies beyond the Python standard library (3.6+). It:
 Usage: python3 site/build.py [--check] [--selftest]
   --check     builds into a temp dir and only validates
   --selftest  runs the tests of the docs checks (site/test_docs_links.py, site/test_docs_index.py,
-              site/test_brand_mark.py)
+              site/test_brand_mark.py) and of the chart push (site/test_helm_push.py)
 """
 import datetime
 import difflib
@@ -1441,10 +1441,11 @@ def brand_errors(root=ROOT):
 def selftest():
     """Runs the tests of the docs checks: site/test_docs_links.py (links, anchors, size),
     site/test_docs_index.py (docs/index.py: the start page's contents list and stubs) and
-    site/test_brand_mark.py (the four copies of the brand mark)."""
+    site/test_brand_mark.py (the four copies of the brand mark) and site/test_helm_push.py (the image
+    workflow's chart push)."""
     import unittest
     sys.path.insert(0, SITE)
-    suite = unittest.defaultTestLoader.loadTestsFromNames(["test_docs_links", "test_docs_index", "test_brand_mark"])
+    suite = unittest.defaultTestLoader.loadTestsFromNames(["test_docs_links", "test_docs_index", "test_brand_mark", "test_helm_push"])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     sys.exit(0 if result.wasSuccessful() else 1)
 

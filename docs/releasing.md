@@ -79,7 +79,9 @@ the same multi-arch image (amd64, arm64, arm/v7); chart `X.Y.Z` has appVersion `
 - **Preflight fails:** nothing was published. Fix what it names (often: CI hasn't finished,
   or the notes file is missing) and run the workflow again.
 - **The tag's image run fails** (a flaky test, a registry hiccup): re-run the failed jobs on
-  that run. Nothing is re-tagged.
+  that run. Nothing is re-tagged. The chart push already tries again by itself when ghcr.io
+  has not yet served the manifest it just stored (`failed to perform "Tag" ... not found`;
+  `.github/scripts/helm-push.sh`).
 - **The tag needs a code fix:** never move or reuse a published tag. Fix on `main`, set the
   version to the patch release (`deploy/release/bump.sh X.Y.Z+1`, commit, push, wait for CI),
   write `notes/vX.Y.Z+1.md`, and release `X.Y.Z+1`. The workflow moves `main` on again.
