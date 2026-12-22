@@ -3139,6 +3139,14 @@ export interface paths {
          *     primary. Needs the operator role (agents: `config:read` plus another scope that gives the
          *     operator role, and no restriction to a group); audited as `settings.export` (counts only).
          *     Changes nothing.
+         *
+         *     With `differing=true` (ADR-312) it writes what the stored settings DIFFER in from the config
+         *     files, to paste into one (the node never writes it): the entries the files lack, and those that
+         *     replace a file's (`overrides` in the header, each with a comment saying what to keep). It is not
+         *     a file to import. It takes the comparison's one place (`503` with `Retry-After` while another
+         *     runs) and answers `409` where the comparison says `applied: false` or a row differs from an
+         *     inherited cluster version. A server that does not know it answers with the plain export: check
+         *     for `differing = true`.
          */
         get: operations["settings_export"];
         put?: never;
@@ -19573,6 +19581,12 @@ export interface operations {
                  *     `anomaly_mute` (mutes are about particular devices and travel only when named).
                  */
                 kinds?: string;
+                /**
+                 * @description `true` writes what DIFFERS from the config files instead (ADR-312), to paste into one. The
+                 *     header says `differing = true`; a client must check it, as an older server ignores this
+                 *     parameter and answers with the plain export. Default `false`.
+                 */
+                differing?: boolean;
             };
             header?: never;
             path?: never;
@@ -19607,7 +19621,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description This node is a cluster replica: export on the primary, which the answer names (`conflict`). */
+            /** @description This node is a cluster replica: export on the primary, which the answer names (`conflict`). With `differing=true` also: the stored settings are not applied now, or differ from an inherited cluster version. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -19616,7 +19630,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Exporting isn't available on this node (`unavailable`). */
+            /** @description Exporting isn't available on this node (`unavailable`), or, with `differing=true`, another comparison is running (with `Retry-After`). */
             503: {
                 headers: {
                     [name: string]: unknown;

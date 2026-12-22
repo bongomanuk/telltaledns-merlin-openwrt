@@ -65,6 +65,10 @@ pub(crate) struct ExportQuery {
     /// `group`, `client`, `record`, `forward`, `rule`, `anomaly_mute`. Default: all but
     /// `anomaly_mute` (mutes are about particular devices and travel only when named).
     pub kinds: Option<String>,
+    /// `true` writes what DIFFERS from the config files instead (ADR-312), to paste into one. The
+    /// header says `differing = true`; a client must check it, as an older server ignores this
+    /// parameter and answers with the plain export. Default `false`.
+    pub differing: Option<bool>,
 }
 
 /// Export the settings made by hand, as one TOML file.
@@ -89,6 +93,14 @@ pub(crate) struct ExportQuery {
 /// primary. Needs the operator role (agents: `config:read` plus another scope that gives the
 /// operator role, and no restriction to a group); audited as `settings.export` (counts only).
 /// Changes nothing.
+///
+/// With `differing=true` (ADR-312) it writes what the stored settings DIFFER in from the config
+/// files, to paste into one (the node never writes it): the entries the files lack, and those that
+/// replace a file's (`overrides` in the header, each with a comment saying what to keep). It is not
+/// a file to import. It takes the comparison's one place (`503` with `Retry-After` while another
+/// runs) and answers `409` where the comparison says `applied: false` or a row differs from an
+/// inherited cluster version. A server that does not know it answers with the plain export: check
+/// for `differing = true`.
 #[utoipa::path(get, path = "/api/v1/settings/export", tag = "config",
     params(ExportQuery),
     responses(
@@ -96,8 +108,8 @@ pub(crate) struct ExportQuery {
             description = "The settings file, as an attachment."),
         (status = 400, body = Problem, description = "A kind that isn't in the settings file (`invalid_parameter`; the answer names the kinds there are, or says the kind is not in the file yet or never)."),
         (status = 403, body = Problem, description = "Not an operator, or an agent token that lacks `config:read` or is restricted to a group."),
-        (status = 409, body = Problem, description = "This node is a cluster replica: export on the primary, which the answer names (`conflict`)."),
-        (status = 503, body = Problem, description = "Exporting isn't available on this node (`unavailable`)."),
+        (status = 409, body = Problem, description = "This node is a cluster replica: export on the primary, which the answer names (`conflict`). With `differing=true` also: the stored settings are not applied now, or differ from an inherited cluster version."),
+        (status = 503, body = Problem, description = "Exporting isn't available on this node (`unavailable`), or, with `differing=true`, another comparison is running (with `Retry-After`)."),
     ))]
 pub(crate) async fn settings_export(
     State((backend, auth)): State<Ctx>,
@@ -135,7 +147,32 @@ pub(crate) async fn settings_export(
         .unwrap_or("export")
         .to_owned();
     let b = Arc::clone(&backend);
-    let out = blocking(move || b.settings_export(&kinds)).await?;
+    let differing = q.differing.unwrap_or(false);
+    let out = if differing {
+        // REQ: API-014, OPS-005, NFR-005 (ADR-312) — what differs is made from the comparison, which
+        // reads the files and every stored row: it takes the comparison's one place, and gives it
+        // back when the work has ended, not when the client stops waiting for it.
+        let Some(slot) = auth.write_gate().try_diff_slot() else {
+            return Err(Problem::new(
+                Code::Unavailable,
+                "another settings comparison is running on this node",
+            )
+            .hint("Retry in a few seconds.")
+            .retry_after(2));
+        };
+        let work = tokio::spawn(async move {
+            let _kept = slot;
+            blocking(move || b.settings_export_differing(&kinds)).await
+        });
+        work.await.unwrap_or_else(|e| {
+            tracing::error!(error = %e, "an export of what differs: its task failed");
+            Err(Problem::internal(
+                "the export didn't finish; the server log says why",
+            ))
+        })?
+    } else {
+        blocking(move || b.settings_export(&kinds)).await?
+    };
     // REQ: API-006 — names and counts only: never the file.
     auth.record(
         &actor,
@@ -146,6 +183,8 @@ pub(crate) async fn settings_export(
             "exported": out.exported,
             "leftOut": out.left_out,
             "bytes": out.text.len(),
+            "differing": out.differing,
+            "overrides": out.overrides,
         }),
     );
     let mut resp = (StatusCode::OK, out.text).into_response();
@@ -160,8 +199,9 @@ pub(crate) async fn settings_export(
         HeaderValue::from_static("nosniff"),
     );
     // The date is digits and `-` (formatted here), so it is safe in the header.
+    let what = if out.differing { "-differing" } else { "" };
     if let Ok(v) = HeaderValue::from_str(&format!(
-        "attachment; filename=\"telltale-settings-{day}.toml\""
+        "attachment; filename=\"telltale-settings{what}-{day}.toml\""
     )) {
         h.insert(header::CONTENT_DISPOSITION, v);
     }

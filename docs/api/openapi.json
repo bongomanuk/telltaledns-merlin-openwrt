@@ -10812,7 +10812,7 @@
           "config"
         ],
         "summary": "Export the settings made by hand, as one TOML file.",
-        "description": "The entries made in the web UI or through the API and stored on this node: devices, local\nnames, forwarded domains, quick rules, upstreams, upstream groups, lists, groups and schedules,\nand, only when named in `kinds`, anomaly mutes. The answer is a settings file\n(`application/toml`, an attachment named `telltale-settings-<date>.toml`, `Cache-Control:\nno-store`): a `[telltale_settings]` header (an integer `format`, `created`, `from`, `kinds`,\nwhat was left out and why, the entries a credential was taken out of), then one `[[table]]` per\nentry. It is not a backup: no users, tokens, sessions, audit log, statistics, router keys or\ncluster identity. The whole user part of an address (name and password), the values of its query,\nits fragment and header values are left out of what is written (never marked `(hidden)`), but the\nfile names devices with their MAC addresses and client IDs, local names, addresses and notes:\ntreat it like a backup. Left out and named in the header: entries a config file (or the cluster\nversion a promoted primary builds on) defines, entries that name a file on this machine (a list's\n`path`; an upstream's `tls_ca`, `tls_client_cert`, `tls_client_key`), program or socket\nupstreams, node-only entries, expired rules and mutes, and entries with a value the file cannot\ncarry (`invalid`). On a primary promoted from a replica the header says\n(`inherited_left_out = true`) that the entries inherited from the cluster version are not in the\nfile. It runs on a standalone node or a cluster's primary: a replica answers 409 and names the\nprimary. Needs the operator role (agents: `config:read` plus another scope that gives the\noperator role, and no restriction to a group); audited as `settings.export` (counts only).\nChanges nothing.",
+        "description": "The entries made in the web UI or through the API and stored on this node: devices, local\nnames, forwarded domains, quick rules, upstreams, upstream groups, lists, groups and schedules,\nand, only when named in `kinds`, anomaly mutes. The answer is a settings file\n(`application/toml`, an attachment named `telltale-settings-<date>.toml`, `Cache-Control:\nno-store`): a `[telltale_settings]` header (an integer `format`, `created`, `from`, `kinds`,\nwhat was left out and why, the entries a credential was taken out of), then one `[[table]]` per\nentry. It is not a backup: no users, tokens, sessions, audit log, statistics, router keys or\ncluster identity. The whole user part of an address (name and password), the values of its query,\nits fragment and header values are left out of what is written (never marked `(hidden)`), but the\nfile names devices with their MAC addresses and client IDs, local names, addresses and notes:\ntreat it like a backup. Left out and named in the header: entries a config file (or the cluster\nversion a promoted primary builds on) defines, entries that name a file on this machine (a list's\n`path`; an upstream's `tls_ca`, `tls_client_cert`, `tls_client_key`), program or socket\nupstreams, node-only entries, expired rules and mutes, and entries with a value the file cannot\ncarry (`invalid`). On a primary promoted from a replica the header says\n(`inherited_left_out = true`) that the entries inherited from the cluster version are not in the\nfile. It runs on a standalone node or a cluster's primary: a replica answers 409 and names the\nprimary. Needs the operator role (agents: `config:read` plus another scope that gives the\noperator role, and no restriction to a group); audited as `settings.export` (counts only).\nChanges nothing.\n\nWith `differing=true` (ADR-312) it writes what the stored settings DIFFER in from the config\nfiles, to paste into one (the node never writes it): the entries the files lack, and those that\nreplace a file's (`overrides` in the header, each with a comment saying what to keep). It is not\na file to import. It takes the comparison's one place (`503` with `Retry-After` while another\nruns) and answers `409` where the comparison says `applied: false` or a row differs from an\ninherited cluster version. A server that does not know it answers with the plain export: check\nfor `differing = true`.",
         "operationId": "settings_export",
         "parameters": [
           {
@@ -10822,6 +10822,15 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "differing",
+            "in": "query",
+            "description": "`true` writes what DIFFERS from the config files instead (ADR-312), to paste into one. The\nheader says `differing = true`; a client must check it, as an older server ignores this\nparameter and answers with the plain export. Default `false`.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -10857,7 +10866,7 @@
             }
           },
           "409": {
-            "description": "This node is a cluster replica: export on the primary, which the answer names (`conflict`).",
+            "description": "This node is a cluster replica: export on the primary, which the answer names (`conflict`). With `differing=true` also: the stored settings are not applied now, or differ from an inherited cluster version.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10867,7 +10876,7 @@
             }
           },
           "503": {
-            "description": "Exporting isn't available on this node (`unavailable`).",
+            "description": "Exporting isn't available on this node (`unavailable`), or, with `differing=true`, another comparison is running (with `Retry-After`).",
             "content": {
               "application/json": {
                 "schema": {

@@ -74,6 +74,15 @@ ctl config-diff --kind rule > "$E/diff.txt" || rc=$?
 [ "$rc" = 3 ] || fail "config-diff with a stored rule ended with $rc: $(cat "$E/diff.txt")"
 grep -q "block-safe-ctl-test" "$E/diff.txt" && grep -q "added" "$E/diff.txt" || fail "config-diff table: $(cat "$E/diff.txt")"
 ctl config-diff --kind rule --exit-zero >/dev/null || fail "config-diff --exit-zero"
+# REQ: API-014, OPS-005 (ADR-312) — the same rule, as a snippet for the config files: the file says
+# `differing = true` and holds the rule, the command says what to do with it, and the importer
+# refuses the very file the command wrote.
+ctl export-settings --differing --kind rule -o "$E/differing.toml" > "$E/differing.txt"
+grep -q "differing = true" "$E/differing.toml" && grep -q "block-safe-ctl-test" "$E/differing.toml" || fail "export-settings --differing: $(cat "$E/differing.toml")"
+grep -q "PASTING INTO your config file" "$E/differing.txt" || fail "export-settings --differing output: $(cat "$E/differing.txt")"
+rc=0
+ctl import-settings "$E/differing.toml" > "$E/differing-import.txt" 2>&1 || rc=$?
+[ "$rc" != 0 ] && grep -q "not a settings file to import" "$E/differing-import.txt" || fail "import-settings took a differing file ($rc): $(cat "$E/differing-import.txt")"
 ctl unrule block-safe-ctl-test | grep -q removed || fail "unrule"
 ctl config-diff --kind rule | grep -q "No difference" || fail "config-diff after the rule was removed"
 echo "block/rules/unrule/config-diff: ok"

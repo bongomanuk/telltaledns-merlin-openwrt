@@ -198,6 +198,15 @@ const ALLOWED: &[Allowed] = &[
     },
     Allowed {
         file: "telltale/src/api_backend.rs",
+        in_fn: "settings_export_differing",
+        method: "config_version",
+        count: 1,
+        why: "REQ: API-014, OPS-005 (ADR-312) — not a backend: `state.config_version()` is the state \
+              store's own (one SQLite read, to see whether the stored settings moved while the \
+              comparison ran), made inside the export's `blocking` task and reachable from no DNS path",
+    },
+    Allowed {
+        file: "telltale/src/api_backend.rs",
         in_fn: "*",
         method: "*",
         count: 17,
