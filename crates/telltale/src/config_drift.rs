@@ -7,10 +7,12 @@
 //!   sign-in, so this is the view of a caller below administrator);
 //! - `telltale_config_file_compared`: 1 when the node compared, 0 when it does not apply its saved
 //!   settings (the files could not be read, the merge was refused, the cluster is pinned, or the
-//!   configuration comes from Git) or the comparison failed, so a missing difference is never read from a
-//!   node that ignores the rows.
+//!   configuration comes from Git) or the comparison failed (the database could not be read, a saved row
+//!   cannot be decoded, a panic), so a missing difference is never read from a node that ignores or
+//!   cannot read the rows.
 //!
-//! Neither exists on a cluster replica or a witness (a replica does not apply what is saved there).
+//! Neither exists on a cluster replica, an emergency primary or a witness (a replica does not apply
+//! what is saved there).
 //!
 //! A scrape never reads a file or the database and never waits for the comparison. What it looks at is in
 //! memory already: the node's role, the files as the last reload held them (`file_config`, and
@@ -18,9 +20,10 @@
 //! ([`settings_diff::build`], the one `GET /api/v1/settings/diff` runs) is made on a blocking thread, one
 //! at a time, when what it was made from has changed: a reload replaces those values, so the key of the
 //! cached answer is their identity (not a read of the stored version, which would be a database read per
-//! scrape), and while it runs the scrape serves the last answer. A comparison that fails or does not end
-//! in [`COMPUTE_TIMEOUT`] says `compared 0`, never an old count with `compared 1`; the answer is also made
-//! again after [`MAX_AGE`], whatever the key says.
+//! scrape), and while it runs the scrape serves the last answer. The comparison starts at the first
+//! scrape after a reload, and the next scrape serves it. A comparison that fails (a panic included) or
+//! does not end in [`COMPUTE_TIMEOUT`] says `compared 0`, never an old count with `compared 1`; the
+//! answer is also made again after [`MAX_AGE`], whatever the key says.
 //!
 //! The files are the ones the node HOLDS: a change on disk is not seen until the node reloads it, while
 //! `telltale ctl config-diff` reads them again. Nothing here runs on the DNS path.
@@ -65,7 +68,7 @@ pub(crate) enum Sample {
 
 /// What the answer was made from. A reload replaces `running` and `files`, so a change of either is a
 /// reload; `seq` is the cluster's applied version.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Key {
     running: Arc<Config>,
     files: Arc<Config>,
@@ -110,6 +113,36 @@ pub(crate) struct Drift {
     /// How many comparisons ran (tests count them).
     #[cfg(test)]
     computes: std::sync::atomic::AtomicU64,
+    /// Test seams: where a comparison waits or fails on purpose.
+    #[cfg(test)]
+    pub(crate) hooks: Hooks,
+}
+
+/// Test seams of a comparison (the real one runs on a blocking thread and is over in milliseconds).
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct Hooks {
+    /// A comparison waits at its start while this is set.
+    pub(crate) stall: std::sync::atomic::AtomicBool,
+    /// A comparison waits after it stored its answer, before it ends, while this is set.
+    pub(crate) stall_after_store: std::sync::atomic::AtomicBool,
+    /// The next comparison panics.
+    pub(crate) panic: std::sync::atomic::AtomicBool,
+    /// How many comparisons started.
+    pub(crate) started: std::sync::atomic::AtomicU64,
+    /// How many comparisons reached the `stall_after_store` wait.
+    pub(crate) parked: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(test)]
+impl Hooks {
+    /// Waits while `flag` is set (at most 20 s, so a failed test cannot hang the runtime's shutdown).
+    fn wait_while(flag: &std::sync::atomic::AtomicBool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while flag.load(Ordering::Acquire) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
 }
 
 /// A comparison to run.
@@ -127,6 +160,12 @@ impl Drift {
     /// thread, if a runtime is there to run it) when the answer it holds is not for what the node holds
     /// now.
     pub(crate) fn sample(self: &Arc<Self>, src: &Sources) -> Sample {
+        self.sample_at(src, Instant::now())
+    }
+
+    /// [`Self::sample`] at the time `now` (tests move the clock instead of waiting for the safety
+    /// refresh).
+    fn sample_at(self: &Arc<Self>, src: &Sources, now: Instant) -> Sample {
         // A witness has no settings database; a replica takes the primary's version and applies none
         // of what is saved here.
         let Some(auth) = src.auth.get() else {
@@ -143,8 +182,7 @@ impl Drift {
         // merge.
         let not_applied = src.files_unread.load(Ordering::Acquire)
             || src.stored_refused().is_some()
-            || (src.cluster.is_some()
-                && (files.cluster.git.is_some() || src.rollout.status().pinned.is_some()));
+            || (src.cluster.is_some() && (files.cluster.git.is_some() || src.rollout.is_pinned()));
         if not_applied {
             return Sample::NotCompared;
         }
@@ -157,7 +195,6 @@ impl Drift {
                 .as_ref()
                 .map_or(0, |c| c.local_state().applied_seq),
         };
-        let now = Instant::now();
         let (outcome, start) = {
             let mut slot = self.slot();
             let overdue = slot
@@ -202,18 +239,54 @@ impl Drift {
     }
 
     fn run(&self, job: Job) {
-        // However this ends (a panic included), the next scrape may start another.
-        struct Done<'a>(&'a Drift);
-        impl Drop for Done<'_> {
+        // However this ends without an answer stored (a panic included), the answer for this key is a
+        // failure: a scrape must not go on serving an older count with `compared 1`, and must not start
+        // the same comparison again either. The guard clears the running flag only by storing: after
+        // this comparison stored its answer, the flag may be a newer comparison's.
+        struct Unfinished<'a> {
+            drift: &'a Drift,
+            key: Option<Key>,
+        }
+        impl Drop for Unfinished<'_> {
             fn drop(&mut self) {
-                self.0.slot().running = None;
+                if let Some(key) = self.key.take() {
+                    self.drift.store(key, Outcome::Failed);
+                }
             }
         }
-        let _done = Done(self);
-        let outcome = compute(&job).map_or(Outcome::Failed, |c| Outcome::Counts(Arc::new(c)));
+        let mut unfinished = Unfinished {
+            drift: self,
+            key: Some(job.key.clone()),
+        };
+        #[cfg(test)]
+        {
+            self.hooks.started.fetch_add(1, Ordering::AcqRel);
+            Hooks::wait_while(&self.hooks.stall);
+            assert!(
+                !self.hooks.panic.swap(false, Ordering::AcqRel),
+                "a comparison that panics (a test)"
+            );
+        }
+        let outcome = match compute(&job) {
+            Ok(c) => Outcome::Counts(Arc::new(c)),
+            Err(why) => {
+                // One line per comparison (a reload, or every five minutes): no value, no name.
+                tracing::warn!(
+                    "the saved settings could not be compared with the config files, so telltale_config_file_compared is 0: {why}"
+                );
+                Outcome::Failed
+            }
+        };
         #[cfg(test)]
         self.computes.fetch_add(1, Ordering::AcqRel);
-        self.store(job.key, outcome);
+        if let Some(key) = unfinished.key.take() {
+            self.store(key, outcome);
+        }
+        #[cfg(test)]
+        {
+            self.hooks.parked.fetch_add(1, Ordering::AcqRel);
+            Hooks::wait_while(&self.hooks.stall_after_store);
+        }
     }
 
     fn store(&self, key: Key, outcome: Outcome) {
@@ -232,12 +305,19 @@ impl Drift {
 }
 
 /// The comparison: the saved rows against the files `job` was keyed on, as a caller below
-/// administrator sees it. `None` when the rows could not be read: a database that cannot be read must
-/// not read as "no difference".
-fn compute(job: &Job) -> Option<Counts> {
+/// administrator sees it. An error (a reason that names no entry) when the rows could not be read: a
+/// database that cannot be read must not read as "no difference".
+fn compute(job: &Job) -> Result<Counts, String> {
     let state = job.auth.state();
-    if state.config_version().is_err() || KINDS.iter().any(|k| state.managed(k).is_err()) {
-        return None;
+    state
+        .config_version()
+        .map_err(|e| format!("the stored version could not be read: {e}"))?;
+    let mut raw: Vec<(&'static str, Vec<String>)> = Vec::with_capacity(KINDS.len());
+    for kind in &KINDS {
+        let rows = state
+            .managed(kind)
+            .map_err(|e| format!("the stored rows of kind {kind} could not be read: {e}"))?;
+        raw.push((*kind, rows.into_iter().map(|m| m.name).collect()));
     }
     let entries = crate::managed::entries(state);
     let own = &job.key.files;
@@ -253,8 +333,20 @@ fn compute(job: &Job) -> Option<Counts> {
         admin: false,
         kinds: &KINDS,
         now,
-        raw: &[],
+        raw: &raw,
     });
+    // A saved row this node cannot decode is in no count (the merge skips it with a log line): the
+    // route lists it, and the gauge must not read as "no difference" with it left out.
+    let undecodable = diff
+        .left_out
+        .iter()
+        .filter(|l| l.reason == "undecodable")
+        .count();
+    if undecodable > 0 {
+        return Err(format!(
+            "{undecodable} saved row(s) cannot be decoded by this node (telltale ctl config-diff lists them)"
+        ));
+    }
     let mut out = Counts::new();
     for (kind, states) in diff.counts {
         if !KINDS.contains(&kind.as_str()) {
@@ -266,7 +358,7 @@ fn compute(job: &Job) -> Option<Counts> {
             }
         }
     }
-    Some(out)
+    Ok(out)
 }
 
 /// REQ: OBS-005, OPS-005 (ADR-311) — the two gauges, for a node that has them.
@@ -279,7 +371,7 @@ pub(crate) fn render(w: &mut PromWriter, src: &Sources) {
     w.family(
         COMPARED,
         "gauge",
-        "1 when this node compared the settings saved from the web UI or API with its config files; 0 when it applies none of them (files unread, merge refused, cluster pinned, configuration from Git) or the comparison failed. Absent on replicas and witnesses.",
+        "1 when this node compared the settings saved from the web UI or API with its config files; 0 when it applies none of them (files unread, merge refused, cluster pinned, configuration from Git) or the comparison failed (the settings database could not be read, or a saved row cannot be decoded). Absent on replicas, emergency primaries and witnesses.",
     )
     .sample(COMPARED, &[], compared);
     let Some(counts) = counts.filter(|c| !c.is_empty()) else {

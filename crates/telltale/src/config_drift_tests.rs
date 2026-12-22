@@ -634,7 +634,9 @@ async fn obs_005_config_drift_leaves_out_the_kinds_only_an_administrator_reads()
 /// 39 x 5 = 195, whatever the names of the rows; and no name of a row, a device or a list is ever a label.
 #[tokio::test]
 async fn obs_005_config_drift_series_are_bounded() {
-    assert!(KINDS.len() * 5 <= 195, "{} kinds", KINDS.len());
+    // 39 kinds x 5 states = 195 is the number the docs, the spec and ADR-311 state: a new kind must change
+    // them (and this) on purpose.
+    assert_eq!(KINDS.len(), 39);
     let n = Node::standalone(OWN);
     with_one_of_each_state(&n);
     n.store(
@@ -683,4 +685,356 @@ async fn obs_005_config_drift_help_says_the_files_are_the_held_ones() {
     );
     assert!(help.contains("telltale ctl config-diff"), "{help}");
     assert!(help.contains("replicas and witnesses"), "{help}");
+    let help = text
+        .lines()
+        .find(|l| l.starts_with("# HELP telltale_config_file_compared "))
+        .unwrap();
+    assert!(
+        help.contains("cannot be decoded") && help.contains("emergency primaries"),
+        "{help}"
+    );
+}
+
+// ---- the fix round after the independent review (single flight, failures, clock, retention) ----
+
+use std::sync::atomic::Ordering::{Acquire, Release};
+
+/// The key of what `n` holds now.
+fn key_of(n: &Node) -> Key {
+    Key {
+        running: n.src.config.load_full(),
+        files: n.src.file_config.load_full(),
+        base: n.src.managed_base.load_full(),
+        seq: n
+            .src
+            .cluster
+            .as_ref()
+            .map_or(0, |c| c.local_state().applied_seq),
+    }
+}
+
+/// Waits (at most 20 s) until `done()`.
+async fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < end, "never: {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A device saved from the web UI, which the files do not have (`added`).
+fn tablet(n: &Node) {
+    n.store(
+        "client",
+        "tablet",
+        &json!({"name": "tablet", "match": ["id:tablet"]}),
+    );
+}
+
+/// REQ: OBS-005, NFR-001 (ADR-311, review S2) — many scrapes at once start ONE comparison: the others find
+/// it running and say nothing yet.
+#[tokio::test]
+async fn obs_005_config_drift_concurrent_scrapes_start_one_comparison() {
+    let n = Node::standalone(OWN);
+    tablet(&n);
+    let drift = Arc::clone(&n.src.drift);
+    drift.hooks.stall.store(true, Release);
+    let rt = tokio::runtime::Handle::current();
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let (rt, src) = (rt.clone(), Arc::clone(&n.src));
+            std::thread::spawn(move || {
+                let _in = rt.enter();
+                src.drift.sample(&src)
+            })
+        })
+        .collect();
+    for t in threads {
+        let s = t.join().unwrap();
+        assert!(matches!(s, Sample::Pending), "{s:?}");
+    }
+    wait_for("the comparison started", || {
+        drift.hooks.started.load(Acquire) >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(drift.hooks.started.load(Acquire), 1, "one comparison");
+    // Nor does a scrape that comes while it runs start another.
+    assert!(matches!(drift.sample(&n.src), Sample::Pending));
+    assert_eq!(drift.hooks.started.load(Acquire), 1);
+    drift.hooks.stall.store(false, Release);
+    n.settled().await;
+    assert_eq!(drift.computes(), 1);
+    assert_eq!(drift.hooks.started.load(Acquire), 1);
+}
+
+/// REQ: OBS-005, NFR-001 (ADR-311, review S2) — a comparison that has stored its answer does not clear the
+/// running flag of the NEXT one when it ends: with a reload while the first is still winding down, the
+/// second runs alone and a scrape does not start a third.
+#[tokio::test]
+async fn obs_005_config_drift_an_ended_comparison_leaves_the_next_ones_flag_alone() {
+    let n = Node::standalone(OWN);
+    tablet(&n);
+    let drift = Arc::clone(&n.src.drift);
+    drift.hooks.stall_after_store.store(true, Release);
+    assert!(matches!(drift.sample(&n.src), Sample::Pending));
+    // The first has stored its answer and has not ended.
+    wait_for("the first comparison stored", || {
+        drift.hooks.parked.load(Acquire) == 1
+    })
+    .await;
+    // What the node holds changes; the second comparison starts and waits at its start.
+    drift.hooks.stall.store(true, Release);
+    n.store(
+        "list",
+        "mine",
+        &json!({"name": "mine", "url": "https://lists.example/mine.txt"}),
+    );
+    assert!(matches!(drift.sample(&n.src), Sample::Compared(_)));
+    wait_for("the second comparison started", || {
+        drift.hooks.started.load(Acquire) == 2
+    })
+    .await;
+    // Now the first ends.
+    drift.hooks.stall_after_store.store(false, Release);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        drift.slot().running.is_some(),
+        "the second comparison is still the one running"
+    );
+    assert!(matches!(drift.sample(&n.src), Sample::Compared(_)));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(drift.hooks.started.load(Acquire), 2, "no third comparison");
+    drift.hooks.stall.store(false, Release);
+    n.until(|t| t.contains(&diff("list", "added"))).await;
+    assert_eq!(drift.computes(), 2);
+}
+
+/// REQ: OBS-005, NFR-001 (ADR-311, review S1) — a comparison that panics says `compared 0` and no counts
+/// (never the older answer with `compared 1`), is not started again by every scrape, and the next reload
+/// compares again.
+#[tokio::test]
+async fn obs_005_config_drift_a_panic_in_the_comparison_says_compared_0() {
+    let n = Node::standalone(OWN);
+    tablet(&n);
+    let text = n.settled().await;
+    assert_eq!(value(&text, &diff("client", "added")), Some(1), "{text}");
+    let drift = Arc::clone(&n.src.drift);
+    drift.hooks.panic.store(true, Release);
+    n.store(
+        "list",
+        "mine",
+        &json!({"name": "mine", "url": "https://lists.example/mine.txt"}),
+    );
+    let started = drift.hooks.started.load(Acquire);
+    let text = n
+        .until(|t| value(t, "telltale_config_file_compared") == Some(0))
+        .await;
+    assert!(differences(&text).is_empty(), "{text}");
+    // Not started again by each scrape, and nothing is left running.
+    for _ in 0..5 {
+        let text = n.text();
+        assert_eq!(
+            value(&text, "telltale_config_file_compared"),
+            Some(0),
+            "{text}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(drift.hooks.started.load(Acquire), started + 1);
+    assert!(drift.slot().running.is_none());
+    // The next change compares again, and the gauge recovers.
+    n.store(
+        "list",
+        "second",
+        &json!({"name": "second", "url": "https://lists.example/second.txt"}),
+    );
+    let text = n.until(|t| t.contains(&diff("list", "added"))).await;
+    assert_eq!(value(&text, "telltale_config_file_compared"), Some(1));
+}
+
+/// REQ: OBS-005, OPS-005 (ADR-311, review S3) — a database that cannot be read is not "no difference": the
+/// comparison really runs against it, fails, and the scrape says `compared 0` and no counts, with a reason that
+/// names no entry.
+#[tokio::test]
+async fn obs_005_config_drift_a_database_that_cannot_be_read_says_compared_0() {
+    let n = Node::standalone(OWN);
+    tablet(&n);
+    let text = n.settled().await;
+    assert_eq!(value(&text, &diff("client", "added")), Some(1), "{text}");
+    rusqlite::Connection::open(n.dir.path().join("state.db"))
+        .unwrap()
+        .execute_batch("DROP TABLE managed")
+        .unwrap();
+    let before = n.src.drift.computes();
+    // A new file set: the comparison is made again, and runs into the missing table.
+    let held = (*n.src.file_config.load_full()).clone();
+    n.src.file_config.store(Arc::new(held));
+    let text = n
+        .until(|t| value(t, "telltale_config_file_compared") == Some(0))
+        .await;
+    assert!(differences(&text).is_empty(), "{text}");
+    assert!(
+        n.src.drift.computes() > before,
+        "a comparison ran and failed"
+    );
+    let job = Job {
+        key: key_of(&n),
+        auth: Arc::clone(&n.auth),
+    };
+    let why = compute(&job).unwrap_err();
+    assert!(
+        !why.contains("tablet"),
+        "no entry name in the reason: {why}"
+    );
+}
+
+/// REQ: OBS-005, OPS-005 (ADR-311, review S4) — a stored row this node cannot decode (the merge skips it with
+/// a log line, `config-diff` lists it as `undecodable`) is not "no difference": the gauge says `compared 0`
+/// while one is there, and compares again once it is gone.
+#[tokio::test]
+async fn obs_005_config_drift_a_row_that_cannot_be_decoded_says_compared_0() {
+    let n = Node::standalone(OWN);
+    tablet(&n);
+    let text = n.settled().await;
+    assert_eq!(
+        value(&text, "telltale_config_file_compared"),
+        Some(1),
+        "{text}"
+    );
+    n.auth
+        .state()
+        .put_managed("client", "broken", "{ not json", None, None, 0, "earlier")
+        .unwrap();
+    reload(&n.src);
+    let text = n
+        .until(|t| value(t, "telltale_config_file_compared") == Some(0))
+        .await;
+    assert!(differences(&text).is_empty(), "{text}");
+    let job = Job {
+        key: key_of(&n),
+        auth: Arc::clone(&n.auth),
+    };
+    let why = compute(&job).unwrap_err();
+    assert!(
+        why.contains("cannot be decoded") && !why.contains("broken"),
+        "{why}"
+    );
+    n.auth
+        .state()
+        .delete_managed("client", "broken", None)
+        .unwrap();
+    reload(&n.src);
+    let text = n
+        .until(|t| value(t, "telltale_config_file_compared") == Some(1))
+        .await;
+    assert_eq!(value(&text, &diff("client", "added")), Some(1), "{text}");
+}
+
+/// REQ: OBS-005 (ADR-311) — a change of the cluster's applied version alone (the running and file values are
+/// the same ones) makes the answer again.
+#[tokio::test]
+async fn obs_005_config_drift_a_change_of_the_applied_seq_alone_compares_again() {
+    let n = Node::member(OWN, Role::Primary);
+    tablet(&n);
+    n.settled().await;
+    let first = n.src.drift.computes();
+    for _ in 0..3 {
+        n.text();
+    }
+    assert_eq!(
+        n.src.drift.computes(),
+        first,
+        "nothing changed, nothing compared"
+    );
+    let cluster = n.src.cluster.as_ref().unwrap();
+    let seq = cluster.local_state().applied_seq;
+    cluster.set_local(|l| l.applied_seq = seq + 7);
+    n.until(|_| n.src.drift.computes() > first).await;
+    assert_eq!(n.src.drift.computes(), first + 1);
+}
+
+/// REQ: OBS-005 (ADR-311) — the safety refresh: an answer is made again after `MAX_AGE` whatever its key says,
+/// and not before (the clock is moved, nothing sleeps for five minutes).
+#[tokio::test]
+async fn obs_005_config_drift_compares_again_after_max_age() {
+    let n = Node::standalone(OWN);
+    tablet(&n);
+    n.settled().await;
+    let first = n.src.drift.computes();
+    let drift = Arc::clone(&n.src.drift);
+    let now = Instant::now();
+    // Just before the limit: the answer is kept.
+    let kept = drift.sample_at(&n.src, now + MAX_AGE - Duration::from_secs(1));
+    assert!(matches!(kept, Sample::Compared(_)));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(drift.computes(), first);
+    // Past it: this scrape still serves the answer it has, and the next one is started.
+    let old = drift.sample_at(&n.src, now + MAX_AGE + Duration::from_secs(1));
+    assert!(matches!(old, Sample::Compared(_)));
+    wait_for("the refresh", || drift.computes() > first).await;
+    assert_eq!(drift.computes(), first + 1);
+    // The refresh stored a new time: a scrape now is fresh again.
+    assert!(matches!(drift.sample(&n.src), Sample::Compared(_)));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(drift.computes(), first + 1);
+}
+
+/// REQ: OBS-005 (ADR-311, point 4) — the cached key keeps the three values it was made from alive, so a
+/// freed one can never be mistaken (by its address) for a new one; and when the cache moves on, the old
+/// ones are let go (it holds one generation).
+#[tokio::test]
+async fn obs_005_config_drift_the_cached_key_keeps_what_it_was_made_from_alive() {
+    let n = Node::standalone(OWN);
+    tablet(&n);
+    n.settled().await;
+    let weak = Arc::downgrade(&n.src.file_config.load_full());
+    let held = (*n.src.file_config.load_full()).clone();
+    n.src.file_config.store(Arc::new(held));
+    assert!(
+        weak.upgrade().is_some(),
+        "the node dropped the old files, the cache still has them"
+    );
+    n.until(|_| weak.upgrade().is_none()).await;
+}
+
+/// REQ: OBS-005, OPS-005, NFR-001 (ADR-311, review S5) — on a cluster member (the role, the applied version,
+/// the pin status and the held `[cluster] git` are read) a scrape reads nothing from the disk either: with
+/// the cluster's directory gone, the answer is the same and no comparison is made.
+#[tokio::test]
+async fn obs_005_config_drift_a_member_primary_reads_nothing_from_disk_on_a_scrape() {
+    let n = Node::member(OWN, Role::Primary);
+    tablet(&n);
+    let text = n.settled().await;
+    assert_eq!(value(&text, &diff("client", "added")), Some(1), "{text}");
+    assert!(n.src.cluster.is_some());
+    let cluster = telltale_cluster::node::dir_of(n.dir.path());
+    assert!(cluster.exists());
+    std::fs::remove_dir_all(&cluster).unwrap();
+    let before = n.src.drift.computes();
+    for _ in 0..5 {
+        assert_eq!(
+            gauges(&n.text()),
+            gauges(&text),
+            "the same without the files"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(n.src.drift.computes(), before, "no comparison was started");
+    // The `compared 0` reasons come from memory too, with the disk gone.
+    n.src.rollout.set_status(crate::rollout::Status {
+        primary: true,
+        pinned: Some(telltale_cluster::sync::PinInfo {
+            to: (1, 1),
+            since_ms: 1_700_000_000_000,
+            by: "ops".to_owned(),
+            reason: "freeze".to_owned(),
+        }),
+        ..crate::rollout::Status::default()
+    });
+    assert_eq!(
+        value(&n.text(), "telltale_config_file_compared"),
+        Some(0),
+        "pinned"
+    );
 }
