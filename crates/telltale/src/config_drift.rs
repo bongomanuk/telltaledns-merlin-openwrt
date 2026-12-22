@@ -8,8 +8,8 @@
 //! - `telltale_config_file_compared`: 1 when the node compared, 0 when it does not apply its saved
 //!   settings (the files could not be read, the merge was refused, the cluster is pinned, or the
 //!   configuration comes from Git) or the comparison failed (the database could not be read, a saved row
-//!   cannot be decoded, a panic), so a missing difference is never read from a node that ignores or
-//!   cannot read the rows.
+//!   cannot be decoded), so a missing difference is never read from a node that ignores or cannot read
+//!   the rows.
 //!
 //! Neither exists on a cluster replica, an emergency primary or a witness (a replica does not apply
 //! what is saved there).
@@ -21,9 +21,16 @@
 //! at a time, when what it was made from has changed: a reload replaces those values, so the key of the
 //! cached answer is their identity (not a read of the stored version, which would be a database read per
 //! scrape), and while it runs the scrape serves the last answer. The comparison starts at the first
-//! scrape after a reload, and the next scrape serves it. A comparison that fails (a panic included) or
-//! does not end in [`COMPUTE_TIMEOUT`] says `compared 0`, never an old count with `compared 1`; the
-//! answer is also made again after [`MAX_AGE`], whatever the key says.
+//! scrape after a reload, and the next scrape serves it. A comparison that fails or does not end in
+//! [`COMPUTE_TIMEOUT`] says `compared 0`, never an old count with `compared 1`; the answer is also made
+//! again after [`MAX_AGE`], whatever the key says.
+//!
+//! A panic is not one of the ways it fails: the release profile is `panic = "abort"`, so a panic in the
+//! comparison would end the whole process (DNS included), not give `compared 0`. What keeps the gauge
+//! from ever doing that (CLU-004) is that the comparison cannot panic: it returns an error for every
+//! failure it knows (the audit of it and of what it calls is in ADR-311), and the workspace denies
+//! `unwrap` and `expect`. The guard in [`Drift::run`] covers a comparison that ends without an answer
+//! (an early return) and, in a build that unwinds (the tests), a panic.
 //!
 //! The files are the ones the node HOLDS: a change on disk is not seen until the node reloads it, while
 //! `telltale ctl config-diff` reads them again. Nothing here runs on the DNS path.
@@ -103,6 +110,9 @@ struct Slot {
     outcome: Option<Outcome>,
     /// Since when a comparison runs.
     running: Option<Instant>,
+    /// Why the last comparison failed, while it is the last one: a failure that says the same again is
+    /// logged below `warn` (one line a reload or five minutes is enough).
+    last_failure: Option<String>,
 }
 
 /// The cached comparison. The lock is held for a few field reads and writes only, never across the
@@ -128,10 +138,15 @@ pub(crate) struct Hooks {
     pub(crate) stall_after_store: std::sync::atomic::AtomicBool,
     /// The next comparison panics.
     pub(crate) panic: std::sync::atomic::AtomicBool,
-    /// How many comparisons started.
+    /// How many comparisons began to run on their blocking thread.
     pub(crate) started: std::sync::atomic::AtomicU64,
     /// How many comparisons reached the `stall_after_store` wait.
     pub(crate) parked: std::sync::atomic::AtomicU64,
+    /// How many comparisons a scrape handed to a blocking thread (counted by the scrape, before the
+    /// thread runs it: "no second comparison" is then decided at once, with no waiting).
+    pub(crate) spawned: std::sync::atomic::AtomicU64,
+    /// How many comparisons ran to their very end.
+    pub(crate) ended: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(test)]
@@ -233,13 +248,18 @@ impl Drift {
     fn start(self: &Arc<Self>, job: Job) {
         let me = Arc::clone(self);
         match tokio::runtime::Handle::try_current() {
-            Ok(rt) => drop(rt.spawn_blocking(move || me.run(&job))),
+            Ok(rt) => {
+                #[cfg(test)]
+                self.hooks.spawned.fetch_add(1, Ordering::AcqRel);
+                drop(rt.spawn_blocking(move || me.run(&job)));
+            }
             Err(_) => me.slot().running = None,
         }
     }
 
     fn run(&self, job: &Job) {
-        // However this ends without an answer stored (a panic included), the answer for this key is a
+        // However this ends without an answer stored (an early return; in a build that unwinds, a
+        // panic: the release profile aborts instead, see the module doc), the answer for this key is a
         // failure: a scrape must not go on serving an older count with `compared 1`, and must not start
         // the same comparison again either. The guard clears the running flag only by storing: after
         // this comparison stored its answer, the flag may be a newer comparison's.
@@ -268,12 +288,23 @@ impl Drift {
             );
         }
         let outcome = match compute(job) {
-            Ok(c) => Outcome::Counts(Arc::new(c)),
+            Ok(c) => {
+                self.note_failure(None);
+                Outcome::Counts(Arc::new(c))
+            }
             Err(why) => {
-                // One line per comparison (a reload, or every five minutes): no value, no name.
-                tracing::warn!(
-                    "the saved settings could not be compared with the config files, so telltale_config_file_compared is 0: {why}"
-                );
+                // One line per comparison (a reload, or every five minutes): no value, no name. The
+                // same reason as the last comparison's is said at `debug` (a row that stays
+                // undecodable is one fact, not one every five minutes).
+                if self.note_failure(Some(&why)) {
+                    tracing::debug!(
+                        "the saved settings still could not be compared with the config files: {why}"
+                    );
+                } else {
+                    tracing::warn!(
+                        "the saved settings could not be compared with the config files, so telltale_config_file_compared is 0: {why}"
+                    );
+                }
                 Outcome::Failed
             }
         };
@@ -286,7 +317,17 @@ impl Drift {
         {
             self.hooks.parked.fetch_add(1, Ordering::AcqRel);
             Hooks::wait_while(&self.hooks.stall_after_store);
+            self.hooks.ended.fetch_add(1, Ordering::AcqRel);
         }
+    }
+
+    /// Records why the comparison that just ended failed (`None`: it did not) and says whether that is
+    /// the reason the comparison before it failed with.
+    fn note_failure(&self, why: Option<&str>) -> bool {
+        let mut slot = self.slot();
+        let repeat = why.is_some() && slot.last_failure.as_deref() == why;
+        slot.last_failure = why.map(str::to_owned);
+        repeat
     }
 
     fn store(&self, key: Key, outcome: Outcome) {

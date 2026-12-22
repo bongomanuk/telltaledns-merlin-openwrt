@@ -340,11 +340,12 @@ async fn obs_005_config_drift_is_absent_on_a_replica_and_a_witness() {
     assert!(witness.auth.get().is_none());
     assert!(matches!(witness.drift.sample(&witness), Sample::Absent));
     assert!(!crate::http::render(&witness).contains("telltale_config_file_"));
-    // Nothing was started, so nothing runs after a moment either.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(replica.src.drift.computes(), 0);
-    assert_eq!(emergency.src.drift.computes(), 0);
+    // Nothing was handed to a thread (counted by the scrape itself, so there is nothing to wait for).
+    assert_eq!(replica.src.drift.hooks.spawned.load(Acquire), 0);
+    assert_eq!(emergency.src.drift.hooks.spawned.load(Acquire), 0);
+    assert_eq!(witness.drift.hooks.spawned.load(Acquire), 0);
     assert!(!replica.text().contains("telltale_config_file_"));
+    assert_eq!(replica.src.drift.hooks.spawned.load(Acquire), 0);
     // The primary of the same cluster does.
     let primary = Node::member(OWN, Role::Primary);
     assert!(
@@ -753,18 +754,21 @@ async fn obs_005_config_drift_concurrent_scrapes_start_one_comparison() {
         let s = t.join().unwrap();
         assert!(matches!(s, Sample::Pending), "{s:?}");
     }
+    // The scrapes themselves hand the comparison to a thread, so by now it is known, with no waiting,
+    // that exactly one was.
+    assert_eq!(drift.hooks.spawned.load(Acquire), 1, "one comparison");
     wait_for("the comparison started", || {
         drift.hooks.started.load(Acquire) >= 1
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(drift.hooks.started.load(Acquire), 1, "one comparison");
     // Nor does a scrape that comes while it runs start another.
     assert!(matches!(drift.sample(&n.src), Sample::Pending));
-    assert_eq!(drift.hooks.started.load(Acquire), 1);
+    assert_eq!(drift.hooks.spawned.load(Acquire), 1);
     drift.hooks.stall.store(false, Release);
     n.settled().await;
     assert_eq!(drift.computes(), 1);
+    assert_eq!(drift.hooks.spawned.load(Acquire), 1);
     assert_eq!(drift.hooks.started.load(Acquire), 1);
 }
 
@@ -795,24 +799,32 @@ async fn obs_005_config_drift_an_ended_comparison_leaves_the_next_ones_flag_alon
         drift.hooks.started.load(Acquire) == 2
     })
     .await;
-    // Now the first ends.
+    // Now the first ends, and it is waited for (not guessed at with a sleep).
+    assert_eq!(drift.hooks.ended.load(Acquire), 0);
     drift.hooks.stall_after_store.store(false, Release);
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for("the first comparison ended", || {
+        drift.hooks.ended.load(Acquire) == 1
+    })
+    .await;
     assert!(
         drift.slot().running.is_some(),
         "the second comparison is still the one running"
     );
+    // A scrape that came after the first ended would start a third at once, in the scrape itself: the
+    // count of comparisons handed to a thread is exact.
     assert!(matches!(drift.sample(&n.src), Sample::Compared(_)));
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(drift.hooks.spawned.load(Acquire), 2, "no third comparison");
     assert_eq!(drift.hooks.started.load(Acquire), 2, "no third comparison");
     drift.hooks.stall.store(false, Release);
     n.until(|t| t.contains(&diff("list", "added"))).await;
     assert_eq!(drift.computes(), 2);
 }
 
-/// REQ: OBS-005, NFR-001 (ADR-311, review S1) — a comparison that panics says `compared 0` and no counts
-/// (never the older answer with `compared 1`), is not started again by every scrape, and the next reload
-/// compares again.
+/// REQ: OBS-005, NFR-001 (ADR-311, review S1) — a comparison that ends without an answer says `compared 0`
+/// and no counts (never the older answer with `compared 1`), is not started again by every scrape, and the
+/// next reload compares again. The way it ends here is a panic, so this proves the guard in a build that
+/// UNWINDS (tests): the release profile aborts on a panic, where the guard is not reached (nothing in the
+/// comparison panics, ADR-311); an early return reaches it in both.
 #[tokio::test]
 async fn obs_005_config_drift_a_panic_in_the_comparison_says_compared_0() {
     let n = Node::standalone(OWN);
@@ -826,12 +838,13 @@ async fn obs_005_config_drift_a_panic_in_the_comparison_says_compared_0() {
         "mine",
         &json!({"name": "mine", "url": "https://lists.example/mine.txt"}),
     );
-    let started = drift.hooks.started.load(Acquire);
+    let spawned = drift.hooks.spawned.load(Acquire);
     let text = n
         .until(|t| value(t, "telltale_config_file_compared") == Some(0))
         .await;
     assert!(differences(&text).is_empty(), "{text}");
-    // Not started again by each scrape, and nothing is left running.
+    // Not started again by each scrape (a scrape that starts one counts it itself), and nothing is
+    // left running.
     for _ in 0..5 {
         let text = n.text();
         assert_eq!(
@@ -839,9 +852,8 @@ async fn obs_005_config_drift_a_panic_in_the_comparison_says_compared_0() {
             Some(0),
             "{text}"
         );
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(drift.hooks.started.load(Acquire), started + 1);
+    assert_eq!(drift.hooks.spawned.load(Acquire), spawned + 1);
     assert!(drift.slot().running.is_none());
     // The next change compares again, and the gauge recovers.
     n.store(
@@ -963,21 +975,54 @@ async fn obs_005_config_drift_compares_again_after_max_age() {
     n.settled().await;
     let first = n.src.drift.computes();
     let drift = Arc::clone(&n.src.drift);
+    let spawned = drift.hooks.spawned.load(Acquire);
     let now = Instant::now();
-    // Just before the limit: the answer is kept.
-    let kept = drift.sample_at(&n.src, now + MAX_AGE.saturating_sub(Duration::from_secs(1)));
+    // Well before the limit (30 s of margin for the time that passed since the answer was stored, on
+    // a slow machine): the answer is kept, and nothing was handed to a thread.
+    let kept = drift.sample_at(&n.src, now + MAX_AGE - Duration::from_secs(30));
     assert!(matches!(kept, Sample::Compared(_)));
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(drift.computes(), first);
+    assert_eq!(drift.hooks.spawned.load(Acquire), spawned);
     // Past it: this scrape still serves the answer it has, and the next one is started.
     let old = drift.sample_at(&n.src, now + MAX_AGE + Duration::from_secs(1));
     assert!(matches!(old, Sample::Compared(_)));
+    assert_eq!(drift.hooks.spawned.load(Acquire), spawned + 1);
     wait_for("the refresh", || drift.computes() > first).await;
     assert_eq!(drift.computes(), first + 1);
     // The refresh stored a new time: a scrape now is fresh again.
     assert!(matches!(drift.sample(&n.src), Sample::Compared(_)));
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(drift.computes(), first + 1);
+    assert_eq!(drift.hooks.spawned.load(Acquire), spawned + 1);
+}
+
+/// REQ: OBS-005 (ADR-311) — a failure that says the same as the one before it is logged below `warn` (a
+/// saved row that stays undecodable is one fact, not one warning every five minutes); a new reason, or one
+/// after a comparison that worked, is a `warn` again.
+#[test]
+fn obs_005_config_drift_a_repeated_failure_reason_is_noted_as_a_repeat() {
+    let drift = Drift::default();
+    assert!(
+        !drift.note_failure(Some("1 saved row(s) cannot be decoded")),
+        "the first"
+    );
+    assert!(
+        drift.note_failure(Some("1 saved row(s) cannot be decoded")),
+        "the same again"
+    );
+    assert!(
+        drift.note_failure(Some("1 saved row(s) cannot be decoded")),
+        "and again"
+    );
+    assert!(
+        !drift.note_failure(Some("2 saved row(s) cannot be decoded")),
+        "another reason"
+    );
+    assert!(
+        !drift.note_failure(None),
+        "a comparison that worked is no failure"
+    );
+    assert!(
+        !drift.note_failure(Some("2 saved row(s) cannot be decoded")),
+        "the same reason after a good comparison is new"
+    );
 }
 
 /// REQ: OBS-005 (ADR-311, point 4) — the cached key keeps the three values it was made from alive, so a
@@ -1011,7 +1056,7 @@ async fn obs_005_config_drift_a_member_primary_reads_nothing_from_disk_on_a_scra
     let cluster = telltale_cluster::node::dir_of(n.dir.path());
     assert!(cluster.exists());
     std::fs::remove_dir_all(&cluster).unwrap();
-    let before = n.src.drift.computes();
+    let spawned = n.src.drift.hooks.spawned.load(Acquire);
     for _ in 0..5 {
         assert_eq!(
             gauges(&n.text()),
@@ -1019,8 +1064,11 @@ async fn obs_005_config_drift_a_member_primary_reads_nothing_from_disk_on_a_scra
             "the same without the files"
         );
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(n.src.drift.computes(), before, "no comparison was started");
+    assert_eq!(
+        n.src.drift.hooks.spawned.load(Acquire),
+        spawned,
+        "no comparison was started"
+    );
     // The `compared 0` reasons come from memory too, with the disk gone.
     n.src.rollout.set_status(crate::rollout::Status {
         primary: true,
