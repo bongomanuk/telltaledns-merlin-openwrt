@@ -10,7 +10,8 @@ crates/). The plan is the FULL gate when something escalates (a manifest or the 
 or shared crate's source, spec/01, AGENTS.md, a workflow, the release tooling, too many crates) or when
 a path no rule matches: an unmapped path always means the full gate. The release and CI are never
 narrowed. A round of work (one branch) runs the REQUIRED steps of its plan and no more; the full gate
-runs on the integration tree before a push, before a release, and when the plan escalates (ADR-315).
+runs on the integration tree before anything is pushed to main, before a release, and when the plan
+escalates (ADR-315).
 `--full` runs it whatever the diff is, an empty one included (every step a change could require is then
 in). `--release` is the full gate before a release: the same every step, and its script accepts no skip.
 
@@ -518,8 +519,8 @@ def make_plan(files, cfg, graph, rules=None, hot_path=None, security=False, forc
         plan.escalations.append({"rule": "many-crates", "reason": f"{len(direct)} crates changed (more than {policy['max_changed_crates']})", "files": []})
     if plan.unmapped:
         plan.escalations.append({"rule": "unmapped", "reason": "a path no rule of tools/gate/map.toml matches: unmapped always means the full gate", "files": sorted(plan.unmapped)})
-    if plan.hot_src:
-        plan.add("bench-smoke", "R", "source of a hot-path crate changed: AGENTS.md rule 4 (make bench-smoke; a claim needs the same-binary comparison)", plan.hot_src)
+    if hot_any:  # rule 4 says "touches": tests and benches too, not only what ships (ADR-315: no full gate per round covers it)
+        plan.add("bench-smoke", "R", "a file of a hot-path crate changed: AGENTS.md rule 4 (make bench-smoke; a claim needs the same-binary comparison)", hot_any)
 
     # Crates to lint and test.
     reverse_of = graph.reverse_closure(src_direct) - direct
@@ -656,7 +657,8 @@ def _add_every_requirable(plan, cfg):
     """REQ: DOC-006 (ADR-315) — with no list of changed files a full plan cannot say which of the steps outside
     the full set a change needs (the bench tests, the manual size proxy ...), so it holds every one a rule or a
     crate can ask for. A step that takes the changed files as arguments is left out: the named steps of the full
-    set run every script, and the whole Playwright suite every spec."""
+    set run every script `e2e-changed` would run (it never runs one of [ci_only]), and the whole Playwright suite
+    every spec."""
     plan.files_unknown = True
     required = set(cfg["policy"]["always"]) | set(cfg["policy"]["src_steps"]) | {"bench-smoke", "deny"}
     advisory = set()
@@ -751,7 +753,7 @@ def render_text(plan):
         else:
             lines.append("  Without the escalation the plan would have been (kept for the shadow log): " + ", ".join(plan.narrow_ids))
     else:
-        lines.append("PLAN: NARROW (no escalation): run every REQUIRED step; that is the gate of this round of work. The full gate runs on the integration tree before a push and before a release (ADR-315)")
+        lines.append("PLAN: NARROW (no escalation): run every REQUIRED step; that is the gate of this round of work. The full gate runs on the integration tree before anything is pushed to main, and before a release (ADR-315)")
     if plan.direct or plan.test_set:
         lines.append("")
         lines.append("Rust crates: changed " + (", ".join(plan.direct) or "none"))
@@ -872,10 +874,12 @@ def failing_script(message, rc=2):
     )
 
 
-# What a step checks only in a git checkout: the name it is reported under, the steps that hold it, and why.
+# What a step checks only with the git history: the name it is reported under, the steps that hold it, the shell
+# test for "it cannot be checked here", and why. `-e .git` comes first, so a repository above a copied tree
+# never answers. ui/scripts/i18n.mjs compares with HEAD^1, which a depth-1 clone does not have.
 NEEDS_GIT = (
-    ("tracked_files", ("gate-map", "site-selftest"), "not a git checkout: the map's checks of the tracked files (every file mapped, every script named) do not run; CI runs them, and `make gate-t0` in a checkout"),
-    ("i18n_previous", ("ui-static", "ui-i18n"), "not a git checkout: the i18n check cannot compare the locale files with the previous commit; CI's ui job does"),
+    ("tracked_files", ("gate-map", "site-selftest"), "[ ! -e .git ]", "not a git checkout: the map's checks of the tracked files (every file mapped, every script named) do not run; CI runs them, and `make gate-t0` in a checkout"),
+    ("i18n_previous", ("ui-static", "ui-i18n"), '! { [ -e .git ] && git rev-parse -q --verify "HEAD^1" >/dev/null 2>&1; }', "no .git or no previous commit: the i18n check cannot compare the locale files with it; CI's ui job does"),
 )
 
 
@@ -888,11 +892,9 @@ def render_script(plan, with_advisory=False):
         out.append(f"echo {shlex.quote('OVERRIDES: ' + '; '.join(plan.overrides))}")
     sels = plan.ordered("R") + (plan.ordered("A") if with_advisory else [])
     held = {s.id for s in sels}
-    partial = [(name, why) for name, steps, why in NEEDS_GIT if held & set(steps)]
-    if partial:  # asked when the script runs: it may be made in a checkout and run in a copy without .git
-        out.append("if [ ! -e .git ]; then")
-        out += [f"  skip_nogit {name} {shlex.quote(why)}" for name, why in partial]
-        out.append("fi")
+    for name, steps, cannot, why in NEEDS_GIT:
+        if held & set(steps):  # asked when the script runs: it may be made in a checkout and run in a copy
+            out.append(f"if {cannot}; then skip_nogit {name} {shlex.quote(why)}; fi")
     for s in sels:
         d = plan.step_def(s.id)
         name = re.sub(r"[^A-Za-z0-9_]", "_", s.id)
@@ -921,7 +923,7 @@ def render_script(plan, with_advisory=False):
         ('[ -n "$skipped" ]', "GATE_ALLOW_SKIP", "ACCEPTED SKIP:$skipped",
          "A skipped required step is not a pass: run it where its program exists"),
         ('[ -n "$nogit" ]', "GATE_ALLOW_NO_GIT", "ACCEPTED NO GIT:$nogit",
-         "Without .git some checks did not run: run the script in a checkout"),
+         "Without the git history some checks did not run: run the script in a checkout that has it"),
     ]
     if plan.narrowing_override:
         gaps.append(("true", "GATE_FOR_ACCEPT_OVERRIDE", "ACCEPTED NARROWING OVERRIDE: not a gate",
@@ -1033,6 +1035,8 @@ def replay(records, root, cfg, graph, rules=None):
         sha = rec.get("sha", "")
         row = {"sha": sha[:10], "kind": rec.get("kind", "real"), "signed_by": rec.get("signed_by"), "source": rec.get("source", "ci")}
         try:
+            if not sha:  # `base...` with nothing after it would quietly mean HEAD
+                raise GitError("the record names no commit (sha)")
             if rec.get("base"):  # the whole push or branch, not only its last commit
                 out = _git(root, "diff", "--name-only", "--no-renames", f"{rec['base']}...{sha}")
             else:

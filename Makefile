@@ -4,7 +4,8 @@ check: fmt clippy test deny
 
 # REQ: DOC-006 (ADR-314) — which checks a change needs, and the cheap ones first. None of
 # these is the full gate: that is `make check` plus every extra CI step (bench/README.md), and it runs
-# on the integration tree and before a release. A round of work runs what gate-for requires (ADR-315).
+# on the integration tree before anything is pushed to main, and before a release. A round of work runs
+# what gate-for requires (ADR-315).
 # See tools/gate/map.toml and CONTRIBUTING.md.
 #   make gate-for                      what the diff against origin/main needs, and why (ARGS="--json", "--emit-script", "--committed", "--base REF")
 #   make gate-t0                       seconds, no compile: fmt, lock file, the map's tests, generated files, docs index, site, trace
@@ -15,8 +16,20 @@ check: fmt clippy test deny
 #                                      (also with no diff). A tree without .git: GATE_ALLOW_NO_GIT=1 accepts
 #                                      the checks it cannot run, for a gate that is not a release's.
 #   make gate-release-script           the same for the gate before a release: no variable accepts a skip
+# A script the planner writes is piped into bash. When it dies before it can write one (a syntax error or a
+# conflict marker, an old or missing python3, an empty file) an empty pipe would be green, so the recipe
+# takes only a script with its last line as made, and ends anything else with `exit <status>`.
+emit_script = @out=$$(python3 -I tools/gate/gate_for.py $(1) --emit-script); rc=$$?; printf '%s\n' "$$out"; \
+	case "$$out" in *'exit $$overall') ;; *) [ "$$rc" -ne 0 ] || rc=2 ;; esac; \
+	[ "$$rc" -eq 0 ] || { echo "gate-for: no gate script could be made: nothing was checked" >&2; printf 'exit %s\n' "$$rc"; exit "$$rc"; }
+
+# `@`: what gate-for prints is kept (`ARGS=--json > plan.json`), so the recipe line stays out of it.
 gate-for:
-	python3 -I tools/gate/gate_for.py $(ARGS)
+ifneq ($(filter --emit-script,$(ARGS)),)
+	$(call emit_script,$(filter-out --emit-script,$(ARGS)))
+else
+	@python3 -I tools/gate/gate_for.py $(ARGS) || { rc=$$?; [ -t 1 ] || printf '\nexit %s\n' "$$rc"; exit "$$rc"; }
+endif
 
 gate-t0:
 	bash tools/gate/gate-fast.sh t0
@@ -24,14 +37,14 @@ gate-t0:
 gate-fast:
 	bash tools/gate/gate-fast.sh fast
 
-# What these two print is piped into bash or saved as a script, so `@` keeps the recipe line out of it. A
-# caller that is itself make adds "Entering directory" lines: it passes -s --no-print-directory (make 4.3
-# cannot turn them off from in here).
+# What these print is piped into bash or saved as a script (and `gate-for`'s as JSON). A caller that is
+# itself make adds "Entering directory" lines: it passes -s --no-print-directory (make 4.3 cannot turn them
+# off from in here).
 gate-full-script:
-	@python3 -I tools/gate/gate_for.py --full --emit-script
+	$(call emit_script,--full)
 
 gate-release-script:
-	@python3 -I tools/gate/gate_for.py --release --emit-script
+	$(call emit_script,--release)
 
 fmt:
 	cargo fmt --all --check

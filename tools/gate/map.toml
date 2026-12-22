@@ -36,8 +36,8 @@ hot_path_crates = [
 # A change to a hot-path crate's non-test source makes the plan the full gate: "src" (default),
 # "any" (also tests and data) or "off" (narrow, with bench-smoke). Loosen only with shadow-run evidence.
 hot_path_escalates = "src"
-# (Files under tests/, testdata/, benches/ and examples/ of a hot-path crate are not "source": criterion benches and
-# examples are not the benchmark harness `make bench-smoke` runs, so they plan narrow without it.)
+# (Files under tests/, testdata/, benches/ and examples/ of a hot-path crate are not "source", so they plan narrow;
+# `make bench-smoke` is required all the same, since rule 4 asks it of any task that touches the crate.)
 # Crates everything depends on: any change is the full gate.
 shared_crates = ["telltale-proto"]
 # More changed crates than this is the full gate.
@@ -50,7 +50,7 @@ src_steps = ["size-proxy"]
 rustflags = "-D warnings"
 # The release and CI are never narrowed: `gate-for` is for rounds of work (one branch), which run the
 # required steps of its plan (ADR-315). The full gate (`make gate-full-script`) runs on the integration
-# tree before a push (`make gate-release-script` before a release: it accepts no skip), and every CI job
+# tree before anything is pushed to main (`make gate-release-script` before a release), and every CI job
 # runs on every push (docs/releasing.md).
 release_narrowed = false
 # T0 steps no plan leaves out.

@@ -17,7 +17,8 @@
 # run with GATE_ALLOW_SKIP=1, and is still printed). GATE_DRY_RUN=1 prints what would run. In a source tree
 # without .git some checks inside a step do not run: that is a non-zero exit too, unless GATE_ALLOW_NO_GIT=1.
 # This is not the full gate: a round of work runs what `make gate-for` requires; the full gate
-# (`make gate-full-script`) runs on the integration tree before a push and before a release (ADR-315).
+# (`make gate-full-script`) runs on the integration tree before anything is pushed to main, and before a
+# release (ADR-315).
 set -u
 here="${BASH_SOURCE[0]}"
 case "$here" in */*) here="${here%/*}" ;; *) here=. ;; esac
@@ -64,16 +65,14 @@ while IFS=$'\t' read -r id needs cmd; do
     echo "--- WOULD RUN  $id: $cmd"
     continue
   fi
-  if [ ! -e .git ]; then # what the step checks only in a checkout (the same names as gate_for.py's script)
-    partial=""
-    case "$id" in
-      gate-map | site-selftest) partial=tracked_files ;;
-      ui-i18n) partial=i18n_previous ;;
-    esac
-    if [ -n "$partial" ] && [[ " $nogit " != *" $partial "* ]]; then
-      echo "--- SKIP  $partial (not a git checkout: part of $id does not run)"
-      nogit="$nogit $partial"
-    fi
+  partial="" # what the step checks only with the git history (the same names and tests as gate_for.py's script)
+  case "$id" in
+    gate-map | site-selftest) [ -e .git ] || partial=tracked_files ;;
+    ui-i18n) { [ -e .git ] && git rev-parse -q --verify "HEAD^1" >/dev/null 2>&1; } || partial=i18n_previous ;;
+  esac
+  if [ -n "$partial" ] && [[ " $nogit " != *" $partial "* ]]; then
+    echo "--- SKIP  $partial (no git history here: part of $id does not run)"
+    nogit="$nogit $partial"
   fi
   echo "--- RUN   $id: $cmd"
   t0=$SECONDS
@@ -103,7 +102,7 @@ else
   fi
   if [ -n "$nogit" ]; then
     if [ "${GATE_ALLOW_NO_GIT:-0}" != 1 ]; then
-      echo "Without .git some checks did not run: run this in a checkout, or accept that with GATE_ALLOW_NO_GIT=1 and say so in the report."
+      echo "Without the git history some checks did not run: run this in a checkout that has it, or accept that with GATE_ALLOW_NO_GIT=1 and say so in the report."
       [ "$overall" -eq 0 ] && overall=3
     else
       note="$note (ACCEPTED NO GIT:$nogit: those checks did not run)"

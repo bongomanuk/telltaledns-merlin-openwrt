@@ -218,7 +218,8 @@ pair proves nothing. A comparison counts when it follows this method (`AGENTS.md
 
 ## Before you push: the checks
 **A round of work (one branch) does not run the full gate: it runs the required steps of its narrow plan
-(`make gate-for`). The full gate runs on the integration tree before a batch is pushed, always before a
+(`make gate-for`). The full gate runs on the integration tree before anything is pushed to `main` (a
+single branch included), always before a
 release, and whenever a plan escalates; CI is never narrowed** (ADR-315, which amends ADR-314;
 `AGENTS.md` rule 10). The risk taken: a failure the narrow plan did not select is found at integration or
 in CI, and costs a fix and a second full gate.
@@ -240,14 +241,14 @@ output (a gate script exits non-zero on any failure; it does not just print it).
    compiles: run it on a build machine, not a laptop**. Both fail safe: no python3 3.11 or newer, an
    empty step list, or a step skipped because its program is missing is a non-zero exit. A security fix goes
    one level above its area: `make gate-for ARGS=--security`.
-2. **The full gate**, below: on the integration tree before the owner pushes a batch; **always before
+2. **The full gate**, below: on the integration tree before anything is pushed to `main`; **always before
    a release**; and whenever `gate-for` prints `PLAN: FULL GATE` (it does for a change to `Cargo.toml`
    or `Cargo.lock`, to the source of a hot-path crate or of `telltale-proto`, to more than three
    crates, to `AGENTS.md`, the `Makefile`, `tools/gate/`, `.github/` or the release tooling, and for any
    path its map does not know: an unmapped path always means the full gate). A full plan holds every
    step of the narrow plan for the same files too. `make gate-full-script` prints it as a script, also
    when nothing differs from `origin/main`. **Before a release use `make gate-release-script`**: every
-   step, and no variable accepts a skip.
+   step a script can run (do the manual ones too), and no variable accepts a skip.
 3. **CI** runs everything on every push and every pull request, and is never narrowed.
 
 What a narrowed round can miss: a behaviour across crates the map does not connect; a crate that
@@ -274,8 +275,8 @@ fails when this list and the map differ). The ids in backticks are the map's.
 **On a tree without `.git`** (what a build machine is sent) `make gate-full-script` and `--files` plans work
 (ADR-316). The changed files are unknown there, so the full plan holds every step a change could require.
 `ui-static` compares the generated API types before and after the generator. Two checks do less without
-history, the map's tracked-file tests (`gate-map`, `site-selftest`) and the i18n comparison with the previous
-commit: the script reports them as `SKIPPED_` and ends non-zero unless `GATE_ALLOW_NO_GIT=1`. Say so in the
+the history, the map's tracked-file tests (`gate-map`, `site-selftest`) and the i18n comparison with the previous
+commit (which a depth-1 clone does not have either): the script reports them as `SKIPPED_` and ends non-zero unless `GATE_ALLOW_NO_GIT=1`. Say so in the
 report, and run `make gate-t0` in the checkout that sent the tree; CI runs both. That variable does not
 work on the release script, so **the gate before a release runs in a checkout** (`docs/releasing.md`).
 

@@ -35,11 +35,15 @@ does, what to check, and what to do when a step fails. Decision record: ADR-097.
    appends its generated changelog below it. Commit and push; wait for CI to pass on that
    commit.
 
-   Then run the full gate on that commit (`AGENTS.md` rule 10): `make gate-release-script` prints
-   it as a script. It runs every step, whether or not anything differs from `origin/main`, and it
-   **accepts no skip**: `GATE_ALLOW_SKIP`, `GATE_ALLOW_NO_GIT` and `GATE_FOR_ACCEPT_OVERRIDE` have no
-   effect on it. So it needs every program a step names, and a git checkout: in a copy without
-   `.git` it always ends non-zero. (For any other full gate, such as the integration tree's,
+   Then run the full gate on that commit (`AGENTS.md` rule 10):
+   `make gate-release-script > /tmp/gate.sh && bash /tmp/gate.sh` (saved first, because a pipe hides
+   a failed `make`). The script runs every step a script can run, whether or not anything differs
+   from `origin/main`; the steps marked manual (the size proxy first) are printed for a person and
+   do not change the exit status, so do them too. It **accepts no skipped step**:
+   `GATE_ALLOW_SKIP`, `GATE_ALLOW_NO_GIT` and `GATE_FOR_ACCEPT_OVERRIDE` have no effect on it. (A
+   check that a test script leaves out by itself, inside a step, is not seen.) It needs every program
+   a step names, and a git checkout with history (not a depth-1 clone): in a copy without `.git` it
+   always ends non-zero. (For any other full gate, such as the integration tree's,
    `GATE_ALLOW_NO_GIT=1` accepts the checks a copy without `.git` cannot run.)
 2. **Run the workflow:** GitHub → Actions → **release** → Run workflow, version `X.Y.Z`
    (`next` is optional; the default is `X.Y+1.0`).

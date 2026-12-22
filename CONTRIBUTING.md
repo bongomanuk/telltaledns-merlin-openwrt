@@ -103,8 +103,8 @@ The project turns on clippy's pedantic lints, and CI fails on any warning. A few
 ### Narrow checks while you work
 
 **For your branch, run what `make gate-for` requires; you do not need the full gate. Your pull request
-is always checked in full by CI, and the maintainer runs the full gate on the integration tree before a
-batch is pushed and always before a release** (ADR-315). From the repository root:
+is always checked in full by CI, and the maintainer runs the full gate on the integration tree before any
+change is pushed to `main` and always before a release** (ADR-315). From the repository root:
 
 ```sh
 make gate-t0       # 10 to 20 seconds on a laptop with warm caches, no compile: formatting, the lock file, generated files, docs index, site, trace, the map's tests

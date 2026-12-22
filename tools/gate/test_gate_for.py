@@ -494,7 +494,12 @@ class TestMapping(unittest.TestCase):
     def test_hot_path_modes(self):
         test_only = ["crates/telltale-net/tests/udp.rs"]
         self.assertEqual(plan(test_only).mode, "narrow")
-        self.assertNotIn("bench-smoke", ids(plan(test_only)))
+        self.assertIn("bench-smoke", ids(plan(test_only)))
+        for path in ("crates/telltale-cache/tests/x.rs", "crates/telltale-upstream/tests/router.rs", "crates/telltale-filter/benches/x.rs"):
+            p = plan([path])
+            self.assertEqual(p.mode, "narrow", path)
+            self.assertIn("bench-smoke", ids(p), path)
+        self.assertNotIn("bench-smoke", ids(plan(["crates/telltale-recursor/tests/wildcard.rs"])), "not on rule 4's list")
         self.assertEqual(plan(test_only, hot_path="any").mode, "full")
         self.assertEqual(plan(["crates/telltale-net/src/udp.rs"], hot_path="off").mode, "narrow")
         for c in CFG["policy"]["hot_path_crates"]:
@@ -1380,7 +1385,7 @@ class TestTheWordsAgreeWithTheMap(unittest.TestCase):
             "in a round of work (one branch), the required steps `make gate-for` lists for your diff",
             "not the full gate unless `gate-for` prints it",
             "a security fix goes one level above its area",
-            "on the integration tree before a batch is pushed, and always before a release, the full gate",
+            "on the integration tree before anything is pushed to `main` (a single branch included), and always before a release, the full gate",
             "CI stays the full set on every push and is never narrowed",
             "ADR-315",
         ):
@@ -1397,7 +1402,8 @@ class TestTheWordsAgreeWithTheMap(unittest.TestCase):
     def test_no_text_still_says_a_round_also_runs_the_full_gate(self):
         stale = re.compile(
             r"full gate as well|as well as the (full|narrow) |in addition to the full gate|until ADR-314's shadow run holds"
-            r"|narrow tiers (are|stay) advi|advisory until|a round (of work )?(also )?runs the full gate",
+            r"|narrow tiers (are|stay) advi|advisory until|a round (of work )?(also )?runs the full gate"
+            r"|before a batch is pushed|before the owner pushes a batch",
             re.I,
         )
         for parts in (
@@ -1520,8 +1526,9 @@ class TestShadowRunReplay(unittest.TestCase):
             {"sha": head, "base": before, "failed": failed},         # the push: the crate is in it
             {"sha": head, "base": "0" * 40, "failed": failed},       # a base nobody has is an error, not a pass
             {"sha": head, "base": head, "failed": failed},           # an empty range claims nothing
+            {"base": before, "failed": failed},                      # no commit named: not "up to HEAD"
         ])
-        self.assertEqual([row["verdict"] for row in r["rows"]], ["miss", "covered", "error", "error"])
+        self.assertEqual([row["verdict"] for row in r["rows"]], ["miss", "covered", "error", "error", "error"])
 
     def test_the_replay_output_says_job_tokens_are_strict(self):
         text = g.render_replay(self.replay([{"sha": self.shas["docs"], "failed": ["job:site"]}]))
@@ -1659,7 +1666,7 @@ class TestASourceTreeWithoutGit(unittest.TestCase):
         for want in ("bench_smoke", "bench_py_tests", "test_ws", "ui_e2e", "trace"):
             self.assertIn(f"run_step {want} ", script)
         self.assertIn("manual_step size_proxy", script)
-        self.assertNotIn("rev-parse", script)
+        self.assertNotIn("--show-toplevel", script)
         self.assertIn("skip_nogit tracked_files", script)
         self.assertIn("skip_nogit i18n_previous", script)
         self.assertIn("the changed files are unknown", script)
@@ -1704,9 +1711,13 @@ class TestASourceTreeWithoutGit(unittest.TestCase):
         ok = self.bash(script, GATE_ALLOW_NO_GIT="1")
         self.assertEqual(ok.returncode, 0, ok.stdout)
         self.assertIn("ACCEPTED NO GIT: tracked_files i18n_previous", ok.stdout.strip().splitlines()[-1])
-        # the same script in a checkout says nothing of it (.git may be a file, as in a worktree)
-        with open(os.path.join(self.tmp, ".git"), "w", encoding="utf-8") as f:
-            f.write("gitdir: elsewhere\n")
+        # a checkout with one commit (a depth-1 clone) has nothing to compare the locale files with
+        commit_history(self.tmp, commits=1)
+        r = self.bash(script)
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("SKIPPED_NO_GIT: i18n_previous", r.stdout)
+        # with a previous commit the same script says nothing of it
+        commit_history(self.tmp)
         r = self.bash(script)
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertNotIn("SKIPPED_tracked_files", r.stdout)
@@ -1745,11 +1756,19 @@ class TestASourceTreeWithoutGit(unittest.TestCase):
         ok = run(GATE_ALLOW_NO_GIT="1")
         self.assertEqual(ok.returncode, 0, ok.stdout)
         self.assertIn("ACCEPTED NO GIT: tracked_files", ok.stdout.strip().splitlines()[-1])
-        source_tree(self.tmp, git=False)
         os.makedirs(os.path.join(self.tmp, ".git"))
         r = run()
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertNotIn("tracked_files", r.stdout)
+        os.rmdir(os.path.join(self.tmp, ".git"))
+        # the i18n step: only a checkout with a previous commit compares
+        with open(os.path.join(stub, "python3"), "w") as f:
+            f.write("#!/bin/sh\ncase \"$*\" in\n  \"-I -c \"*) exit 0 ;;\n  *--get*) echo '-D warnings' ;;\n  *--list-fast*) printf 'ui-i18n\\t-\\techo i18n\\n' ;;\nesac\n")
+        for commits, rc in ((1, 3), (2, 0)):
+            commit_history(self.tmp, commits=commits)
+            r = run()
+            self.assertEqual(r.returncode, rc, (commits, r.stdout))
+            self.assertEqual("SKIP  i18n_previous" in r.stdout, rc == 3, r.stdout)
 
 
 @unittest.skipUnless(BASH and shutil.which("cmp") and shutil.which("diff"), "needs bash, cmp and diff")
@@ -1805,6 +1824,14 @@ class TestGeneratedFilesAreUnchanged(unittest.TestCase):
         self.assertIn("unchanged.sh src/lib/api-types.ts -- npm run types", CFG["step"]["ui-static"]["cmd"])
 
 
+def commit_history(tree, commits=2):
+    """Make `tree` a checkout with `commits` commits and origin/main at the last one."""
+    env = clean_env(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+    steps = [["init", "-q"], ["add", "-A"]] + [["commit", "-q", "--allow-empty", "-m", "x"]] * commits + [["update-ref", "refs/remotes/origin/main", "HEAD"]]
+    for args in steps:
+        subprocess.run(["git", *args], cwd=tree, check=True, env=env, capture_output=True)
+
+
 def stub_programs(tmp):
     """A PATH on which every program a step needs exists and does nothing, `bash` included: run_step runs each
     command as `bash -c`, so an emitted script runs to its end without building anything."""
@@ -1836,9 +1863,7 @@ class TestTheGateBeforeARelease(unittest.TestCase):
         self._dir.cleanup()
 
     def checkout_with_no_diff(self):
-        env = clean_env(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
-        for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "x"], ["update-ref", "refs/remotes/origin/main", "HEAD"]):
-            subprocess.run(["git", *args], cwd=self.tmp, check=True, env=env, capture_output=True)
+        commit_history(self.tmp)
 
     def cli(self, *args):
         script = os.path.join(self.tmp, "tools", "gate", "gate_for.py")
@@ -1941,6 +1966,75 @@ class TestTheGateBeforeARelease(unittest.TestCase):
             text = read(*parts)
             self.assertIn("gate-release-script", text, parts)
             self.assertIn("GATE_ALLOW_NO_GIT", text, parts)
+
+
+SCRIPT_TARGETS = (["gate-full-script"], ["gate-release-script"], ["gate-for", "ARGS=--emit-script"], ["gate-for", "ARGS=--full --emit-script"])
+
+
+@unittest.skipUnless(BASH and shutil.which("make"), "needs bash and make")
+class TestABrokenPlanner(unittest.TestCase):
+    """REQ: DOC-006 — `make ... | bash` is never green when the planner dies before it can write a script."""
+
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.tmp = os.path.join(self._dir.name, "tree")
+        os.makedirs(self.tmp)
+        copied_tree(self.tmp)
+        self.planner = os.path.join(self.tmp, "tools", "gate", "gate_for.py")
+        with open(self.planner, encoding="utf-8") as f:
+            self.source = f.read()
+        self.env = {k: v for k, v in clean_env().items() if k not in ("MAKEFLAGS", "MAKELEVEL", "MFLAGS")}
+
+    def tearDown(self):
+        self._dir.cleanup()
+
+    def make(self, args, path=None):
+        env = self.env if path is None else dict(self.env, PATH=path)
+        return subprocess.run([shutil.which("make"), *args], cwd=self.tmp, capture_output=True, text=True, env=env)
+
+    def assert_not_green(self, what, path=None):
+        for args in SCRIPT_TARGETS:
+            r = self.make(args, path)
+            self.assertNotEqual(r.returncode, 0, (what, args, r.stdout[-500:]))
+            piped = subprocess.run([BASH], input=r.stdout, capture_output=True, text=True, cwd=self.tmp, env=self.env, timeout=60)
+            self.assertNotEqual(piped.returncode, 0, (what, args, r.stdout[-500:]))
+            self.assertNotIn("=== STEP", piped.stdout)
+
+    def test_a_planner_that_cannot_run_gives_a_failing_script(self):
+        broken = {
+            "a conflict marker": self.source.replace("\nimport argparse\n", "\n<<<<<<< ours\nimport argparse\n"),
+            "an empty file": "",
+            "cut off before main": self.source[: self.source.index('\nif __name__ == "__main__":\n    sys.dont_write_bytecode')],
+            "a failure at import": "raise ImportError('x')\n" + self.source.replace("from __future__", "# "),
+            "exit 0 and half a script": "print('#!/usr/bin/env bash')\n",
+        }
+        for what, text in broken.items():
+            self.assertNotEqual(text, self.source, what)
+            with open(self.planner, "w", encoding="utf-8") as f:
+                f.write(text)
+            self.assert_not_green(what)
+            r = self.make(["gate-for", "ARGS=--json"])
+            if what in ("a conflict marker", "a failure at import"):
+                self.assertNotEqual(r.returncode, 0, what)
+
+    def test_no_python_or_an_old_one_gives_a_failing_script(self):
+        stub = os.path.join(self._dir.name, "old")
+        os.makedirs(stub)
+        self.assert_not_green("no python3", stub)
+        with open(os.path.join(stub, "python3"), "w") as f:
+            f.write("#!/bin/sh\necho 'gate_for.py needs Python 3.11 or newer' >&2\nexit 2\n")
+        os.chmod(os.path.join(stub, "python3"), 0o755)
+        self.assert_not_green("an old python3", stub)
+
+    def test_the_json_plan_is_json(self):
+        r = self.make(["gate-for", "ARGS=--files docs/running/blocking.md --json"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["mode"], "narrow")
+        r = self.make(["gate-for", "ARGS=--files docs/running/blocking.md"])
+        self.assertTrue(r.stdout.startswith("gate-for:"), r.stdout[:200])
+
+    def test_the_release_step_saves_the_script_before_it_runs_it(self):
+        self.assertIn("make gate-release-script > /tmp/gate.sh && bash /tmp/gate.sh", read("docs", "releasing.md"))
 
 
 if __name__ == "__main__":
