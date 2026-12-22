@@ -1962,3 +1962,217 @@ async fn api_014_ctl_config_diff_against_a_node() {
     .unwrap_err();
     assert!(e.contains("HTTP 400"), "{e}");
 }
+
+// ---- API-014, OPS-005 (ADR-312; GitHub issue #201, step B): `export-settings --differing`.
+
+/// REQ: API-014, OPS-005 — `--differing` is an option of `export-settings`, off by default, and
+/// combines with kinds.
+#[test]
+fn api_014_ctl_export_settings_differing_argument() {
+    assert!(!export_args(&["-o", "out.toml"]).differing);
+    let a = export_args(&["--differing", "--kind", "list", "-o", "out.toml"]);
+    assert!(a.differing);
+    assert_eq!(settings::kinds_asked(&a).as_deref(), Some("list"));
+}
+
+/// A tiny node that answers `/api/v1/settings/export` with `text`, whatever it is asked, as an older
+/// node that does not know `differing` does.
+async fn plain_export_only(text: &'static str) -> String {
+    use axum::routing::get;
+    let app = axum::Router::new().route(
+        "/api/v1/settings/export",
+        get(move || async move {
+            (
+                http::StatusCode::OK,
+                [(http::header::CONTENT_TYPE, "application/toml")],
+                text,
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    format!("http://{addr}")
+}
+
+/// REQ: API-014, OPS-005 (ADR-312, review condition) — an older node ignores `differing=true` and
+/// answers with the plain export, which would be read as the snippet of what differs: the command
+/// requires `differing = true` in what came back, and writes nothing.
+#[tokio::test]
+async fn api_014_ctl_export_settings_differing_refuses_an_older_nodes_plain_answer() {
+    let base = plain_export_only(
+        "[telltale_settings]\nformat = 1\ncreated = \"2026-12-10T00:00:00Z\"\nfrom = \"0.13.0\"\nkinds = [\"client\"]\n\n[[client]]\nname = \"tv\"\nmatch = [\"10.0.0.9\"]\n",
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("d.toml");
+    let e = run(
+        &base,
+        None,
+        "tt_x_y",
+        CtlCommand::ExportSettings(export_args(&["--differing", "-o", out.to_str().unwrap()])),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        e.contains("plain settings export") && e.contains("Nothing was written"),
+        "{e}"
+    );
+    assert!(
+        !out.exists(),
+        "nothing is written for an answer that is not what was asked"
+    );
+    // Without the option the same answer is a file, as before.
+    let said = run(
+        &base,
+        None,
+        "tt_x_y",
+        CtlCommand::ExportSettings(export_args(&["-o", out.to_str().unwrap()])),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(said.contains("Wrote "), "{said}");
+}
+
+/// REQ: API-014, OPS-005 — the other way round: a node that answers a plain request with a file of
+/// what differs is not trusted either.
+#[tokio::test]
+async fn api_014_ctl_export_settings_refuses_a_differing_answer_it_did_not_ask_for() {
+    let base = plain_export_only(
+        "[telltale_settings]\nformat = 1\ncreated = \"2026-12-10T00:00:00Z\"\nfrom = \"0.14.0\"\nkinds = []\ndiffering = true\n",
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("p.toml");
+    let e = run(
+        &base,
+        None,
+        "tt_x_y",
+        CtlCommand::ExportSettings(export_args(&["-o", out.to_str().unwrap()])),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(e.contains("not asked for"), "{e}");
+    assert!(!out.exists());
+}
+
+/// REQ: API-014, OPS-005 (ADR-312) — the whole path against a real node: what is stored and no file
+/// defines is written, the file says it is for pasting, the command says what to do with it, a viewer's
+/// token is refused, and `import-settings` refuses the file it wrote.
+#[tokio::test]
+async fn api_014_ctl_export_settings_differing_writes_a_snippet_and_import_refuses_it() {
+    let stored = [
+        (
+            "client",
+            "tablet",
+            json!({"name": "tablet", "match": ["aa:bb:cc:dd:ee:ff"]}),
+        ),
+        (
+            "list",
+            "ads",
+            json!({"name": "ads", "url": "https://u:SECRET-PW@lists.example/ads.txt?token=SECRET-TOKEN"}),
+        ),
+        ("upstream", "ghost", json!({"hidden": true})),
+    ];
+    let (base, token, _auth, dir) = settings_node(&stored, "admin").await;
+    let out = dir.path().join("differing.toml");
+    let said = run(
+        &base,
+        None,
+        &token,
+        CtlCommand::ExportSettings(export_args(&["--differing", "-o", out.to_str().unwrap()])),
+        false,
+    )
+    .await
+    .unwrap();
+    let text = std::fs::read_to_string(&out).unwrap();
+    let file = crate::settings_file::parse(&text).unwrap();
+    assert!(file.telltale_settings.differing, "{text}");
+    assert_eq!(file.client.len(), 1);
+    assert_eq!(file.list.len(), 1);
+    assert!(
+        !text.contains("SECRET") && !text.contains("(hidden)"),
+        "{text}"
+    );
+    assert!(
+        said.contains("what differs from your config files")
+            && said.contains("Paste the tables into your config file")
+            && said.contains("import-settings` refuses this file"),
+        "{said}"
+    );
+    assert!(said.contains("upstream ghost: stale_hidden"), "{said}");
+    assert!(said.contains("keep your own values"), "{said}");
+    // The summary as JSON says so too.
+    let json_said = run(
+        &base,
+        None,
+        &token,
+        CtlCommand::ExportSettings(export_args(&[
+            "--differing",
+            "--force",
+            "-o",
+            out.to_str().unwrap(),
+        ])),
+        true,
+    )
+    .await
+    .unwrap();
+    let summary: Value = serde_json::from_str(&json_said).unwrap();
+    assert_eq!(summary["differing"], true, "{summary}");
+    assert_eq!(summary["overrides"], json!([]));
+    // The importer refuses the file the command wrote, before it asks the node anything.
+    let e = run(
+        &base,
+        None,
+        &token,
+        CtlCommand::ImportSettings(import_args(&[out.to_str().unwrap()])),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        e.contains("differing") && e.contains("not a settings file to import"),
+        "{e}"
+    );
+}
+
+/// REQ: API-014, OPS-005 (ADR-312) — what the command prints of each override: which table of the
+/// config file it replaces, what differs, and which values to keep; nothing from the node reaches the
+/// terminal with a control character in it.
+#[test]
+fn api_014_ctl_export_settings_differing_summary_says_what_each_override_replaces() {
+    use crate::settings_file::{Header, Override, SettingsFile, ValuesRemoved};
+    let mut file = crate::settings_file::parse(&settings_text("")).unwrap();
+    let head: &mut Header = &mut file.telltale_settings;
+    head.differing = true;
+    head.overrides = vec![Override {
+        kind: "upstream".into(),
+        name: "cor\u{1b}p".into(),
+        fields: vec!["url".into(), "headers".into()],
+    }];
+    head.values_removed = vec![ValuesRemoved {
+        kind: "upstream".into(),
+        name: "cor\u{1b}p".into(),
+        fields: vec!["headers.Authorization".into()],
+    }];
+    let _: &SettingsFile = &file;
+    let v = settings::summary(std::path::Path::new("o.toml"), 10, &file);
+    let text = settings::export_text(&v);
+    assert_eq!(v["differing"], true);
+    assert!(
+        text.contains("1 of the entries replace a table of your config file"),
+        "{text}"
+    );
+    assert!(
+        text.contains("name = \"cor?p\" replaces your file's table of that name"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Keep YOUR values of headers.Authorization"),
+        "{text}"
+    );
+    assert!(!text.contains('\u{1b}'), "{text:?}");
+}

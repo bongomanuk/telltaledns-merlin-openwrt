@@ -47,6 +47,13 @@ pub(crate) struct ExportSettingsArgs {
     /// Replace the file when it exists.
     #[arg(long)]
     pub(crate) force: bool,
+    /// Write what DIFFERS from the config files instead (ADR-312): the stored settings the files do
+    /// not have and the ones that replace a file's entry, as tables to paste into your config file
+    /// (the node never writes it). Credentials are never in the file: for each override the command
+    /// says which of the file's values to keep. The file is not one to import. Needs a node that
+    /// knows the option: an older node's answer is refused.
+    #[arg(long)]
+    pub(crate) differing: bool,
 }
 
 /// The `kinds` parameter the arguments ask for (`None`: the node's default).
@@ -74,12 +81,25 @@ pub(crate) async fn export_settings(api: &Api, a: &ExportSettingsArgs) -> Result
             a.output.display()
         ));
     }
-    let q = query(&[("kinds", kinds_asked(a))]);
+    let q = query(&[
+        ("kinds", kinds_asked(a)),
+        ("differing", a.differing.then(|| "true".to_owned())),
+    ]);
     let Value::String(text) = api.get(&format!("settings/export{q}")).await? else {
         return Err("the node answered with something that isn't a settings file".to_owned());
     };
     // What the node sent is not trusted to be free of control characters either.
     let file = settings_file::parse(&text).map_err(|e| file_error(&e))?;
+    // REQ: API-014, OPS-005 (ADR-312) — a node that does not know `differing` ignores it and answers
+    // with the plain export, which would be written and read as the snippet of what differs. What was
+    // asked for is checked in what came back, before a file is written.
+    if a.differing != file.telltale_settings.differing {
+        return Err(if a.differing {
+            "the node answered with the plain settings export, not the one of what differs from the config files: it is older than this command, or it did not understand the request. Nothing was written. Upgrade the node, or compare with `telltale ctl config-diff`.".to_owned()
+        } else {
+            "the node answered with a file of what differs from the config files, which was not asked for. Nothing was written.".to_owned()
+        });
+    }
     write_private(&a.output, text.as_bytes(), a.force)?;
     Ok((
         summary(&a.output, text.len(), &file),
@@ -91,7 +111,7 @@ pub(crate) async fn export_settings(api: &Api, a: &ExportSettingsArgs) -> Result
 pub(crate) fn summary(output: &Path, bytes: usize, file: &settings_file::SettingsFile) -> Value {
     let counts = file.counts();
     let head = &file.telltale_settings;
-    json!({
+    let mut summary = json!({
         "output": output.display().to_string(),
         "bytes": bytes,
         "exported": counts.exported,
@@ -102,7 +122,25 @@ pub(crate) fn summary(output: &Path, bytes: usize, file: &settings_file::Setting
         "valuesRemoved": head.values_removed.iter()
             .map(|r| json!({"kind": r.kind, "name": r.name, "fields": r.fields}))
             .collect::<Vec<_>>(),
-    })
+    });
+    // REQ: API-014, OPS-005 (ADR-312) — the summary of a file of what differs says so, and for each
+    // override which table of the config file it replaces and which values to keep.
+    if head.differing
+        && let Some(o) = summary.as_object_mut()
+    {
+        o.insert("differing".to_owned(), json!(true));
+        o.insert(
+            "overrides".to_owned(),
+            json!(
+                head.overrides
+                    .iter()
+                    .zip(settings_file::override_sentences(file))
+                    .map(|(x, said)| json!({"kind": x.kind, "name": x.name, "fields": x.fields, "says": said}))
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
+    summary
 }
 
 /// Writes `bytes` to `path`, owner-only (0600): a new file, or with `force` the file replaced.
@@ -193,13 +231,22 @@ pub(crate) fn export_text(v: &Value) -> String {
                 .collect()
         })
         .unwrap_or_default();
+    let differing = v["differing"].as_bool().unwrap_or(false);
     let _ = writeln!(
         out,
-        "Wrote {} ({} bytes, owner-only): {}",
+        "Wrote {} ({} bytes, owner-only{}): {}",
         printable(&s(v, "output")),
         s(v, "bytes"),
+        if differing {
+            "; what differs from your config files, to paste into one"
+        } else {
+            ""
+        },
         counts.join(", ")
     );
+    if differing {
+        write_differing_notes(&mut out, v);
+    }
     if v["inheritedLeftOut"].as_bool().unwrap_or(false) {
         out.push_str(
             "Note: entries inherited from the cluster version are not in this file: this node was promoted from a replica, and the file holds only what it stored itself.\n",
@@ -232,8 +279,13 @@ pub(crate) fn export_text(v: &Value) -> String {
     if !removed.is_empty() {
         let _ = writeln!(
             out,
-            "User names and passwords in addresses, header values, query values and fragments were taken out of {} entries; supply them again where they are used:",
-            removed.len()
+            "User names and passwords in addresses, header values, query values and fragments were taken out of {} entries; {}:",
+            removed.len(),
+            if differing {
+                "keep your own values for them in your config file"
+            } else {
+                "supply them again where they are used"
+            }
         );
         for r in removed {
             let _ = writeln!(
@@ -249,6 +301,33 @@ pub(crate) fn export_text(v: &Value) -> String {
         "Treat the file like a backup: it names your devices, MAC addresses and local names. Keep it private and delete it when it has been used.\n",
     );
     out
+}
+
+/// REQ: API-014, OPS-005 (ADR-312) — what a person does with a file of what differs, and for each
+/// entry that replaces one of the config file's what it replaces and which values to keep. The names
+/// are the node's: they reach the terminal without control characters.
+fn write_differing_notes(out: &mut String, v: &Value) {
+    use std::fmt::Write as _;
+    out.push_str(
+        "Paste the tables into your config file (telltale.toml) after deleting the [telltale_settings] header; this node never writes that file. `import-settings` refuses this file.\n",
+    );
+    let overrides = v["overrides"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if !overrides.is_empty() {
+        let _ = writeln!(
+            out,
+            "{} of the entries replace a table of your config file; replace it, do not add a second one:",
+            overrides.len()
+        );
+        for o in overrides {
+            let _ = writeln!(out, "  {}", printable(&s(o, "says")));
+        }
+    }
+    out.push_str(
+        "A credential is never written to the file, so a table pasted over yours would delete it: keep your own values where it says so. A [[forward]] table is not a table of telltale.toml: write the domain as [[upstream]], [[upstream_group]] and [[route]]. `hidden`, `shadowed` and `stale_hidden` entries are named below and not written (see the file's comments).\n",
+    );
 }
 
 // ---- import-settings
@@ -438,7 +517,9 @@ pub(crate) async fn import_settings_with(
     // Nothing is sent that this end can tell the node would not read. The reading error quotes the
     // file, which is somebody else's text until it has been looked at: it is printed without control
     // characters.
-    settings_file::parse(&text).map_err(|e| file_error(&e))?;
+    let file = settings_file::parse(&text).map_err(|e| file_error(&e))?;
+    // REQ: API-014, OPS-005 (ADR-312) — a file of what differs from a config file is not imported.
+    settings_file::refuse_differing(&file)?;
     let kinds = (!a.kinds.is_empty()).then(|| a.kinds.join(","));
     let preview_query = query(&[
         ("dryRun", Some("true".to_owned())),
