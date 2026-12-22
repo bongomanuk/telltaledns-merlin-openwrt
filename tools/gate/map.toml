@@ -168,45 +168,6 @@ needs = ["cargo"]
 est = "about 1 min"
 why = "clippy with warnings denied for the crates changed and the crates that depend on them (test code included)"
 
-[step.guard-clu004]
-tier = "T1"
-cmd = "cargo test -p telltale clu_004_every_federating_backend_call_sits_behind_blocking"
-crate = "telltale"
-needs = ["cargo"]
-fast = 12
-why = "source-scan guard (CLU-004): DNS never depends on the cluster; reads telltale-api/src and telltale/src"
-
-[step.guard-unsafe]
-tier = "T1"
-cmd = "cargo test -p telltale --test nfr_003_unsafe"
-crate = "telltale"
-needs = ["cargo"]
-fast = 13
-why = "source-scan guard (NFR-003): unsafe only in telltale-net; reads the whole repository"
-
-[step.guard-storage]
-tier = "T1"
-cmd = "cargo test -p telltale --test api_002_storage_unwritable"
-crate = "telltale"
-needs = ["cargo"]
-fast = 14
-why = "source-scan guard (API-002): reads every crate's source"
-
-[step.guard-crypto]
-tier = "T1"
-cmd = "cargo test -p telltale-net --test crypto_provider_sites"
-crate = "telltale-net"
-needs = ["cargo"]
-fast = 15
-why = "source-scan guard (NFR-005): every crypto provider site, in every crate"
-
-[step.test]
-tier = "T1"
-cmd = "cargo test {crates}"
-needs = ["cargo"]
-est = "5-8 min typical (the telltale crate is always in it)"
-why = "unit, integration and doc tests of the crates changed and the crates that depend on them"
-
 [step.clippy-ws]
 tier = "T1"
 cmd = "make clippy"
@@ -215,6 +176,49 @@ fast = 20
 full = true
 est = "about 1 min once built"
 why = "clippy for the whole workspace, CI's flags (run first in the full gate: a lint is found in a minute, not after the tests)"
+
+[step.guard-clu004]
+tier = "T1"
+cmd = "cargo test -p telltale clu_004_every_federating_backend_call_sits_behind_blocking"
+crate = "telltale"
+needs = ["cargo"]
+fast = 12
+full = true
+why = "source-scan guard (CLU-004): DNS never depends on the cluster; reads telltale-api/src and telltale/src"
+
+[step.guard-unsafe]
+tier = "T1"
+cmd = "cargo test -p telltale --test nfr_003_unsafe"
+crate = "telltale"
+needs = ["cargo"]
+fast = 13
+full = true
+why = "source-scan guard (NFR-003): unsafe only in telltale-net; reads the whole repository"
+
+[step.guard-storage]
+tier = "T1"
+cmd = "cargo test -p telltale --test api_002_storage_unwritable"
+crate = "telltale"
+needs = ["cargo"]
+fast = 14
+full = true
+why = "source-scan guard (API-002): reads every crate's source"
+
+[step.guard-crypto]
+tier = "T1"
+cmd = "cargo test -p telltale-net --test crypto_provider_sites"
+crate = "telltale-net"
+needs = ["cargo"]
+fast = 15
+full = true
+why = "source-scan guard (NFR-005): every crypto provider site, in every crate"
+
+[step.test]
+tier = "T1"
+cmd = "cargo test {crates}"
+needs = ["cargo"]
+est = "5-8 min typical (the telltale crate is always in it)"
+why = "unit, integration and doc tests of the crates changed and the crates that depend on them"
 
 [step.test-ws]
 tier = "T1"
@@ -597,7 +601,6 @@ a = ["e2e-cluster-git"]
 
 [crate.telltale]
 why = "the binary, the biggest crate: every other crate's change reaches it"
-a = ["ui-e2e"]
 
 # ---------------------------------------------------------------------------------------------------
 # Rules. First match wins. Keep the escalations first.

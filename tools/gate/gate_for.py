@@ -515,6 +515,18 @@ def make_plan(files, cfg, graph, rules=None, hot_path=None, security=False, forc
         for sid in [s for s in plan.sel if s.startswith("guard-")]:
             del plan.sel[sid]
 
+    # The whole Playwright suite covers its specs; a named end-to-end step covers a changed script it runs.
+    if "ui-e2e" in plan.sel and plan.sel["ui-e2e"].level == "R":
+        for sid in ("ui-e2e-specs", "ui-e2e-i18n"):
+            if sid in plan.sel:
+                plan.notes.append(f"{sid} is part of the whole Playwright suite (ui-e2e), which is required")
+                del plan.sel[sid]
+    if "e2e-changed" in plan.sel:
+        named = " ".join(cfg["step"][s]["cmd"] for s, v in plan.sel.items() if v.level == "R" and s != "e2e-changed" and s in cfg["step"])
+        plan.sel["e2e-changed"].files = {f for f in plan.sel["e2e-changed"].files if f not in named}
+        if not plan.sel["e2e-changed"].files:
+            del plan.sel["e2e-changed"]
+
     # Prerequisites.
     changed = True
     while changed:
@@ -559,7 +571,7 @@ def not_run(plan):
     """What a narrow plan leaves out: (label, why) lines, the report line AGENTS.md rule 1 asks for."""
     out = []
     if plan.mode == "narrow":
-        left = [sid for sid, d in plan.cfg["step"].items() if d.get("full") and sid not in plan.sel]
+        left = [sid for sid, d in plan.cfg["step"].items() if d.get("full") and sid not in plan.sel and not sid.startswith("guard-")]
         by = {}
         for sid in left:
             by.setdefault(plan.cfg["step"][sid]["tier"], []).append(sid)
@@ -593,6 +605,7 @@ def render_text(plan):
         lines.append("PLAN: FULL GATE (an escalation applies; this is `make gate-full-script`)")
         for e in plan.escalations:
             lines.append(f"  - {e['rule']}: {e['reason']}" + (f" [{_fmt_files(e['files'])}]" if e["files"] else ""))
+        lines.append("  Without the escalation the plan would have been (kept for the shadow log): " + ", ".join(plan.narrow_ids))
     else:
         lines.append("PLAN: NARROW (no escalation: a round of work may run just these; the integration tree and the release run the full gate)")
     if plan.direct or plan.test_set:

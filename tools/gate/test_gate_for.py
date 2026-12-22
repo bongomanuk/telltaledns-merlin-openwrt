@@ -306,6 +306,16 @@ class TestMapping(unittest.TestCase):
         p = plan(["ui/src/App.svelte"])
         self.assertIn("reader:telltale-api:health_overview", ids(p))
 
+    def test_the_whole_suite_and_a_named_step_cover_what_they_run(self):
+        p = plan(["ui/src/pages/Health.svelte", "ui/tests/e2e/12-health-overview.spec.ts", "crates/telltale-api/src/routes.rs", "deploy/ctl-e2e.sh"])
+        self.assertIn("ui-e2e", ids(p))
+        self.assertNotIn("ui-e2e-specs", ids(p), "the whole suite runs the spec")
+        self.assertIn("e2e-ctl", ids(p))
+        self.assertNotIn("e2e-changed", ids(p), "e2e-ctl is that script")
+        p = plan(["deploy/ctl-e2e.sh", "deploy/sinks-e2e.sh"])
+        self.assertIn("deploy/sinks-e2e.sh", cmds(p)["e2e-changed"])
+        self.assertIn("deploy/ctl-e2e.sh", cmds(p)["e2e-changed"], "no named step is required here: run the script itself")
+
     def test_a_changed_playwright_spec_runs_that_spec(self):
         p = plan(["ui/tests/e2e/12-health-overview.spec.ts"])
         self.assertIn("12-health-overview.spec.ts", cmds(p)["ui-e2e-specs"])
@@ -505,6 +515,9 @@ class TestMapping(unittest.TestCase):
         self.assertLess(order.index("fmt"), order.index("clippy-ws"))
         self.assertLess(order.index("clippy-ws"), order.index("test-ws"), "a lint is found in a minute, not after the tests")
         self.assertLess(order.index("binary"), order.index("e2e-ctl"))
+        for guard in ("guard-clu004", "guard-unsafe", "guard-storage", "guard-crypto"):
+            self.assertLess(order.index("clippy-ws"), order.index(guard))
+            self.assertLess(order.index(guard), order.index("test-ws"), "the cheap guards before the long test run")
         self.assertEqual(plan(["docs/running/blocking.md"], force_full=True).mode, "full")
         self.assertNotIn("bench-smoke", ids(plan(["Cargo.lock"])), "no hot-path source: the benchmark is not part of the full gate")
 
