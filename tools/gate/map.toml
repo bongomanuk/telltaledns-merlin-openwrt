@@ -1,0 +1,1032 @@
+# The change-to-tools map behind `make gate-for` (tools/gate/gate_for.py). Data, not code: a change to
+# what a path needs is a change to this file, and tools/gate/test_gate_for.py fails when the map no
+# longer describes the repository (a tracked file no rule matches, a crate or a deploy script no step
+# names, a Rust test that reads a file no [[reader]] lists, a hot-path list that differs from AGENTS.md).
+#
+# How a plan is made (ADR-313, Proposed):
+#   1. Every changed path takes the steps of ALL the [[rule]] entries whose globs fit, in order, up to and
+#      including the first one with `final = true` (a rule a later one must not widen: a Playwright spec
+#      is not the whole suite). No rule: the path is unmapped and the plan is the full gate (fail safe).
+#      A rule with `escalate` makes the plan the full gate too.
+#   2. A rule's `r` steps are REQUIRED, its `a` steps ADVISORY (run if time allows, report if skipped).
+#      `ci` names what only CI (or the nightly workflows) can run for that area.
+#   3. The `crates/**` rule is special: the crate comes from the path, [crate.<name>] says what the crate
+#      needs, and the crates to lint and test are the changed ones plus their reverse dependencies, read
+#      from the Cargo.toml files.
+#   4. [[reader]] entries are the hidden dependencies the crate graph does not show: a Rust test that
+#      reads a file outside its crate (include_str!, CARGO_MANIFEST_DIR joins). The test scans crates/
+#      for such reads and fails when one has no entry here.
+#   5. The cheap checks of tier T0 always run. The full gate (`make gate-full-script`) is the `full` steps
+#      plus every required step of the narrow plan for the same files: a full plan is never smaller.
+#
+# Tiers (the strategy's T0..T5): T0 instant checks (seconds, no compile); T1 clippy and tests of the
+# crates; T2 area suites; T3 the web UI; T4 deploy and end-to-end scripts; T5 performance, size, long.
+# Times are the strategy's estimates (dn-test-strategy.md), not measurements of this tool.
+
+version = 1
+
+[policy]
+# The base a plan is made against: `git diff <base>...HEAD` plus the working tree.
+base = "origin/main"
+# AGENTS.md rule 4 (and CONTRIBUTING.md): a change to these needs `make bench-smoke`.
+hot_path_crates = [
+  "telltale-proto", "telltale-net", "telltale-cache", "telltale-filter",
+  "telltale-policy", "telltale-telemetry", "telltale-upstream",
+]
+# A change to a hot-path crate's non-test source makes the plan the full gate: "src" (default),
+# "any" (also tests and data) or "off" (narrow, with bench-smoke). Loosen only with shadow-run evidence.
+hot_path_escalates = "src"
+# (Files under tests/, testdata/, benches/ and examples/ of a hot-path crate are not "source": criterion benches and
+# examples are not the benchmark harness `make bench-smoke` runs, so they plan narrow without it.)
+# Crates everything depends on: any change is the full gate.
+shared_crates = ["telltale-proto"]
+# More changed crates than this is the full gate.
+max_changed_crates = 3
+# Every non-test Rust change also tests the binary crate (it holds the source-scan guards and 43% of the tests).
+always_test_crates = ["telltale"]
+# Steps a non-test change under crates/*/src (or a build.rs) requires.
+src_steps = ["size-proxy"]
+# CI sets this for every job (ci.yml `env`); the emitted scripts export it so a local run is the same build.
+rustflags = "-D warnings"
+# The release and CI are never narrowed: `gate-for` is for rounds of work, and its plan is advice
+# for an implementer. A release runs `make gate-full` and every CI job (docs/releasing.md).
+release_narrowed = false
+# T0 steps no plan leaves out.
+always = [
+  "fmt", "gate-map", "grafana", "unraid", "bump-test", "docs-index", "site-check", "site-selftest", "trace",
+]
+
+[ci_only]
+# End-to-end scripts no round of work runs: they need Docker, the internet, sudo, a Kubernetes cluster or the
+# published edge build, so only CI (job named) or the nightly workflow runs them. Every script under deploy/
+# is in a step or here; the test fails for one that is in neither.
+"deploy/compose/e2e.sh" = "Docker and an image (CI job native)"
+"deploy/systemd/e2e.sh" = "installs a unit: sudo (CI job native)"
+"deploy/systemd/portwait-test.sh" = "run by deploy/systemd/guided-e2e.sh (a step)"
+"deploy/cluster/upgrade-e2e.sh" = "downloads the published edge build: the internet (CI job native)"
+"deploy/dnssec-e2e.sh" = "the live DNS tree: the internet (CI job native)"
+"deploy/dnssec-names-e2e.sh" = "the live DNS tree: the internet (nightly workflow)"
+"deploy/ecs-e2e.sh" = "real CoreDNS, dnsmasq, nginx and HAProxy images: Docker (CI job migration)"
+"deploy/pihole-import-e2e.sh" = "the official Pi-hole images: Docker (CI job migration)"
+"deploy/technitium-import-e2e.sh" = "the official Technitium image: Docker (CI job migration)"
+"deploy/helm/e2e.sh" = "kind or k3d (CI job helm)"
+"deploy/helm/gateway-e2e.sh" = "kind or k3d (CI job helm)"
+"deploy/helm/scaled-e2e.sh" = "kind (CI job native)"
+"deploy/helm/site-e2e.sh" = "kind (CI job native)"
+
+[scan]
+# Read-only reads the scan finds that need no [[reader]]: the whole repository or the crates directory
+# (the source-scan guards below), the manifests (every change to them is the full gate) and files not in git.
+exempt = [".", "crates", "Cargo.toml", "Cargo.lock", "bench/lists"]
+
+[ci_commands]
+# cargo, npm, npx, make, helm and ct commands ci.yml runs that no step of this map has (the test compares
+# every such command with the steps, so a step added to ci.yml is either mapped or listed here with a reason).
+"cargo build -p telltale" = "the ui and oidc jobs build the dev-profile binary for Playwright; the map's `binary` step builds the bench-fast profile with wedge-test, which the end-to-end scripts need"
+"npx playwright install --with-deps chromium" = "installs the browser on a runner; a build machine has it from `npm ci` and a one-time install"
+"ct lint --config ct.yaml --all" = "chart-testing lint on a runner; the map's helm-lint step runs `helm lint --strict` on the same chart"
+"ct install --config ct.yaml --all" = "installs the chart on kind or k3d (ci_only)"
+
+[ci_job]
+# Which steps of this map each job of ci.yml runs (for `gate_for.py --replay`). STRICT: a red CI job is covered
+# only when the narrow plan of its commit holds EVERY step listed here (a red job does not say which crate or
+# spec failed). So a narrow plan never covers test, ui, native or migration: record step:/clippy:/test: tokens
+# for those. A job with no step is only CI: a failure there is always a miss.
+# A test fails when ci.yml has a job this table does not name.
+fmt = ["fmt"]
+clippy = ["clippy-ws"]
+test = ["test-ws", "dnssec-noprefetch", "election-sim"]
+deny = ["deny"]
+bench-smoke = ["bench-smoke"]
+site = ["gate-map", "grafana", "unraid", "bump-test", "docs-index", "site-check", "site-selftest", "trace"]
+ui = ["ui-static", "ui-e2e"]
+oidc = []
+helm = ["helm-lint", "helm-render-tests", "helm-alerts", "slo-rules"]
+native = [
+  "binary", "e2e-doh", "e2e-watchdog", "e2e-systemd-guided", "e2e-systemd-units", "e2e-cluster", "e2e-cluster-router-macs",
+  "e2e-cluster-failover", "e2e-cluster-gitops-failover", "e2e-cluster-remove", "e2e-cluster-rotate", "e2e-cluster-rollout",
+  "e2e-cluster-git", "feature-wedge",
+]
+migration = [
+  "e2e-backup", "e2e-agent", "e2e-mcp", "e2e-sinks", "e2e-ctl", "e2e-email", "e2e-routers", "e2e-dhcp-push", "e2e-dnsmasq-file",
+  "e2e-routers-ui",
+]
+
+# ---------------------------------------------------------------------------------------------------
+# Steps. Order in this file is the order a plan runs them (within a tier, clippy before tests).
+# cmd tokens: {crates} = `-p a -p b` (or --workspace), {files} = the changed files that selected the
+# step, {ui_files} = the same without the leading ui/. needs = programs the step cannot run without.
+# fast = the place in `make gate-fast`. full = in the full gate (true, or "hot" = only for a hot-path
+# change). manual = a human or the runner does it: printed, never executed.
+# ---------------------------------------------------------------------------------------------------
+
+[step.fmt]
+tier = "T0"
+cmd = "make fmt"
+needs = ["cargo"]
+fast = 1
+full = true
+why = "formatting (CI job fmt)"
+
+[step.lock-sync]
+tier = "T0"
+cmd = "cargo metadata --locked --offline --format-version 1 >/dev/null"
+needs = ["cargo"]
+fast = 2
+full = true
+why = "Cargo.lock is in step with the manifests (no compile)"
+
+[step.gate-map]
+tier = "T0"
+cmd = "python3 -I tools/gate/test_gate_for.py"
+fast = 3
+full = true
+why = "this map still describes the repository: every file is mapped, every crate and script is named, every hidden reader is listed"
+
+[step.grafana]
+tier = "T0"
+cmd = "python3 deploy/grafana/build.py --check"
+fast = 4
+full = true
+why = "the Grafana dashboard is regenerated (CI job site)"
+
+[step.unraid]
+tier = "T0"
+cmd = "python3 deploy/unraid/check_template.py && python3 deploy/unraid/test_check_template.py"
+fast = 5
+full = true
+why = "the Unraid template matches defaults (CI job site)"
+
+[step.bump-test]
+tier = "T0"
+cmd = "bash deploy/release/bump-test.sh"
+fast = 6
+full = true
+why = "the release bump script (CI job site)"
+
+[step.docs-index]
+tier = "T0"
+cmd = "python3 docs/index.py --check"
+fast = 7
+full = true
+why = "the running guide's start page and stubs are current, frozen anchors resolve (CI job site)"
+
+[step.site-check]
+tier = "T0"
+cmd = "python3 site/build.py --check"
+fast = 8
+full = true
+why = "the site builds, links and anchors resolve, docs pages stay within size (CI job site)"
+
+[step.site-selftest]
+tier = "T0"
+cmd = "python3 site/build.py --selftest"
+fast = 9
+full = true
+why = "the tests of the docs checks, and of this map (CI job site)"
+
+[step.slo-rules]
+tier = "T0"
+cmd = "bash deploy/prometheus/build.sh --check"
+needs = ["helm"]
+full = true
+why = "the standalone SLO rules file is current (needs helm and PyYAML; CI installs PyYAML in a venv)"
+
+[step.trace]
+tier = "T0"
+cmd = "python3 spec/trace.py --check"
+fast = 10
+full = true
+why = "every P0 requirement has evidence and docs/v1-requirements.md is current (run it last of the generators)"
+
+[step.clippy]
+tier = "T1"
+cmd = "cargo clippy {crates} --all-targets -- -D warnings"
+needs = ["cargo"]
+est = "about 1 min"
+why = "clippy with warnings denied for the crates changed and the crates that depend on them (test code included)"
+
+[step.clippy-ws]
+tier = "T1"
+cmd = "make clippy"
+needs = ["cargo"]
+fast = 11
+full = true
+est = "about 1 min once built"
+why = "clippy for the whole workspace, CI's flags (first after tier 0 in the full gate and in `make gate-fast`: a lint is found in a minute, not after the tests; 5 of the 11 red gates of 2026-12-21 were clippy)"
+
+[step.guard-clu004]
+tier = "T1"
+cmd = "cargo test -p telltale clu_004_every_federating_backend_call_sits_behind_blocking"
+crate = "telltale"
+needs = ["cargo"]
+fast = 13
+full = true
+why = "source-scan guard (CLU-004): DNS never depends on the cluster; reads telltale-api/src and telltale/src"
+
+[step.guard-unsafe]
+tier = "T1"
+cmd = "cargo test -p telltale --test nfr_003_unsafe"
+crate = "telltale"
+needs = ["cargo"]
+fast = 14
+full = true
+why = "source-scan guard (NFR-003): unsafe only in telltale-net; reads the whole repository"
+
+[step.guard-storage]
+tier = "T1"
+cmd = "cargo test -p telltale --test api_002_storage_unwritable"
+crate = "telltale"
+needs = ["cargo"]
+fast = 15
+full = true
+why = "source-scan guard (API-002): reads every crate's source"
+
+[step.guard-crypto]
+tier = "T1"
+cmd = "cargo test -p telltale-net --test crypto_provider_sites"
+crate = "telltale-net"
+needs = ["cargo"]
+fast = 16
+full = true
+why = "source-scan guard (NFR-005): every crypto provider site, in every crate"
+
+[step.test]
+tier = "T1"
+cmd = "cargo test {crates}"
+needs = ["cargo"]
+est = "5-8 min typical (the telltale crate is always in it)"
+why = "unit, integration and doc tests of the crates changed and the crates that depend on them"
+
+[step.test-ws]
+tier = "T1"
+cmd = "make test"
+needs = ["cargo"]
+full = true
+est = "10-11 min"
+why = "the whole workspace, no --skip (a test that fails under load is a finding: rerun it alone five times and say so)"
+
+[step.dnssec-noprefetch]
+tier = "T2"
+cmd = "env TELLTALE_TEST_DNSSEC_PREFETCH=0 cargo test -p telltale-upstream --test dnssec_offline"
+needs = ["cargo"]
+full = true
+why = "DNSSEC verdicts and the question budget with the prefetch off (CI job test, second pass; ADR-230)"
+
+[step.election-sim]
+tier = "T2"
+cmd = "cargo test --release -p telltale-cluster --test sim -- --nocapture"
+needs = ["cargo"]
+full = true
+why = "the election simulator, 10,000 partition schedules (CI job test)"
+
+[step.fuzz-check]
+tier = "T2"
+cmd = "cd fuzz && cargo check --locked"
+needs = ["cargo"]
+full = true
+why = "the fuzz crate compiles and its lock follows the root lock (no CI job runs it: the nightly fuzz builds it)"
+
+[step.feature-wedge]
+tier = "T2"
+cmd = "cargo check -p telltale --features wedge-test --locked"
+needs = ["cargo"]
+full = true
+why = "the watchdog test hook compiles (CI job native builds it)"
+
+[step.feature-dhat]
+tier = "T2"
+cmd = "cargo check -p telltale --features dhat-heap --locked"
+needs = ["cargo"]
+full = true
+why = "the heap profiling build compiles (nothing in CI builds it)"
+
+[step.deny]
+tier = "T2"
+cmd = "make deny"
+needs = ["cargo-deny"]
+full = true
+why = "advisories, licences, bans, sources (CI job deny)"
+
+[step.ui-install]
+tier = "T3"
+cmd = "cd ui && npm ci --no-audit --no-fund"
+needs = ["npm"]
+why = "the UI's dependencies from the lock file"
+
+[step.ui-i18n]
+tier = "T3"
+cmd = "cd ui && npm run check:i18n"
+requires = ["ui-install"]
+needs = ["npm"]
+fast = 12
+why = "messages, contexts, locale files and the text ratchets (API-012, ADR-189)"
+
+[step.ui-static]
+tier = "T3"
+cmd = "cd ui && npm run types && git diff --exit-code src/lib/api-types.ts && npx -y @stoplight/spectral-cli@6 lint ../docs/api/openapi.json --ruleset ../.spectral.yaml --fail-severity=warn && npm run check && npm run check:help && npm run check:i18n && npm run build"
+requires = ["ui-install"]
+needs = ["npm"]
+full = true
+est = "about 1.5 min"
+why = "API types match the OpenAPI document, the OpenAPI lint, svelte-check, help topics, i18n, and the bundle budgets (CI job ui)"
+
+[step.binary]
+tier = "T3"
+cmd = "cargo build --profile bench-fast -p telltale --features wedge-test"
+needs = ["cargo"]
+full = true
+est = "3-4 min"
+why = "the binary the end-to-end scripts and Playwright run (it embeds ui/dist, so build the UI first)"
+
+[step.ui-e2e]
+tier = "T3"
+cmd = "cd ui && TELLTALE_BIN=\"$PWD/../target/bench-fast/telltale\" npm run test:e2e"
+requires = ["ui-static", "binary"]
+needs = ["npm"]
+full = true
+est = "about 15 min (the whole suite; per-area subsets are phase 3 of ADR-313)"
+why = "the whole Playwright suite against the real binary (one serial server; OIDC against real Keycloak and Authentik is CI-only)"
+
+[step.ui-e2e-specs]
+tier = "T3"
+cmd = "cd ui && TELLTALE_BIN=\"$PWD/../target/bench-fast/telltale\" npx playwright test {ui_files} --repeat-each=2"
+requires = ["ui-static", "binary"]
+needs = ["npm"]
+why = "the changed Playwright spec files, twice each (a new spec is checked for flakes; the whole suite runs at integration)"
+
+[step.ui-e2e-i18n]
+tier = "T3"
+cmd = "cd ui && TELLTALE_BIN=\"$PWD/../target/bench-fast/telltale\" npx playwright test i18n language-setting"
+requires = ["ui-static", "binary"]
+needs = ["npm"]
+why = "the i18n and language specs (7-i18n*, 8-i18n*, 9-language-setting)"
+
+[step.helm-lint]
+tier = "T4"
+cmd = "helm lint deploy/helm/telltale --strict && helm lint deploy/helm/telltale --strict --set configSource=gitops && helm lint deploy/helm/telltale --strict --set prometheusRule.enabled=true --set serviceMonitor.enabled=true --set grafanaDashboard.enabled=true"
+needs = ["helm"]
+full = true
+why = "chart lint, three variants (CI job helm)"
+
+[step.helm-render-tests]
+tier = "T4"
+cmd = "for t in notes-test resolvers-kind-test include-controller-test upgrade-hook-test site-test config-source-test first-hour-test ha-defaults-test gateway-api-test; do bash deploy/helm/$t.sh || exit 1; done"
+needs = ["helm"]
+full = true
+why = "the chart's render tests (CI job helm)"
+
+[step.helm-alerts]
+tier = "T4"
+cmd = "bash deploy/helm/alerts-test.sh"
+needs = ["promtool", "helm"]
+full = true
+why = "the alert rules fire on bad values and stay quiet on good ones (CI job helm; needs promtool)"
+
+[step.e2e-ctl]
+tier = "T4"
+cmd = "bash deploy/ctl-e2e.sh target/bench-fast/telltale"
+requires = ["binary"]
+full = true
+why = "`telltale ctl` against a running node (CI job migration)"
+
+[step.e2e-agent]
+tier = "T4"
+cmd = "bash deploy/agent-e2e.sh target/bench-fast/telltale"
+requires = ["binary"]
+full = true
+why = "agent tokens: scopes, dry runs, reasons, the kill switch (CI job migration)"
+
+[step.e2e-mcp]
+tier = "T4"
+cmd = "bash deploy/mcp-e2e.sh target/bench-fast/telltale"
+requires = ["binary"]
+needs = ["node"]
+full = true
+why = "the MCP server with the TypeScript SDK client (CI job migration)"
+
+[step.e2e-backup]
+tier = "T4"
+cmd = "bash deploy/backup-e2e.sh target/bench-fast/telltale"
+requires = ["binary"]
+full = true
+why = "a backup from a running node restores onto a fresh one (CI job migration)"
+
+[step.e2e-sinks]
+tier = "T4"
+cmd = "bash deploy/sinks-e2e.sh target/bench-fast/telltale"
+requires = ["binary"]
+full = true
+why = "event sinks and an alert from a running node (CI job migration)"
+
+[step.e2e-email]
+tier = "T4"
+cmd = "bash deploy/email-e2e.sh target/bench-fast/telltale"
+requires = ["binary"]
+full = true
+why = "alert email against a scripted SMTP server (CI job migration)"
+
+[step.e2e-routers]
+tier = "T4"
+cmd = "bash deploy/routers-e2e.sh target/bench-fast/telltale"
+requires = ["binary"]
+full = true
+why = "router integrations against fake UniFi, OPNsense and MikroTik APIs (CI job migration)"
+
+[step.e2e-routers-ui]
+tier = "T4"
+cmd = "bash deploy/routers-ui-e2e.sh target/bench-fast/telltale"
+requires = ["binary"]
+full = true
+why = "a router added through the API, its key saved as a file (CI job migration)"
+
+[step.e2e-dhcp-push]
+tier = "T4"
+cmd = "bash deploy/dhcp-push-e2e.sh target/bench-fast/telltale"
+requires = ["binary"]
+full = true
+why = "a DHCP server on another host pushes its leases (CI job migration)"
+
+[step.e2e-dnsmasq-file]
+tier = "T4"
+cmd = "bash deploy/dnsmasq-file-e2e.sh target/bench-fast/telltale"
+requires = ["binary"]
+full = true
+why = "a node reads a dnsmasq lease file (CI job migration)"
+
+[step.e2e-doh]
+tier = "T4"
+cmd = "bash deploy/doh-e2e.sh target/bench-fast/telltale"
+requires = ["binary"]
+full = true
+why = "DNS over HTTPS: TLS, PROXY v2, X-Forwarded-For (CI job native)"
+
+[step.e2e-cluster]
+tier = "T4"
+cmd = "bash deploy/cluster/e2e.sh target/bench-fast/telltale"
+requires = ["binary"]
+full = true
+est = "about 7 min; timing-sensitive: one job on its machine"
+why = "a primary and a replica as real processes: replication, failover, cold start, maintenance (CI job native)"
+
+[step.e2e-cluster-router-macs]
+tier = "T4"
+cmd = "bash deploy/cluster/router-macs-e2e.sh target/bench-fast/telltale"
+requires = ["binary"]
+full = true
+why = "devices named by a MAC on the primary and a replica (CI job native)"
+
+[step.e2e-cluster-failover]
+tier = "T4"
+cmd = "bash deploy/cluster/failover-e2e.sh target/bench-fast/telltale && E2E_ORDER=joined-first E2E_STOP_AFTER=1 bash deploy/cluster/failover-e2e.sh target/bench-fast/telltale"
+requires = ["binary"]
+full = true
+why = "automatic failover with a witness, and voters that joined before the first version (CI job native)"
+
+[step.e2e-cluster-gitops-failover]
+tier = "T4"
+cmd = "bash deploy/cluster/gitops-failover-e2e.sh target/bench-fast/telltale"
+requires = ["binary"]
+full = true
+why = "the GitOps authority with automatic failover (CI job native)"
+
+[step.e2e-cluster-remove]
+tier = "T4"
+cmd = "bash deploy/cluster/remove-e2e.sh target/bench-fast/telltale"
+requires = ["binary"]
+full = true
+why = "removing a node (CI job native)"
+
+[step.e2e-cluster-rotate]
+tier = "T4"
+cmd = "bash deploy/cluster/rotate-e2e.sh target/bench-fast/telltale"
+requires = ["binary"]
+full = true
+why = "cluster CA rotation under load (CI job native)"
+
+[step.e2e-cluster-rollout]
+tier = "T4"
+cmd = "bash deploy/cluster/rollout-e2e.sh target/bench-fast/telltale"
+requires = ["binary"]
+full = true
+why = "staged rollouts and pins (CI job native)"
+
+[step.e2e-cluster-git]
+tier = "T4"
+cmd = "bash deploy/cluster/git-e2e.sh target/bench-fast/telltale"
+requires = ["binary"]
+full = true
+why = "the cluster's configuration from a Git repository (CI job native)"
+
+[step.e2e-watchdog]
+tier = "T4"
+cmd = "bash deploy/watchdog/e2e.sh target/bench-fast/telltale"
+requires = ["binary"]
+full = true
+why = "a stuck runtime is dumped and restarted (CI job native; needs the wedge-test binary)"
+
+[step.e2e-systemd-guided]
+tier = "T4"
+cmd = "bash deploy/systemd/guided-e2e.sh target/bench-fast/telltale"
+requires = ["binary"]
+full = true
+why = "the guided installer's answers produce configs that pass `config check` (runs portwait-test.sh too; CI job native)"
+
+[step.e2e-systemd-units]
+tier = "T4"
+cmd = "bash deploy/systemd/update-units-test.sh target/bench-fast/telltale"
+requires = ["binary"]
+full = true
+why = "install.sh writes the node's data directory into the update units (CI job native)"
+
+[step.e2e-changed]
+tier = "T4"
+cmd = "for f in {files}; do [ -f \"$f\" ] || { echo \"$f is gone: nothing to run\"; continue; }; bash \"$f\" target/bench-fast/telltale || exit 1; done"
+requires = ["binary"]
+why = "a changed end-to-end script (the one a rule has no named step for): run it against the binary; a script that needs Docker or the internet is in [ci_only], never run here"
+
+[step.bench-smoke]
+tier = "T5"
+cmd = "make bench-smoke"
+needs = ["dnsperf"]
+full = "hot"
+est = "about 1.5 min with the binary built"
+why = "AGENTS.md rule 4: the benchmark harness for a hot-path change (a comparison needs a same-binary control: bench/README.md)"
+
+[step.bench-py-tests]
+tier = "T5"
+cmd = "python3 bench/test_soak.py && python3 bench/test_multi.py && python3 bench/test_multisource.py"
+why = "the three bench test files nothing in CI runs (test_multisource is Linux only, about half a minute)"
+
+[step.size-proxy]
+tier = "T5"
+cmd = "# runner: the release-size job (cargo build --release -p telltale, strip, gzip -9; ADR-287, ADR-309) on this head and on the base; CI's image job measures the real image against the 16.50 MiB cap (ADR-307)"
+manual = true
+why = "the binary's compressed size against the image cap"
+
+[step.perf-compare]
+tier = "T5"
+cmd = "# manual: a performance claim needs three binaries (base, change, a copy of base), rotated runs and a load the control survives: bench/README.md, Comparing a change with its base"
+manual = true
+why = "a claim that something is faster or not slower"
+
+[step.fuzz-targeted]
+tier = "T5"
+cmd = "# manual: cd fuzz && cargo +nightly fuzz run <target> -- -max_total_time=120 (parse_response, prefetch_plan, cluster_frames, parse_query ...)"
+manual = true
+why = "a parser or wire change: a short fuzz run of the matching target (the nightly workflow runs all 14 for 30 minutes)"
+
+# ---------------------------------------------------------------------------------------------------
+# Crates. A crate directory without an entry here is an unmapped path (the full gate), and the test
+# fails: a new crate must say what it needs. `r` and `a` are added to the plan when the crate changes
+# (a change to its tests and data counts). `ci` is what only CI can run for it.
+# ---------------------------------------------------------------------------------------------------
+
+[crate.telltale-proto]
+why = "everything depends on it"
+
+[crate.telltale-net]
+why = "sockets, TLS, DoH/DoT/DoQ; the only crate that may hold unsafe"
+r = ["election-sim"]
+
+[crate.telltale-cache]
+why = "the answer cache"
+
+[crate.telltale-filter]
+why = "the filter compiler and lookup"
+
+[crate.telltale-policy]
+why = "policy and groups"
+
+[crate.telltale-telemetry]
+why = "events, rollups, the anomaly engine"
+
+[crate.telltale-upstream]
+why = "upstream groups, the validator, the recursor's caller"
+r = ["dnssec-noprefetch"]
+ci = ["deploy/dnssec-e2e.sh (the live tree: needs the internet; CI job native, and the nightly names check)"]
+
+[crate.telltale-recursor]
+why = "the built-in recursor and its DNSSEC proof handling"
+r = ["dnssec-noprefetch"]
+a = ["fuzz-targeted"]
+
+[crate.telltale-cluster]
+why = "replication, election, the cluster wire"
+r = ["election-sim", "e2e-cluster", "e2e-cluster-failover"]
+a = ["e2e-cluster-router-macs", "e2e-cluster-gitops-failover", "e2e-cluster-remove", "e2e-cluster-rotate", "e2e-cluster-rollout", "e2e-cluster-git", "fuzz-targeted"]
+ci = ["deploy/cluster/upgrade-e2e.sh (rolling upgrade against the published edge build: needs the internet; run it for a change to the wire or a shared config section)"]
+
+[crate.telltale-config]
+why = "the configuration, its schema and bounds"
+r = []
+a = ["e2e-systemd-guided"]
+
+[crate.telltale-api]
+why = "the HTTP API, OpenAPI, the MCP tools"
+r = ["ui-install", "ui-static", "e2e-agent", "e2e-mcp", "e2e-ctl"]
+
+[crate.telltale-store]
+why = "the rollup and query-log store"
+a = ["e2e-backup"]
+
+[crate.telltale-support]
+why = "the support package"
+
+[crate.telltale-git]
+why = "the Git configuration source"
+a = ["e2e-cluster-git"]
+
+[crate.telltale]
+why = "the binary, the biggest crate: every other crate's change reaches it"
+# `src_r`: required only when a non-test source file of the crate changed. The two feature builds are in no
+# CI job; the end-to-end smoke is the one script that starts the real binary (per-file rules below add the area's).
+src_r = ["feature-wedge", "feature-dhat", "e2e-ctl"]
+
+# ---------------------------------------------------------------------------------------------------
+# Rules. First match wins. Keep the escalations first.
+# ---------------------------------------------------------------------------------------------------
+
+[[rule]]
+id = "workflows"
+globs = [".github/**"]
+escalate = "a workflow or CI script changed: only CI can test it (dispatch ci.yml on a candidate branch), and the checks that read .github are broad"
+ci = ["every job of the changed workflow"]
+
+[[rule]]
+id = "manifests"
+globs = [
+  "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "deny.toml", "clippy.toml", "rustfmt.toml",
+  "fuzz/Cargo.toml", "fuzz/Cargo.lock", ".cargo/**", "crates/*/Cargo.toml",
+]
+escalate = "a dependency or build setting changed: the whole Rust set, cargo deny, the size, the fuzz lock"
+r = ["size-proxy"]
+a = ["perf-compare", "bench-smoke"]
+
+[[rule]]
+id = "contract"
+globs = ["AGENTS.md", "deploy/release/**"]
+escalate = "the agents' rules or the release tooling changed: the checks that read them are broad (and rule text needs the owner). spec/01 is not here: only the T0 checks read it"
+
+[[rule]]
+id = "gate-tooling"
+globs = ["Makefile", "tools/gate/**"]
+escalate = "the Makefile and tools/gate/ define what the gate commands run: a change to them is checked by the full gate (and by the map's own tests, tier 0)"
+final = true
+
+[[rule]]
+id = "crates"
+crate_from_path = true
+globs = ["crates/**"]
+
+# The binary crate's files that belong to an area with an end-to-end script. They add to the `crates` rule
+# above (all matching rules count), so a change to them runs the script that starts the real binary.
+[[rule]]
+id = "telltale-cluster-files"
+globs = [
+  "crates/telltale/src/replication*", "crates/telltale/src/cluster*", "crates/telltale/src/ship*", "crates/telltale/src/federated*",
+  "crates/telltale/src/maintenance*", "crates/telltale/src/node_removal*", "crates/telltale/src/rollout*",
+]
+r = ["e2e-cluster", "e2e-cluster-failover"]
+a = ["e2e-cluster-router-macs", "e2e-cluster-gitops-failover", "e2e-cluster-remove", "e2e-cluster-rotate", "e2e-cluster-rollout"]
+why = "cluster code of the binary crate"
+
+[[rule]]
+id = "telltale-sinks-files"
+globs = ["crates/telltale/src/sinks*", "crates/telltale/src/smtp*", "crates/telltale/src/alerts*"]
+r = ["e2e-sinks", "e2e-email"]
+why = "event sinks, alert mail and alerts"
+
+[[rule]]
+id = "telltale-routers-files"
+globs = ["crates/telltale/src/routers*", "crates/telltale/src/router_secrets*", "crates/telltale/src/api_backend_router*"]
+r = ["e2e-routers", "e2e-routers-ui"]
+why = "router integrations"
+
+[[rule]]
+id = "telltale-doh-files"
+globs = ["crates/telltale/src/server_doh*", "crates/telltale/src/http*", "crates/telltale/src/api_tls*", "crates/telltale/src/tls_policy*"]
+r = ["e2e-doh"]
+why = "DNS over HTTPS and the HTTP front"
+
+[[rule]]
+id = "telltale-ctl-files"
+globs = ["crates/telltale/src/ctl*"]
+r = ["e2e-ctl"]
+why = "telltale ctl"
+
+[[rule]]
+id = "telltale-backup-files"
+globs = ["crates/telltale/src/backup*", "crates/telltale/src/archive*"]
+r = ["e2e-backup"]
+why = "backup and restore"
+
+[[rule]]
+id = "telltale-watchdog-files"
+globs = ["crates/telltale/src/watchdog*"]
+r = ["e2e-watchdog"]
+why = "the hang watchdog"
+
+[[rule]]
+id = "telltale-git-files"
+globs = ["crates/telltale/src/gitsource*"]
+r = ["e2e-cluster-git"]
+why = "the Git configuration source"
+
+[[rule]]
+id = "telltale-mcp-files"
+globs = ["crates/telltale/src/mcp_stdio*"]
+r = ["e2e-mcp"]
+why = "the MCP server"
+
+[[rule]]
+id = "fuzz-targets"
+globs = ["fuzz/fuzz_targets/**"]
+r = ["fuzz-check"]
+a = ["fuzz-targeted"]
+why = "a fuzz target"
+
+[[rule]]
+id = "fuzz-seeds"
+globs = ["fuzz/seeds/**"]
+why = "seed files: read by Rust tests (see [[reader]]) and by the nightly fuzz"
+
+[[rule]]
+id = "ui-locales"
+globs = ["ui/src/locales/**", "ui/i18n-baseline.json", "ui/tests/i18n-fixtures/**"]
+r = ["ui-i18n", "ui-static"]
+a = ["ui-e2e-i18n"]
+final = true
+why = "translation files and the baseline (data: no code, so no end-to-end suite; ui-static because `npm run build` enforces the per-language bundle budget, 80 KiB each and 400 KiB together)"
+
+[[rule]]
+id = "ui-i18n-code"
+globs = ["ui/src/lib/i18n/**"]
+r = ["ui-i18n"]
+a = ["ui-e2e-i18n"]
+why = "the i18n library is code: the rule below (ui-source) adds the static checks, the suite and the size"
+
+[[rule]]
+id = "ui-specs"
+globs = ["ui/tests/e2e/*.spec.ts"]
+r = ["ui-e2e-specs"]
+final = true
+ci = ["the OIDC job (real Keycloak and Authentik) runs the suite again"]
+why = "a Playwright spec"
+
+[[rule]]
+id = "ui-tests-support"
+globs = ["ui/tests/e2e/**", "ui/tests/demo/**"]
+r = ["ui-e2e"]
+why = "the Playwright support files (server, fixtures) every spec shares"
+
+[[rule]]
+id = "ui-oidc-tests"
+globs = ["ui/tests/oidc/**"]
+ci = ["the OIDC job: real Keycloak and Authentik in Docker"]
+why = "the OIDC provider fixtures"
+
+[[rule]]
+id = "ui-source"
+globs = [
+  "ui/src/**", "ui/index.html", "ui/public/**", "ui/svelte.config.js", "ui/tsconfig.json",
+  "ui/package.json", "ui/package-lock.json", "ui/vite.config.ts", "ui/playwright.config.ts", "ui/scripts/**",
+]
+r = ["ui-static", "ui-e2e", "size-proxy"]
+ci = ["the OIDC job (real Keycloak and Authentik)"]
+why = "the web UI (it is compiled into the binary, so it counts for size)"
+
+[[rule]]
+id = "spectral"
+globs = [".spectral.yaml"]
+r = ["ui-static"]
+why = "the OpenAPI lint ruleset ui-static runs"
+
+[[rule]]
+id = "ui-docs"
+globs = ["ui/README.md", "ui/DESIGN-HANDOFF.md"]
+why = "UI notes"
+
+[[rule]]
+id = "openapi"
+globs = ["docs/api/openapi.json"]
+r = ["ui-static"]
+why = "the generated OpenAPI document (never edited by hand: the committed-file test and the UI types check it)"
+
+[[rule]]
+id = "docs-generated"
+globs = ["docs/api/**", "docs/config-schema.json", "docs/v1-requirements.md"]
+why = "generated files (their tests are the [[reader]] entries)"
+
+[[rule]]
+id = "docs-text"
+globs = ["docs/**"]
+why = "documentation: T0 only, plus the Rust tests that read a docs file (see [[reader]])"
+
+[[rule]]
+id = "spec"
+globs = ["spec/**"]
+why = "the specification (the trace and site checks read it; spec/11 is read by a Rust test: see [[reader]])"
+
+[[rule]]
+id = "site"
+globs = ["site/**"]
+why = "the project site (Lighthouse runs in CI's pages workflow)"
+
+[[rule]]
+id = "helm"
+globs = ["deploy/helm/**", "ct.yaml"]
+r = ["helm-lint", "helm-render-tests", "helm-alerts", "slo-rules"]
+ci = ["deploy/helm/e2e.sh, gateway-e2e.sh, scaled-e2e.sh, site-e2e.sh (kind or k3d; CI jobs helm and native)", "ct install on kind and k3d"]
+why = "the Helm chart"
+
+[[rule]]
+id = "deploy-cluster"
+globs = ["deploy/cluster/**"]
+r = ["e2e-cluster", "e2e-cluster-failover"]
+a = ["e2e-cluster-router-macs", "e2e-cluster-gitops-failover", "e2e-cluster-remove", "e2e-cluster-rotate", "e2e-cluster-rollout", "e2e-cluster-git"]
+ci = ["deploy/cluster/upgrade-e2e.sh (needs the published edge build and the internet)"]
+why = "the cluster end-to-end scripts (timing-sensitive: one job on its machine)"
+
+[[rule]]
+id = "deploy-watchdog"
+globs = ["deploy/watchdog/**"]
+r = ["e2e-watchdog"]
+why = "the watchdog end-to-end script"
+
+[[rule]]
+id = "deploy-systemd"
+globs = ["deploy/systemd/**"]
+r = ["e2e-systemd-guided", "e2e-systemd-units"]
+ci = ["deploy/systemd/e2e.sh (installs a unit: needs sudo)"]
+why = "install.sh and the units (Rust tests read them: see [[reader]])"
+
+[[rule]]
+id = "deploy-compose"
+globs = ["deploy/compose/**"]
+ci = ["deploy/compose/e2e.sh (needs Docker and an image: CI job native)"]
+why = "the Compose bundle"
+
+[[rule]]
+id = "deploy-mcp"
+globs = ["deploy/mcp-e2e/**"]
+r = ["e2e-mcp"]
+why = "the MCP end-to-end client"
+
+[[rule]]
+id = "deploy-e2e-scripts"
+globs = ["deploy/*-e2e.sh"]
+r = ["e2e-changed"]
+ci = ["deploy/ecs-e2e.sh, pihole-import-e2e.sh, technitium-import-e2e.sh (Docker), dnssec-e2e.sh and dnssec-names-e2e.sh (the internet)"]
+why = "an end-to-end script"
+
+[[rule]]
+id = "deploy-prometheus"
+globs = ["deploy/prometheus/**"]
+r = ["slo-rules"]
+why = "the standalone SLO rules"
+
+[[rule]]
+id = "deploy-image"
+globs = ["deploy/image/**", "Dockerfile", ".dockerignore"]
+r = ["size-proxy"]
+ci = ["the image workflow: all platforms, the size gate, the smoke test"]
+why = "the image"
+
+[[rule]]
+id = "deploy-small"
+globs = ["deploy/grafana/**", "deploy/unraid/**"]
+why = "generated or checked in T0"
+
+[[rule]]
+id = "presets"
+globs = ["presets/**"]
+r = ["size-proxy"]
+ci = ["the nightly presets-online and lists-online jobs"]
+why = "data embedded in the binary (the crates that read it: see [[reader]])"
+
+[[rule]]
+id = "bench"
+globs = ["bench/**"]
+r = ["bench-smoke", "bench-py-tests"]
+why = "the benchmark harness (nothing in CI runs its Python tests)"
+
+[[rule]]
+id = "repo-meta"
+globs = [
+  "CONTRIBUTING.md", "README.md", "SECURITY.md", "EXECUTIVE-SUMMARY.md", "LICENSE-*",
+  ".gitignore", ".gitattributes", "tools/**",
+]
+why = "repository files: T0 (the site check reads the docs links; this map's own tests run; tools/gate/ and the Makefile are the gate-tooling rule)"
+
+# ---------------------------------------------------------------------------------------------------
+# Hidden dependencies: a Rust test (or build script) reads a file outside its crate. A change to the
+# file needs the reader's tests. `embedded` = the crate compiles the file into the binary (a source
+# change for it, so the crates that depend on it are tested too). The test scans crates/ and fails when
+# a read has no entry (its crate, and a filter or test name that matches the reading file).
+# ---------------------------------------------------------------------------------------------------
+
+[[reader]]
+globs = ["docs/running/web-ui-api-and-agents.md"]
+tests = [
+  { crate = "telltale", filter = "alerts" },
+  { crate = "telltale", filter = "health" },
+  { crate = "telltale-api", filter = "token_scopes" },
+]
+
+[[reader]]
+globs = ["docs/running/monitoring.md", "ui/src/pages/Alerts.svelte"]
+tests = [{ crate = "telltale", filter = "alerts" }]
+
+[[reader]]
+globs = ["ui/src/App.svelte"]
+tests = [{ crate = "telltale-api", filter = "health_overview" }]
+
+[[reader]]
+globs = ["docs/api/openapi.json"]
+embedded = true
+tests = [{ crate = "telltale-api" }]
+
+[[reader]]
+globs = ["docs/api/mcp-tools.json"]
+tests = [{ crate = "telltale-api" }]
+
+[[reader]]
+globs = ["docs/config-schema.json", "docs/examples/telltale.toml"]
+tests = [{ crate = "telltale-config", test = "config" }]
+
+[[reader]]
+globs = ["docs/running/install-and-operate.md", "site/guide-upgrades.html", "spec/11-decisions.md"]
+tests = [{ crate = "telltale-config", test = "bounds" }]
+
+[[reader]]
+globs = ["presets/**/*.toml", "deploy/**/*.toml", "docs/**/*.toml", "bench/**/*.toml"]
+tests = [{ crate = "telltale-config", test = "bounds" }]
+
+[[reader]]
+globs = ["presets/safesearch.toml"]
+embedded = true
+tests = [{ crate = "telltale-config", filter = "safesearch" }]
+
+[[reader]]
+globs = ["presets/services/*.toml"]
+embedded = true
+tests = [{ crate = "telltale-config", filter = "services" }]
+
+[[reader]]
+globs = ["presets/upstreams.toml"]
+embedded = true
+tests = [{ crate = "telltale-upstream", filter = "presets" }]
+
+[[reader]]
+globs = ["deploy/systemd/install.sh"]
+tests = [{ crate = "telltale-upstream", filter = "presets" }]
+
+[[reader]]
+globs = ["deploy/systemd/telltale-update.path", "deploy/systemd/telltale-update.service", "deploy/systemd/telltale.service", "deploy/helm/telltale/values.yaml"]
+tests = [{ crate = "telltale", filter = "node_update" }]
+
+[[reader]]
+globs = ["presets/bigrams.bin"]
+embedded = true
+tests = [{ crate = "telltale-telemetry", filter = "dga" }]
+
+[[reader]]
+globs = ["presets/devices.toml", "presets/oui.bin", "presets/build-oui.py", "presets/testdata/**"]
+embedded = true
+tests = [{ crate = "telltale", filter = "identify" }]
+
+[[reader]]
+globs = ["presets/lists.toml"]
+tests = [{ crate = "telltale-api" }]
+
+[[reader]]
+globs = ["fuzz/seeds/prefetch_plan/**"]
+tests = [{ crate = "telltale-upstream", filter = "dnssec_prefetch" }]
+
+[[reader]]
+globs = ["fuzz/seeds/client_sketch/**"]
+tests = [{ crate = "telltale-telemetry", filter = "clients" }]
+
+[[reader]]
+globs = ["fuzz/seeds/cache_dump/**"]
+tests = [{ crate = "telltale-cache", filter = "persist" }]
+
+[[reader]]
+globs = ["fuzz/seeds/cluster_frames/**"]
+tests = [{ crate = "telltale-cluster", filter = "wire" }]
+
+[[reader]]
+globs = ["fuzz/seeds/proxy_header/**"]
+tests = [{ crate = "telltale-net", filter = "proxy" }]
+
+[[reader]]
+globs = ["crates/telltale-net/testdata/**"]
+tests = [
+  { crate = "telltale", filter = "server" },
+  { crate = "telltale", test = "post_quantum_switch" },
+  { crate = "telltale-upstream", test = "doh3" },
+]
+
+# Cargo.toml and Cargo.lock are read by telltale-config's profile test and by the unsafe guard; any
+# change to them is the full gate (rule "manifests"), so they need no entry.

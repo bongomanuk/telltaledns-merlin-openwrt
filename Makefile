@@ -1,6 +1,27 @@
-.PHONY: check fmt clippy test deny build bench-smoke bench-full bench-transports bench-dnssec image image-all bench-proto udp-scaling fuzz
+.PHONY: check fmt clippy test deny build bench-smoke bench-full bench-transports bench-dnssec image image-all bench-proto udp-scaling fuzz gate-for gate-t0 gate-fast gate-full-script
 
 check: fmt clippy test deny
+
+# REQ: DOC-006 (ADR-313, Proposed) — which checks a change needs, and the cheap ones first. None of
+# these is the full gate: that is `make check` plus every extra CI step (bench/README.md), and it runs
+# on the integration tree and before a release. See tools/gate/map.toml and CONTRIBUTING.md.
+#   make gate-for                      what the diff against origin/main needs, and why (ARGS="--json", "--emit-script", "--committed", "--base REF")
+#   make gate-t0                       seconds, no compile: fmt, lock file, the map's tests, generated files, docs index, site, trace
+#   make gate-fast                     gate-t0, clippy for the workspace, the UI's i18n check, the source-scan guards.
+#                                      It COMPILES: run it on a build machine, not a laptop. Both fail safe (no python 3.11,
+#                                      no steps, a skipped step: non-zero; GATE_ALLOW_SKIP=1 accepts a skip for one run).
+#   make gate-full-script              prints the shell script of the full gate, for a build machine's runner
+gate-for:
+	python3 -I tools/gate/gate_for.py $(ARGS)
+
+gate-t0:
+	bash tools/gate/gate-fast.sh t0
+
+gate-fast:
+	bash tools/gate/gate-fast.sh fast
+
+gate-full-script:
+	python3 -I tools/gate/gate_for.py --full --emit-script
 
 fmt:
 	cargo fmt --all --check
