@@ -233,12 +233,12 @@ impl Drift {
     fn start(self: &Arc<Self>, job: Job) {
         let me = Arc::clone(self);
         match tokio::runtime::Handle::try_current() {
-            Ok(rt) => drop(rt.spawn_blocking(move || me.run(job))),
+            Ok(rt) => drop(rt.spawn_blocking(move || me.run(&job))),
             Err(_) => me.slot().running = None,
         }
     }
 
-    fn run(&self, job: Job) {
+    fn run(&self, job: &Job) {
         // However this ends without an answer stored (a panic included), the answer for this key is a
         // failure: a scrape must not go on serving an older count with `compared 1`, and must not start
         // the same comparison again either. The guard clears the running flag only by storing: after
@@ -267,7 +267,7 @@ impl Drift {
                 "a comparison that panics (a test)"
             );
         }
-        let outcome = match compute(&job) {
+        let outcome = match compute(job) {
             Ok(c) => Outcome::Counts(Arc::new(c)),
             Err(why) => {
                 // One line per comparison (a reload, or every five minutes): no value, no name.

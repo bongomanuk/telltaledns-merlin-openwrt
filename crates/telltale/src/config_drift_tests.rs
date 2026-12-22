@@ -965,7 +965,7 @@ async fn obs_005_config_drift_compares_again_after_max_age() {
     let drift = Arc::clone(&n.src.drift);
     let now = Instant::now();
     // Just before the limit: the answer is kept.
-    let kept = drift.sample_at(&n.src, now + MAX_AGE - Duration::from_secs(1));
+    let kept = drift.sample_at(&n.src, now + MAX_AGE.saturating_sub(Duration::from_secs(1)));
     assert!(matches!(kept, Sample::Compared(_)));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(drift.computes(), first);
