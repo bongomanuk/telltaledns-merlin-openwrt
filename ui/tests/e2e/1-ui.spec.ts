@@ -1710,7 +1710,8 @@ test('flt_005 quick rule: allow for 1 hour from the query log', async () => {
 
   // Removing it: the lists decide again.
   await page.goto('/#/rules');
-  await page.getByTestId('rules-table').getByRole('button', { name: 'Remove' }).click();
+  // REQ: FLT-018 (ADR-308) — a rule that has an end is ended, not removed.
+  await page.getByTestId('rules-table').getByRole('button', { name: /^End .* now$/ }).click();
   await expect(page.locator('main')).toContainText('No quick rules');
   expect(await query('ads.e2e.test')).toBe(0);
 });
@@ -1734,7 +1735,7 @@ test('flt_005 edit a quick rule in place', async () => {
   await page.waitForTimeout(1100); // a refreshed start would differ by a second
 
   await page.goto('/#/rules');
-  await page.getByTestId('rules-table').getByRole('button', { name: 'Edit' }).click();
+  await page.getByTestId('rules-table').getByRole('button', { name: 'Edit', exact: true }).click();
   const form = page.getByTestId('quick-rule-edit-form');
   await expect(form.getByRole('textbox', { name: 'Domain' })).toHaveValue('ads.e2e.test');
   await expect(form.getByRole('textbox', { name: 'Note' })).toHaveValue('first');
@@ -1755,10 +1756,11 @@ test('flt_005 edit a quick rule in place', async () => {
   expect(await query('ads.e2e.test')).toBe(0); // the list blocks it again: the old rule is gone
 
   // Cancel leaves the rule alone.
-  await page.getByTestId('rules-table').getByRole('button', { name: 'Edit' }).click();
+  await page.getByTestId('rules-table').getByRole('button', { name: 'Edit', exact: true }).click();
   await page.getByTestId('quick-rule-edit-form').getByRole('button', { name: 'Cancel' }).click();
   await expect(page.getByTestId('rule-edit-row')).toHaveCount(0);
-  await page.getByTestId('rules-table').getByRole('button', { name: 'Remove' }).click();
+  // REQ: FLT-018 (ADR-308) — a rule that has an end is ended, not removed.
+  await page.getByTestId('rules-table').getByRole('button', { name: /^End .* now$/ }).click();
   await expect(page.locator('main')).toContainText('No quick rules');
 });
 
@@ -5078,7 +5080,7 @@ test('flt_005_quick_rule_why_explanation_does_not_wait_for_the_device_list', asy
     // (Counted from the press of Why?: nothing else on the page asks for the list.)
     const form = await whyDrawerFor('127.0.0.36', '127.0.0.36', 'ads.e2e.test', { before: () => (asked = 0) });
     // The explanation is there while the list is held back; the form is not yet.
-    await expect(page.getByText('Explains how this query would be handled now')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Decision now' })).toBeVisible();
     await expect(form).toHaveCount(0);
     release();
     await expect(form).toBeVisible();
@@ -5108,7 +5110,7 @@ test('flt_005_quick_rule_viewer_why_drawer_asks_no_device_list', async ({ browse
       if (path === '/api/v1/clients' || path.endsWith('/identity')) lists.push(r.url());
     });
     await vp.getByRole('button', { name: 'Explain & rule' }).first().click();
-    await expect(vp.getByText('Explains how this query would be handled now')).toBeVisible();
+    await expect(vp.getByRole('heading', { name: 'Decision now' })).toBeVisible();
     await expect(vp.getByTestId('quick-rule-form')).toHaveCount(0); // a viewer makes no rules
     await vp.waitForTimeout(500); // a request the drawer would still make would have been made
     expect(lists, 'a viewer is not asked for the list of devices, nor for the identity').toEqual([]);
@@ -5569,7 +5571,7 @@ test('flt_005 the Why drawer of a client ID row has no explanation and a quick r
     await expect(page.getByTestId('why-client-id')).toContainText('e2e-idphone has a client ID');
     await expect(page.getByTestId('why-client-id')).toContainText('10.77.0.1');
     await expect(page.getByTestId('why-client-id')).not.toContainText('recognized by the client ID');
-    await expect(page.getByText('Explains how this query would be handled now')).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'Decision now' })).toHaveCount(0);
     // The rule is for the device, by name, never for the proxy's address.
     await expect(deviceField(form)).toHaveValue('e2e-idphone');
     await expect(form.getByRole('combobox', { name: 'Applies to' })).toHaveValue('device');
@@ -5652,23 +5654,32 @@ test('flt_005 a viewer sees no quick rule form on the Why drawer of a client ID 
   }
 });
 
-// REQ: FLT-005 (ADR-245, GitHub issue #151) — one-click Allow on a blocked query log row creates a
-// global allow rule with inline confirmation and one-click Undo.
-test('flt_005 one-click Allow and Undo on a blocked query log row', async () => {
+// REQ: FLT-018, FLT-005 (ADR-308, ADR-245, GitHub issue #151) — Allow… on a blocked query log row opens the quick rule form in the
+// drawer and writes nothing; Save makes a rule for the one device, for an hour, not for everyone (replaces the one-click Allow and
+// Undo of ADR-245).
+test('flt_018 Allow… on a blocked query log row opens the form and the server stores nothing until Save', async () => {
   await removeRules();
   // Leave /queries first so the drawer left open by the preceding client-ID test unmounts.
   await page.goto('/#/');
   await page.goto('/#/queries?status=blocked&name=ads.e2e.test&match=exact');
   const allowBtn = page.getByTestId('quick-allow').first();
   await expect(allowBtn).toBeVisible();
+  await expect(allowBtn).toHaveText('Allow…');
   await allowBtn.click();
-  await expect(page.getByTestId('quick-allowed').first()).toBeVisible();
-  const notice = page.getByTestId('quick-allow-notice');
-  await expect(notice).toBeVisible();
-  expect((await rulesNow()).some((r) => r.action === 'allow' && r.devices.length === 0 && r.groups.length === 0)).toBe(true);
-  await notice.getByRole('button', { name: 'Undo' }).click();
-  await expect(notice).toBeHidden();
-  expect(await rulesNow()).toEqual([]);
+  const form = page.getByTestId('quick-rule-form');
+  await expect(form).toBeVisible();
+  await expect(page.getByTestId('quick-allow-notice')).toHaveCount(0);
+  await expect(page.getByTestId('quick-allowed')).toHaveCount(0);
+  await page.waitForTimeout(500);
+  expect(await rulesNow(), 'nothing is stored by the click').toEqual([]);
+  await expect(form.getByRole('combobox', { name: 'Applies to' })).toHaveValue('device');
+  await form.getByRole('button', { name: 'Save rule' }).click();
+  await expect(page.getByTestId('quick-rule-saved')).toBeVisible();
+  const made = await rulesNow();
+  expect(made).toHaveLength(1);
+  expect(made[0].action).toBe('allow');
+  expect(made[0].devices.length, 'a rule for one device, not for everyone').toBe(1);
+  await removeRules();
 });
 
 // REQ: OBS-003 (ADR-244, GitHub issue #161) — multi-day query log shows day separators, respects

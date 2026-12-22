@@ -227,6 +227,12 @@
     { key: 'check', label: t('Check daily for newer builds'), type: 'bool', initial: true },
     { key: 'index_url', label: t('Custom release index URL'), type: 'text', placeholder: 'https://releases.example.org/index.json', advanced: true },
   ];
+  // REQ: OBS-047, API-005 — the kinds of device anomaly finding to switch off, and the volume floor.
+  const anomalyFields: Field[] = [
+    { key: 'disabled_kinds', label: t('Switched off'), type: 'multi',
+      options: ['rate_spike', 'domain_volume', 'drift', 'beacon', 'nxdomain_storm', 'reverse_sweep', 'dga', 'chatty_loop'] },
+    { key: 'volume_floor', label: t('Volume floor (queries per hour)'), type: 'number', placeholder: '0' },
+  ];
   const probeFields: Field[] = [
     { key: 'enabled', label: t('Run synthetic listener probes'), type: 'bool', initial: true },
     { key: 'interval_secs', label: t('Interval (seconds)'), type: 'number', placeholder: '30' },
@@ -1136,6 +1142,10 @@
     {#if can('admin')}
       <!-- REQ: OBS-010, API-002 (M59, ADR-292, ADR-294) — external log shipping & SIEM sinks; an admin's card, so the check stays beside it. -->
       <LogShippingSinks />
+      <section class="card">
+        <ConfigEditor kind="anomaly_settings" path="anomaly-settings" layout="row" singleton role="admin" title={t('Anomaly detectors')} noun={t('anomaly detector settings')} help="anomalies" fields={anomalyFields}
+          summary={(d) => [Array.isArray(d.disabled_kinds) && d.disabled_kinds.length ? t('off: {kinds}', { kinds: d.disabled_kinds.join(', ') }) : t('all on'), d.volume_floor ? t('floor {n}', { n: String(d.volume_floor) }) : ''].filter(Boolean).join(' · ')} />
+      </section>
     {/if}
   {:else if tab === 'cluster' && can('admin')}
     {#if clusterView && !clusterView.enabled}

@@ -291,10 +291,8 @@ fn zone_hit(
     groups: &[Box<str>],
     out: &mut [u8],
 ) -> Option<Hit> {
-    let z = policy.zones.iter().find(|z| {
-        q.qname.is_subdomain_of(&z.apex)
-            && (z.groups.is_empty() || z.groups.iter().any(|g| groups.contains(g)))
-    })?;
+    // REQ: DNS-023 — the one helper the pipeline, Explain and the simulation pick a zone with.
+    let z = policy.zone_for(&q.qname, groups)?;
     let edns = response_edns(q, payload, None);
     // REQ: DNS-018 (T9.18) — the apex's SOA and NS.
     if q.qname == z.apex && matches!(q.qtype, rtype::SOA | rtype::NS) {
@@ -309,14 +307,29 @@ fn zone_hit(
         }
         return b.finish(edns).ok().map(Hit::Done);
     }
-    if let Some(hit) = z.data.answer_chase(q, out, edns) {
+    if let Some(hit) = z.answer(q, out, edns) {
         return Some(hit);
     }
-    let exists = q.qname == z.apex || z.data.has_below(&q.qname);
-    let rc = if exists {
-        rcode::NOERROR
-    } else {
-        rcode::NXDOMAIN
+    let rc = match z.miss(&q.qname) {
+        ZoneState::Holds => rcode::NOERROR,
+        ZoneState::Missing => rcode::NXDOMAIN,
+        // REQ: DNS-023 (ADR-306) — a zone that takes names from Kubernetes has not received its
+        // first table: a name it does not hold is not NXDOMAIN (clients keep that) and not handed
+        // on (a zone's names never leave it): SERVFAIL, extended error 14 (not ready).
+        ZoneState::NotReady => {
+            let edns = response_edns(
+                q,
+                payload,
+                Some((
+                    ede::NOT_READY,
+                    "the zone's Kubernetes names have not arrived",
+                )),
+            );
+            return ResponseBuilder::new(q, out, rcode::SERVFAIL)
+                .ok()
+                .and_then(|b| b.finish(edns).ok())
+                .map(Hit::Done);
+        }
     };
     let mut b = ResponseBuilder::new(q, out, rc).ok()?;
     // The zone's own SOA, owned by the apex (RFC 2308), with the negative TTL.

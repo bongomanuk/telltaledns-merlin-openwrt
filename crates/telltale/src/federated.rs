@@ -4551,6 +4551,7 @@ mod anomaly_tests {
             informational: false,
             muted_by: None,
             storm_mute: None,
+            kind_disabled: false,
             rhythm: None,
         }
     }

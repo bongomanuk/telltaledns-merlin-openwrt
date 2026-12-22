@@ -154,6 +154,17 @@ data:
     node_only = true
     {{- end }}
     {{- end }}
+    {{- with .Values.kubernetes.gatewayApi }}
+    {{- if .enabled }}
+
+    # REQ: DNS-023 (ADR-306) — set by the chart (kubernetes.gatewayApi): the controller reads
+    # Gateways and routes, and the zones in `config` that have a `[zone.kubernetes]` table
+    # answer the hostnames of accepted routes.
+    [kubernetes.gateway_api]
+    enabled = true
+    routes = [{{ range $i, $r := .routes }}{{ if $i }}, {{ end }}{{ $r | quote }}{{ end }}]
+    {{- end }}
+    {{- end }}
   {{- if include "telltale.scaled" . }}
   # REQ: CLU-009 — the controller creates the cluster on first start and accepts the shared
   # bootstrap secret; resolver pods join with it as ephemeral members.

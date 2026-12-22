@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod clients;
+pub mod cluster;
 pub mod local;
 pub mod quick;
 pub mod ratelimit;
@@ -19,6 +20,10 @@ use telltale_config::Cidr;
 pub use clients::{
     AnswerFilter, BlockPolicy, Client, ClientTable, Group, IdSource, Identity, Lockdown, MacEntry,
     MacFrom, MacTable, Neighbors, Pause, Rewrite, RewriteTarget,
+};
+pub use cluster::{
+    ClusterName, ClusterNames, ClusterTarget, MAX_ADDRESSES, ZoneKey, ZoneSlot, ZoneView,
+    cluster_names,
 };
 pub use local::{Hit, LoadReport, LocalData, MAX_CHASE, chases, reverse_name};
 pub use quick::{QuickMatch, QuickRule, QuickRules, RuleScope, quick_ref};

@@ -26,6 +26,7 @@
     <li><a href="#scaled">More pods</a></li>
     <li><a href="#pi">A Pi in the same cluster</a></li>
     <li><a href="#workloads">Your pods as devices</a></li>
+    <li><a href="#gateway-names">Names from Gateway API routes</a></li>
     <li><a href="#cluster-dns">Your cluster's DNS through TelltaleDNS</a></li>
     <li><a href="#extras">Monitoring and encrypted DNS</a></li>
   </ul>
@@ -221,6 +222,22 @@ service:
     <li class="step"><b>Group them.</b> Label a namespace (<code>kubectl label namespace media telltaledns.io/group=media</code>) or a pod the same way, list rules in <code>kubernetes.map</code> (<code>[{namespace: "media*", group: "iot"}]</code>), or manage <b>Workload group rules</b> (and admin <b>Kubernetes settings</b> such as <code>default_group</code>; <code>enabled</code> stays in the config file) directly under <b>Clients → Workloads</b> or via <b>Add to group…</b> on a workload. Labels win, then rules, then <code>kubernetes.defaultGroup</code>, then the pod's network group.</li>
   </ol>
   <div class="callout"><p><b>Through CoreDNS, every pod looks like CoreDNS.</b> If CoreDNS forwards to TelltaleDNS instead, all you see is CoreDNS's address, unless it <a href="guide-devices.html#reach">sends each pod's address and you trust it</a>. The API server being unreachable never affects answering: pods keep their last names, and the health level turns degraded after 15 minutes.</p></div>
+</section>
+
+<section id="gateway-names">
+  <h2>Names from Gateway API routes</h2>
+  <p>A zone can take names from the routes of your Gateways: the hostnames of the HTTPRoutes (and GRPCRoutes, if you list them) that a chosen Gateway has accepted, each answered with the addresses that Gateway reports. A VPN or tailnet Gateway that writes its addresses in its status then gives every app behind it a name in your own zone, with no record per app.</p>
+  <ol class="steps">
+    <li class="step"><b>Turn it on in the chart:</b> <code>kubernetes.gatewayApi.enabled: true</code> adds one read-only role that can get, list, and watch Gateways and routes. It is a switch of its own: the workload names need not be on.</li>
+    <li class="step"><b>Say which zone takes which Gateways</b> in the configuration:
+<pre><code>[[zone]]
+name = "home.example"
+[zone.kubernetes]
+gateway_classes = ["tailscale"]   # or gateways = ["infra/lan-gateway"]</code></pre>
+    The zone's own records win over route names, and a name nothing holds is "no such name".</li>
+    <li class="step"><b>Check it:</b> Explain says when a name came from a route, and the zone list shows how many names each zone holds and whether it has its first table.</li>
+  </ol>
+  <div class="callout"><p>Until a zone has received its first table, a name its own records do not hold gets SERVFAIL, not "no such name", so clients do not remember a wrong answer; a resolver pod waits for the table before it turns ready. The API server being unreachable never affects answering. The details are in the <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/kubernetes.md#names-from-gateway-api-routes">running guide</a>.</p></div>
 </section>
 
 <section id="cluster-dns">

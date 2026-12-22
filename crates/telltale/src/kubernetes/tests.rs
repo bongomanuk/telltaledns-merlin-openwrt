@@ -1472,3 +1472,305 @@ async fn flt_017_the_watcher_ends_a_wait_with_its_build_after_the_first_list() {
     let w: Wire = serde_json::from_slice(&answer).unwrap();
     assert_eq!(w.workloads.len(), 1, "and holds the listed pod");
 }
+
+// ---- DNS-023: the names of the zones on the wire ----
+
+fn wire_zone(apex: &str, name: &str, ip: &str) -> gateway::WireZone {
+    gateway::WireZone {
+        apex: apex.into(),
+        groups: Vec::new(),
+        names: vec![gateway::WireName {
+            name: name.into(),
+            addrs: vec![ip.parse().unwrap()],
+            cname: None,
+        }],
+    }
+}
+
+fn names_body(built_s: u64, zones: Vec<gateway::WireZone>) -> Vec<u8> {
+    serde_json::to_vec(&Wire {
+        built_s,
+        source: "ctrl".into(),
+        names: Some(zones),
+        ..Wire::default()
+    })
+    .unwrap()
+}
+
+/// A node that takes its names from the cluster: one zone `apex` that takes them from Gateways.
+fn names_node(apex: &str) -> Arc<crate::http::Sources> {
+    let src = Arc::new(crate::http::tests::sources());
+    let cfg = kcfg(&format!(
+        "[kubernetes.gateway_api]\nenabled = true\n[[zone]]\nname = \"{apex}\"\n\
+         [zone.kubernetes]\ngateway_classes = [\"lan\"]\n"
+    ));
+    src.config.store(Arc::new(cfg));
+    src.pipeline.kube.update(|s| s.role = Role::Peer);
+    src
+}
+
+// REQ: DNS-023 — the wire form both ways: a body from an older controller has no `names` (the
+// zones then stay unready), and an older node reads a body that has them as it always read it.
+#[test]
+fn dns_023_the_wire_form_reads_both_ways() {
+    #[derive(serde::Deserialize)]
+    struct OldWire {
+        built_s: u64,
+        workloads: Vec<WireWorkload>,
+    }
+    let old = br#"{"built_s":7,"source":"ctrl","workloads":[],"history":[]}"#;
+    let w: Wire = serde_json::from_slice(old).unwrap();
+    assert_eq!((w.built_s, w.names), (7, None));
+    let body = names_body(9, vec![wire_zone("a.example", "x.a.example", "192.0.2.1")]);
+    let seen: OldWire = serde_json::from_slice(&body).unwrap();
+    assert_eq!((seen.built_s, seen.workloads.len()), (9, 0));
+    // Without names the body does not mention them.
+    let plain = serde_json::to_string(&Wire::default()).unwrap();
+    assert!(!plain.contains("names"), "{plain}");
+    // And a body with them survives a round trip.
+    let back: Wire = serde_json::from_slice(&body).unwrap();
+    assert_eq!(serde_json::to_vec(&back).unwrap(), body);
+}
+
+// REQ: DNS-023 — the names section of a table is at most 256 KiB however many names there are, and
+// a section past the limits is refused when it arrives.
+#[test]
+fn dns_023_the_names_on_the_wire_are_bounded() {
+    use telltale_policy::{ClusterName, ClusterTarget, ZoneKey};
+    let names: Vec<ClusterName> = (0..2_000)
+        .map(|n| ClusterName {
+            name: format!("{}-{n}.big.example", "x".repeat(100)),
+            target: ClusterTarget::Addrs(
+                (0..8)
+                    .map(|a| format!("2001:db8:{n:x}::{a:x}").parse().unwrap())
+                    .collect(),
+            ),
+        })
+        .collect();
+    let tables = vec![(ZoneKey::new("big.example", ["lan"]), names)];
+    let (zones, dropped) = gateway::to_wire_names(&tables);
+    assert!(dropped > 0, "the cap left names out");
+    let size = serde_json::to_vec(&zones).unwrap().len();
+    assert!(size <= gateway::NAMES_CAP, "{size}");
+    let back = gateway::from_wire_names(&zones).unwrap();
+    assert_eq!(back[0].1.len(), zones[0].names.len());
+    // Past the limits: nine addresses, too many names, a long name.
+    let mut nine = zones.clone();
+    nine[0].names[0].addrs = (0..9)
+        .map(|a| format!("192.0.2.{a}").parse().unwrap())
+        .collect();
+    assert!(gateway::from_wire_names(&nine).is_err());
+    let many = vec![gateway::WireZone {
+        apex: "z.example".into(),
+        groups: Vec::new(),
+        names: (0..2_001)
+            .map(|n| gateway::WireName {
+                name: format!("n{n}.z.example"),
+                addrs: vec!["192.0.2.1".parse().unwrap()],
+                cname: None,
+            })
+            .collect(),
+    }];
+    assert!(gateway::from_wire_names(&many).is_err());
+    let mut long = zones;
+    long[0].names[0].name = "y".repeat(300);
+    assert!(gateway::from_wire_names(&long).is_err());
+}
+
+// REQ: DNS-023, CLU-004 — the names and the workload table share one call, and an answer over the
+// frame limit fails it whole: the names are shed first (counted), the workloads never.
+#[test]
+fn dns_023_the_names_are_shed_before_the_workloads() {
+    use telltale_policy::{ClusterName, ClusterTarget, ZoneKey};
+    let names: Vec<ClusterName> = (0..2_000)
+        .map(|n| ClusterName {
+            name: format!("{}-{n}.big.example", "x".repeat(100)),
+            target: ClusterTarget::Addrs(
+                (0..8)
+                    .map(|a| format!("2001:db8:{n:x}::{a:x}").parse().unwrap())
+                    .collect(),
+            ),
+        })
+        .collect();
+    let (zones, _) = gateway::to_wire_names(&[(ZoneKey::new("big.example", ["lan"]), names)]);
+    let one = WireWorkload {
+        namespace: "n".repeat(40),
+        kind: "deploy".into(),
+        name: "w".repeat(40),
+        group: None,
+        origin: "map".into(),
+        pods: vec![WirePod {
+            name: "p".repeat(60),
+            ips: vec!["10.0.0.1".parse().unwrap()],
+            deleted_s: None,
+        }],
+        labels: BTreeMap::new(),
+    };
+    let each = serde_json::to_vec(&one).unwrap().len() + 1;
+    let n = (MAX_BODY - 60_000) / each;
+    let mut w = Wire {
+        built_s: 5,
+        source: "c".into(),
+        workloads: vec![one; n],
+        history: Vec::new(),
+        names: Some(zones),
+    };
+    let src = crate::http::tests::sources();
+    assert!(serde_json::to_vec(&w).unwrap().len() > MAX_BODY);
+    let body = body_of(&src, w.clone()).unwrap();
+    assert!(body.len() <= MAX_BODY);
+    let back: Wire = serde_json::from_slice(&body).unwrap();
+    assert!(back.names.is_none(), "the names were shed");
+    assert_eq!(back.workloads.len(), n, "the workloads were kept");
+    assert!(src.pipeline.kube.state().last_error.is_some());
+    // A table that fits keeps its names.
+    w.workloads.truncate(10);
+    let back: Wire = serde_json::from_slice(&body_of(&src, w).unwrap()).unwrap();
+    assert!(back.names.is_some());
+}
+
+// REQ: DNS-023 — a node that takes its names from the cluster puts a table's names in use and
+// its zone is ready; a table from an older controller (no names) marks nothing; a section past the
+// limits refuses the table; a build time far ahead of the clock is clamped.
+#[test]
+fn dns_023_a_peer_applies_the_names_of_a_table() {
+    let src = names_node("wire.example");
+    let key = telltale_policy::ZoneKey::new("wire.example", Vec::<&str>::new());
+    let slot = telltale_policy::cluster_names().register(
+        key.clone(),
+        60,
+        telltale_policy::LocalData::default(),
+    );
+    assert!(!slot.view().ready);
+    // An older controller's body: the table is taken, no zone turns ready.
+    let old = br#"{"built_s":1000,"source":"ctrl","workloads":[],"history":[]}"#;
+    handle(&src, old, true).unwrap();
+    assert!(!slot.view().ready);
+    // A table with names.
+    let body = names_body(
+        2_000,
+        vec![wire_zone("wire.example", "app.wire.example", "192.0.2.5")],
+    );
+    assert_eq!(handle(&src, &body, true).unwrap(), b"ok");
+    let v = slot.view();
+    assert!(v.ready);
+    assert_eq!(v.names, 1);
+    drop(v);
+    assert!(src.pipeline.kube.names.lock().unwrap().is_some());
+    // A section past the limits is refused whole; the names in use stay.
+    let mut bad = wire_zone("wire.example", "x.wire.example", "192.0.2.6");
+    bad.names[0].addrs = (0..9)
+        .map(|a| format!("192.0.2.{a}").parse().unwrap())
+        .collect();
+    let refused = handle(&src, &names_body(3_000, vec![bad]), true);
+    assert!(refused.is_err());
+    assert_eq!(slot.view().names, 1);
+    // A time far ahead of the clock is clamped, so later tables are not "older".
+    let ahead = names_body(
+        u64::MAX / 2,
+        vec![wire_zone("wire.example", "late.wire.example", "192.0.2.7")],
+    );
+    handle(&src, &ahead, true).unwrap();
+    let table_s = src.pipeline.kube.table_s.load(Ordering::Relaxed);
+    assert!(table_s <= now_s() + BUILT_SLACK_S + 1, "{table_s}");
+    let next = names_body(
+        now_s() + 1_000,
+        vec![wire_zone("wire.example", "next.wire.example", "192.0.2.8")],
+    );
+    assert_eq!(handle(&src, &next, true).unwrap(), b"ok");
+}
+
+// REQ: DNS-023, FLT-017 (ADR-249) — a resolver pod whose zones take names waits for the table (and
+// is not asked for pods it does not watch); it is ready once a table made from complete lists
+// arrives, and a controller that has not listed every kind yet announces no time.
+#[test]
+fn dns_023_a_resolver_pod_waits_for_the_names() {
+    let src = names_node("ready.example");
+    assert!(!wanted(&src.config.load()), "no workload table");
+    assert!(hold_for_table(&src), "waits for the names");
+    assert_eq!(src.readiness.reason(), Some("workloads_pending"));
+    let body = names_body(
+        now_s(),
+        vec![wire_zone("ready.example", "a.ready.example", "192.0.2.1")],
+    );
+    handle(&src, &body, true).unwrap();
+    assert!(!src.readiness.workloads_pending());
+    // The controller's side: nothing is announced while the reader has not listed every kind.
+    let kube = &src.pipeline.kube;
+    kube.table_s.store(4_000, Ordering::Relaxed);
+    kube.listed_build.store(true, Ordering::Release);
+    kube.gw_pending.store(now_s(), Ordering::Release);
+    assert_eq!(kube.announced_s(), 0);
+    // The wait is bounded: a Gateway list that never completes (a missing permission) does not
+    // keep the pod table from being announced, so pods are still named.
+    kube.gw_pending
+        .store(now_s() - GW_WAIT_S - 1, Ordering::Release);
+    assert_eq!(kube.announced_s(), 4_000);
+    kube.gw_pending.store(0, Ordering::Release);
+    assert_eq!(kube.announced_s(), 4_000);
+}
+
+// REQ: DNS-023 — the names are saved with the table (a table with names and no pod address too),
+// and a restart reads them back.
+#[tokio::test]
+async fn dns_023_names_survive_a_restart() {
+    let src = names_node("saved.example");
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().to_str().unwrap().to_owned();
+    persist(&src, &data).await;
+    assert!(load(&data).is_none(), "nothing to save yet");
+    let zones = vec![wire_zone("saved.example", "app.saved.example", "192.0.2.5")];
+    *src.pipeline.kube.names.lock().unwrap() = Some(zones.clone());
+    src.pipeline.kube.table_s.store(now_s(), Ordering::Relaxed);
+    persist(&src, &data).await;
+    let w = load(&data).unwrap();
+    assert_eq!(w.names, Some(zones));
+    // A saved time far ahead of the clock is clamped on load.
+    let mut ahead = w;
+    ahead.built_s = u64::MAX / 2;
+    save(&data, &ahead);
+    assert!(load(&data).unwrap().built_s <= now_s() + BUILT_SLACK_S);
+}
+
+// REQ: DNS-023 — the saved names are in use from the start whatever the age of the table, and
+// not at all when no zone takes names.
+#[test]
+fn dns_023_saved_names_are_applied_at_start_whatever_their_age() {
+    let src = names_node("restart.example");
+    let saved = Wire {
+        built_s: 5,
+        source: "ctrl".into(),
+        names: Some(vec![wire_zone(
+            "restart.example",
+            "app.restart.example",
+            "192.0.2.7",
+        )]),
+        ..Wire::default()
+    };
+    let key = telltale_policy::ZoneKey::new("restart.example", std::iter::empty::<&str>());
+    let off = telltale_config::Config::default();
+    assert!(!apply_saved_names(&off, &src.pipeline.kube, Some(&saved)));
+    assert!(!telltale_policy::cluster_names().is_ready(&key));
+    assert!(!apply_saved_names(
+        &src.config.load(),
+        &src.pipeline.kube,
+        None
+    ));
+    assert!(apply_saved_names(
+        &src.config.load(),
+        &src.pipeline.kube,
+        Some(&saved)
+    ));
+    assert!(telltale_policy::cluster_names().is_ready(&key));
+    assert_eq!(telltale_policy::cluster_names().names_for(&key), 1);
+    assert_eq!(
+        src.pipeline
+            .kube
+            .names
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(Vec::len),
+        Some(1)
+    );
+}

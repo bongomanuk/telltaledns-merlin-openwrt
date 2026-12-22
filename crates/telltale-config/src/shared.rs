@@ -128,12 +128,31 @@ pub fn shared_part(cfg: &Config) -> Value {
         // sinks exist, `"telemetry"` is omitted completely.
         let shared_sinks: Vec<&crate::SinkConfig> =
             cfg.telemetry.sink.iter().filter(|s| !s.node_only).collect();
+        let mut telemetry = Map::new();
         if !shared_sinks.is_empty()
             && let Ok(s) = serde_json::to_value(&shared_sinks)
         {
-            let mut t = Map::new();
-            t.insert("sink".into(), s);
-            m.insert("telemetry".into(), Value::Object(t));
+            telemetry.insert("sink".into(), s);
+        }
+        // REQ: OBS-047, CLU-003, CLU-010 (ADR-305) — the two `[telemetry.anomaly]` keys that switch
+        // a kind of finding off and raise the volume minimums travel in the same `telemetry`
+        // object, both together and only when either is not its default: a primary at the
+        // defaults sends nothing, so a replica whose own file names them keeps them. Older
+        // replicas skip the whole `telemetry` key (`NODE_LOCAL`) without refusing the version.
+        let a = &cfg.telemetry.anomaly;
+        if (!a.disabled_kinds.is_empty() || a.volume_floor != 0)
+            && let (Ok(kinds), Ok(floor)) = (
+                serde_json::to_value(&a.disabled_kinds),
+                serde_json::to_value(a.volume_floor),
+            )
+        {
+            let mut an = Map::new();
+            an.insert("disabled_kinds".into(), kinds);
+            an.insert("volume_floor".into(), floor);
+            telemetry.insert("anomaly".into(), Value::Object(an));
+        }
+        if !telemetry.is_empty() {
+            m.insert("telemetry".into(), Value::Object(telemetry));
         }
         // REQ: CLU-010 — sections left at their defaults aren't sent: a replica one version
         // behind would refuse a section it doesn't know even when nobody uses it. Replicas
@@ -183,9 +202,41 @@ pub fn dropped_local_sinks(local: &Config, shared: &Value) -> Vec<String> {
         .collect()
 }
 
+/// REQ: OBS-047, CLU-003 (ADR-305) — the `[telemetry.anomaly]` keys of this node's own
+/// configuration (`disabled_kinds`, `volume_floor`) that [`with_shared`] replaces because the
+/// primary sent its own: a key counts when this node's file names a value other than the default
+/// and other than the primary's. `ignored_on_replica` leaves `[telemetry]` to its own messages, so
+/// the node says this itself.
+#[must_use]
+pub fn replaced_local_anomaly(local: &Config, shared: &Value) -> Vec<&'static str> {
+    let Some(Value::Object(sent)) = shared.get("telemetry").and_then(|t| t.get("anomaly")) else {
+        return Vec::new();
+    };
+    let own = &local.telemetry.anomaly;
+    let default = crate::AnomalyConfig::default();
+    let mut out = Vec::new();
+    if let Some(v) = sent.get("disabled_kinds")
+        && own.disabled_kinds != default.disabled_kinds
+        && serde_json::to_value(&own.disabled_kinds).ok().as_ref() != Some(v)
+    {
+        out.push("disabled_kinds");
+    }
+    if let Some(v) = sent.get("volume_floor")
+        && own.volume_floor != default.volume_floor
+        && serde_json::to_value(own.volume_floor).ok().as_ref() != Some(v)
+    {
+        out.push("volume_floor");
+    }
+    out
+}
+
 /// `local` with every shared section replaced by the primary's `shared`, validated as a
 /// whole. Unknown sections in `shared` (a newer primary) are an error, so a replica never
 /// silently drops settings it doesn't understand.
+///
+/// The one exception: of `[telemetry.anomaly]` only `disabled_kinds` and `volume_floor` are taken
+/// (REQ: OBS-047, ADR-305); any other key inside that table, known to this version or not, is
+/// ignored and this node keeps its own values.
 ///
 /// REQ: UPS-011 (ADR-251) — the result is the configuration as it was received, plugin upstreams
 /// included: it is what a primary publishes. What a node runs of it is [`withhold_plugins`].
@@ -252,6 +303,20 @@ pub fn with_shared(local: &Config, shared: &Value) -> Result<Config, Vec<ConfigE
             t.remove("sink");
         } else {
             t.insert("sink".into(), Value::Array(combined));
+        }
+    }
+    // REQ: OBS-047, CLU-003 (ADR-305) — the primary's `disabled_kinds` and `volume_floor`, key by
+    // key; the rest of `[telemetry.anomaly]` (`enabled`, `sensitivity`, `learning_days`, the
+    // thresholds) stays this node's. Nothing sent: this node's own values stay.
+    if let Some(Value::Object(t)) = merged.get_mut("telemetry")
+        && let Some(Value::Object(sa)) = shared.get("telemetry").and_then(|st| st.get("anomaly"))
+        && let Some(Value::Object(a)) = t.get_mut("anomaly")
+    {
+        // Only these two are taken: any other key of the message (known or not) is left out.
+        for k in ["disabled_kinds", "volume_floor"] {
+            if let Some(v) = sa.get(k) {
+                a.insert(k.into(), v.clone());
+            }
         }
     }
     for (k, v) in shared {
@@ -1720,5 +1785,241 @@ node_only = true
         assert_eq!(withheld, ["shared-file"]);
         let run_names: Vec<&str> = run.telemetry.sink.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(run_names, ["siem", "replica-local"]);
+    }
+
+    // REQ: OBS-047, CLU-003, CLU-010 (ADR-305) — `disabled_kinds` and `volume_floor` travel in the one
+    // `telemetry` object that also holds the sinks, both together and only when either is not its
+    // default; a replica takes both and keeps the rest of its own `[telemetry.anomaly]`; the merge
+    // is checked like any other.
+    #[test]
+    fn obs_047_anomaly_kinds_and_floor_are_shared() {
+        use serde_json::json;
+        let primary = load(
+            r#"
+[telemetry.anomaly]
+disabled_kinds = ["drift", "chatty_loop"]
+volume_floor = 500
+sensitivity = "low"
+
+[[telemetry.sink]]
+name = "siem"
+type = "stdout"
+"#,
+        );
+        let shared = shared_part(&primary);
+        assert_eq!(
+            shared["telemetry"]["anomaly"],
+            json!({"disabled_kinds": ["drift", "chatty_loop"], "volume_floor": 500}),
+            "both keys and nothing else of the table: {shared}"
+        );
+        assert!(
+            shared["telemetry"]["sink"].is_array(),
+            "the sinks share the object"
+        );
+        assert_eq!(shared["telemetry"].as_object().unwrap().len(), 2);
+        // Either key alone sends both.
+        let floor = shared_part(&load("[telemetry.anomaly]\nvolume_floor = 500\n"));
+        assert_eq!(
+            floor["telemetry"]["anomaly"],
+            json!({"disabled_kinds": [], "volume_floor": 500})
+        );
+        let kinds = shared_part(&load("[telemetry.anomaly]\ndisabled_kinds = [\"dga\"]\n"));
+        assert_eq!(
+            kinds["telemetry"]["anomaly"],
+            json!({"disabled_kinds": ["dga"], "volume_floor": 0})
+        );
+        // The replica takes both and keeps its own other keys.
+        let replica = load(
+            "[telemetry.anomaly]\nsensitivity = \"high\"\nlearning_days = 3\nnxdomain_percent = 70\n[telemetry.qlog]\nretention_days = 3\n",
+        );
+        let merged = with_shared(&replica, &shared).unwrap();
+        let a = &merged.telemetry.anomaly;
+        assert_eq!(
+            a.disabled_kinds,
+            [crate::AnomalyKind::Drift, crate::AnomalyKind::ChattyLoop]
+        );
+        assert_eq!(a.volume_floor, 500);
+        assert_eq!(a.sensitivity, crate::AnomalySensitivity::High);
+        assert_eq!((a.learning_days, a.nxdomain_percent), (3, 70));
+        assert_eq!(merged.telemetry.qlog.retention_days, 3);
+        // A value the check refuses is refused in the merge too.
+        let mut bad = shared.clone();
+        bad["telemetry"]["anomaly"]["volume_floor"] = json!(70_000);
+        let errs = with_shared(&replica, &bad).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.path == "telemetry.anomaly.volume_floor"),
+            "{errs:?}"
+        );
+    }
+
+    // REQ: OBS-047, CLU-003 (ADR-305) — only the two switches are taken from the shared settings: a
+    // message that also carries other `[telemetry.anomaly]` keys (known to this version or not)
+    // changes none of the replica's own values.
+    #[test]
+    fn obs_047_only_the_two_anomaly_switches_are_taken_from_the_shared_settings() {
+        use serde_json::json;
+        let replica = load(
+            "[telemetry.anomaly]\nenabled = true\nsensitivity = \"high\"\nlearning_days = 3\nignore_domains = [\"keep.example\"]\nnxdomain_percent = 70\n",
+        );
+        let mut shared = shared_part(&load(
+            "[telemetry.anomaly]\ndisabled_kinds = [\"drift\"]\nvolume_floor = 500\n",
+        ));
+        let an = shared["telemetry"]["anomaly"].as_object_mut().unwrap();
+        an.insert("enabled".into(), json!(false));
+        an.insert("sensitivity".into(), json!("low"));
+        an.insert("ignore_domains".into(), json!(["other.example"]));
+        an.insert("learning_days".into(), json!(30));
+        an.insert("something_new".into(), json!(1));
+        let merged = with_shared(&replica, &shared).unwrap();
+        let a = &merged.telemetry.anomaly;
+        // The two switches arrive.
+        assert_eq!(a.disabled_kinds, [crate::AnomalyKind::Drift]);
+        assert_eq!(a.volume_floor, 500);
+        // Nothing else moved.
+        assert!(a.enabled);
+        assert_eq!(a.sensitivity, crate::AnomalySensitivity::High);
+        assert_eq!(a.learning_days, 3);
+        assert_eq!(a.nxdomain_percent, 70);
+        assert_eq!(
+            a.ignore_domains
+                .iter()
+                .map(|d| d.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            ["keep.example"]
+        );
+    }
+
+    // REQ: OBS-047, CLU-003 (ADR-305) — a primary at the defaults sends nothing, so a replica whose own
+    // file names the keys keeps them (a primary cannot force "none disabled" over a replica's file),
+    // and says nothing about a replacement.
+    #[test]
+    fn obs_047_a_primary_at_defaults_sends_nothing_and_leaves_the_replicas_file() {
+        let primary = load("[telemetry.anomaly]\nsensitivity = \"low\"\n");
+        let shared = shared_part(&primary);
+        assert!(shared.get("telemetry").is_none(), "{shared}");
+        let replica =
+            load("[telemetry.anomaly]\ndisabled_kinds = [\"beacon\"]\nvolume_floor = 700\n");
+        let merged = with_shared(&replica, &shared).unwrap();
+        assert_eq!(
+            merged.telemetry.anomaly.disabled_kinds,
+            [crate::AnomalyKind::Beacon]
+        );
+        assert_eq!(merged.telemetry.anomaly.volume_floor, 700);
+        assert_eq!(
+            replaced_local_anomaly(&replica, &shared),
+            Vec::<&str>::new()
+        );
+    }
+
+    // REQ: OBS-047, CLU-003 (ADR-305) — a switch taken away at the primary is taken away on a replica
+    // whose own file is at the defaults: `with_shared` is given the node's own file each time, never
+    // the previous merge.
+    #[test]
+    fn obs_047_taking_the_switch_away_at_the_primary_takes_it_away_there() {
+        let file = load("[telemetry.anomaly]\nsensitivity = \"high\"\n");
+        let on = shared_part(&load(
+            "[telemetry.anomaly]\ndisabled_kinds = [\"drift\"]\nvolume_floor = 300\n",
+        ));
+        let first = with_shared(&file, &on).unwrap();
+        assert_eq!(first.telemetry.anomaly.volume_floor, 300);
+        let off = shared_part(&load(""));
+        let second = with_shared(&file, &off).unwrap();
+        assert_eq!(
+            second.telemetry.anomaly.disabled_kinds,
+            Vec::<crate::AnomalyKind>::new()
+        );
+        assert_eq!(second.telemetry.anomaly.volume_floor, 0);
+        assert_eq!(
+            second.telemetry.anomaly.sensitivity,
+            crate::AnomalySensitivity::High
+        );
+    }
+
+    // REQ: OBS-047, CLU-003 (ADR-049, ADR-305) — a primary with a Git source shares the keys of its
+    // repository's `[telemetry.anomaly]` the same way: the shared part is taken of the loaded
+    // file.
+    #[test]
+    fn obs_047_a_git_sourced_primary_shares_the_keys() {
+        let text =
+            "[telemetry.anomaly]\ndisabled_kinds = [\"reverse_sweep\"]\nvolume_floor = 1000\n";
+        let loaded = Loader::new().toml_str("git", text).load().unwrap();
+        let shared = shared_part(&loaded.config);
+        assert_eq!(
+            shared["telemetry"]["anomaly"],
+            serde_json::json!({"disabled_kinds": ["reverse_sweep"], "volume_floor": 1000})
+        );
+        let merged = with_shared(&load(""), &shared).unwrap();
+        assert_eq!(merged.telemetry.anomaly.volume_floor, 1000);
+    }
+
+    // REQ: OBS-047, CLU-003 (ADR-305) — a replica is told when the primary's keys replace values of
+    // its own file: the key is named when the file names a value other than the default and other
+    // than the primary's, and not otherwise.
+    #[test]
+    fn obs_047_a_replica_logs_that_the_primary_replaced_its_own_keys() {
+        let shared = shared_part(&load(
+            "[telemetry.anomaly]\ndisabled_kinds = [\"drift\"]\nvolume_floor = 500\n",
+        ));
+        let own = |t: &str| load(t);
+        assert_eq!(
+            replaced_local_anomaly(
+                &own("[telemetry.anomaly]\ndisabled_kinds = [\"beacon\"]\nvolume_floor = 700\n"),
+                &shared
+            ),
+            ["disabled_kinds", "volume_floor"]
+        );
+        assert_eq!(
+            replaced_local_anomaly(&own("[telemetry.anomaly]\nvolume_floor = 700\n"), &shared),
+            ["volume_floor"]
+        );
+        // The same as the primary's, or at the defaults: nothing was replaced.
+        assert_eq!(
+            replaced_local_anomaly(
+                &own("[telemetry.anomaly]\ndisabled_kinds = [\"drift\"]\nvolume_floor = 500\n"),
+                &shared
+            ),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            replaced_local_anomaly(&own(""), &shared),
+            Vec::<&str>::new()
+        );
+        // A primary that sent nothing replaces nothing.
+        assert_eq!(
+            replaced_local_anomaly(
+                &own("[telemetry.anomaly]\nvolume_floor = 700\n"),
+                &shared_part(&load(""))
+            ),
+            Vec::<&str>::new()
+        );
+    }
+
+    // REQ: OBS-047, CLU-010 (ADR-305) — an older replica skips the `telemetry` section as node-local
+    // and does not refuse the version: apart from that one key, the shared part with the keys set is
+    // the shared part without them, so a merge that treats `telemetry` as node-local sees the
+    // same configuration.
+    #[test]
+    fn clu_010_an_older_replica_skips_the_telemetry_section() {
+        assert!(NODE_LOCAL.contains(&"telemetry"));
+        let with = shared_part(&load(
+            "[telemetry.anomaly]\ndisabled_kinds = [\"drift\"]\nvolume_floor = 500\n[[record]]\nname = \"a.test\"\ntype = \"A\"\nvalue = \"10.0.0.1\"\n",
+        ));
+        let without = shared_part(&load(
+            "[[record]]\nname = \"a.test\"\ntype = \"A\"\nvalue = \"10.0.0.1\"\n",
+        ));
+        let strip = |v: &Value| {
+            let mut m = v.as_object().unwrap().clone();
+            m.remove("telemetry");
+            m
+        };
+        assert_eq!(strip(&with), strip(&without));
+        assert!(with.get("telemetry").is_some() && without.get("telemetry").is_none());
+        // Every top-level key the keys add is node-local, which is what an older replica skips.
+        for k in with.as_object().unwrap().keys() {
+            if !without.as_object().unwrap().contains_key(k) {
+                assert!(NODE_LOCAL.contains(&k.as_str()), "{k}");
+            }
+        }
     }
 }

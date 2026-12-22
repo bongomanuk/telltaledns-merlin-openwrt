@@ -1,7 +1,9 @@
-{{- if and .Values.kubernetes.enabled .Values.kubernetes.rbac.create }}
-# REQ: FLT-017 (T15.1, ADR-150) — the controller (or allInOne pod) watches pods and namespaces
-# to name pod addresses by their workload: read-only, those two resources, nothing else.
-# Resolver pods get no token (ADR-120).
+{{- if and (include "telltale.kubeApi" .) .Values.kubernetes.rbac.create }}
+# REQ: FLT-017 (T15.1, ADR-150), DNS-023 (ADR-306) — the controller (or allInOne pod) reads the
+# Kubernetes API, read-only: pods and namespaces to name pod addresses by their workload
+# (kubernetes.enabled), and Gateways and routes to answer the hostnames of accepted routes
+# (kubernetes.gatewayApi.enabled), each in a ClusterRole of its own. Resolver pods get no credentials
+# (ADR-120).
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -9,6 +11,7 @@ metadata:
   labels:
     {{- include "telltale.labels" . | nindent 4 }}
 automountServiceAccountToken: false
+{{- if .Values.kubernetes.enabled }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -35,4 +38,33 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "telltale.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- if .Values.kubernetes.gatewayApi.enabled }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "telltale.fullname" . }}-gateway-api
+  labels:
+    {{- include "telltale.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gateways, {{ range $i, $r := .Values.kubernetes.gatewayApi.routes }}{{ if $i }}, {{ end }}{{ lower $r }}s{{ end }}]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "telltale.fullname" . }}-gateway-api
+  labels:
+    {{- include "telltale.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "telltale.fullname" . }}-gateway-api
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "telltale.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
 {{- end }}

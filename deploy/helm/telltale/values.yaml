@@ -204,6 +204,17 @@ kubernetes:
     create: true
     # Use an existing ServiceAccount instead (it needs those rights).
     serviceAccountName: ""
+  # REQ: DNS-023 (ADR-306) — zone names from Gateway API routes (GitHub issue #234). Off by
+  # default, and independent of `enabled` above. On, the controller (or allInOne pod) reads
+  # Gateways and routes, read-only, in a second ClusterRole of its own (gateways and the route
+  # kinds listed here, get/list/watch), and the zones in `config` that have a `[zone.kubernetes]`
+  # table answer the hostnames of the routes the Gateways accepted with the Gateway's address.
+  # Resolver pods keep no cluster credentials. See docs/running/kubernetes.md, "Names from
+  # Gateway API routes".
+  gatewayApi:
+    enabled: false
+    # The route kinds read: HTTPRoute, and GRPCRoute when listed.
+    routes: [HTTPRoute]
 
 service:
   dns:

@@ -154,6 +154,8 @@ test('ops_005 a cluster whose configuration comes from Git: no editor draws Add 
   await expect(notice(page, 'locked').first()).toBeVisible();
   await expect(page.getByTestId('rules-table').getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0);
   await expect(page.getByTestId('rules-table').getByRole('button', { name: 'Remove', exact: true })).toHaveCount(0);
+  // REQ: FLT-018 (ADR-308) — End now is a write, as Remove is.
+  await expect(page.getByTestId('rules-table').getByRole('button', { name: /^End .* now$/ })).toHaveCount(0);
 
   await page.goto('/#/anomalies');
   await expect(page.getByTestId('anomaly')).toHaveCount(1);

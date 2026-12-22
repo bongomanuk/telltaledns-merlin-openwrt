@@ -166,6 +166,32 @@ pub struct Settings {
     pub nxdomain_per_minute: u32,
     #[serde(default = "default_nx_percent")]
     pub nxdomain_percent: u32,
+    /// REQ: OBS-047 (ADR-305) — the kinds that record nothing, one bit each ([`Kind::mask`]). From
+    /// the configuration at every start, never saved, so the saved state is as it was.
+    #[serde(skip)]
+    pub disabled: u16,
+    /// REQ: OBS-047 (ADR-305) — queries in the finding's window below which a `rate_spike` or
+    /// `domain_volume` finding is not raised (0: only the built-in minimums). Not saved.
+    #[serde(skip)]
+    pub volume_floor: u32,
+}
+
+impl Settings {
+    /// REQ: OBS-047 (ADR-305) — whether the kind records nothing.
+    pub const fn kind_off(&self, kind: Kind) -> bool {
+        self.disabled & kind.bit() != 0
+    }
+
+    /// REQ: OBS-047 (ADR-305) — the one gate, at finding creation: a switched-off kind, and a
+    /// volume finding below the floor, are dropped. It only removes: nothing about a detector's
+    /// state depends on it, so replays are the same with or without it.
+    fn keeps(&self, f: &Finding) -> bool {
+        if self.kind_off(f.kind) {
+            return false;
+        }
+        !(matches!(f.kind, Kind::RateSpike | Kind::DomainVolume)
+            && f.observed < f64::from(self.volume_floor))
+    }
 }
 
 const fn default_nx_per_minute() -> u32 {
@@ -184,6 +210,8 @@ impl Default for Settings {
             ignore_domains: Vec::new(),
             nxdomain_per_minute: default_nx_per_minute(),
             nxdomain_percent: default_nx_percent(),
+            disabled: 0,
+            volume_floor: 0,
         }
     }
 }
@@ -219,6 +247,17 @@ impl Kind {
     /// One bit per kind, for the mute table (REQ: OBS-038, ADR-186: 16 bits, room for 16 kinds).
     const fn bit(self) -> u16 {
         1 << (self as u16)
+    }
+
+    /// REQ: OBS-047 (ADR-305) — the bits of a list of kinds (see [`Settings::disabled`]).
+    pub const fn mask(kinds: &[Self]) -> u16 {
+        let mut m = 0;
+        let mut i = 0;
+        while i < kinds.len() {
+            m |= kinds[i].bit();
+            i += 1;
+        }
+        m
     }
 
     pub const fn label(self) -> &'static str {
@@ -781,6 +820,20 @@ impl MuteTable {
     }
 }
 
+/// What an hour's close reads from the settings: the spread multiplier and the kinds that are off.
+#[derive(Debug, Clone, Copy)]
+struct Rules {
+    mult: f32,
+    off: u16,
+}
+
+impl Rules {
+    /// REQ: OBS-047 — whether the kind is switched on.
+    const fn on(self, kind: Kind) -> bool {
+        self.off & kind.bit() == 0
+    }
+}
+
 /// The engine: feed it query events in timestamp order; read findings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Engine {
@@ -1226,6 +1279,11 @@ impl Engine {
     }
 
     fn push(&mut self, mut f: Finding) {
+        // REQ: OBS-047 (ADR-305) — a switched-off kind and a volume finding under the floor are
+        // dropped before anything is counted or listed (a mute never sees them).
+        if !self.settings.keeps(&f) {
+            return;
+        }
         // REQ: OBS-038 — decided once, when the finding is created, against its window start: a
         // mute that ends later doesn't un-mute what it muted, and a replay gives the same findings.
         if let Some(name) = self.mutes.matching(f.client, f.kind, f.window_start_s) {
@@ -1254,7 +1312,10 @@ impl Engine {
         let start = self.hour * 3600;
         let end = start + 3600;
         let hod = usize::try_from(self.hour % 24).unwrap_or(0);
-        let mult = self.settings.sensitivity.mult();
+        let rules = Rules {
+            mult: self.settings.sensitivity.mult(),
+            off: self.settings.disabled,
+        };
         let mut out = Vec::new();
         let keys: Vec<[u8; 16]> = self.clients.keys().copied().collect();
         for key in keys {
@@ -1286,7 +1347,7 @@ impl Engine {
             client.dga_samples.clear();
             // Domain volume first, so a rate spike one domain explains is reported once.
             let first = out.len();
-            let explained = Self::close_pairs(client, key, start, end, learned, mult, &mut out);
+            let explained = Self::close_pairs(client, key, start, end, learned, rules, &mut out);
             // REQ: OBS-031 — fold the hour's rhythm; a new beacon keeps its pair's at report time.
             for t in &mut client.tracked {
                 t.fold_rhythm();
@@ -1311,7 +1372,9 @@ impl Engine {
                     });
                 }
             }
-            if let Some(f) = Self::close_rate(client, key, start, hod, learned, mult, explained) {
+            if let Some(f) =
+                Self::close_rate(client, key, start, hod, learned, rules.mult, explained)
+            {
                 out.push(f);
             }
         }
@@ -1333,13 +1396,13 @@ impl Engine {
         start: u64,
         end: u64,
         learned: bool,
-        mult: f32,
+        rules: Rules,
         out: &mut Vec<Finding>,
     ) -> f32 {
         let mut explained = 0.0;
         for t in &mut client.tracked {
             let x = count(t.hour);
-            let (spread, thr) = t.volume.bound(mult, 5.0, 0.25);
+            let (spread, thr) = t.volume.bound(rules.mult, 5.0, 0.25);
             let mature = end.saturating_sub(t.since_s) >= 86_400 && t.volume.n >= 24;
             if learned && mature && x >= 200.0 && x > thr && x >= 3.0 * t.volume.mean {
                 explained += x - t.volume.mean;
@@ -1377,7 +1440,10 @@ impl Engine {
             if t.regular_hours >= BEACON_HOURS {
                 if !learned {
                     t.known_periodic = true;
-                } else if !t.known_periodic && !t.reported_beacon {
+                } else if !t.known_periodic && !t.reported_beacon && rules.on(Kind::Beacon) {
+                    // REQ: OBS-047 — a switched-off beacon makes no finding, no flag and no
+                    // rhythm strip; the counting above still runs, so it is reported at the next
+                    // hour's close once it is switched back on.
                     t.reported_beacon = true;
                     let (m, s) = mean_std(t.gaps());
                     out.push(Finding {
@@ -1401,7 +1467,8 @@ impl Engine {
             }
             // REQ: OBS-036 — a steady loop faster than every 30 s, once per streak.
             match t.chatty_bin() {
-                Some(bin) if learned && !t.chatty_reported => {
+                // REQ: OBS-047 — a switched-off chatty loop sets no flag and makes no finding.
+                Some(bin) if learned && !t.chatty_reported && rules.on(Kind::ChattyLoop) => {
                     t.chatty_reported = true;
                     let gaps: u32 = t.rhythm.iter().map(|&n| u32::from(n)).sum();
                     let share = u32::from(t.rhythm[bin]) * 100 / gaps.max(1);

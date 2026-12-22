@@ -658,6 +658,7 @@ fn api_014_every_managed_kind_is_exported_or_excluded() {
         (ManagedKind::ClientsSettings, Later),
         (ManagedKind::FilterSettings, Later),
         (ManagedKind::KubernetesSettings, Later),
+        (ManagedKind::AnomalySettings, Later),
         (ManagedKind::Router, Never),
         (ManagedKind::Rollout, Never),
         (ManagedKind::ListenInterfaces, Never),

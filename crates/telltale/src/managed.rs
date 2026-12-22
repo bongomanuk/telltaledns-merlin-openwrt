@@ -93,6 +93,9 @@ pub(crate) const CLIENTS_SETTINGS: &str = "clients_settings";
 pub(crate) const FILTER_SETTINGS: &str = "filter_settings";
 /// REQ: API-002, FLT-017 — `[kubernetes]` settings (preserves `enabled` and `map`).
 pub(crate) const KUBERNETES_SETTINGS: &str = "kubernetes_settings";
+/// REQ: OBS-047, API-002 — `[telemetry.anomaly]` `disabled_kinds` and `volume_floor` (the other keys
+/// stay the files').
+pub(crate) const ANOMALY_SETTINGS: &str = "anomaly_settings";
 
 /// An API entry for a kind that can override the files (ADR-069): a definition, or the
 /// files' entry of that name left out.
@@ -200,6 +203,16 @@ impl Default for KubernetesSettings {
             label: d.label,
         }
     }
+}
+
+/// REQ: OBS-047, API-002 — the managed part of `[telemetry.anomaly]`: the kinds switched off and the
+/// volume floor. A write replaces both keys; the file's `enabled`, `sensitivity`, `learning_days`
+/// and the rest stay as they are.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct AnomalySettings {
+    pub(crate) disabled_kinds: Vec<telltale_config::AnomalyKind>,
+    pub(crate) volume_floor: u32,
 }
 
 /// One record of a local name (a name's records are stored together).
@@ -365,6 +378,8 @@ pub(crate) struct Entries {
     pub(crate) filter_settings: Option<telltale_config::FilterConfig>,
     /// REQ: API-002, FLT-017 — `[kubernetes]` settings (without `enabled` or `map`).
     pub(crate) kubernetes_settings: Option<KubernetesSettings>,
+    /// REQ: OBS-047, API-002 — `[telemetry.anomaly]` `disabled_kinds` and `volume_floor`.
+    pub(crate) anomaly_settings: Option<AnomalySettings>,
 }
 
 /// Where the state database lives.
@@ -526,6 +541,10 @@ pub(crate) fn entries(state: &State) -> Entries {
             .next()
             .map(|(_, x)| x),
         kubernetes_settings: decode::<KubernetesSettings>(state, KUBERNETES_SETTINGS)
+            .into_iter()
+            .next()
+            .map(|(_, x)| x),
+        anomaly_settings: decode::<AnomalySettings>(state, ANOMALY_SETTINGS)
             .into_iter()
             .next()
             .map(|(_, x)| x),
@@ -1046,6 +1065,14 @@ pub(crate) fn apply_one_of(cfg: &mut Config, e: &Entries) {
             .clone_from(&x.exclude_namespaces);
         cfg.kubernetes.default_group = x.default_group.clone();
         cfg.kubernetes.label = x.label.clone();
+    }
+    // REQ: OBS-047 — only the two managed keys; the file's `enabled` and the rest stay.
+    if let Some(x) = &e.anomaly_settings {
+        cfg.telemetry
+            .anomaly
+            .disabled_kinds
+            .clone_from(&x.disabled_kinds);
+        cfg.telemetry.anomaly.volume_floor = x.volume_floor;
     }
 }
 

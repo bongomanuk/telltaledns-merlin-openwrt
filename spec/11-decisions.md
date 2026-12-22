@@ -5141,6 +5141,8 @@ REQ: OBS-001, OBS-003, OBS-011, API-005.
 
 **Verification:** `ui` E2E (`flt_005 one-click Allow and Undo on a blocked query log row`, plus updated `Explain & rule` selectors across `1-ui.spec.ts` and `10-quick-rule-mac.spec.ts`), `npm run check`, `npm run check:i18n`, `npm run build`.
 
+**Amended by ADR-308 (Accepted):** points 2 and 3 (the one-click global Allow and its Undo) are replaced by Allow…, which opens the drawer; point 1 stays.
+
 REQ: FLT-005, FLT-013, API-005.
 
 ## ADR-246 — Decoded answer records in Cache lookup and Explain, and sortable UI tables (Proposed)
@@ -6402,6 +6404,7 @@ REQ: API-002, API-005, OPS-005.
 - The next change of that size needs E first, or another decision.
 - *Amended by ADR-289 (Accepted):* the MAC vendor table's new layout gives back about 0.10 MiB of that room on amd64 (the size proxy: 108,518 B).
 - *Amended by ADR-304 (Accepted):* the gate rises from 16.25 to 16.40 MiB per architecture, for the features of T62.6, T63.1 and T63.2.
+- *Amended by ADR-307 (Accepted):* the gate rises from 16.40 to 16.50 MiB per architecture, for the zone names taken from Gateway API routes (DNS-023).
 
 REQ: NFR-001, OPS-001.
 
@@ -6540,6 +6543,7 @@ REQ: NFR-001, API-001.
 2. **Additive API.** `GET /api/v1/explain` gains `chain` (omitted when empty) and `chainNote`: a hop is `{name, target, outcome, list, rule, note}` with `outcome` one of `blocked`, `allowed`, `resolved`, `not_checked`. The explanation's `outcome` is unchanged (it is about the asked name); `summary` starts with a blocked hop ("the name is allowed, but the name it points to, X, is blocked by list Y ..."). At most eight hops are listed, the blocking one always (earlier names left out are said in the note of the last one listed). Line text is read from a list's source only for the blocking hop. The `explain_decision` tool proxies the route and its description says so.
 3. **Node-local, cache-based, privacy-friendly.** The chain comes from this node's shared cache: in a cluster another node may hold another answer. With no cached answer (not asked here, evicted), one that is no longer fresh (Explain reads only fresh answers, while the pipeline may still serve a stale one and run the CNAME check on it), an outcome that reads no answer (blocked, refused, local, rewritten), or an answer with no CNAME, `chain` is empty and `chainNote` says why. At query-log privacy level 1 and above, which hash names, no chain is shown. Nothing is added to the event or the query log. The offline `telltale explain` has no cache, so its chain is always empty and says so. The answer filter (FLT-015) can also replace an answer and is not part of the chain; the documentation says so.
 4. **The Allow on a blocking hop allows the target, by name.** In the query log's Explain & rule drawer the list of names offers **Allow {name} for everyone** on a name a list blocks: the same global quick allow as ADR-245's one-click Allow (action `allow`, no devices, no groups, no expiry), of the target, with its name in the button and an Undo kept by the target's name. This amends point 2 of ADR-245 for a `cname` row: the row's own button is replaced by **Which name?**, which opens the drawer, and the rule text `cname` gets a hint. A name a quick rule blocks links to Quick rules instead.
+**Amended by ADR-308 (Accepted):** the button of the chain card is **Allow {name}…**, which opens the quick rule form for the target name (device, 1 hour); it no longer writes at once.
 
 **Alternatives considered:**
 - *Record the target in the event and the query log:* rejected; the outcome record is `Copy` and fixed-size, the log format would need a new version, and at privacy level 1 and above the target name would have to be hashed or dropped like the asked name.
@@ -6633,7 +6637,7 @@ REQ: OBS-002, OBS-006, OBS-010, API-002, API-005, OPS-005, CLU-003, CLU-004, CLU
 REQ: DNS-010, DNS-018, FLT-005, FLT-007, FLT-010, FLT-013, FLT-014, OBS-001, OBS-024.
 
 
-## ADR-294 — Settings: one-row settings sit in their status card, and three cards move to the tab they belong to (Proposed)
+## ADR-294 — Settings: one-row settings sit in their status card, and three cards move to the tab they belong to (Accepted)
 
 **Context:** API-005, API-002, OPS-005, API-012, DOC-006, NFR-001, ADR-121, ADR-283, ADR-284, ADR-285, ADR-292. The System tab of Settings holds 11 cards for an administrator (2,252 px at 1440, 3,404 px at 390): the node's facts, version and updates, listener checks, the change list, and five one-row settings (network interfaces, outbound proxy, allowed networks, update checks, listener probe settings), each drawn as a card with its own heading, help button, source badge and, on a Git-managed cluster, its own notice, plus log shipping and the support package. A setting is far from what it controls (update checks four cards below the version card), the server sends people to `#/settings?tab=system` from fourteen places and none of them lands on the card that matters, and the tab strip does not wrap on a phone. The core bundle had 1,632 B of headroom (ADR-283) and the image 0.04 MiB (ADR-285).
 
@@ -6664,7 +6668,7 @@ REQ: DNS-010, DNS-018, FLT-005, FLT-007, FLT-010, FLT-013, FLT-014, OBS-001, OBS
 
 REQ: API-005, API-002, OPS-005, API-012, DOC-006, NFR-001.
 
-## ADR-295 — Helm chart: forwarding by default, a resolver PodDisruptionBudget and soft spread by default, no HPA (Proposed)
+## ADR-295 — Helm chart: forwarding by default, a resolver PodDisruptionBudget and soft spread by default, no HPA (Accepted)
 
 **Context:** OPS-002, OPS-003, CLU-009, UPS-004, UPS-007, OBS-003, ADR-035, ADR-239, ADR-281. A fresh `helm install` answered the names it holds itself and refused every other name (REFUSED with extended error 14) while the node said it was healthy: the chart's default `config` names no upstream, and the native installer and the Compose bundle write one. OPS-002 lists a PodDisruptionBudget and an HPA, and neither shipped. The query log is capped per directory at 2 GiB while the chart's default volume is 2Gi.
 
@@ -6691,7 +6695,7 @@ REQ: API-005, API-002, OPS-005, API-012, DOC-006, NFR-001.
 
 REQ: OPS-002, OPS-003, CLU-009, UPS-004, UPS-007, OBS-003.
 
-## ADR-296 — Public numbers say what was measured; the plain-HTTP default and the first-admin step are noticed; current practice is written down (Proposed)
+## ADR-296 — Public numbers say what was measured; the plain-HTTP default and the first-admin step are noticed; current practice is written down (Accepted)
 
 **Context:** the 0.13.0 review found README, site and docs figures that no longer match the repository's own measurements: an image of about 13 MiB against 15.4 to 16.2 MiB; idle memory of 14 MiB against 13.7 MiB at 40 s and 16.1 MiB at 3 min (October 2026, shipped build) and a later comparison run on the gate VM that read 21.0 and 23.4 MiB, whose build is not recorded. Also a gate row marked pass whose p99 part measured above its limit on a VM (ADR-145 is Proposed), a first-run path that never says the web UI and API use plain HTTP by default, and no page that says what has stayed compatible or how to go back.
 
@@ -6707,7 +6711,7 @@ REQ: OPS-002, OPS-003, CLU-009, UPS-004, UPS-007, OBS-003.
 
 REQ: NFR-001, OPS-001, API-003, OPS-004, DOC-006.
 
-## ADR-297 — The query-log writer closes idle parts and reports its failures (Proposed)
+## ADR-297 — The query-log writer closes idle parts and reports its failures (Accepted)
 
 **Context:** OBS-003, CLU-007, OBS-015, CLU-004, NFR-007. The 0.13.0 review found that a ship-mode node closes its part only when a query arrives (so the last rows of a quiet node wait until the next one), and that a query log that can't be written is invisible: `write_errors` is counted and nothing reads it. Checking the writer showed a third problem: a block that fails to write takes its dictionary entries with it, and an entry's ID is its place in the part, so the names of later blocks of that part could be read wrongly, with no error.
 
@@ -6726,7 +6730,7 @@ REQ: NFR-001, OPS-001, API-003, OPS-004, DOC-006.
 
 REQ: OBS-003, CLU-007, OBS-015, CLU-004, NFR-007.
 
-## ADR-298 — Two read tools, a problem code for an unwritable data directory, and a log line for a refused setup (Proposed)
+## ADR-298 — Two read tools, a problem code for an unwritable data directory, and a log line for a refused setup (Accepted)
 
 **Context:** API-016, AGT-006, AGT-001, OBS-010, OPS-005, API-003, ADR-287, ADR-292. The 0.13.0 release review found that the sink status and the settings comparison have REST routes and no MCP tool (ADR-287: "No MCP tool yet"; ADR-292: "It has no MCP tool"), that a state-database write refused because the volume is full answers an opaque `500 internal` ("state database: database or disk is full"), and that nothing is logged when a first-admin setup attempt is refused.
 
@@ -6751,7 +6755,7 @@ REQ: OBS-003, CLU-007, OBS-015, CLU-004, NFR-007.
 
 REQ: API-016, AGT-006, AGT-001, OBS-010, OPS-005, API-003, API-002.
 
-## ADR-299 — Shipped query logs expire, share one byte limit, and the receiver streams (Proposed)
+## ADR-299 — Shipped query logs expire, share one byte limit, and the receiver streams (Accepted)
 
 **Context:** OBS-003, CLU-007, CLU-004, ADR-055, ADR-295. A node that receives query logs from nodes in ship mode ran retention only when a part arrived and only on that sender's directory. A resolver pod has a new node ID at every start, so its directory was never visited again and its history never expired; the byte limit was per sender, so N senders held N times `retention_bytes`; the acknowledgement waited for a listing of every file the sender had delivered; the receiver read a whole part into memory to hash it; and a part delivered earlier must not be replaced by another file of the same name.
 
@@ -6909,5 +6913,133 @@ REQ: CLU-007, CLU-002, AGT-011, OBS-028.
 - Places that give 16.25 MiB as a past fact stay as they are: ADR-285 and the ADRs that quote it, the 0.12.0 release notes, the roadmap entries of T59.5 and T60.5, `docs/design/` notes, the measured figures on the performance and budget pages, and `docs/openwrt.md` (a measured size).
 - The next `image` run on `main` reads the real sizes; if amd64 reads more than 16.30 MiB the arithmetic above is wrong and this decision is revisited before the limit is used.
 - *Amends ADR-285 (Accepted):* the number in its decision 1 is 16.40 once this ADR is accepted.
+- *Superseded in part by ADR-307 (Accepted):* the cap is 16.50 MiB per architecture; the reasoning above stays as it was for 16.40.
 
 REQ: NFR-001, OPS-001.
+
+## ADR-305 — A switch per kind of device anomaly finding and a floor for volume findings, shared by the cluster (Accepted)
+
+**Context:** OBS-013, OBS-038, ADR-043, ADR-161, ADR-186, ADR-292; GitHub issue #237. The volume detectors compare a device with its own baseline for the hour of the day; a device that is off at night has a near-empty baseline, so its start-up is a finding. The only remedy was a mute (recorded, listed, not counted; per device), and the engine's minimums of 300 and 200 queries per hour were fixed in code. `[telemetry.anomaly]` was node-local and not editable through the API.
+
+**Decision:**
+1. `[telemetry.anomaly] disabled_kinds` (list of kinds, default empty) and `volume_floor` (0 to 65,535, default 0).
+2. A switched-off kind creates no finding (no list entry, no counter, no rhythm strip): six kinds are dropped in `Engine::push`, and beacon and chatty loop (which keep an "already reported" flag and a rhythm strip) are skipped before the finding is made. A `rate_spike` or `domain_volume` with `observed < volume_floor` is dropped in `push`; the effective minimum is the larger of the built-in 300 / 200 and the floor. Baselines and the "explained" accounting are unaffected, so a switch removes that kind's findings and changes no other, and a floor only removes findings; a domain finding the floor drops still explains its rate spike.
+3. The two keys are shared by the cluster as a carve-out of the node-local `[telemetry]` (ADR-292's precedent): both together, only when either is non-default; a primary at defaults sends nothing, so a replica's own file values stay; each node keeps running its own engine.
+4. One singleton, `PUT/DELETE /api/v1/anomaly-settings/default`, administrators only and never for agent tools; a PUT replaces both keys; applied live.
+5. Findings recorded before a switch stay listed, counted and acknowledgeable, marked `kindDisabled` (computed by the answering node).
+6. `telltale_anomaly_kind_enabled{kind}` and `telltale_anomaly_volume_floor`.
+7. A mute stays the narrow tool; there is still no mute for everyone.
+8. Only `enabled` of `[telemetry.anomaly]` is a change that needs a restart; the reload no longer says so for the other keys.
+
+**Alternatives:** per-kind sigma and a baseline floor (no added reach for these baselines: about 2.5 to 3 x B); a per-kind table (`kinds.<kind>.enabled`) (more settings for one bit); a mute for everyone (rejected by ADR-161); skipping evaluation inside each detector (state would diverge, replays and re-enabling get harder); learning floored hours into the baseline (changes "state identical" and a default); a read tool for the entry (the config resource already reads it).
+
+**Consequences:** a 0.13 node refuses a file naming the keys and ignores the shared ones; upgrade every node before setting the keys in files or `config:`; the UI card is last and droppable; a switched-off kind and a quiet kind look alike in the counters, so the gauge and the finding mark tell them apart. Amends ADR-161 (the way to switch a detector off).
+
+REQ: OBS-047, OBS-013, OBS-038, CLU-003.
+
+## ADR-306 — A zone may take its names from Gateway API routes the controller reads; the table is node-local state merged away from the query path; a zone without its first table answers SERVFAIL for names it does not hold (Accepted)
+
+**Context:** DNS-018, DNS-023, FLT-017, ADR-120, ADR-150, ADR-249, ADR-284, ADR-293, ADR-307, CLU-004. GitHub issue #234 asks for what a CoreDNS with `k8s_gateway` does: answer the hostnames of accepted routes with their Gateway's address, per network. The controller already reads the Kubernetes API read-only and sends a table to every node; zones already differ per group. The image has about 0.10 MiB of room under the 16.40 MiB cap of ADR-304; ADR-307 (Accepted) raises the cap to 16.50 MiB for this feature, measured first (below).
+
+**Decision:**
+1. **`[kubernetes.gateway_api]` (`enabled`, `routes`) is a switch independent of `[kubernetes] enabled`.** A route-only install reads no pods and sets no analytics workload keys. `routes` lists `HTTPRoute`, `GRPCRoute` or both; `TLSRoute` is refused for now.
+2. **`[zone.kubernetes]` (`gateway_classes`, `gateways`, `ttl`) selects Gateways.** A route counts for a Gateway through a `spec` parent reference that also has an `Accepted=True` status entry for it; the status entry matches when its `sectionName` and `port` are equal or absent.
+3. **Names are the hostname intersection of the route and the listener** (the Gateway API's own rules). Addresses are the Gateway's `IPAddress` entries (at most 8 per name); a `Hostname` only when no selected Gateway has an address (the smallest, as one CNAME, never at the apex). A Gateway that reports no address keeps its last addresses for 10 minutes.
+4. **The table of finished names is sent with the workload table** (`Wire.names`, at most 256 KiB, 2,000 names, shed before the workloads), makes no configuration version, is saved with the workload table, and its time is clamped to five minutes ahead of the clock; the saved copy is applied at start whatever its age (names do not expire).
+5. **Each node merges the table with the zone's static records** into one immutable value (the records, the set of non-terminal names, the ready flag) away from the query path and swaps it in; the query path adds one `ArcSwap::load`, for a zone that has the table only.
+6. **A static record wins by name, and a static wildcard hides the cluster names under it** (counted, logged when the count changes). A name the zone does not have is NXDOMAIN.
+7. **Conservative choice: until a zone key has received its first table, names the zone does not hold get SERVFAIL (extended error 14),** not NXDOMAIN and not a hand-on to normal resolution. "Received" means a table with `built_s > 0` that carries the key, built from complete lists; a 404 on a route kind counts as a complete (empty) list. The names the static data holds, and the zone's apex SOA and NS, answer as usual. One helper, `Policy::zone_for`, picks the zone for the pipeline, Explain, the simulation and the chase.
+8. **The table is file-only.** The zone write API refuses to carry or replace a `kubernetes` table. Fields that can name a cluster object are shown to administrators only. No per-name source is carried in step 1.
+9. **Not decided here:** LoadBalancer Services, TLSRoute, Ingress, a list of the names in the UI, a refusal of a cluster wildcard that equals the zone's own wildcard.
+10. **Size:** measured with the gate's proxy against `935f1cc6`: the first reader +102.6 KB, with one shared loop +79.5 KB (configuration +13.6 KB, reader +53.2 KB, logic and wiring +12.8 KB). The whole feature is budgeted at +130 KB of the proxy, its optional parts shed above +110 KB, the work stopped above +150 KB (ADR-307). The numbers at each stage are recorded here before this ADR is Accepted. Measured on VM2 against `935f1cc6` (base 16,616,046 B): after the typed watch parse (`01e6d548`) +59,967 B; with the whole feature (`b48c78fb`, tip 16,733,515 B) **+117,469 B (+114.7 KB)**, above the 110 KB line for optional parts and below the 130 KB budget. After the review round (`507cb028`; tip 16,737,192 B against a base of 16,616,043 B in the same job) **+121,149 B (+118.3 KB)**. The amd64 image is then about 16.40 MiB (proxy plus 0.44 MiB), before the +16 KB of ADR-305's work.
+
+11. **Implementation notes (T65.1).** The names registry is process-wide (`telltale_policy::cluster_names()`), and a zone's slot holds a `Weak` reference to it; `ClusterNames::set` replaces all names at once and keeps the names of keys no zone has yet. A zone key is ready from the first table that was built from complete lists, and stays ready. A node applies the names of a received table only when `built_s > 0` and a zone takes names there; a node that reads the API itself applies them when every configured kind has been listed (so a refused list changes nothing). A gateway-only controller moves the table time itself and reports its table as listed. Names go on the wire only when complete (presence means complete); the section is rejected whole when a limit (512 zones, 16 groups, 2,000 names, 8 addresses, 253 characters, the byte cap) is exceeded. A resolver pod waits for the table when some zone takes names, reusing the `workloads_pending` readiness reason. The zone API refuses to replace or hide a file zone that has a table only when no stored override exists. The per-route cache of the design note was left out: the work cap of 100,000 pairs bounds a rebuild. The hidden-name count is shown per zone in the zone list, not as a separate metric.
+
+**Alternatives:**
+- **Keep `k8s_gateway` in front:** it hides the client and needs one per network.
+- **Static wildcards per group:** every name resolves.
+- **An external-dns provider through `/api/v1/records`:** a write credential and no groups.
+- **Put the names into the configuration and replicate through the log:** a version per route change.
+- **Look the names up in a shared table per query:** against the performance rule.
+- **Hand names on to normal resolution before the first table:** a new exception to DNS-018; a name that is private would reach a public upstream and a public answer could be cached for it.
+- **NXDOMAIN before the first table:** clients keep it for the zone's `negative_ttl`.
+
+**Consequences:**
+- An older node cannot read the new keys; upgrade every node before adding either.
+- A static wildcard in a zone with the table hides every cluster name beneath it.
+- A resolver pod replaced while its controller is down answers SERVFAIL for the names it does not hold, with `kubernetes_table_missing` shown, until a table arrives.
+- *Depends on ADR-307 (Accepted):* the image limit of 16.50 MiB.
+
+REQ: DNS-023, DNS-018, FLT-017, CLU-004, NFR-001.
+
+## ADR-307 — The image size cap rises from 16.40 MiB to 16.50 MiB per architecture, for zone names from Gateway API routes (Accepted)
+
+**Context:** NFR-001, OPS-001, DNS-023, ADR-269, ADR-285, ADR-304. ADR-304 set the compressed image cap to 16.40 MiB per architecture. The `image` workflow's size gate measured amd64, the tightest architecture, at 16.28 MiB at `db2d6433`, and the one fix of the next batch (#237) adds about 16 KB, so about 0.10 MiB is left. The zone names taken from Gateway API routes (DNS-023, GitHub issue #234) are read by one more list-and-watch of the Kubernetes API, merged into a zone away from the query path, shown in the API, and shipped with a chart role. Their size was measured before the design was final, with the gate's size proxy (the stripped release binary, gzip -9, UI built first), base and tip built in the same job on one host (the second build VM) against `935f1cc6` (16,616,046 B):
+- The first reader (typed structs for each of the three kinds, one list-and-watch instantiation each): +102,626 B gzip (+258,176 B stripped). The same reader over `serde_json::Value`: +58,262 B, but a peak of 62.8 MB to parse 2,000 routes (the typed reader: 11.5 MB).
+- The reader with one shared loop over one typed object: +79,535 B gzip (+186,368 B stripped). Of that, the configuration keys and their validation are +13.6 KB, the counting logic, metrics and wiring +12.8 KB, and the reader +53.2 KB. A symbol view showed the derive code for the object built twice (once for the parser of a list, once for `Value`); one of the two is removed in the commit that follows.
+The cap of ADR-304 does not hold this feature. The owner chose to spend the room on it.
+
+**Decision:**
+1. **The cap is 16.50 MiB per architecture,** `16 * 1024 * 1024 + 512 * 1024` bytes. The expected image of amd64 after #237 and the whole feature (at most +130 KB of the proxy, measured again after each stage; the feature's optional parts are shed above +110 KB and the work stops above +150 KB) is about 16.42 MiB, which leaves about 0.08 MiB.
+2. **The number is in one gate and in the documents that state it,** the places ADR-304 listed: `LIMIT` in `deploy/image/size.py`, the step name in `.github/workflows/image.yml`, `Makefile`, `AGENTS.md` (rule 8), `CONTRIBUTING.md`, `spec/00-overview.md`, `docs/v1-gate.md`, `README.md`, `docs/running/install-and-operate.md` and the site pages that state the cap.
+3. **Nothing else changes.** The cap is a gate: a build over it still fails.
+
+**Alternatives:**
+- **Keep 16.40 MiB and leave the feature out:** not taken; the owner wants it.
+- **Cut the feature to fit:** the measured floor of a reader of this design is about +60 KB (the object, the loop, the configuration, the logic), which is more than the room under 16.40 MiB once #237 is in.
+- **E of ADR-269, the cold modules of the `telltale` binary crate in a size-optimized crate of their own:** still open, estimated at -0.5 to -1.0 MiB; it is the lasting way to win room back and a later decision may lower the cap again.
+- **A larger cap (17 MiB):** not taken; the rise asked for is the size of this one feature and a little room.
+
+**Consequences:**
+- The next `image` run on `main` reads the real sizes; if amd64 reads more than 16.45 MiB the arithmetic above is wrong and this decision is revisited.
+- *Supersedes in part ADR-304 (Accepted):* its number. ADR-304's text stays as it was.
+
+REQ: NFR-001, OPS-001, DNS-023.
+
+## ADR-308 — The query log's Allow opens the Explain & rule drawer, a rule that has an end can be ended or kept from where it was made, and Explain says what was recorded and what it decides now (Accepted)
+
+**Context:** FLT-005, FLT-007, FLT-013, ADR-024, ADR-231, ADR-245 (Proposed), ADR-291 (Accepted), CLU-002; owner decisions of 2026-12-20 after a design review. ADR-245 made the Allow button of a blocked row write an exception for everyone with no end at one click, with an Undo, because a row's address may be a proxy's, an unconfigured address or a pod's. The form beside it already starts for one device for one hour, but it is behind another button. ADR-291 gave the chain card the same global button for a target name. Separately, Explain computes the star from the lists only: after a quick allow the list rule that no longer decides keeps the star, and the drawer does not say which of its statements are in the log row and which are worked out now. Several labels of a row (list, rule, group, upstream, device) are looked up when the row is read, not recorded.
+
+**Decision:** 1. **Allow… opens the drawer.** The Allow button of a blocked row is **Allow…**: it opens Explain & rule on the quick rule form and writes nothing; the form waits for Explain to answer or fail (so it can start for the device Explain recognized), and is offered when Explain fails. The form starts for the one device (or the group a placed workload is in), for 1 hour; a rule for everyone, or with no end, is chosen on the form and said in words before Save; the form does not fall back to everyone when the row has an address, and a client-ID row with no device name starts with nothing chosen and Save disabled until a device is named. 2. **The chain button too.** **Allow {name}…** (ADR-291 point 4) opens the same form for the target name, with the row's device and 1 hour. 3. **5 minutes, End now, keep options.** The form offers 5 minutes. After saving a rule that has an end, the confirmation offers **End now**, **Keep for 1 hour** and **Keep until I remove it** (a PUT of the saved rule with only its end changed, or a DELETE of its id; never the live form fields); the Quick rules page labels the button of a rule that has an end **End now**. Nothing shortens a rule silently. 4. **Same write path.** All writes are the ordinary `PUT/DELETE /api/v1/rules/{id}` (a replica forwards to the primary); no new operation; no `If-Match` (it is the whole configuration version); a failed Save is retried under the same rule id. The end is an absolute time set once by the node that takes the write and compared by each node's clock; the documentation says what a node with a wrong clock does. After a write the drawer asks Explain again (at once, then after 1, 2 and 4 seconds, and never after the drawer is closed); a node that does not yet show the change says so only when the saved rule would decide this row, and a second Save of a changed form says that the earlier rule is still active. 5. **Explain's two regions.** The drawer shows **Recorded** (from the row alone) and **Decision now** (the Explain call); a recorded label that the server resolves at read time is marked "(named now)". 6. **Additive Explain fields.** `decidedBy`, `decidingRule`, `overridden` (a list rule that an earlier step supersedes; `winner` is unchanged for existing clients) and, in a cluster, `evaluatedOn`. The deciding quick rule is the starred row. 7. **No storage.** Nothing is added per event; the event, the ring record, the segment format and the query path are unchanged; the evidence a design review proposed (rule text, revision, block address per event) and a decision-history file are deferred.
+
+**Alternatives considered:** keep the one-click write and label it "for everyone" with a 24-hour default (still writes a network-wide exception by one click); open the drawer but leave the chain button global (two behaviours for one verb); a confirmation modal before the global write (ADR-245 rejected it; a drawer is a confirmation that also lets the person choose who and how long); a new guided drawer with observation and ranking (deferred: heuristic, standalone-only, over the UI budget); clear `winner` instead of adding `overridden` (changes what existing clients draw); store the deciding rule per event (touches the event layout and the log format, reviewed and deferred); pass the row's node as `site` to Explain (a node cannot be told from a site in `QueryRow.node`).
+
+**Consequences:** a person who wants the old one click makes a rule from the form in a few more steps, or uses the Quick rules page; an exception made from the log is for one device and ends by default; the log's Undo is replaced by End now; the e2e tests that pinned ADR-245 are rewritten; about 28 new web UI messages (French in the same commits; Russian and Chinese fall back to English); the core UI budget rises to 430 KiB (ADR-309), because deleting what the one-click flow needed does not make room for the two features. Amends ADR-245 (points 2 and 3; point 1, the rename to Explain & rule, stays) and ADR-291 (point 4). REQ: FLT-018, OBS-048, FLT-005, FLT-007, FLT-013, CLU-002.
+
+## ADR-309 — The core web UI bundle budget rises from 425 KiB to 430 KiB gzipped, for the Allow drawer and the Explain cards (Accepted)
+
+**Context:** API-005, FLT-018, OBS-048, NFR-001, ADR-283 (Accepted; it raised the budget from 400 KiB to 425 KiB), ADR-307 (Accepted; image cap 16.50 MiB), ADR-308 (Accepted). The core UI (everything outside `assets/locales/`, lazy chunks included, counted by `ui/scripts/postbuild.mjs`) was 424.8 KiB gzipped, 0.2 KiB under the budget. ADR-308's work measured against it: the Allow flow (a drawer form that writes nothing until Save, 5 minutes, the saved rule's End now and keep options, the Quick rules page's End now) costs about 0.8 KiB after the one-click code it deletes gives back 0.2 KiB; the Explain cards (Recorded and Decision now, the starred quick rule, the node that worked it out) cost about 1.1 KiB more. The tip measured 426.5 KiB; the stripped binary, gzipped, is 5,982 B larger than the base (12,416 B stripped), of which about 1.7 KiB is the embedded UI. The cuts the design note lists first (a hint, a note prefix, the flow's group box, a second sentence, two table rows) save about 0.3 KiB together, and the remaining ones delete tested hint text. The lazy brand-glyph chunk alone is about 37 KiB gzipped, and the owner prefers to keep the logos.
+
+**Decision:**
+1. **Raise the core UI budget from 425 KiB to 430 KiB gzipped** (`ui/scripts/postbuild.mjs`, `spec/07-api-and-ui.md`, `ui/README.md`, `ui/DESIGN-HANDOFF.md`, the site's budget, gates, icons, Svelte and architecture pages). The other three budgets stay: each language 80 KiB, all languages together 400 KiB, the translator template 64 KiB.
+2. **What the headroom is for:** the two features of ADR-308 (about 1.9 KiB over the base) and about 3 KiB for the next small ones. It is not for new large data: a feature that adds more than 1 KiB still says so in its ADR.
+3. **Image size:** the embedded UI is gzip only, so the image grows by about the same few KiB; the binary delta was measured (above: +5,982 B gzipped), and the image estimate is about 16.41 MiB per architecture against the 16.50 MiB cap of ADR-307; no image was built for this estimate. The cap itself is not changed here.
+
+**Alternatives considered:** remove 14 developer and infrastructure brand logos from the lazy glyph chunk (about 7 KiB, no behaviour change; kept as a reserve); trim the Explain cards or leave the Allow flow without End now (loses the point of ADR-308); move the help glossary out of the core (a larger change touching unrelated pages).
+
+**Consequences:** the build fails over 430.0 KiB; the pages that quote the budget say 430 KiB; the ADR-283 text stays as it was. Supersedes in part ADR-283 (its number) once this ADR is accepted.
+
+REQ: API-005, FLT-018, OBS-048, NFR-001.
+
+## ADR-310 — rustls stays at 0.23.48 until the choice of key-exchange group in 0.23.49 is decided (Proposed)
+
+**Context:** DNS-002, DNS-003, DNS-004, FLT-004, UPS-001, CLU-001, NFR-005, ADR-247. The dependency update bot proposed rustls 0.23.49 together with six other Rust patch updates. Two things in it matter. First, `ClientConfig::builder()` and `ServerConfig::builder()` are deprecated in favour of `builder_with_provider()`, which CI turns into errors (`-D warnings`). Second, a server now picks the key-exchange group by a fixed rank among the groups it shares with the client (the hybrid post-quantum group first, then secp384r1, secp521r1 and X448, then X25519 and secp256r1); it no longer follows the client's order or its own. A client that offers X25519 first and also lists secp384r1, but not the hybrid group, now gets secp384r1 and a HelloRetryRequest: one more round trip for each new connection and a slower key exchange. ADR-247 sets the order of the groups itself so that this does not happen. Seven tests that say "without post-quantum negotiates a classic group" (DoT, DoH, DoQ, list downloads, upstreams, the cluster channel) fail against 0.23.49 with "got secp384r1, want X25519".
+
+**Decision:**
+1. The lockfiles keep `rustls` at 0.23.48. `Cargo.toml` still allows newer versions (ADR-247 asks for `>= 0.23.48`); the seven tests are what stops a manual update to 0.23.49.
+2. The update bot ignores exactly 0.23.49 for the root workspace and for `fuzz/`; a later version is proposed again.
+3. The test configurations call `builder_with_provider(aws_lc_rs::default_provider())` with the default protocol versions, which is what `builder()` did in 0.23.48, so they build on both versions. The product code is unchanged.
+4. The other updates of that group (`aws-lc-rs` 1.20.0, `aws-lc-sys` 0.48.0, `tokio` 1.54.2, `socket2` 0.6.7, `tracing` 0.1.45, `tracing-subscriber` 0.3.24, `roxmltree` 0.21.3) are taken: the full test run passes with them on rustls 0.23.48.
+5. This is revisited when a later rustls release lets a server keep its own order, or when the owner decides to accept the retry or to stop offering secp384r1. Each of those is its own ADR: the second changes the group list of ADR-247, and the third would stop peers that only speak P-384 from connecting.
+
+**Alternatives considered:**
+- *Take 0.23.49 and accept the retry.* Seven tests are rewritten to expect secp384r1, and every client that lists both groups pays a round trip on each new connection.
+- *Take 0.23.49 and stop offering secp384r1.* X25519 is chosen again with no retry, but a peer that only speaks P-384 can no longer connect, and ADR-247's group list changes.
+- *Pin with an upper bound in `Cargo.toml`.* A hard bound would also hold back later versions that may not have this change; the lockfile and the tests say the same thing with less to undo.
+
+**Consequences:**
+- The other changes of rustls 0.23.49 wait for this decision.
+- A manual `cargo update` takes 0.23.49 and the seven tests fail, which is the intended alarm.
+- *Depends on ADR-247 (Proposed):* the group order set in `crypto_provider` of `telltale-net`.
+
+REQ: DNS-002, DNS-003, DNS-004, FLT-004, UPS-001, CLU-001, NFR-005.

@@ -197,9 +197,13 @@ fn classic_only_tls() -> Arc<rustls::ClientConfig> {
     roots
         .add(CertificateDer::from_pem_file(fixture("ca.crt")).unwrap())
         .unwrap();
-    let usual = rustls::ClientConfig::builder()
-        .with_root_certificates(roots.clone())
-        .with_no_client_auth();
+    let usual = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots.clone())
+    .with_no_client_auth();
     let mut provider = (**usual.crypto_provider()).clone();
     provider
         .kx_groups

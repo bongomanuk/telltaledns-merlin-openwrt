@@ -210,7 +210,7 @@
       { "name": "clap", "crate": "clap", "why": "The command line." }
     ]},
     { "group": "Web UI", "items": [
-      { "name": "Svelte 5 + Vite", "why": "A small, compiled UI; the core bundle budget is 425 KiB gzipped (ADR-283), plus optional language packs." },
+      { "name": "Svelte 5 + Vite", "why": "A small, compiled UI; the core bundle budget is 430 KiB gzipped (ADR-283), plus optional language packs." },
       { "name": "uPlot", "why": "Fast canvas charts with a table view for each." },
       { "name": "openapi-typescript", "why": "TypeScript types generated from the API's OpenAPI document." },
       { "name": "Playwright", "why": "End-to-end tests against a real server, and the screenshots on this site." }
@@ -219,7 +219,7 @@
       { "name": "GitHub Actions", "why": "Clippy, tests, fuzzing, kind clusters, a Pi-hole and Technitium import, OIDC against Keycloak and Authentik, upgrade tests." },
       { "name": "cargo-deny", "why": "License and advisory checks on every dependency (no copyleft code)." },
       { "name": "cargo-fuzz", "why": "Fuzzes the query and response parsers, list parsing, and query-log segments." },
-      { "name": "musl + FROM scratch", "why": "A static binary in a compressed image under 16.40 MiB per architecture for amd64, arm64 and armv7 (ADR-285, ADR-304)." },
+      { "name": "musl + FROM scratch", "why": "A static binary in a compressed image under 16.50 MiB per architecture for amd64, arm64 and armv7 (ADR-285, ADR-304, ADR-307)." },
       { "name": "Helm (OCI)", "why": "The chart, published to ghcr.io on every build." },
       { "name": "minisign", "why": "Signed release binaries and a signed release index." }
     ]}

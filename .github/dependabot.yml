@@ -19,6 +19,12 @@ updates:
     groups:
       rust-minor-patch:
         update-types: [minor, patch]
+    ignore:
+      # rustls 0.23.49 changes which key-exchange group a server picks: it prefers P-384 over X25519
+      # when a client lists both, which costs a retry for clients without the hybrid group
+      # (ADR-247, ADR-310, the "classic group" tests). Stay on 0.23.48 until that is decided.
+      - dependency-name: "rustls"
+        versions: ["0.23.49"]
 
   # The fuzz targets are their own workspace.
   - package-ecosystem: cargo
@@ -32,6 +38,10 @@ updates:
     groups:
       fuzz-minor-patch:
         update-types: [minor, patch]
+    ignore:
+      # The same as the root workspace: rustls 0.23.49 changes the server's key-exchange group choice.
+      - dependency-name: "rustls"
+        versions: ["0.23.49"]
 
   # The web UI (build and test tooling; the UI ships as static files).
   - package-ecosystem: npm

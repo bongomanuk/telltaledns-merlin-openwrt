@@ -220,7 +220,8 @@ export interface paths {
          *     queries it answers), with `nodes` saying which found each. Each has a stable `id` for
          *     acknowledging it (OBS-014); `acknowledged` says who did and when, and `acknowledged=false`
          *     returns only the ones nobody has. A finding an anomaly mute matched (OBS-038) is left out
-         *     unless `muted=true`; it then carries `mutedBy`, the mute's name.
+         *     unless `muted=true`; it then carries `mutedBy`, the mute's name. A finding of a kind that is
+         *     switched off on the answering node (OBS-047) stays listed, with `kindDisabled: true`.
          */
         get: operations["anomalies"];
         put?: never;
@@ -474,6 +475,40 @@ export interface paths {
          * @description Findings created from now on count again; ones recorded while the mute held stay muted.
          */
         delete: operations["delete_anomaly_mute"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/anomaly-settings/default": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Switch off kinds of device anomaly finding and set a floor for volume findings (OBS-047).
+         * @description The body has the config's own names: `{"disabled_kinds": ["drift"], "volume_floor": 500}`.
+         *     `disabled_kinds` lists kinds (`rate_spike`, `domain_volume`, `drift`, `beacon`, `nxdomain_storm`,
+         *     `reverse_sweep`, `dga`, `chatty_loop`) that record nothing from now on, on every node: no finding
+         *     and no count; findings recorded before stay listed, marked `kindDisabled`. `volume_floor` (0 to
+         *     65535) is the number of queries in an hour below which a `rate_spike` or `domain_volume` finding
+         *     is not raised; it can only raise the built-in minimums of 300 and 200. A PUT replaces both
+         *     keys: a field left out takes its default and so shadows the configuration file's value for that
+         *     key; `dryRun=true` shows before and after. A DELETE removes the entry and both keys revert to
+         *     the file. The rest of `[telemetry.anomaly]` stays in the file. Admins only; never for agent
+         *     tools.
+         */
+        put: operations["put_anomaly_settings"];
+        post?: never;
+        /**
+         * Revert the anomaly switches to the configuration file (OBS-047).
+         * @description Removes the stored `disabled_kinds` and `volume_floor` so the configuration file's values (or
+         *     the defaults) apply again on every node. Admins only; returns 404 when no entry is stored.
+         */
+        delete: operations["delete_anomaly_settings"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1836,7 +1871,12 @@ export interface paths {
          * Explain a decision.
          * @description Why `name` is or isn't blocked for a client: how the client is identified, its groups,
          *     every matching rule in every list (with the list line), which rule decides, and where the
-         *     query would be forwarded. Example: `GET /api/v1/explain?name=ads.example.com&client=192.168.1.20`.
+         *     query would be forwarded. The verdict is the one the server would give now, not the one it
+         *     gave when a query was logged. `decidedBy` says what decided the filtering step (a quick rule,
+         *     a schedule, a list rewrite, a list, a pause or nothing); a list rule marked `overridden`
+         *     matches but something earlier decides, and `decidingRule` is the quick rule that does. In a
+         *     cluster `evaluatedOn` names the node (and site) that worked the answer out.
+         *     Example: `GET /api/v1/explain?name=ads.example.com&client=192.168.1.20`.
          */
         get: operations["explain"];
         put?: never;
@@ -4443,6 +4483,12 @@ export interface components {
              */
             kind: string;
             /**
+             * @description REQ: OBS-047 — this kind of finding is switched off on the node that answered
+             *     (`disabled_kinds`): the finding was raised before it was, and stays listed. Absent when the
+             *     kind is on. In a cluster it follows the answering node's settings.
+             */
+            kindDisabled?: boolean;
+            /**
              * @description REQ: OBS-038 (ADR-161) — the anomaly mute (its name) that matched this finding when it
              *     was created. A muted finding is kept and listed, but not counted in
              *     `telltale_anomalies_total`, the sidebar badge, or the `anomaly` alert rule. Absent when no
@@ -6288,6 +6334,34 @@ export interface components {
             line: number;
             text: string;
         };
+        /** @description REQ: OBS-048 (ADR-308) — where an explanation was worked out. */
+        ExplainNode: {
+            /** @description The node's ID. */
+            node: string;
+            /** @description The node's site, when it has one. */
+            site?: string | null;
+        };
+        /** @description REQ: OBS-048 (ADR-308) — the quick rule that decides an explained name. */
+        ExplainQuickRule: {
+            /** @description `allow` or `block`. */
+            action: string;
+            /** @description RFC 3339, when it was made. */
+            created?: string | null;
+            domain: string;
+            /** @description RFC 3339, when it stops applying; absent: never. */
+            expires?: string | null;
+            /**
+             * Format: int64
+             * @description Seconds until it stops applying (0 once it has).
+             */
+            expiresInSeconds?: number | null;
+            id: string;
+            note?: string | null;
+            /** @description `file` (read-only here) or `api`. */
+            source: string;
+            /** @description Device names, addresses and groups it applies to, as written; empty: everyone. */
+            targets: string[];
+        };
         ExplainRoute: {
             /** @description Upstream group. */
             group: string;
@@ -6315,6 +6389,11 @@ export interface components {
             list: string;
             /** @description The listed name that matched. */
             name?: string | null;
+            /**
+             * @description REQ: OBS-048 (ADR-308) — the rule matches (and is the list's `winner`) but a step before
+             *     the lists, or a pause, supersedes it (`decidedBy`). `winner` is unchanged. Absent when false.
+             */
+            overridden?: boolean;
             /** @description `subtree`, `exact`, or `subdomains`. */
             scope?: string | null;
             /**
@@ -6324,7 +6403,7 @@ export interface components {
             shadow?: boolean;
             /** @description `important_allow`, `important_block`, `allow`, or `block`. */
             tier: string;
-            /** @description This rule decides the query. */
+            /** @description This rule decides the query: the first enabled match of the lists. See `overridden`. */
             winner: boolean;
         };
         /** @description REQ: FLT-017 — a pod address's workload in an explanation. */
@@ -6355,6 +6434,15 @@ export interface components {
              */
             chainNote?: string | null;
             client: components["schemas"]["ExplainClient"];
+            /**
+             * @description REQ: OBS-048 (ADR-308) — what decided the filtering step for the asked name: `quick_rule`,
+             *     `schedule`, `list_rewrite`, `list`, `paused` or `none`. Absent when the query is answered
+             *     before filtering (refused, special, local) and for later steps (the group's AAAA filter, a
+             *     rewrite, a route), which `summary` and `route` say.
+             */
+            decidedBy?: string | null;
+            decidingRule?: components["schemas"]["ExplainQuickRule"] | null;
+            evaluatedOn?: components["schemas"]["ExplainNode"] | null;
             filter?: components["schemas"]["ExplainFilter"] | null;
             name: string;
             notes: string[];
@@ -6678,6 +6766,32 @@ export interface components {
              *     followed, instead of forwarding with recursion desired. Default `false`.
              */
             stub?: boolean;
+        };
+        /** @description REQ: DNS-023 — what the Gateway API reader has read and made of it. */
+        GatewayApiStatus: {
+            /** @description A route kind the API server does not know: the Gateway API CRDs are not installed. */
+            crdsMissing: boolean;
+            /**
+             * @description By resource (`gateways`, `httproutes`, `grpcroutes`), what its last list or watch failed
+             *     with (a refusal says what the service account needs). A zone whose kind fails is not
+             *     ready: its names the records do not hold answer SERVFAIL.
+             */
+            errors?: {
+                [key: string]: string;
+            };
+            /** Format: int64 */
+            gateways: number;
+            /**
+             * Format: int64
+             * @description Names given to the zones that take them (before a zone's own records hide any).
+             */
+            names: number;
+            /** Format: int64 */
+            routes: number;
+            /** @description Routes and names left out, by reason (`not_accepted`, `outside_zone`, `no_address`, ...). */
+            skipped: {
+                [key: string]: number;
+            };
         };
         /** @description A client group. */
         GroupInfo: {
@@ -7165,6 +7279,12 @@ export interface components {
                  * @example domain_volume
                  */
                 kind: string;
+                /**
+                 * @description REQ: OBS-047 — this kind of finding is switched off on the node that answered
+                 *     (`disabled_kinds`): the finding was raised before it was, and stays listed. Absent when the
+                 *     kind is on. In a cluster it follows the answering node's settings.
+                 */
+                kindDisabled?: boolean;
                 /**
                  * @description REQ: OBS-038 (ADR-161) — the anomaly mute (its name) that matched this finding when it
                  *     was created. A muted finding is kept and listed, but not counted in
@@ -8077,6 +8197,7 @@ export interface components {
                 file?: string | null;
                 /** @description Groups that see it (split horizon); empty: everyone. */
                 groups: string[];
+                kubernetes?: components["schemas"]["ZoneKubernetesInfo"] | null;
                 /**
                  * @description The apex.
                  * @example home.example.com
@@ -8089,7 +8210,8 @@ export interface components {
                 negativeTtlSeconds: number;
                 /**
                  * Format: int64
-                 * @description Records loaded (from the file and inline).
+                 * @description Records loaded (from the file and inline); the names taken from Kubernetes are not counted
+                 *     (see `kubernetes`).
                  */
                 records: number;
             }[];
@@ -8106,8 +8228,12 @@ export interface components {
              * @description Pod addresses left out past the table's cap (20,000).
              */
             addressesDropped: number;
-            /** @description `[kubernetes] enabled` (the chart's `kubernetes.enabled`). */
+            /**
+             * @description `[kubernetes] enabled` (the chart's `kubernetes.enabled`): the pod watcher. A node that
+             *     reads only Gateway API routes reports `false` here and has a `gatewayApi` part.
+             */
             enabled: boolean;
+            gatewayApi?: components["schemas"]["GatewayApiStatus"] | null;
             /** @description The last error, until the next success. */
             lastError?: string | null;
             /**
@@ -11291,6 +11417,7 @@ export interface components {
             file?: string | null;
             /** @description Groups that see it (split horizon); empty: everyone. */
             groups: string[];
+            kubernetes?: components["schemas"]["ZoneKubernetesInfo"] | null;
             /**
              * @description The apex.
              * @example home.example.com
@@ -11303,9 +11430,35 @@ export interface components {
             negativeTtlSeconds: number;
             /**
              * Format: int64
-             * @description Records loaded (from the file and inline).
+             * @description Records loaded (from the file and inline); the names taken from Kubernetes are not counted
+             *     (see `kubernetes`).
              */
             records: number;
+        };
+        /** @description REQ: DNS-023 — what a zone that takes names from Kubernetes Gateway API routes holds now. */
+        ZoneKubernetesInfo: {
+            /**
+             * Format: int64
+             * @description Names the zone's own records hide.
+             */
+            hidden: number;
+            /**
+             * Format: int64
+             * @description Names taken from the routes and in use (those a record of the zone hides are not here).
+             */
+            names: number;
+            /**
+             * @description The zone has received its first table: until then a name its own records do not hold
+             *     answers SERVFAIL.
+             */
+            ready: boolean;
+            /**
+             * Format: int64
+             * @description Seconds since the table was last confirmed (watcher) or received (peer). Absent for names
+             *     restored from the saved file that nothing has confirmed since the start (they are in use
+             *     whatever their age, and do not expire).
+             */
+            updatedSecondsAgo?: number | null;
         };
     };
     responses: never;
@@ -12646,6 +12799,161 @@ export interface operations {
                 };
             };
             /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    put_anomaly_settings: {
+        parameters: {
+            query?: {
+                /** @description Validate and report the change without applying it. */
+                dryRun?: boolean;
+                /**
+                 * @description REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,
+                 *     `7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the
+                 *     change would have done to those queries (`simulation`). `auto`: only when
+                 *     `[simulate] plans_by_default` is on.
+                 */
+                simulate?: string;
+                /**
+                 * @description REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).
+                 *     Default now.
+                 */
+                simulateUntil?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description Applied (or, with dryRun, what would change); `warnings` say what stays listed and what is not running. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigChange"];
+                };
+            };
+            /** @description Needs an administrator (never agent tools). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description GitOps-managed, Idempotency-Key conflict, or change in progress. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The configuration changed since the If-Match version: re-read it and retry. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A kind is unknown or listed twice, or the floor is above 65535. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_anomaly_settings: {
+        parameters: {
+            query?: {
+                /** @description Validate and report the change without applying it. */
+                dryRun?: boolean;
+                /**
+                 * @description REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,
+                 *     `7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the
+                 *     change would have done to those queries (`simulation`). `auto`: only when
+                 *     `[simulate] plans_by_default` is on.
+                 */
+                simulate?: string;
+                /**
+                 * @description REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).
+                 *     Default now.
+                 */
+                simulateUntil?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigChange"];
+                };
+            };
+            /** @description Needs an administrator (never agent tools). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No anomaly settings entry is stored. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description GitOps-managed, Idempotency-Key conflict, or change in progress. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once. */
             503: {
                 headers: {
                     [name: string]: unknown;

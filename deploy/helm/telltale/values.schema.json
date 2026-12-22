@@ -549,6 +549,28 @@
               "type": "string"
             }
           }
+        },
+        "gatewayApi": {
+          "description": "REQ: DNS-023 — zone names from Gateway API routes (the controller reads Gateways and routes, read-only).",
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "routes": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 2,
+              "uniqueItems": true,
+              "items": {
+                "enum": [
+                  "HTTPRoute",
+                  "GRPCRoute"
+                ]
+              }
+            }
+          },
+          "additionalProperties": false
         }
       },
       "if": {

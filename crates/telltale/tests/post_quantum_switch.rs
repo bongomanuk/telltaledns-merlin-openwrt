@@ -131,9 +131,13 @@ fn negotiated_group(node: &mut Node, port: u16) -> NamedGroup {
         .add(rustls::pki_types::CertificateDer::from_pem_file(testdata("ca.crt")).expect("ca"))
         .expect("root");
     let cfg = Arc::new(
-        rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
     );
     assert_eq!(
         cfg.crypto_provider().kx_groups.first().map(|g| g.name()),

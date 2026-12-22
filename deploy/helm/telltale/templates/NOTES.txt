@@ -156,3 +156,17 @@ sends their addresses: clients.trust_edns_ecs_from in docs/running.md). Either:
 Group workloads with a telltaledns.io/group label on a namespace or pod, kubernetes.map, or the
 Clients page's Workloads tab. See "Kubernetes workloads as devices" in docs/running/kubernetes.md.
 {{- end }}
+{{- if .Values.kubernetes.gatewayApi.enabled }}
+
+Gateway API names (DNS-023): the {{ if include "telltale.scaled" . }}controller{{ else }}pod{{ end }} reads Gateways and routes (read-only, ClusterRole
+{{ include "telltale.fullname" . }}-gateway-api). A zone in `config` answers the hostnames of the routes its Gateways
+accepted once it has a [zone.kubernetes] table, for example:
+  [[zone]]
+  name = "home.example"
+  [zone.kubernetes]
+  gateway_classes = ["cilium"]
+Until the first table arrives, a name the zone does not hold in its own records answers SERVFAIL. The
+Gateway API CRDs need to be installed (without them the zone answers its own records and
+GET /api/v1/kubernetes/status says crdsMissing). See "Names from Gateway API routes" in
+docs/running/kubernetes.md.
+{{- end }}

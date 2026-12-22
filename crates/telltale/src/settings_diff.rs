@@ -54,7 +54,7 @@ pub(crate) const MAX_ROWS: usize = 500;
 /// compile until placed); the one-section kinds are placed by [`present_singles`], which is not
 /// checked by the compiler, so a test (`ops_005_every_managed_kind_is_compared`) holds the list to
 /// [`kind_name`]'s.
-pub(crate) const KINDS: [&str; 38] = [
+pub(crate) const KINDS: [&str; 39] = [
     "client",
     "record",
     "forward",
@@ -93,6 +93,7 @@ pub(crate) const KINDS: [&str; 38] = [
     "clients_settings",
     "filter_settings",
     "kubernetes_settings",
+    "anomaly_settings",
 ];
 
 /// The name of each kind of stored setting in the answer.
@@ -136,6 +137,7 @@ const fn kind_name(kind: ManagedKind) -> &'static str {
         ManagedKind::ClientsSettings => "clients_settings",
         ManagedKind::FilterSettings => "filter_settings",
         ManagedKind::KubernetesSettings => "kubernetes_settings",
+        ManagedKind::AnomalySettings => "anomaly_settings",
     }
 }
 
@@ -555,6 +557,7 @@ fn present_singles(e: &Entries) -> Vec<ManagedKind> {
     one!(clients_settings, ManagedKind::ClientsSettings);
     one!(filter_settings, ManagedKind::FilterSettings);
     one!(kubernetes_settings, ManagedKind::KubernetesSettings);
+    one!(anomaly_settings, ManagedKind::AnomalySettings);
     out
 }
 
@@ -615,6 +618,7 @@ fn stored_rows(e: &Entries) -> Vec<Stored> {
         clients_settings: _,
         filter_settings: _,
         kubernetes_settings: _,
+        anomaly_settings: _,
     } = e;
     vec![
         Stored {

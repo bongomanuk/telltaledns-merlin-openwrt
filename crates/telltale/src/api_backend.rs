@@ -403,6 +403,29 @@ fn csv(v: Option<&String>) -> Vec<String> {
 }
 
 impl ApiBackend {
+    // REQ: DNS-023 — what the Gateway API reader counts, while `[kubernetes.gateway_api]` is on.
+    fn gateway_api_status(&self) -> Option<telltale_api::model::GatewayApiStatus> {
+        if !self.src.config.load().kubernetes.gateway_api.enabled {
+            return None;
+        }
+        let g = self
+            .src
+            .pipeline
+            .kube
+            .gateway
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Some(telltale_api::model::GatewayApiStatus {
+            gateways: g.gateways as u64,
+            routes: g.routes as u64,
+            names: g.names as u64,
+            skipped: crate::kubernetes::gateway_skipped(&g),
+            crds_missing: g.crds_missing,
+            errors: g.errors.iter().cloned().collect(),
+        })
+    }
+
     /// The latency keys `by` breaks down into, with their names.
     fn latency_keys(&self, by: LatencyBy) -> Vec<(String, LatencyKey)> {
         match by {
@@ -1786,15 +1809,11 @@ impl ApiBackend {
                 if let Some(len) = cur.policy.local.answer(&q, &mut out, None) {
                     return crate::records::decode_answers(&out[..len], 0);
                 }
-                if let Some(z) = cur.policy.zones.iter().find(|z| {
-                    q.qname.is_subdomain_of(&z.apex)
-                        && (z.groups.is_empty()
-                            || z.groups
-                                .iter()
-                                .any(|g| groups.iter().any(|cg| cg == g.as_ref())))
-                }) && let Some(len) = z.data.answer(&q, &mut out, None)
+                // REQ: DNS-023 — the same zone choice and the same records as the pipeline.
+                if let Some(z) = cur.policy.zone_for(&q.qname, groups)
+                    && let Some(hit) = z.answer(&q, &mut out, None)
                 {
-                    return crate::records::decode_answers(&out[..len], 0);
+                    return crate::records::decode_answers(&out[..hit.len()], 0);
                 }
                 Vec::new()
             }
@@ -1927,6 +1946,49 @@ impl ApiBackend {
         sites
     }
 
+    /// REQ: OBS-048 (ADR-308) — the quick rule that decided an explanation, with what the
+    /// configuration says about it now (`created`, `source`, the end as written).
+    fn deciding_rule_info(
+        &self,
+        q: crate::explain::QuickRuleRef,
+    ) -> telltale_api::model::ExplainQuickRule {
+        let now = unix_now_secs();
+        let listed = self.rules().into_iter().find(|r| r.id == q.id);
+        let expires = listed.as_ref().map_or_else(
+            || {
+                q.expires
+                    .and_then(|at| u64::try_from(at).ok())
+                    .map(|at| format_us(at.saturating_mul(1_000_000)))
+            },
+            |r| r.expires.clone(),
+        );
+        let expires_in_seconds = listed.as_ref().map_or_else(
+            || q.expires.map(|at| u64::try_from(at - now).unwrap_or(0)),
+            |r| r.expires_in_seconds,
+        );
+        telltale_api::model::ExplainQuickRule {
+            action: if q.allow { "allow" } else { "block" }.to_owned(),
+            created: listed.as_ref().and_then(|r| r.created.clone()),
+            source: listed
+                .as_ref()
+                .map_or_else(|| "api".to_owned(), |r| r.source.clone()),
+            id: q.id,
+            domain: q.domain,
+            targets: q.targets,
+            note: q.note,
+            expires,
+            expires_in_seconds,
+        }
+    }
+
+    /// REQ: OBS-048 (ADR-308) — in a cluster, the node (and site) that works an explanation out:
+    /// its cluster identity. Absent on a standalone node.
+    fn evaluated_on(&self) -> Option<telltale_api::model::ExplainNode> {
+        let c = self.src.cluster.as_ref()?;
+        let m = &c.identity.meta;
+        Some(explain_node(&m.node_id, &m.site))
+    }
+
     /// This node's own site (else its ID; empty outside a cluster).
     fn own_site(&self) -> String {
         self.src.cluster.as_ref().map_or_else(String::new, |c| {
@@ -1937,6 +1999,14 @@ impl ApiBackend {
                 m.site.clone()
             }
         })
+    }
+}
+
+/// REQ: OBS-048 (ADR-308) — the node and site an explanation names (`site` empty: none).
+fn explain_node(node: &str, site: &str) -> telltale_api::model::ExplainNode {
+    telltale_api::model::ExplainNode {
+        node: node.to_owned(),
+        site: (!site.is_empty()).then(|| site.to_owned()),
     }
 }
 
@@ -3195,6 +3265,10 @@ impl Backend for ApiBackend {
         // REQ: FLT-013 (ADR-246, GitHub issue #152) — live answer records from local data or
         // this node's cache.
         let records = self.explain_records(&e.name, e.qtype, e.outcome, &e.client.groups, e.view);
+        // REQ: OBS-048 (ADR-308) — what decided the filtering step, and the quick rule when one did.
+        let decided = e.decided_by;
+        let deciding_rule = e.deciding_rule.map(|q| self.deciding_rule_info(q));
+        let evaluated_on = self.evaluated_on();
         Ok(Explanation {
             name: e.name,
             qtype: qtype_name(e.qtype),
@@ -3231,6 +3305,9 @@ impl Backend for ApiBackend {
                     .rules
                     .into_iter()
                     .map(|r| ExplainRule {
+                        // REQ: OBS-048 (ADR-308) — a match that an earlier step supersedes; `winner`
+                        // keeps its meaning.
+                        overridden: crate::explain::overridden(decided, &r),
                         // REQ: OBS-018 (T11.5)
                         shadow: cfg.list.iter().any(|l| {
                             l.name.as_str() == r.list && l.mode == telltale_config::ListMode::Shadow
@@ -3274,6 +3351,9 @@ impl Backend for ApiBackend {
                 })
                 .collect(),
             chain_note: e.chain_note,
+            decided_by: decided.map(|d| d.label().to_owned()),
+            deciding_rule,
+            evaluated_on,
             notes: e.notes,
         })
     }
@@ -3694,9 +3774,8 @@ impl Backend for ApiBackend {
     }
 
     fn kubernetes_workloads(&self) -> Result<Vec<telltale_api::model::WorkloadInfo>, Problem> {
-        let kube = &self.src.pipeline.kube;
         let t = self.src.pipeline.workloads.snapshot();
-        if kube.state().role == crate::kubernetes::Role::Off && t.workloads().is_empty() {
+        if !crate::kubernetes::wanted(&self.src.config.load()) && t.workloads().is_empty() {
             return Err(telltale_api::kubernetes_api::disabled());
         }
         let now = crate::kubernetes::now_s();
@@ -3800,6 +3879,7 @@ impl Backend for ApiBackend {
             last_error: st.last_error,
             source: st.source,
             addresses_dropped: kube.dropped.load(std::sync::atomic::Ordering::Relaxed),
+            gateway_api: self.gateway_api_status(),
         }
     }
 
@@ -3911,6 +3991,7 @@ impl Backend for ApiBackend {
                     muted_by: f.muted_by,
                     // REQ: OBS-038 (ADR-186) — a storm-only mute a counted sweep names.
                     storm_mute: f.storm_mute,
+                    kind_disabled: false,
                 })
             })
             .collect();
@@ -3920,6 +4001,7 @@ impl Backend for ApiBackend {
 
     // REQ: OBS-014 — this node's acknowledgements (the primary's, on a replica).
     fn annotate_acks(&self, items: &mut [telltale_api::model::AnomalyFinding]) {
+        mark_kind_disabled(items, self.src.anomalies.as_deref());
         let Some(auth) = self.src.auth.get() else {
             return;
         };
@@ -4875,6 +4957,20 @@ impl Backend for ApiBackend {
                     records: z.data.len() as u64,
                     file,
                     negative_ttl_seconds: z.negative_ttl,
+                    // REQ: DNS-023 — a zone that takes names: what it holds now.
+                    kubernetes: z.live.as_ref().map(|slot| {
+                        let v = slot.view();
+                        telltale_api::model::ZoneKubernetesInfo {
+                            names: v.names as u64,
+                            hidden: v.hidden as u64,
+                            ready: v.ready,
+                            updated_seconds_ago: self
+                                .src
+                                .pipeline
+                                .kube
+                                .age_s(crate::kubernetes::now_s()),
+                        }
+                    }),
                     name,
                 }
             })
@@ -5295,6 +5391,12 @@ impl Backend for ApiBackend {
             "kubernetes_settings",
             e.kubernetes_settings.is_some(),
             singleton_section(ManagedKind::KubernetesSettings, &cfg),
+        );
+        // REQ: OBS-047 — the kinds switched off and the volume floor.
+        push_singleton(
+            "anomaly_settings",
+            e.anomaly_settings.is_some(),
+            singleton_section(ManagedKind::AnomalySettings, &cfg),
         );
         if want("zone") {
             rows("zone", &cfg.zone, &file.zone, &e.zones, &mut out);
@@ -6770,6 +6872,7 @@ fn kind_name(k: ManagedKind) -> &'static str {
         ManagedKind::ClientsSettings => crate::managed::CLIENTS_SETTINGS,
         ManagedKind::FilterSettings => crate::managed::FILTER_SETTINGS,
         ManagedKind::KubernetesSettings => crate::managed::KUBERNETES_SETTINGS,
+        ManagedKind::AnomalySettings => crate::managed::ANOMALY_SETTINGS,
     }
 }
 
@@ -7555,6 +7658,12 @@ fn managed_impact(src: &Sources, kind: ManagedKind, name: &str, setting: bool) -
         (ManagedKind::KubernetesSettings, false) => {
             "The config file's [kubernetes] settings (or the defaults) apply again.".into()
         }
+        (ManagedKind::AnomalySettings, true) => {
+            "Applies to new device anomaly findings right away on every node, with no restart. Findings already listed stay listed.".into()
+        }
+        (ManagedKind::AnomalySettings, false) => {
+            "The config file's [telemetry.anomaly] disabled_kinds and volume_floor (or none) apply again right away.".into()
+        }
     };
     (recent_queries, impact)
 }
@@ -7678,6 +7787,7 @@ fn plan_managed_with(
             | ManagedKind::ClientsSettings
             | ManagedKind::FilterSettings
             | ManagedKind::KubernetesSettings
+            | ManagedKind::AnomalySettings
     ) {
         return plan_singleton(src, state, w);
     }
@@ -7943,6 +8053,10 @@ pub(crate) fn singleton_section(
                 label: cfg.kubernetes.label.clone(),
             })
         }
+        ManagedKind::AnomalySettings => serde_json::to_value(crate::managed::AnomalySettings {
+            disabled_kinds: cfg.telemetry.anomaly.disabled_kinds.clone(),
+            volume_floor: cfg.telemetry.anomaly.volume_floor,
+        }),
         _ => serde_json::to_value(&cfg.ratelimit),
     }
     .unwrap_or_default();
@@ -7997,6 +8111,7 @@ fn singleton_noun(kind: ManagedKind) -> &'static str {
         ManagedKind::ClientsSettings => "client identification settings",
         ManagedKind::FilterSettings => "filter settings",
         ManagedKind::KubernetesSettings => "Kubernetes settings",
+        ManagedKind::AnomalySettings => "anomaly detector settings",
         _ => "rate limit",
     }
 }
@@ -8256,6 +8371,13 @@ fn singleton_store(
         let text = serde_json::to_string(&x).unwrap_or_default();
         entries.kubernetes_settings = Some(x);
         text
+    } else if kind == ManagedKind::AnomalySettings {
+        // REQ: OBS-047 — a write replaces both keys (a key left out takes its default); the
+        // merged configuration's validation refuses a floor above the bound and a kind listed twice.
+        let x: crate::managed::AnomalySettings = serde_json::from_value(v.clone()).map_err(bad)?;
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.anomaly_settings = Some(x);
+        text
     } else {
         let r: telltale_config::RateLimitConfig = serde_json::from_value(v.clone()).map_err(bad)?;
         let text = serde_json::to_string(&r).unwrap_or_default();
@@ -8313,6 +8435,7 @@ fn singleton_change_with(
             ManagedKind::ClientsSettings => entries.clients_settings.take().is_some(),
             ManagedKind::FilterSettings => entries.filter_settings.take().is_some(),
             ManagedKind::KubernetesSettings => entries.kubernetes_settings.take().is_some(),
+            ManagedKind::AnomalySettings => entries.anomaly_settings.take().is_some(),
             _ => entries.ratelimit.take().is_some(),
         };
         if !had {
@@ -8364,6 +8487,66 @@ fn singleton_change_with(
         body: stored,
         merged,
     })
+}
+
+/// REQ: OBS-047 (ADR-305) — says of each finding whether its kind is switched off on this node (the
+/// one that answers): `true` or `false`, whatever the finding carried from another node. Called
+/// before anything else of an answer is put on a finding, so no early return skips it.
+pub(crate) fn mark_kind_disabled(
+    items: &mut [telltale_api::model::AnomalyFinding],
+    engine: Option<&crate::anomaly::Anomalies>,
+) {
+    let off: Vec<&'static str> = engine.map_or_else(Vec::new, |a| {
+        a.switches()
+            .0
+            .into_iter()
+            .filter(|(_, on)| !on)
+            .map(|(k, _)| k.label())
+            .collect()
+    });
+    for f in items {
+        f.kind_disabled = off.contains(&f.kind.as_str());
+    }
+}
+
+/// REQ: OBS-047 (ADR-305) — the warnings of a write to the anomaly detector settings: the engine
+/// does not run on this node, every kind is off (`enabled = false` is the way to turn detection
+/// off), and the findings of a switched-off kind that stay listed.
+fn anomaly_settings_warnings(src: &Sources, merged: &telltale_config::Config) -> Vec<String> {
+    use telltale_config::AnomalyKind;
+    let mut out = Vec::new();
+    let a = &merged.telemetry.anomaly;
+    if !a.enabled || merged.telemetry.qlog.privacy_level >= 1 {
+        out.push(
+            "Device anomaly detection isn't running on this node (it is off, or the query-log privacy level hides names), so these settings have no effect until it is."
+                .into(),
+        );
+    }
+    if a.disabled_kinds.len() >= 8 {
+        out.push(
+            "Every kind of finding is switched off. To turn device anomaly detection off, set `enabled = false` in [telemetry.anomaly] in the config file."
+                .into(),
+        );
+    }
+    if let Some(engine) = &src.anomalies {
+        let listed = engine
+            .findings_with_rhythm()
+            .iter()
+            .filter(|(f, _)| {
+                a.disabled_kinds
+                    .iter()
+                    .any(|k: &AnomalyKind| k.label() == f.kind.label())
+            })
+            .count();
+        if listed > 0 {
+            out.push(format!(
+                "{listed} finding{} of a switched-off kind stay{} listed (marked `kindDisabled`); only new findings are left out.",
+                if listed == 1 { "" } else { "s" },
+                if listed == 1 { "s" } else { "" },
+            ));
+        }
+    }
+    out
 }
 
 /// REQ: DNS-014, OBS-022 — plans a write to a one-of section (see [`singleton_change`]).
@@ -8434,6 +8617,10 @@ fn plan_singleton(
                 "Filter download and limit settings take effect on the next list refresh (or after a restart)."
                     .into(),
             );
+        }
+        // REQ: OBS-047 — what the answer should not leave to be guessed.
+        if w.kind == ManagedKind::AnomalySettings {
+            warnings.extend(anomaly_settings_warnings(src, &change.merged));
         }
     }
     let (recent_queries, mut impact) =
@@ -9486,6 +9673,24 @@ fn plan_override(
                     "zone `file` can only be set in the configuration file",
                 ));
             }
+            // REQ: DNS-023, API-002 — a zone that takes names from Kubernetes is set in the
+            // configuration file: a write would replace the whole zone and drop that table.
+            let in_file = file
+                .zone
+                .iter()
+                .any(|u| u.name() == name && u.kubernetes.is_some());
+            let overridden = entries.zones.iter().any(|(n, _)| *n == name);
+            if w.body
+                .as_ref()
+                .is_some_and(|b| b.get("kubernetes").is_some_and(|v| !v.is_null()))
+                || (in_file && (w.body.is_some() || !overridden))
+            {
+                return Err(Problem::new(
+                    Code::InvalidConfig,
+                    "this zone takes names from Kubernetes and is set in the configuration file",
+                )
+                .hint("Edit the `[[zone]]` and its `[zone.kubernetes]` table in the file."));
+            }
             override_step(
                 &name,
                 w.body.as_ref(),
@@ -10456,7 +10661,20 @@ fn singleton_in_git(
         Some(a) if set => {
             let mut root = toml::Table::new();
             if let Ok(toml::Value::Table(t)) = toml::Value::try_from(a) {
-                root.insert(section.to_owned(), toml::Value::Table(t));
+                // REQ: OBS-047 — a nested section (`telemetry.anomaly`, `cluster.rollout`) is its
+                // parts' tables inside one another, not one table named with a dot.
+                let mut table = t;
+                let mut parts: Vec<&str> = section.split('.').collect();
+                while parts.len() > 1 {
+                    let last = parts.pop().unwrap_or_default();
+                    let mut outer = toml::Table::new();
+                    outer.insert(last.to_owned(), toml::Value::Table(table));
+                    table = outer;
+                }
+                root.insert(
+                    parts.first().copied().unwrap_or(section).to_owned(),
+                    toml::Value::Table(table),
+                );
             }
             format!("{head}{}", toml::to_string(&root).unwrap_or_default())
         }
@@ -10530,6 +10748,7 @@ fn keep_in_git(
         ManagedKind::ClientsSettings => "clients",
         ManagedKind::FilterSettings => "filter",
         ManagedKind::KubernetesSettings => "kubernetes",
+        ManagedKind::AnomalySettings => "telemetry.anomaly",
     };
     let head = "# Add to the configuration in Git (with the Helm chart: under `config:`).\n";
     // REQ: FLT-017 — a map rule: `[[kubernetes.map]]`, or a label on the namespace or pod.
@@ -10606,6 +10825,7 @@ fn keep_in_git(
             | ManagedKind::ClientsSettings
             | ManagedKind::FilterSettings
             | ManagedKind::KubernetesSettings
+            | ManagedKind::AnomalySettings
     ) {
         return singleton_in_git(head, section, body.is_some(), after);
     }
@@ -11124,6 +11344,42 @@ mod keep_in_git_tests {
         assert!(gone.starts_with("# Remove the [[list]] `ads`"), "{gone}");
         let back = keep_in_git(ManagedKind::List, "ads", None, Some(&serde_json::json!({})));
         assert!(back.contains("Nothing to change in Git"), "{back}");
+    }
+
+    /// REQ: OBS-047 — on a node whose configuration comes from Git, the answer to a write of the
+    /// anomaly detector settings gives the keys to add under `[telemetry.anomaly]`, and a removal
+    /// says nothing is to change there.
+    #[test]
+    fn obs_047_the_git_text_names_the_telemetry_anomaly_keys() {
+        let body = serde_json::json!({ "disabled_kinds": ["drift"], "volume_floor": 500 });
+        let text = keep_in_git(
+            ManagedKind::AnomalySettings,
+            "default",
+            Some(&body),
+            Some(&body),
+        );
+        let doc: toml::Table = text.parse().unwrap();
+        let section = doc["telemetry"]["anomaly"].as_table().unwrap();
+        assert_eq!(section["volume_floor"].as_integer(), Some(500));
+        assert_eq!(section["disabled_kinds"].as_array().unwrap().len(), 1);
+        let gone = keep_in_git(ManagedKind::AnomalySettings, "default", None, Some(&body));
+        assert!(gone.contains("Nothing to change in Git"), "{gone}");
+    }
+
+    /// REQ: DNS-014, OBS-047 — the text for staged-rollout settings names the nested table
+    /// `[cluster.rollout]` (it named a table called `"cluster.rollout"`, which no configuration
+    /// reads, before the nested sections were written as nested tables).
+    #[test]
+    fn dns_014_the_git_text_for_rollout_names_cluster_rollout() {
+        let body = serde_json::json!({ "bake_secs": 120 });
+        let text = keep_in_git(ManagedKind::Rollout, "default", Some(&body), Some(&body));
+        let doc: toml::Table = text.parse().unwrap();
+        assert_eq!(doc.len(), 1, "{text}");
+        assert_eq!(
+            doc["cluster"]["rollout"]["bake_secs"].as_integer(),
+            Some(120),
+            "{text}"
+        );
     }
 }
 
@@ -12251,3 +12507,9 @@ mod credentials_tests;
 #[cfg(test)]
 #[path = "api_backend_failover_test_tests.rs"]
 mod failover_test_tests;
+
+// REQ: FLT-018, OBS-048 (ADR-308) — a short rule from the query log's form is kept or ended by id,
+// and Explain names the quick rule that decides, through the real routes.
+#[cfg(test)]
+#[path = "api_backend_quick_rule_tests.rs"]
+mod quick_rule_tests;

@@ -616,10 +616,14 @@ async fn ups_011_doh_get() {
 /// A server config from the crypto provider the build selects; with `classic_only` its provider
 /// offers X25519 and nothing else, as a server without ML-KEM does.
 fn default_acceptor(c: &Cert, classic_only: bool) -> tokio_rustls::TlsAcceptor {
-    let usual = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![c.der.clone()], c.key.clone_key())
-        .unwrap();
+    let usual = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![c.der.clone()], c.key.clone_key())
+    .unwrap();
     let cfg = if classic_only {
         let mut provider = (**usual.crypto_provider()).clone();
         provider

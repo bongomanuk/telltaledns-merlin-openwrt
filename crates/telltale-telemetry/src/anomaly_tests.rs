@@ -118,8 +118,12 @@ fn hour_events(rng: &mut Rng, day: u64, h: u64, inject: bool) -> Vec<(u64, u8, S
 }
 
 fn run(inject: bool) -> Engine {
+    run_with(Settings::default(), inject)
+}
+
+fn run_with(settings: Settings, inject: bool) -> Engine {
     let mut rng = Rng(0x7e11_7a1e);
-    let mut e = Engine::new(Settings::default());
+    let mut e = Engine::new(settings);
     for day in 0..14 {
         for h in 0..24 {
             for (ts, dev, name) in hour_events(&mut rng, day, h, inject) {
@@ -1579,4 +1583,495 @@ fn obs_009_a_kept_sample_is_recognised_for_any_name() {
         }
     }
     assert!(same > 0, "some pairs have the same sample");
+}
+
+// ---- REQ: OBS-047 (ADR-305) — a switch per kind and a volume floor ----------------------------
+
+/// Settings with the given kinds switched off and a floor.
+fn off(kinds: &[Kind], floor: u32) -> Settings {
+    Settings {
+        disabled: Kind::mask(kinds),
+        volume_floor: floor,
+        ..Settings::default()
+    }
+}
+
+/// One scenario: what it needs of the settings, then the engine after it. Together they raise all
+/// eight kinds.
+type Scenario = fn(Settings) -> Engine;
+
+fn sc_fixture(s: Settings) -> Engine {
+    run_with(s, true) // domain_volume, drift, beacon
+}
+
+fn sc_storm(s: Settings) -> Engine {
+    let mut e = Engine::new(s);
+    let t = DAY0 + 600;
+    storm(&mut e, 1, t);
+    close(&mut e, t);
+    e
+}
+
+fn sc_sweep(s: Settings) -> Engine {
+    let mut e = Engine::new(s);
+    private_sweep(&mut e, ip(1), DAY0 + 600);
+    close(&mut e, DAY0 + 600);
+    e
+}
+
+fn sc_dga(s: Settings) -> Engine {
+    let mut e = Engine::new(Settings {
+        learning_days: 1,
+        ..s
+    });
+    e.observe(DAY0 + 10, ip(7), &wire("www.google.com"));
+    let t = DAY0 + 2 * 86_400;
+    e.observe(t, ip(7), &wire("cdn.netflix.com"));
+    for (i, d) in ["xjwqkzpvb.com", "qwhdkzlmpx.net", "a8f3k2j9x1.org"]
+        .iter()
+        .enumerate()
+    {
+        e.observe(t + 60 * (i as u64 + 1), ip(7), &wire(d));
+    }
+    e.observe(t + 3600, ip(7), &wire("www.google.com"));
+    e
+}
+
+/// A 2.4 s loop on one name, plus the odd browser query, from `from_us` to `to_us`.
+fn chatty_hours(e: &mut Engine, from_us: u64, to_us: u64, rng: &mut Rng) -> u64 {
+    let mut t = from_us;
+    while t < to_us {
+        e.observe_query(t, ip(PHONE), &wire("time.pool.ntp.org"), Some(0));
+        if rng.below(8) == 0 {
+            e.observe_query(t + 1, ip(PHONE), &wire("www.example.com"), Some(0));
+        }
+        t += 2_400_000 + rng.below(200_001);
+    }
+    t
+}
+
+fn sc_chatty(s: Settings) -> Engine {
+    let mut e = Engine::new(Settings {
+        learning_days: 0,
+        ..s
+    });
+    let start_us = (DAY0 + 3 * 3600) * 1_000_000;
+    let mut rng = Rng(11);
+    let t = chatty_hours(&mut e, start_us, start_us + 2 * 3_600_000_000, &mut rng);
+    let back = t + 5_400_000_000;
+    chatty_hours(&mut e, back, back + 3_600_000_000, &mut rng);
+    e.observe_query(back + 7_300_000_000, ip(TV), &wire("x.example"), Some(0));
+    e
+}
+
+/// A device that asks `base_domain` times an hour for `vendor.example` and `base_other` times for
+/// eight other names, for four days (the first is its learning day), then one hour with
+/// `spike_domain` and `spike_other` queries. The hour after it closes the spike's hour.
+fn spike_run(
+    s: Settings,
+    base_domain: u32,
+    base_other: u32,
+    spike_domain: u32,
+    spike_other: u32,
+) -> Engine {
+    let mut e = Engine::new(Settings {
+        learning_days: 1,
+        ..s
+    });
+    let mut rng = Rng(0x5eed_0237);
+    let spike_hour = 4 * 24 + 10;
+    for hour in 0..=spike_hour + 1 {
+        let (d, o) = match hour {
+            h if h == spike_hour => (spike_domain, spike_other),
+            h if h > spike_hour => (0, 1),
+            _ => (base_domain, base_other),
+        };
+        let start = DAY0 + hour * 3600;
+        let mut ev = Vec::new();
+        for _ in 0..d {
+            ev.push((start + rng.below(3600), "cdn.vendor.example".to_owned()));
+        }
+        for i in 0..o {
+            ev.push((start + rng.below(3600), format!("h.o{}.example", i % 8)));
+        }
+        ev.sort();
+        for (ts, name) in ev {
+            e.observe(ts, ip(PHONE), &wire(&name));
+        }
+    }
+    e
+}
+
+fn sc_rate(s: Settings) -> Engine {
+    spike_run(s, 0, 20, 0, 900)
+}
+
+const SCENARIOS: [(&str, Scenario); 6] = [
+    ("fixture", sc_fixture),
+    ("storm", sc_storm),
+    ("sweep", sc_sweep),
+    ("dga", sc_dga),
+    ("chatty", sc_chatty),
+    ("rate", sc_rate),
+];
+
+fn total(e: &Engine, k: Kind) -> u64 {
+    e.total.get(&k).copied().unwrap_or(0)
+}
+
+/// REQ: OBS-047 — the settings are not part of the saved state: a default engine saves no new key,
+/// an engine with a kind off saves the same form, and what is read back has the defaults (the
+/// configuration sets them at every start).
+#[test]
+fn obs_047_the_saved_state_is_unchanged() {
+    let e = run_with(off(&[Kind::Beacon, Kind::Drift], 500), true);
+    let text = serde_json::to_string(&e).unwrap();
+    assert!(
+        !text.contains("disabled") && !text.contains("volume_floor"),
+        "no new key in anomaly.json"
+    );
+    let back: Engine = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        (back.settings().disabled, back.settings().volume_floor),
+        (0, 0)
+    );
+    // A file written by an engine with the defaults has the same bytes.
+    let plain = serde_json::to_string(&run(true)).unwrap();
+    let plain_back: Engine = serde_json::from_str(&plain).unwrap();
+    assert_eq!(plain_back, run(true));
+}
+
+#[test]
+fn obs_047_the_mask_has_one_bit_per_kind() {
+    let mut seen = 0u16;
+    for k in Kind::ALL {
+        let m = Kind::mask(&[k]);
+        assert_eq!(m.count_ones(), 1, "{k:?}");
+        assert_eq!(seen & m, 0, "{k:?}");
+        seen |= m;
+    }
+    assert_eq!(Kind::mask(&Kind::ALL), seen);
+    assert_eq!(Kind::mask(&[]), 0);
+    let s = off(&[Kind::Dga], 0);
+    assert!(s.kind_off(Kind::Dga) && !s.kind_off(Kind::Drift));
+}
+
+/// REQ: OBS-047 (AC2) — for each kind, a run with it switched off has exactly the findings of the
+/// all-on run less that kind's, no total for it (counted or muted), and the other totals as they
+/// were.
+#[test]
+fn obs_047_each_kind_switched_off_records_nothing_and_changes_no_other_kind() {
+    let on: Vec<Engine> = SCENARIOS
+        .iter()
+        .map(|(_, f)| f(Settings::default()))
+        .collect();
+    for k in Kind::ALL {
+        assert!(
+            on.iter().any(|e| e.findings().iter().any(|f| f.kind == k)),
+            "the scenarios never raise {k:?}"
+        );
+    }
+    for k in Kind::ALL {
+        for ((name, f), base) in SCENARIOS.iter().zip(&on) {
+            let e = f(off(&[k], 0));
+            let want: Vec<&Finding> = base.findings().iter().filter(|g| g.kind != k).collect();
+            let got: Vec<&Finding> = e.findings().iter().collect();
+            assert_eq!(got, want, "{k:?} off, scenario {name}");
+            assert_eq!(total(&e, k), 0, "{k:?} off, scenario {name}");
+            assert_eq!(
+                e.total_muted.get(&k).copied().unwrap_or(0),
+                0,
+                "{k:?} off, scenario {name}"
+            );
+            for o in Kind::ALL.into_iter().filter(|o| *o != k) {
+                assert_eq!(total(&e, o), total(base, o), "{o:?}, {k:?} off, {name}");
+            }
+        }
+    }
+    // All eight off: nothing at all, and the engine still learns.
+    for ((name, f), base) in SCENARIOS.iter().zip(&on) {
+        let e = f(off(&Kind::ALL, 0));
+        assert!(e.findings().is_empty(), "{name}");
+        assert!(e.total.is_empty() && e.total_muted.is_empty(), "{name}");
+        assert_eq!(e.clients(), base.clients(), "{name}");
+    }
+}
+
+/// REQ: OBS-047 (AC3) — a floor removes the volume findings under it and nothing else: what is
+/// left is the floor-0 run's list, in the same order, with the same text.
+#[test]
+fn obs_047_a_floor_only_removes_findings() {
+    let mut removed = 0;
+    for (name, f) in SCENARIOS {
+        let base = f(Settings::default());
+        for floor in [0, 250, 500, 1000, 5000, 65_535] {
+            let e = f(off(&[], floor));
+            let want: Vec<&Finding> = base
+                .findings()
+                .iter()
+                .filter(|g| {
+                    !matches!(g.kind, Kind::RateSpike | Kind::DomainVolume)
+                        || g.observed >= f64::from(floor)
+                })
+                .collect();
+            let got: Vec<&Finding> = e.findings().iter().collect();
+            assert_eq!(got, want, "floor {floor}, scenario {name}");
+            removed += base.findings().len() - got.len();
+        }
+    }
+    assert!(
+        removed >= 3,
+        "the floors removed {removed} findings: too few to prove anything"
+    );
+}
+
+/// REQ: OBS-047 (AC3) — the reporter's case: a baseline of 2 queries an hour (about 2 +- 10, a
+/// threshold of 62), then 450 queries. The built-in minimum of 300 lets it through; a floor of
+/// 500 doesn't, while a floor equal to the count keeps it.
+#[test]
+fn obs_047_a_spike_below_the_floor_is_not_raised_even_above_the_threshold() {
+    let rate = |spike: u32, floor: u32| {
+        let e = spike_run(off(&[], floor), 0, 2, 0, spike);
+        let found: Vec<&Finding> = e
+            .findings()
+            .iter()
+            .filter(|f| f.kind == Kind::RateSpike)
+            .collect();
+        for f in &found {
+            assert!(f.observed > f.threshold, "{f:?}");
+        }
+        found.len()
+    };
+    assert_eq!(rate(450, 0), 1, "above the threshold and the built-in 300");
+    assert_eq!(rate(450, 500), 0);
+    assert_eq!(rate(450, 450), 1);
+    assert_eq!(rate(500, 500), 1, "a count equal to the floor is kept");
+    assert_eq!(rate(500, 501), 0);
+    // The same for a domain: a device that asks 10 times an hour for one name.
+    let domain = |spike: u32, floor: u32| {
+        let e = spike_run(off(&[], floor), 10, 0, spike, 0);
+        e.findings()
+            .iter()
+            .filter(|f| f.kind == Kind::DomainVolume)
+            .count()
+    };
+    assert_eq!(domain(450, 0), 1);
+    assert_eq!(domain(450, 500), 0);
+    assert_eq!(domain(500, 500), 1);
+}
+
+/// REQ: OBS-047 (AC3) — a floor below the built-in minimums changes nothing: 299 queries are not a
+/// rate spike and 199 are not a domain volume finding, with a floor of 100 or none; 300 and 200
+/// are.
+#[test]
+fn obs_047_the_floor_never_lowers_a_built_in_minimum() {
+    for floor in [0, 1, 100, 199] {
+        let count = |spike: u32, domain: bool, kind: Kind| {
+            let e = if domain {
+                spike_run(off(&[], floor), 10, 0, spike, 0)
+            } else {
+                spike_run(off(&[], floor), 0, 2, 0, spike)
+            };
+            e.findings().iter().filter(|f| f.kind == kind).count()
+        };
+        assert_eq!(count(299, false, Kind::RateSpike), 0, "floor {floor}");
+        assert_eq!(count(300, false, Kind::RateSpike), 1, "floor {floor}");
+        assert_eq!(count(199, true, Kind::DomainVolume), 0, "floor {floor}");
+        assert_eq!(count(200, true, Kind::DomainVolume), 1, "floor {floor}");
+    }
+    // The effective minimum is the larger one: 250 keeps a domain at 250 and still wants 300 of a rate.
+    let e = spike_run(off(&[], 250), 10, 0, 250, 0);
+    assert_eq!(e.findings().len(), 1);
+    let e = spike_run(off(&[], 250), 0, 2, 0, 299);
+    assert_eq!(e.findings(), &[] as &[Finding]);
+}
+
+/// REQ: OBS-047 (AC3) — what a floor does not do: an hour of 700 queries, 480 of them to one
+/// domain, is one domain finding with no floor. With a floor of 500 the domain finding (480) is
+/// dropped, and the rate spike stays suppressed because that domain explains it: nothing is raised
+/// although 700 is above the floor. The same when `domain_volume` is switched off.
+#[test]
+fn obs_047_a_domain_below_the_floor_still_explains_its_rate_spike() {
+    let got = |s: Settings| kinds(&spike_run(s, 10, 10, 480, 220));
+    assert_eq!(got(Settings::default()), ["domain_volume"]);
+    assert_eq!(got(off(&[], 500)), Vec::<&str>::new());
+    assert_eq!(got(off(&[Kind::DomainVolume], 0)), Vec::<&str>::new());
+    // Switching off the rate spike leaves the domain finding.
+    assert_eq!(got(off(&[Kind::RateSpike], 0)), ["domain_volume"]);
+}
+
+/// What the engine has learned: everything but the findings, the totals, and the two kinds' own
+/// "already reported" state (a flag per pair and the rhythm strips kept with beacon findings).
+fn learned_state(e: &Engine) -> Engine {
+    let mut e = e.clone();
+    e.set_settings(Settings::default());
+    e.findings.clear();
+    e.total.clear();
+    e.total_muted.clear();
+    e.beacon_rhythms.clear();
+    for c in e.clients.values_mut() {
+        for t in &mut c.tracked {
+            t.reported_beacon = false;
+            t.chatty_reported = false;
+        }
+    }
+    e
+}
+
+/// REQ: OBS-047 (AC4) — baselines, learned sets, counters and dedup hours are the same with a kind
+/// off or a floor set as with everything on.
+#[test]
+fn obs_047_baselines_are_the_same_with_a_kind_off_or_a_floor() {
+    for (name, f) in SCENARIOS {
+        let base = learned_state(&f(Settings::default()));
+        for k in Kind::ALL {
+            assert_eq!(
+                learned_state(&f(off(&[k], 0))),
+                base,
+                "{k:?} off, scenario {name}"
+            );
+        }
+        for floor in [250, 500, 65_535] {
+            assert_eq!(
+                learned_state(&f(off(&[], floor))),
+                base,
+                "floor {floor}, scenario {name}"
+            );
+        }
+        assert_eq!(learned_state(&f(off(&Kind::ALL, 65_535))), base, "{name}");
+    }
+}
+
+/// REQ: OBS-047 (AC4) — a beacon that stays regular for hours while its kind is off makes no
+/// finding, no flag and no rhythm strip (the ring of strips is bounded and would otherwise lose
+/// the strips of listed findings); the same for a chatty loop.
+#[test]
+fn obs_047_a_switched_off_beacon_adds_no_rhythm_strip() {
+    let on = run(true);
+    assert_eq!(on.beacon_rhythms.len(), 1);
+    let e = run_with(off(&[Kind::Beacon], 0), true);
+    assert!(e.beacon_rhythms.is_empty(), "{:?}", e.beacon_rhythms);
+    assert!(e.findings().iter().all(|f| f.kind != Kind::Beacon));
+    assert!(
+        e.clients
+            .values()
+            .flat_map(|c| &c.tracked)
+            .all(|t| !t.reported_beacon),
+        "no flag"
+    );
+    // The loop: reported twice with the kind on, never with it off.
+    let on = sc_chatty(Settings::default());
+    assert_eq!(on.beacon_rhythms.len(), 2);
+    let e = sc_chatty(off(&[Kind::ChattyLoop], 0));
+    assert!(e.beacon_rhythms.is_empty());
+    assert!(
+        e.clients
+            .values()
+            .flat_map(|c| &c.tracked)
+            .all(|t| !t.chatty_reported)
+    );
+}
+
+/// A device that asks a few times an hour for `a.example` at random times for two days, then,
+/// from hour 48 on, also every 300 s exactly for `beacon.c2.example` (so the beacon is regular
+/// across the hour boundaries). Feeds the hours `from..to`.
+fn feed_beacon_hours(e: &mut Engine, rng: &mut Rng, from: u64, to: u64) {
+    for hour in from..to {
+        let start = DAY0 + hour * 3600;
+        let mut ev: Vec<(u64, &str)> = (0..3)
+            .map(|_| (start + rng.below(3600), "a.example"))
+            .collect();
+        if hour >= 48 {
+            ev.extend((0..12).map(|k| (start + 17 + 300 * k, "beacon.c2.example")));
+        }
+        ev.sort_unstable();
+        for (ts, name) in ev {
+            e.observe(ts, ip(CAMERA), &wire(name));
+        }
+    }
+}
+
+/// REQ: OBS-047 (AC4) — a beacon that began while its kind was off is reported, once, at the next
+/// hour's close after the kind is switched back on, if it is still regular; a run with the kind on
+/// all along reports it earlier.
+#[test]
+fn obs_047_a_beacon_that_started_while_off_is_reported_once_it_is_on() {
+    let beacons = |e: &Engine| {
+        e.findings()
+            .iter()
+            .filter(|f| f.kind == Kind::Beacon)
+            .count()
+    };
+    let settings = |s: Settings| Settings {
+        learning_days: 1,
+        ..s
+    };
+    // Control: on all along, reported when the fourth regular hour closes.
+    let mut control = Engine::new(settings(Settings::default()));
+    feed_beacon_hours(&mut control, &mut Rng(1), 0, 54);
+    assert_eq!(beacons(&control), 1, "{:#?}", control.findings());
+    // Off for the first six regular hours: nothing is reported, flagged or kept.
+    let mut rng = Rng(1);
+    let mut e = Engine::new(settings(off(&[Kind::Beacon], 0)));
+    feed_beacon_hours(&mut e, &mut rng, 0, 54);
+    assert_eq!(beacons(&e), 0, "{:#?}", e.findings());
+    assert!(e.beacon_rhythms.is_empty());
+    let pair = |e: &Engine| {
+        e.clients[&ip(CAMERA)]
+            .tracked
+            .iter()
+            .find(|t| t.domain == "c2.example")
+            .map(|t| (t.regular_hours, t.reported_beacon))
+    };
+    assert_eq!(pair(&e), Some((5, false)));
+    // On again while it is still regular: reported once, with its rhythm strip.
+    e.set_settings(settings(Settings::default()));
+    feed_beacon_hours(&mut e, &mut rng, 54, 55);
+    assert_eq!(beacons(&e), 1, "{:#?}", e.findings());
+    assert_eq!(e.beacon_rhythms.len(), 1);
+    assert_eq!(total(&e, Kind::Beacon), 1);
+    assert_eq!(pair(&e), Some((6, true)));
+    // Still regular for hours: not reported again.
+    feed_beacon_hours(&mut e, &mut rng, 55, 60);
+    assert_eq!(total(&e, Kind::Beacon), 1);
+    assert_eq!(e.beacon_rhythms.len(), 1);
+}
+
+/// REQ: OBS-047 (AC4) — a chatty loop that began while its kind was off is reported, once, when
+/// the kind is switched on while it still runs.
+#[test]
+fn obs_047_a_chatty_loop_that_started_while_off_is_reported_once_it_is_on() {
+    let mut e = Engine::new(Settings {
+        learning_days: 0,
+        ..off(&[Kind::ChattyLoop], 0)
+    });
+    let start_us = (DAY0 + 3 * 3600) * 1_000_000;
+    let mut rng = Rng(11);
+    let t = chatty_hours(&mut e, start_us, start_us + 2 * 3_600_000_000, &mut rng);
+    assert!(e.findings().iter().all(|f| f.kind != Kind::ChattyLoop));
+    assert!(e.beacon_rhythms.is_empty());
+    e.set_settings(Settings {
+        learning_days: 0,
+        ..Settings::default()
+    });
+    let end = chatty_hours(&mut e, t, t + 2 * 3_600_000_000, &mut rng);
+    e.observe_query(end + 3_700_000_000, ip(TV), &wire("x.example"), Some(0));
+    let chatty = e
+        .findings()
+        .iter()
+        .filter(|f| f.kind == Kind::ChattyLoop)
+        .count();
+    assert_eq!(chatty, 1, "{:#?}", e.findings());
+    assert_eq!(e.beacon_rhythms.len(), 1);
+}
+
+/// REQ: OBS-047 (AC4) — the same events with the same settings give the same engine, state
+/// included, and a different setting gives a different list but the same learned state.
+#[test]
+fn obs_047_replay_is_deterministic_with_the_settings() {
+    let s = || off(&[Kind::Beacon, Kind::Drift], 500);
+    let a = run_with(s(), true);
+    assert_eq!(a, run_with(s(), true));
+    assert_ne!(a.findings(), run(true).findings());
+    assert!(a.findings().iter().all(|f| f.kind == Kind::DomainVolume));
 }

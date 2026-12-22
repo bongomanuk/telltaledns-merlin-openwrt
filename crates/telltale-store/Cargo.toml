@@ -21,7 +21,7 @@ regex-automata = "0.4.18"
 rusqlite = { version = "0.44", features = ["bundled"] }
 # REQ: CLU-003 (T9.1) — the replicated identity document (already in the tree).
 serde = { version = "1.0.229", features = ["derive"] }
-telltale-telemetry = { version = "0.14.0", path = "../telltale-telemetry" }
+telltale-telemetry = { version = "0.15.0", path = "../telltale-telemetry" }
 thiserror = "2.0.21"
 # REQ: OBS-003, OBS-015 (ADR-297) - the writer thread logs its own failures (already in the tree).
 tracing = "0.1.44"

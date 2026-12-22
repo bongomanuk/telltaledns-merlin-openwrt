@@ -65,7 +65,88 @@ pub(crate) struct Explanation {
     /// client's (REQ: FLT-007, ADR-291). Not part of the explanation's text.
     #[serde(skip)]
     pub(crate) view: Option<u16>,
+    /// REQ: OBS-048 (ADR-308) — what decided the filtering step. `None` when the query is
+    /// answered before filtering (refused, special, local) and for later steps (the group's AAAA
+    /// filter, a rewrite, a route), which `summary` and `route` say as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) decided_by: Option<DecidedBy>,
+    /// REQ: OBS-048 (ADR-308) — the quick rule that decides the asked name's filtering step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) deciding_rule: Option<QuickRuleRef>,
     pub(crate) notes: Vec<String>,
+}
+
+/// REQ: OBS-048 (ADR-308) — which step of the pipeline decided the filtering of the asked name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DecidedBy {
+    /// A quick rule, allow or block, before any list.
+    QuickRule,
+    /// A block-everything schedule.
+    Schedule,
+    /// A list's `$dnsrewrite` answer.
+    ListRewrite,
+    /// The first enabled list rule that matches.
+    List,
+    /// A list rule matches but blocking is paused: nothing decides.
+    Paused,
+    /// No rule applies.
+    #[serde(rename = "none")]
+    NoRule,
+}
+
+impl DecidedBy {
+    /// The API's text for it.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::QuickRule => "quick_rule",
+            Self::Schedule => "schedule",
+            Self::ListRewrite => "list_rewrite",
+            Self::List => "list",
+            Self::Paused => "paused",
+            Self::NoRule => "none",
+        }
+    }
+}
+
+/// REQ: OBS-048 (ADR-308) — whether the winning list rule `r` matches but is superseded by an
+/// earlier step (`by`): a quick rule or a schedule decides before the lists; a rewrite list
+/// supersedes the other rules of its list (a winning modifier rule is a candidate for the
+/// rewriting rule itself, so it is not marked: the conservative choice); with blocking paused the
+/// match does not apply. `winner` itself is never changed.
+pub(crate) fn overridden(
+    by: Option<DecidedBy>,
+    r: &telltale_filter::explain::ExplainedRule,
+) -> bool {
+    use telltale_filter::explain::RuleKind;
+    r.winner
+        && match by {
+            Some(DecidedBy::QuickRule | DecidedBy::Schedule | DecidedBy::Paused) => true,
+            Some(DecidedBy::ListRewrite) => r.kind != RuleKind::Modifier,
+            Some(DecidedBy::List | DecidedBy::NoRule) | None => false,
+        }
+}
+
+/// REQ: OBS-048 (ADR-308) — a quick rule as the policy holds it, for what an explanation says.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct QuickRuleRef {
+    pub(crate) id: String,
+    pub(crate) allow: bool,
+    pub(crate) domain: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) note: Option<String>,
+    /// Device names, addresses and groups it applies to, as written; empty: everyone.
+    pub(crate) targets: Vec<String>,
+    /// Unix seconds; it stops applying then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) expires: Option<i64>,
+}
+
+/// A quick rule's verdict for a name: allow or block, the rule, and the text explanations use.
+pub(crate) struct QuickDecision {
+    pub(crate) allow: bool,
+    pub(crate) rule: QuickRuleRef,
+    pub(crate) desc: String,
 }
 
 /// REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — what happens to one name a cached answer
@@ -417,6 +498,8 @@ fn explain_steps(
         chain: Vec::new(),
         chain_note: None,
         view: None,
+        decided_by: None,
+        deciding_rule: None,
         notes: Vec::new(),
     };
     // REQ: FLT-005 (ADR-220) — the answer says whose groups it gives.
@@ -527,7 +610,10 @@ fn explain_steps(
         clients,
         st.pause,
     );
-    if let Some((allow, desc)) = quick {
+    if let Some(QuickDecision { allow, rule, desc }) = quick {
+        // REQ: OBS-048 (ADR-308) — the quick rule decides this step, allow or block.
+        e.decided_by = Some(DecidedBy::QuickRule);
+        e.deciding_rule = Some(rule);
         if allow {
             e.outcome = Outcome::Allowed;
             e.summary =
@@ -811,7 +897,7 @@ fn walk_chain(
         let wire_name = target.as_wire();
         // REQ: FLT-005 (ADR-067) — quick rules decide CNAME targets too, before the lists.
         if !cx.policy.quick.is_empty()
-            && let Some((allow, desc)) = quick_decision(
+            && let Some(QuickDecision { allow, desc, .. }) = quick_decision(
                 cx.policy, wire_name, cx.ident, cx.client, cx.clients, cx.pause,
             )
         {
@@ -980,7 +1066,7 @@ fn quick_decision(
     client: IpAddr,
     clients: &ClientTable,
     pause: &Pause,
-) -> Option<(bool, String)> {
+) -> Option<QuickDecision> {
     use std::fmt::Write as _;
     let now = unix_now();
     let m = policy.quick.decide(
@@ -1002,7 +1088,18 @@ fn quick_decision(
         let left = at - i64::try_from(now).unwrap_or(0);
         let _ = write!(desc, ", ends in {} min", (left + 59) / 60);
     }
-    Some((m.allow, desc))
+    Some(QuickDecision {
+        allow: m.allow,
+        rule: QuickRuleRef {
+            id: r.id.to_string(),
+            allow: r.allow,
+            domain: r.domain.to_string(),
+            note: r.note.as_deref().map(str::to_owned),
+            targets: r.targets.iter().map(ToString::to_string).collect(),
+            expires: r.expires,
+        },
+        desc,
+    })
 }
 
 /// REQ: FLT-010 — why a block-everything schedule blocks the client's group right now, unless
@@ -1070,7 +1167,7 @@ fn explain_chased(
     let wire = target.as_wire();
     let mut blocked: Option<String> = None;
     let quick = quick_decision(cx.policy, wire, cx.ident, cx.client, cx.clients, cx.pause);
-    match quick {
+    match quick.map(|q| (q.allow, q.desc)) {
         Some((true, desc)) if hidden.is_none() => e
             .notes
             .push(format!("{t} is allowed by a quick rule ({desc})")),
@@ -1152,6 +1249,8 @@ fn schedule_block(
         return false;
     };
     e.outcome = Outcome::Blocked;
+    // REQ: OBS-048 (ADR-308)
+    e.decided_by = Some(DecidedBy::Schedule);
     e.summary = format!(
         "{reason} for group {}: answered {}",
         group.name,
@@ -1198,6 +1297,8 @@ fn list_rewrite_step(
         .and_then(|s| s.list_name(list))
         .unwrap_or("?");
     let by = format!("by a $dnsrewrite rule in list {list}, before blocking");
+    // REQ: OBS-048 (ADR-308)
+    e.decided_by = Some(DecidedBy::ListRewrite);
     match rewrite {
         ListRewrite::Rcode(rc) => {
             e.outcome = Outcome::Local;
@@ -1309,17 +1410,24 @@ pub(crate) fn answered_early(
             }
             // REQ: DNS-018 — an authoritative zone this client's groups see answers before
             // any filtering (the pipeline's `zone_hit`).
-            if let Some(z) = policy.zones.iter().find(|z| {
-                q.qname.is_subdomain_of(&z.apex)
-                    && (z.groups.is_empty() || z.groups.iter().any(|g| groups.contains(g)))
-            }) {
-                return Err((
-                    Outcome::Local,
-                    format!(
+            if let Some(z) = policy.zone_for(&q.qname, groups) {
+                // REQ: DNS-023 (ADR-306) — fixed sentences, no object names.
+                let state = z.state(&q.qname);
+                let text = match (state, &z.live) {
+                    (crate::pipeline::ZoneState::NotReady, _) => format!(
+                        "the authoritative zone {} has not received its Kubernetes names yet: a name it does not hold gets SERVFAIL",
+                        z.apex.display()
+                    ),
+                    (_, Some(slot)) if slot.is_cluster_name(&q.qname) => format!(
+                        "answered from the authoritative zone {}: a name taken from Kubernetes routes (local data, never filtered)",
+                        z.apex.display()
+                    ),
+                    _ => format!(
                         "answered from the authoritative zone {} (local data, never filtered)",
                         z.apex.display()
                     ),
-                ));
+                };
+                return Err((Outcome::Local, text));
             }
             return Ok(special);
         }
@@ -1345,6 +1453,7 @@ fn decide(
     }
     match (winner, e.paused_until) {
         (Some((Tier::ImportantBlock | Tier::Block, list)), None) => {
+            e.decided_by = Some(DecidedBy::List);
             e.outcome = Outcome::Blocked;
             e.summary = format!(
                 "blocked by list {list} for group {}: answered {}",
@@ -1360,16 +1469,19 @@ fn decide(
             return true;
         }
         (Some((_, list)), None) => {
+            e.decided_by = Some(DecidedBy::List);
             e.outcome = Outcome::Allowed;
             e.summary = format!("allowed by list {list}; resolved normally");
         }
         (Some(_), Some(_)) => {
+            e.decided_by = Some(DecidedBy::Paused);
             e.summary = format!(
                 "a rule matches, but blocking is paused for group {}; resolved normally",
                 group.name
             );
         }
         (None, _) => {
+            e.decided_by = Some(DecidedBy::NoRule);
             e.summary = "no rule applies; resolved normally".into();
         }
     }
@@ -1488,6 +1600,21 @@ fn render(
             until.saturating_sub(unix_now())
         )?;
     }
+    // REQ: OBS-048 (ADR-308) — a quick rule that decides is a starred line of its own.
+    if let Some(q) = &e.deciding_rule {
+        let who = if q.targets.is_empty() {
+            "everyone".to_owned()
+        } else {
+            q.targets.join(", ")
+        };
+        writeln!(
+            out,
+            "quick    * {} {} for {who} ({}), decides before the lists",
+            if q.allow { "allow" } else { "block" },
+            q.domain,
+            q.note.as_deref().unwrap_or(&q.id)
+        )?;
+    }
     if let Some(f) = &e.filter {
         match (f.snapshot, f.rules.is_empty()) {
             (Some(v), true) => writeln!(out, "rules    none match (snapshot {v})")?,
@@ -1495,10 +1622,12 @@ fn render(
                 let v = v.map_or_else(String::new, |v| format!("snapshot {v}, "));
                 writeln!(
                     out,
-                    "rules    {v}in precedence order (* decides, - list not used by this client, ~ shadow list: counted, never blocks)"
+                    "rules    {v}in precedence order (* decides, = overridden: matches but is not applied, - list not used by this client, ~ shadow list: counted, never blocks)"
                 )?;
                 for r in &f.rules {
-                    let mark = if r.winner {
+                    let mark = if overridden(e.decided_by, r) {
+                        "="
+                    } else if r.winner {
                         "*"
                     } else if shadow.contains(&r.list.as_str()) {
                         // REQ: OBS-018 — what the list would do, not what it does.

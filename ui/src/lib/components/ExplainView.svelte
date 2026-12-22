@@ -9,16 +9,10 @@
   import T from '../i18n/T.svelte';
   const { t } = tr('explainView');
 
-  // REQ: FLT-005, FLT-007 (ADR-245, ADR-291) — `allow` is given where the caller may make rules (the query log's
-  // drawer): a blocked name the answer points to gets "Allow {name} for everyone", a global quick allow of that name,
-  // with its state and Undo kept by the page, keyed by the name.
-  let {
-    x,
-    allow,
-  }: {
-    x: S['Explanation'];
-    allow?: { busy: Record<string, boolean>; done: Record<string, string>; run: (domain: string) => void; undo: (domain: string, id: string) => void };
-  } = $props();
+  // REQ: FLT-005, FLT-007, FLT-018 (ADR-245, ADR-291, ADR-308) — `onallow` is given where the caller may make rules (the
+  // query log's drawer): a blocked name the answer points to gets "Allow {name}…", which opens the quick rule form for that
+  // name (the page's form: who and how long are chosen there), and writes nothing itself.
+  let { x, onallow }: { x: S['Explanation']; onallow?: (domain: string) => void } = $props();
 
   const tierLabel: Record<string, string> = {
     important_allow: t('allow (important)'),
@@ -56,11 +50,11 @@
     resolved: t('no rule applies'),
     not_checked: t('not checked'),
   };
-  const allowedRule = (domain: string) => allow?.done[domain];
-  function undoAllow(domain: string) {
-    const id = allow?.done[domain];
-    if (id) allow?.undo(domain, id);
-  }
+  // REQ: OBS-048 (ADR-308) — the quick rule that decides the asked name is the starred row, above the lists it overrides.
+  const q = $derived(x.decidingRule);
+  const qWho = $derived(q ? (q.targets.length ? q.targets.join(', ') : t('everyone')) : '');
+  const qEnds = $derived(q?.expires ? dateTime(Date.parse(q.expires) / 1000) : t('never'));
+  const qMade = $derived(q?.created ? dateTime(Date.parse(q.created) / 1000) : '–');
   const chainBlocked = $derived(x.chain?.some((h) => h.outcome === 'blocked') ?? false);
   const showChain = $derived(!!x.chain?.length || (!!x.chainNote && (x.outcome === 'resolved' || x.outcome === 'allowed')));
 
@@ -104,7 +98,7 @@
   </div>
 
   <section class="card" data-testid="explain-flow">
-    <FlowDiagram highlight={path} device={x.client.device ?? x.client.ip} name={x.name} {detail} own={ownServers} />
+    <FlowDiagram highlight={path} device={x.client.device ?? x.client.ip} name={x.name} {detail} own={ownServers} group={path === 'upstream' && x.route && !ownServers ? x.route.group : ''} />
   </section>
 
   <section class="card">
@@ -136,6 +130,19 @@
 
   <section class="card">
     <h3>{t('Matching rules')}</h3>
+    {#if q}
+      <ul class="rules" data-testid="explain-deciding-rule">
+        <li class="winner">
+          <div class="row">
+            <span class="mark">★</span>
+            <span class="badge {q.action === 'allow' ? 'ok' : 'bad'}">{own(tierLabel, q.action) ?? q.action}</span>
+            <strong>{q.note || q.domain}</strong>
+            <a href="#/rules">{t('Quick rules')}</a>
+          </div>
+          <div class="muted small">{t('quick rule for {who}, made {made}, ends {ends}', { who: qWho, made: qMade, ends: qEnds })}</div>
+        </li>
+      </ul>
+    {/if}
     {#if !x.filter && ['local', 'special', 'refused'].includes(x.outcome)}
       <p class="muted">{t('Not checked: this query is answered before filtering.')}</p>
     {:else if !x.filter}
@@ -143,12 +150,13 @@
     {:else if x.filter.rules.length === 0}
       <p class="muted">{t('No list has a rule for this name (snapshot {snapshot}).', { snapshot: x.filter.snapshot ?? '–' })}</p>
     {:else}
-      <p class="muted small">{t("Snapshot {snapshot}, in precedence order. ★ decides; dimmed lists aren't used by this client.", { snapshot: x.filter.snapshot ?? '–' })}</p>
+      <p class="muted small">{t("Snapshot {snapshot}, in precedence order. ★ decides; dimmed rules are overridden, or their list isn't used by this client.", { snapshot: x.filter.snapshot ?? '–' })}</p>
       <ul class="rules">
         {#each x.filter.rules as r, i (i)}
-          <li class:winner={r.winner} class:off={!r.enabled}>
+          <li class:winner={r.winner && !r.overridden} class:off={!r.enabled || r.overridden}>
             <div class="row">
-              <span class="mark">{r.winner ? '★' : ''}</span>
+              <span class="mark">{r.winner && !r.overridden ? '★' : ''}</span>
+              {#if r.overridden}<span class="badge info" title={x.summary} data-testid="explain-overridden">{t('overridden')}</span>{/if}
               <span class="badge {r.tier.includes('allow') ? 'ok' : 'bad'}">{own(tierLabel, r.tier) ?? r.tier}</span>
               <strong>{r.list}</strong>
               <!-- REQ: OBS-018 — a shadow list's rule is counted, never enforced. -->
@@ -196,15 +204,9 @@
                 <span class="mono" translate="no">{h.name} → {h.target}</span>
                 {#if h.outcome === 'blocked' && h.rule === 'quick'}
                   <a href="#/rules">{t('Quick rules')}</a>
-                {:else if h.outcome === 'blocked' && allow && !h.target.includes('\\')}
+                {:else if h.outcome === 'blocked' && onallow && !h.target.includes('\\')}
                   <!-- A name written with an escape (a backslash) is shown as it is, but is not sent as a rule's domain. -->
-                  {#if allowedRule(h.target)}
-                    <span class="badge ok" data-testid="chain-allowed">{t('Allowed')}</span>
-                    <button type="button" class="link" aria-label={t('Undo allowing {name}', { name: h.target })} onclick={() => undoAllow(h.target)}>{t('Undo')}</button>
-                    <span class="muted small" data-testid="chain-allowed-hint">{t('Explain again to see the new result')}</span>
-                  {:else}
-                    <button type="button" class="small" data-testid="chain-allow" disabled={!!allow.busy[h.target]} onclick={() => allow?.run(h.target)}>{allow.busy[h.target] ? t('Allowing…') : t('Allow {name} for everyone', { name: h.target })}</button>
-                  {/if}
+                  <button type="button" class="small" data-testid="chain-allow" onclick={() => onallow?.(h.target)}>{t('Allow {name}…', { name: h.target })}</button>
                 {/if}
               </div>
               {#if h.list || h.note}

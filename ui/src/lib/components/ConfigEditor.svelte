@@ -107,7 +107,7 @@
     layout = 'card',
     quiet = false,
   }: {
-    kind: 'upstream' | 'upstream_group' | 'list' | 'group' | 'alert_destination' | 'alert_rule' | 'alerts_settings' | 'schedule' | 'ratelimit' | 'exclusions' | 'simulate' | 'reverse_dns' | 'rollout' | 'router' | 'listen_interfaces' | 'outbound_proxy' | 'kubernetes_map' | 'dnssec' | 'special' | 'slo' | 'upstream_check' | 'local' | 'identify' | 'zone' | 'access' | 'agents' | 'updates' | 'probe' | 'drill' | 'clients_settings' | 'filter_settings' | 'kubernetes_settings' | 'telemetry_sink';
+    kind: 'upstream' | 'upstream_group' | 'list' | 'group' | 'alert_destination' | 'alert_rule' | 'alerts_settings' | 'schedule' | 'ratelimit' | 'exclusions' | 'simulate' | 'reverse_dns' | 'rollout' | 'router' | 'listen_interfaces' | 'outbound_proxy' | 'kubernetes_map' | 'dnssec' | 'special' | 'slo' | 'upstream_check' | 'local' | 'identify' | 'zone' | 'access' | 'agents' | 'updates' | 'probe' | 'drill' | 'clients_settings' | 'filter_settings' | 'kubernetes_settings' | 'anomaly_settings' | 'telemetry_sink';
     path: EntryPath;
     title: string;
     noun: string;

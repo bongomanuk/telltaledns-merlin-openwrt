@@ -139,9 +139,20 @@ PY
 }
 # REQ: FLT-017 — Kubernetes workloads: the primary watches a fixture file (the test hook: no
 # API server), every node takes its table.
+# REQ: DNS-023 — and Gateway API names: the fixture also lists a Gateway and a route.
 cat >> "$E/p.toml" <<EOF
 [kubernetes]
 enabled = true
+[kubernetes.gateway_api]
+enabled = true
+[[zone]]
+name = "gw.p.test"
+[zone.kubernetes]
+gateway_classes = ["e2e"]
+[[zone.record]]
+name = "static.gw.p.test"
+type = "A"
+value = "10.0.0.77"
 EOF
 k8s_pods() { # pod-name:ip ... -> the fixture (one Deployment per pod, in namespace e2e)
   python3 - "$@" > "$E/k8s.json.tmp" <<'PY'
@@ -153,7 +164,18 @@ for arg in sys.argv[1:]:
                                "labels": {"pod-template-hash": "6c9f7b"},
                                "ownerReferences": [{"kind": "ReplicaSet", "name": f"{name}-6c9f7b", "controller": True}]},
                   "spec": {}, "status": {"phase": "Running", "podIPs": [{"ip": ip}]}})
-print(json.dumps({"pods": {"items": items}, "namespaces": {"items": [{"metadata": {"name": "e2e"}}]}}))
+import os
+addr = os.environ.get("GW_ADDR", "10.0.8.1")
+parent = {"name": "gw", "namespace": "e2e", "sectionName": "web"}
+gateway_api = {
+    "gateways": [{"metadata": {"name": "gw", "namespace": "e2e"},
+                  "spec": {"gatewayClassName": "e2e", "listeners": [{"name": "web", "port": 80, "hostname": "*.gw.p.test"}]},
+                  "status": {"addresses": [{"type": "IPAddress", "value": addr}]}}],
+    "httproutes": [{"metadata": {"name": "app", "namespace": "e2e"},
+                    "spec": {"hostnames": ["app.gw.p.test"], "parentRefs": [parent]},
+                    "status": {"parents": [{"parentRef": parent, "conditions": [{"type": "Accepted", "status": "True"}]}]}}],
+}
+print(json.dumps({"pods": {"items": items}, "namespaces": {"items": [{"metadata": {"name": "e2e"}}]}, "gateway_api": gateway_api}))
 PY
   mv "$E/k8s.json.tmp" "$E/k8s.json"
 }
@@ -348,6 +370,25 @@ for _ in $(seq 400); do
 done
 echo "ok (pushed in ${pushed} s; a new replica pulled it in ${pulled} s; a stopped one is missing)"
 
+# REQ: DNS-023 (ADR-306) — the names of a zone that takes them from Gateway API routes reach every
+# node the way the workload table does: the route's name answers on the primary and the replica,
+# the zone's own record still answers, a name nothing holds does not, and a changed Gateway address
+# reaches the replica within 5 s (pushed).
+echo "== Gateway API names reach every node (DNS-023)"
+for node in 25301 25302; do
+  for _ in $(seq 100); do [ "$(q $node app.gw.p.test)" = 10.0.8.1 ] && break; sleep 0.1; done
+  [ "$(q $node app.gw.p.test)" = 10.0.8.1 ] || fail "the node on $node doesn't answer the route's name (got '$(q $node app.gw.p.test)')"
+  [ "$(q $node static.gw.p.test)" = 10.0.0.77 ] || fail "the node on $node lost the zone's own record"
+  [ -z "$(q $node nothing.gw.p.test)" ] || fail "the node on $node answers a name no route has"
+done
+t0=$(date +%s.%N)
+GW_ADDR=10.0.8.2 k8s_pods web:127.0.9.1 api:127.0.9.2 db:127.0.9.3
+for _ in $(seq 100); do [ "$(q 25302 app.gw.p.test)" = 10.0.8.2 ] && break; sleep 0.1; done
+pushed=$(python3 -c "import time; print(round(time.time() - $t0, 1))")
+[ "$(q 25302 app.gw.p.test)" = 10.0.8.2 ] || fail "a changed Gateway address didn't reach the replica"
+python3 -c "import sys; sys.exit(0 if $pushed <= 5 else 1)" || fail "the new address took ${pushed} s to reach the replica (over 5 s)"
+echo "ok (the route's name on both nodes; a new address on the replica in ${pushed} s)"
+
 # REQ: AGT-011, CLU-002 (T7.3) — a read scoped to a site or a node reads only those nodes.
 echo "== scoped reads (AGT-011)"
 # REQ: AGT-011, CLU-007 (ADR-303) — the replica ships its query log (ship mode), and a node that was
@@ -399,6 +440,10 @@ for _ in $(seq 20); do
   python3 "$E/q.py" one 25302 a.p.test >/dev/null 2>&1 || true
   sleep 0.5
 done
+# The cluster's total is read again, after the site's: every query asked since the first read (the
+# Gateway API polling above among them) is counted by now, and the replica's count can only have
+# grown since `site_r`, so the primary's own queries keep it above the site's.
+both=$(get '/api/v1/stats/summary' | field 'd["queries"]')
 { [ "$site_r" -gt 0 ] && [ "$site_r" -lt "$both" ]; } || fail "site:r totals ($site_r) aren't a part of the cluster's ($both)"
 code=$(curl -s -o /dev/null -w '%{http_code}' -b "$E/jar" "$API/api/v1/stats/summary?scope=site:nowhere")
 [ "$code" = 400 ] || fail "an unknown site answered $code"
@@ -619,6 +664,37 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -b "$E/rjar" -X DELETE -H "x-csrf-
 for _ in $(seq 50); do [ "$(q 25302 x.qr1.e2e.test)" != 0.0.0.0 ] && break; sleep 0.1; done
 [ "$(q 25301 x.qr1.e2e.test)" != 0.0.0.0 ] || fail "the removed quick rule still blocks on the primary"
 [ "$(q 25302 x.qr1.e2e.test)" != 0.0.0.0 ] || fail "the removed quick rule still blocks on the replica"
+echo "ok"
+
+echo "== a 5-minute quick rule made on the replica has one end on both nodes, and ends at once when asked (FLT-018, ADR-308)"
+code=$(curl -s -o "$E/rule5.json" -w '%{http_code}' -b "$E/rjar" -X PUT -H "x-csrf-token: $CSRF" \
+  -H 'content-type: application/json' -d '{"action":"allow","domain":"qr5.e2e.test","forMinutes":5,"note":"cluster e2e short"}' \
+  "$RAPI/api/v1/rules/e2e-short")
+[ "$code" = 200 ] || fail "a 5-minute quick rule on the replica wasn't forwarded ($code: $(cat "$E/rule5.json"))"
+end_of() { curl -sf -b "$2" "$1/api/v1/rules" | field 'next((r.get("expires") or "" for r in d["items"] if r["id"] == "e2e-short"), "")'; }
+pend=""; rend=""
+for _ in $(seq 50); do
+  pend=$(end_of "$API" "$E/jar"); rend=$(end_of "$RAPI" "$E/rjar")
+  [ -n "$pend" ] && [ "$pend" = "$rend" ] && break
+  sleep 0.1
+done
+[ -n "$pend" ] || fail "the 5-minute rule has no end on the primary"
+[ "$pend" = "$rend" ] || fail "the 5-minute rule's end differs between the primary ($pend) and the replica ($rend)"
+# REQ: OBS-048 — the replica's explanation names the node that worked it out and, once it has applied the rule, the rule.
+dec=""
+for _ in $(seq 50); do
+  dec=$(curl -sf -b "$E/rjar" "$RAPI/api/v1/explain?name=qr5.e2e.test&client=10.9.9.9" | field '(d.get("evaluatedOn") or {}).get("node", "") + "/" + (d.get("decidingRule") or {}).get("id", "")')
+  case "$dec" in */e2e-short) break ;; esac
+  sleep 0.1
+done
+case "$dec" in
+  ?*/e2e-short) ;;
+  *) fail "the replica's explanation names '$dec', not its node and the rule e2e-short" ;;
+esac
+code=$(curl -s -o /dev/null -w '%{http_code}' -b "$E/rjar" -X DELETE -H "x-csrf-token: $CSRF" "$RAPI/api/v1/rules/e2e-short")
+[ "$code" = 200 ] || fail "ending the 5-minute rule through the replica answered $code"
+for _ in $(seq 50); do [ -z "$(end_of "$API" "$E/jar")" ] && break; sleep 0.1; done
+[ -z "$(end_of "$API" "$E/jar")" ] || fail "the ended 5-minute rule is still listed on the primary"
 echo "ok"
 
 echo "== the Cache page lists every node's cache (T6.15)"

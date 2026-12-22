@@ -5962,6 +5962,308 @@ async fn flt_017_the_kubernetes_file_only_fields_say_so() {
     .unwrap();
 }
 
+/// A write to the anomaly detector settings, dry or not, as an administrator.
+async fn anomaly_write(
+    n: &Node,
+    body: Option<serde_json::Value>,
+    dry_run: bool,
+) -> Result<ConfigChange, Problem> {
+    n.api
+        .write_managed(ManagedWrite {
+            kind: ManagedKind::AnomalySettings,
+            name: "default".into(),
+            body,
+            dry_run,
+            expect: None,
+            by: "tests".into(),
+            simulate: None,
+            by_admin: true,
+        })
+        .await
+}
+
+/// REQ: OBS-047, API-002 (ADR-305) — a write to the anomaly detector settings is checked: a floor
+/// above the engine's count, a kind listed twice, a kind that does not exist and a key that does
+/// not belong are refused with the key named, and a dry run stores nothing; the warnings say when
+/// every kind is off (and that `enabled = false` is the way to turn detection off), and when the
+/// engine does not run on this node.
+#[tokio::test]
+async fn obs_047_put_anomaly_settings_validates_and_plans() {
+    let n = Node::standalone(config(OWN));
+    let version = n.version();
+    for (body, key) in [
+        (json!({ "volume_floor": 65_536 }), "volume_floor"),
+        (json!({ "disabled_kinds": ["drift", "drift"] }), "drift"),
+        (
+            json!({ "disabled_kinds": ["no_such_kind"] }),
+            "no_such_kind",
+        ),
+        (json!({ "sensitivity": "high" }), "sensitivity"),
+    ] {
+        let e = anomaly_write(&n, Some(body.clone()), true)
+            .await
+            .unwrap_err();
+        assert_eq!(e.status, 422, "{body}: {e:?}");
+        assert!(e.detail.contains(key), "{body}: {}", e.detail);
+    }
+    // A negative, fractional or text floor is refused too (the body is typed).
+    for body in [
+        json!({ "volume_floor": -1 }),
+        json!({ "volume_floor": 2.5 }),
+        json!({ "volume_floor": "500" }),
+    ] {
+        let e = anomaly_write(&n, Some(body.clone()), true)
+            .await
+            .unwrap_err();
+        assert_eq!(e.status, 422, "{body}: {e:?}");
+    }
+    let ok = anomaly_write(
+        &n,
+        Some(json!({ "disabled_kinds": ["drift"], "volume_floor": 500 })),
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(!ok.applied, "{ok:?}");
+    // Nothing to warn of about the anomaly settings themselves (the upstream warning is the
+    // fixture's).
+    assert!(
+        ok.warnings
+            .iter()
+            .all(|w| !w.contains("anomaly") && !w.contains("switched off")),
+        "{:?}",
+        ok.warnings
+    );
+    assert_eq!(ok.after.unwrap()["volume_floor"], 500);
+    assert_eq!(
+        n.stored(crate::managed::ANOMALY_SETTINGS),
+        Vec::<String>::new()
+    );
+    assert_eq!(n.version(), version);
+    // The boundary itself is accepted.
+    anomaly_write(&n, Some(json!({ "volume_floor": 65_535 })), true)
+        .await
+        .unwrap();
+    // Every kind off: the warning points at `enabled = false`.
+    let all = anomaly_write(
+        &n,
+        Some(json!({ "disabled_kinds": [
+            "rate_spike", "domain_volume", "drift", "beacon",
+            "nxdomain_storm", "dga", "chatty_loop", "reverse_sweep"
+        ] })),
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(
+        all.warnings.iter().any(|w| w.contains("enabled = false")),
+        "{:?}",
+        all.warnings
+    );
+    // A node whose query log hides names runs no engine: the write is stored, and the warning says
+    // it has no effect there yet.
+    let mut hidden = config(OWN);
+    hidden.telemetry.qlog.privacy_level = 1;
+    let h = Node::standalone(hidden);
+    let w = anomaly_write(&h, Some(json!({ "volume_floor": 500 })), true)
+        .await
+        .unwrap();
+    assert!(
+        w.warnings.iter().any(|w| w.contains("isn't running")),
+        "{:?}",
+        w.warnings
+    );
+}
+
+/// REQ: OBS-047, API-002 (ADR-305) — a write replaces both keys (a key left out takes its default,
+/// so a body with only `volume_floor` shadows the file's `disabled_kinds`), the file's other keys
+/// stay, a removal gives both back to the file, and a removal with nothing stored is a 404.
+#[tokio::test]
+async fn obs_047_a_put_replaces_both_keys() {
+    let mut own = config(OWN);
+    own.telemetry.anomaly.disabled_kinds = vec![telltale_config::AnomalyKind::Drift];
+    own.telemetry.anomaly.volume_floor = 300;
+    own.telemetry.anomaly.learning_days = 3;
+    let n = Node::standalone(own);
+    let a = |n: &Node| n.running().telemetry.anomaly.clone();
+    n.write(
+        ManagedKind::AnomalySettings,
+        "default",
+        Some(json!({ "volume_floor": 600 })),
+    )
+    .await
+    .unwrap();
+    let now = a(&n);
+    assert!(now.disabled_kinds.is_empty(), "{:?}", now.disabled_kinds);
+    assert_eq!((now.volume_floor, now.learning_days), (600, 3));
+    n.write(
+        ManagedKind::AnomalySettings,
+        "default",
+        Some(json!({ "disabled_kinds": ["dga"] })),
+    )
+    .await
+    .unwrap();
+    let now = a(&n);
+    assert_eq!(now.disabled_kinds, [telltale_config::AnomalyKind::Dga]);
+    assert_eq!((now.volume_floor, now.learning_days), (0, 3));
+    let gone = n
+        .write(ManagedKind::AnomalySettings, "default", None)
+        .await
+        .unwrap();
+    assert!(gone.applied, "{gone:?}");
+    let now = a(&n);
+    assert_eq!(now.disabled_kinds, [telltale_config::AnomalyKind::Drift]);
+    assert_eq!((now.volume_floor, now.learning_days), (300, 3));
+    let e = n
+        .write(ManagedKind::AnomalySettings, "default", None)
+        .await
+        .unwrap_err();
+    assert_eq!(e.status, 404, "{e:?}");
+    // Only the one name exists.
+    let e = n
+        .write(ManagedKind::AnomalySettings, "other", Some(json!({})))
+        .await
+        .unwrap_err();
+    assert_eq!(e.status, 404, "{e:?}");
+}
+
+/// REQ: OBS-047, API-002 (ADR-305) — the settings are one entry of `config/entries`
+/// (`kind=anomaly_settings`): `file` while nothing is stored, `override` after a write, with the
+/// two keys as the definition.
+#[tokio::test]
+async fn obs_047_the_entry_is_listed_with_its_source() {
+    let mut own = config(OWN);
+    own.telemetry.anomaly.volume_floor = 300;
+    let n = Node::standalone(own);
+    let entry = |n: &Node| {
+        let e = n.api.config_entries(Some("anomaly_settings"));
+        assert_eq!(e.len(), 1, "{e:?}");
+        e.into_iter().next().unwrap()
+    };
+    let e = entry(&n);
+    assert_eq!((e.name.as_str(), e.source.as_str()), ("default", "file"));
+    assert_eq!(e.definition.unwrap()["volume_floor"], 300);
+    n.write(
+        ManagedKind::AnomalySettings,
+        "default",
+        Some(json!({ "disabled_kinds": ["beacon"], "volume_floor": 800 })),
+    )
+    .await
+    .unwrap();
+    let e = entry(&n);
+    assert_eq!(e.source, "override");
+    let def = e.definition.unwrap();
+    assert_eq!(def["volume_floor"], 800);
+    assert_eq!(def["disabled_kinds"], json!(["beacon"]));
+    // It is not among the kinds only an administrator reads: an operator's list has it too.
+    assert!(!telltale_api::ADMIN_ONLY_ENTRY_KINDS.contains(&"anomaly_settings"));
+}
+
+/// REQ: OBS-047, API-002 (ADR-305, ADR-048) — on a node of a cluster whose configuration comes from
+/// Git the write, its dry run and its removal answer `409 gitops_managed` with nothing stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn obs_047_a_gitops_cluster_refuses_it() {
+    let (n, member) = Node::first_primary_with_member_on(config(OWN), "0.1.0");
+    member.seen().await;
+    let version = n.version();
+    // The control: before the cluster says its configuration comes from Git, a dry run is planned.
+    let c = anomaly_write(&n, Some(json!({ "volume_floor": 500 })), true)
+        .await
+        .unwrap();
+    assert!(!c.applied, "{c:?}");
+    telltale_cluster::node::Identity::load(&data_dir(&n))
+        .unwrap()
+        .unwrap()
+        .save_authority("gitops")
+        .unwrap();
+    for (what, body, dry) in [
+        ("write", Some(json!({ "volume_floor": 500 })), false),
+        ("dry run", Some(json!({ "volume_floor": 500 })), true),
+        ("removal", None, false),
+    ] {
+        let e = anomaly_write(&n, body, dry).await.unwrap_err();
+        assert_eq!(e.status, 409, "{what}: {e:?}");
+        assert_eq!(
+            e.code,
+            telltale_api::problem::Code::GitopsManaged,
+            "{what}: {e:?}"
+        );
+    }
+    assert_eq!(
+        n.stored(crate::managed::ANOMALY_SETTINGS),
+        Vec::<String>::new()
+    );
+    assert_eq!(n.version(), version);
+}
+
+/// A node whose config files define a zone that takes its names from Kubernetes.
+const WITH_A_KUBERNETES_ZONE: &str = r#"
+[kubernetes.gateway_api]
+enabled = true
+
+[[zone]]
+name = "home.example"
+
+[zone.kubernetes]
+gateway_classes = ["lan"]
+"#;
+
+/// REQ: DNS-023, API-002 (ADR-284) — the zone write API refuses to carry a `kubernetes` table and
+/// to replace or hide a configuration-file zone that has one (422, a dry run too); a plain zone is
+/// still written.
+#[tokio::test]
+async fn dns_023_the_api_refuses_to_replace_a_zone_with_a_kubernetes_table() {
+    let n = Node::standalone(config(WITH_A_KUBERNETES_ZONE));
+    let version = n.version();
+    let table = json!({ "kubernetes": { "gateway_classes": ["lan"] } });
+    let record = json!({ "record": [
+        { "name": "nas.home.example", "type": "A", "value": "192.0.2.10" }
+    ] });
+    for (what, name, body) in [
+        (
+            "a body with the table",
+            "other.example",
+            Some(table.clone()),
+        ),
+        (
+            "a replacement of the file's zone",
+            "home.example",
+            Some(record.clone()),
+        ),
+        ("a hide of the file's zone", "home.example", None),
+    ] {
+        let e = n.write(ManagedKind::Zone, name, body).await.unwrap_err();
+        assert_eq!(e.status, 422, "{what}: {e:?}");
+        assert!(e.detail.contains("Kubernetes"), "{what}: {}", e.detail);
+        assert_eq!(n.version(), version, "{what}: nothing is stored");
+    }
+    let other = json!({ "record": [
+        { "name": "nas.other.example", "type": "A", "value": "192.0.2.10" }
+    ] });
+    n.write(ManagedKind::Zone, "other.example", Some(other))
+        .await
+        .unwrap();
+    assert_eq!(n.stored(crate::managed::ZONE), ["other.example"]);
+}
+
+/// REQ: DNS-023, API-002 (ADR-284) — a managed write of `[kubernetes]` keeps the file-only
+/// `gateway_api` table.
+#[tokio::test]
+async fn dns_023_a_managed_kubernetes_write_keeps_gateway_api() {
+    let n = Node::standalone(config(WITH_A_KUBERNETES_ZONE));
+    n.write(
+        ManagedKind::KubernetesSettings,
+        "default",
+        Some(json!({ "namespaces": ["media"] })),
+    )
+    .await
+    .unwrap();
+    let run = n.running();
+    assert_eq!(run.kubernetes.namespaces.len(), 1);
+    assert!(run.kubernetes.gateway_api.enabled);
+    assert!(run.zone[0].kubernetes.is_some());
+}
+
 /// REQ: API-002, OPS-005 (ADR-284) — a dry run of a settings write reports and stores nothing, and
 /// a DELETE of a section nothing was written for is a 404; `configSource` (`file` or `gitops`) is
 /// what the node's own configuration says.
@@ -6000,4 +6302,52 @@ async fn api_002_a_settings_dry_run_stores_nothing_and_config_source_is_reported
         git.api.system_info().config_source.as_deref(),
         Some("gitops")
     );
+}
+
+/// REQ: DNS-023, API-002 — the zone list says which zones take names from Gateway API routes and
+/// what they hold (counts only, never an object's name), and the Kubernetes status carries the
+/// reader's counts while `[kubernetes.gateway_api]` is on and nothing when it is off.
+#[tokio::test]
+async fn dns_023_the_zone_list_and_the_status_show_the_gateway_api_reader() {
+    let n = Node::standalone(config(WITH_A_KUBERNETES_ZONE));
+    // The harness builds its pipeline from the default configuration: load the zones of the
+    // configuration in effect, into a registry of their own.
+    let names = telltale_policy::ClusterNames::new();
+    let router = telltale_upstream::Router::from_config(&n.running()).unwrap();
+    n.src.pipeline.reload(
+        Arc::new(router),
+        crate::pipeline::Policy {
+            zones: Arc::new(crate::server::load_zones_in(&n.running(), &names).unwrap()),
+            ..crate::pipeline::Policy::default()
+        },
+    );
+    let zones = n.api.zones();
+    let z = zones
+        .iter()
+        .find(|z| z.name == "home.example")
+        .expect("the zone is listed");
+    let info = z.kubernetes.as_ref().expect("the zone takes names");
+    assert_eq!(info.hidden, 0);
+    let shown = serde_json::to_value(z).unwrap();
+    assert!(shown["kubernetes"]["names"].is_u64(), "{shown}");
+    let status = n.api.kubernetes_status();
+    let g = status.gateway_api.expect("the reader is on");
+    assert!(!g.crds_missing);
+    assert_eq!(
+        g.skipped.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "address_held",
+            "cname_at_apex",
+            "dropped",
+            "matches_every_name",
+            "no_address",
+            "not_accepted",
+            "outside_zone"
+        ]
+    );
+    assert!(g.skipped.values().all(|v| *v == 0));
+
+    let off = Node::standalone(config(OWN));
+    assert!(off.api.zones().iter().all(|z| z.kubernetes.is_none()));
+    assert!(off.api.kubernetes_status().gateway_api.is_none());
 }

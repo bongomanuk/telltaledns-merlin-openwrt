@@ -143,6 +143,16 @@ struct Node {
 /// A node over a default upstream at `default` and, when given, an upstream group `vpn` at `vpn`
 /// that routes `corp.example`, with `extra` added to the configuration.
 fn node(default: Option<SocketAddr>, vpn: Option<SocketAddr>, extra: &str) -> Node {
+    node_in(default, vpn, extra, telltale_policy::cluster_names())
+}
+
+/// [`node`], its zones that take names from Kubernetes registered in `names`.
+fn node_in(
+    default: Option<SocketAddr>,
+    vpn: Option<SocketAddr>,
+    extra: &str,
+    names: &telltale_policy::ClusterNames,
+) -> Node {
     let mut toml = String::new();
     if let Some(a) = default {
         write!(
@@ -176,7 +186,7 @@ fn node(default: Option<SocketAddr>, vpn: Option<SocketAddr>, extra: &str) -> No
         Arc::new(Router::from_config(&cfg).unwrap()),
         Policy {
             allowed: Policy::open().allowed,
-            zones: Arc::new(crate::server::load_zones(&cfg).unwrap()),
+            zones: Arc::new(crate::server::load_zones_in(&cfg, names).unwrap()),
             ..Policy::from_config(&cfg, local)
         },
     );
@@ -1045,4 +1055,202 @@ async fn dns_016_dns64_applies_to_a_chased_target() {
     assert_eq!(r.rows.len(), 1, "{:?}", r.rows);
     assert_eq!(r.rows[0].1, "app.home.arpa");
     assert_eq!(n.p.metrics.snapshot().total_queries(), 1);
+}
+
+// ---- DNS-023 (ADR-306): zones that take names from Kubernetes routes.
+
+const K_ZONE: &str = "[kubernetes.gateway_api]\nenabled = true\n\
+    [[zone]]\nname = \"k.example\"\n[zone.kubernetes]\ngateway_classes = [\"lan\"]\n\
+    [[zone.record]]\nname = \"static.k.example\"\ntype = \"A\"\nvalue = \"192.0.2.99\"\n";
+
+fn cname(name: &str, ip: &str) -> telltale_policy::ClusterName {
+    telltale_policy::ClusterName {
+        name: name.into(),
+        target: telltale_policy::ClusterTarget::Addrs(vec![ip.parse().unwrap()]),
+    }
+}
+
+fn key(apex: &str, groups: &[&str]) -> telltale_policy::ZoneKey {
+    telltale_policy::ZoneKey::new(apex, groups.iter().copied())
+}
+
+/// REQ: DNS-023 — in a zone that has its table: a cluster name and a static record answer, a
+/// cluster wildcard answers below its parent, the apex and a missing name are as in any zone
+/// (NXDOMAIN with the zone's SOA, authoritative, nothing asked of an upstream).
+#[tokio::test]
+async fn dns_023_a_missing_name_is_nxdomain() {
+    let (d, d_seen) = upstream(vec![]).await;
+    let reg = telltale_policy::ClusterNames::new();
+    let n = node_in(Some(d), None, K_ZONE, &reg);
+    reg.set(
+        vec![(
+            key("k.example", &[]),
+            vec![
+                cname("app.k.example", "192.0.2.10"),
+                cname("*.wild.k.example", "192.0.2.11"),
+            ],
+        )],
+        true,
+    );
+    for (name, want) in [
+        ("app.k.example", [192, 0, 2, 10]),
+        ("static.k.example", [192, 0, 2, 99]),
+        ("x.wild.k.example", [192, 0, 2, 11]),
+    ] {
+        let r = ask(&n, name, rtype::A).await;
+        let s = summarize(&r.answer).unwrap();
+        assert!(
+            s.header.flags.aa() && s.rcode == rcode::NOERROR && contains(&r.answer, &want),
+            "{name}"
+        );
+        assert_eq!(r.row().status, Status::Local, "{name}");
+    }
+    let nx = ask(&n, "nope.k.example", rtype::A).await;
+    let s = summarize(&nx.answer).unwrap();
+    assert_eq!((s.rcode, s.header.flags.aa()), (rcode::NXDOMAIN, true));
+    assert_eq!(types(&nx.answer, Section::Authority), [rtype::SOA]);
+    let apex = summarize(&ask(&n, "k.example", rtype::A).await.answer).unwrap();
+    assert_eq!((apex.rcode, apex.answers), (rcode::NOERROR, 0));
+    assert!(asked_of(&d_seen).is_empty());
+}
+
+/// REQ: DNS-023 (ADR-306) — before the zone key has its first table, a static name and the apex's
+/// SOA answer, and any other name under the zone is SERVFAIL with extended error 14: not NXDOMAIN,
+/// not handed on to an upstream, and logged as a local answer. The first table changes it.
+#[tokio::test]
+async fn dns_023_before_the_first_table_a_missing_name_is_servfail() {
+    let (d, d_seen) = upstream(vec![]).await;
+    let reg = telltale_policy::ClusterNames::new();
+    let n = node_in(Some(d), None, K_ZONE, &reg);
+    let ok = ask(&n, "static.k.example", rtype::A).await;
+    assert!(contains(&ok.answer, &[192, 0, 2, 99]));
+    let soa = summarize(&ask(&n, "k.example", rtype::SOA).await.answer).unwrap();
+    assert_eq!((soa.rcode, soa.answers), (rcode::NOERROR, 1));
+    let r = ask(&n, "app.k.example", rtype::A).await;
+    let s = summarize(&r.answer).unwrap();
+    assert_eq!(s.rcode, rcode::SERVFAIL);
+    assert_eq!(first_ede(&r.answer), Some(14), "extended error 14");
+    assert_eq!(r.row().status, Status::Local);
+    assert!(asked_of(&d_seen).is_empty(), "never handed on");
+    // A table from an incomplete list leaves it so; the first complete one ends it.
+    reg.set(
+        vec![(
+            key("k.example", &[]),
+            vec![cname("app.k.example", "192.0.2.10")],
+        )],
+        false,
+    );
+    assert_eq!(
+        summarize(&ask(&n, "nope.k.example", rtype::A).await.answer)
+            .unwrap()
+            .rcode,
+        rcode::SERVFAIL
+    );
+    reg.set(
+        vec![(
+            key("k.example", &[]),
+            vec![cname("app.k.example", "192.0.2.10")],
+        )],
+        true,
+    );
+    assert_eq!(
+        summarize(&ask(&n, "nope.k.example", rtype::A).await.answer)
+            .unwrap()
+            .rcode,
+        rcode::NXDOMAIN
+    );
+    assert!(contains(
+        &ask(&n, "app.k.example", rtype::A).await.answer,
+        &[192, 0, 2, 10]
+    ));
+}
+
+/// REQ: DNS-023 (ADR-306) — a CNAME of another local source that points into a zone that has not
+/// received its table ends in SERVFAIL, with nothing asked of an upstream.
+#[tokio::test]
+async fn dns_023_a_chain_into_a_zone_without_its_table_is_servfail() {
+    let (d, d_seen) = upstream(vec![]).await;
+    let reg = telltale_policy::ClusterNames::new();
+    let extra = format!(
+        "{K_ZONE}[[record]]\nname = \"app.home.arpa\"\ntype = \"CNAME\"\nvalue = \"gone.k.example\"\n"
+    );
+    let n = node_in(Some(d), None, &extra, &reg);
+    let r = ask(&n, "app.home.arpa", rtype::A).await;
+    assert_eq!(summarize(&r.answer).unwrap().rcode, rcode::SERVFAIL);
+    assert!(asked_of(&d_seen).is_empty());
+    reg.set(vec![(key("k.example", &[]), vec![])], true);
+    let r = ask(&n, "app.home.arpa", rtype::A).await;
+    assert_eq!(summarize(&r.answer).unwrap().rcode, rcode::NXDOMAIN);
+    assert!(asked_of(&d_seen).is_empty());
+}
+
+/// REQ: DNS-023 — three zones of one apex for three views: a client of each group gets its own
+/// Gateway's address for the same name; a client of no group is not under any of them.
+#[tokio::test]
+async fn dns_023_each_group_gets_its_own_gateways_address() {
+    let (d, d_seen) = upstream(vec![]).await;
+    let reg = telltale_policy::ClusterNames::new();
+    let extra = "[kubernetes.gateway_api]\nenabled = true\n\
+        [[group]]\nname = \"a\"\nnetworks = [\"10.0.1.0/24\"]\n\
+        [[group]]\nname = \"b\"\nnetworks = [\"10.0.2.0/24\"]\n\
+        [[zone]]\nname = \"g.example\"\ngroups = [\"a\"]\n[zone.kubernetes]\ngateway_classes = [\"a\"]\n\
+        [[zone]]\nname = \"g.example\"\ngroups = [\"b\"]\n[zone.kubernetes]\ngateway_classes = [\"b\"]\n";
+    let n = node_in(Some(d), None, extra, &reg);
+    reg.set(
+        vec![
+            (
+                key("g.example", &["a"]),
+                vec![cname("app.g.example", "192.0.2.1")],
+            ),
+            (
+                key("g.example", &["b"]),
+                vec![cname("app.g.example", "192.0.2.2")],
+            ),
+        ],
+        true,
+    );
+    let a = ask_with(&n, "10.0.1.5", "app.g.example", rtype::A, true).await;
+    assert!(contains(&a.answer, &[192, 0, 2, 1]) && !contains(&a.answer, &[192, 0, 2, 2]));
+    let b = ask_with(&n, "10.0.2.5", "app.g.example", rtype::A, true).await;
+    assert!(contains(&b.answer, &[192, 0, 2, 2]) && !contains(&b.answer, &[192, 0, 2, 1]));
+    assert!(asked_of(&d_seen).is_empty());
+    let other = ask_with(&n, "10.0.3.5", "app.g.example", rtype::A, true).await;
+    assert_eq!(
+        summarize(&other.answer).unwrap().rcode,
+        rcode::NXDOMAIN,
+        "no zone for this client: the upstream's answer"
+    );
+    assert_eq!(asked_of(&d_seen).len(), 1);
+}
+
+/// REQ: DNS-023 (ADR-306) — a reload that loads the zones again keeps the last names and the
+/// ready state: the new zone answers its names at once and a missing name is NXDOMAIN, not
+/// SERVFAIL.
+#[tokio::test]
+async fn dns_023_a_reload_keeps_the_last_names() {
+    let reg = telltale_policy::ClusterNames::new();
+    let first = node_in(None, None, K_ZONE, &reg);
+    reg.set(
+        vec![(
+            key("k.example", &[]),
+            vec![cname("app.k.example", "192.0.2.10")],
+        )],
+        true,
+    );
+    assert!(contains(
+        &ask(&first, "app.k.example", rtype::A).await.answer,
+        &[192, 0, 2, 10]
+    ));
+    // The zones are loaded again from the same configuration.
+    let second = node_in(None, None, K_ZONE, &reg);
+    assert!(contains(
+        &ask(&second, "app.k.example", rtype::A).await.answer,
+        &[192, 0, 2, 10]
+    ));
+    assert_eq!(
+        summarize(&ask(&second, "nope.k.example", rtype::A).await.answer)
+            .unwrap()
+            .rcode,
+        rcode::NXDOMAIN
+    );
 }

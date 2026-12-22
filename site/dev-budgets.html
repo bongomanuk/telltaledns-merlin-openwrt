@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Size and performance budgets — TelltaleDNS</title>
-<meta name="description" content="The limits a change to TelltaleDNS must stay within: the 16.40 MiB image, the 425 KiB web UI, and the DNS path's speed. What we cut, what we measured and refused, and how to measure without fooling yourself.">
+<meta name="description" content="The limits a change to TelltaleDNS must stay within: the 16.50 MiB image, the 430 KiB web UI, and the DNS path's speed. What we cut, what we measured and refused, and how to measure without fooling yourself.">
 <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
 <link rel="stylesheet" href="assets/site.css">
 </head>
@@ -19,10 +19,10 @@
   <p class="lede">TelltaleDNS runs on a Raspberry Pi next to other things, so footprint and speed are features with hard limits. This page lists the limits, where the bytes and the microseconds are, what we have already cut, what we measured and refused (so nobody has to measure it again), and how to measure your own change.</p>
   <ul class="onpage">
     <li><a href="#rules">The rules</a></li>
-    <li><a href="#image">The image: 16.40 MiB</a></li>
+    <li><a href="#image">The image: 16.50 MiB</a></li>
     <li><a href="#cut">What we cut</a></li>
     <li><a href="#refused">What we measured and refused</a></li>
-    <li><a href="#ui">The web UI: 425 KiB</a></li>
+    <li><a href="#ui">The web UI: 430 KiB</a></li>
     <li><a href="#speed">The DNS path's speed</a></li>
     <li><a href="#more">When you need more</a></li>
   </ul>
@@ -33,18 +33,19 @@
   <ul>
     <li><b>Performance ranks above footprint, and footprint above everything else but speed.</b> If a size saving costs speed on the DNS path, the speed wins. We have refused savings of 0.3 MiB for that reason (below).</li>
     <li><b>Never add allocation, locking, or I/O to the hot path</b> without a benchmark that shows it is within budget. The steady-state cache-hit and blocked-answer paths allocate nothing (NFR-002, checked by an allocation-counting test).</li>
-    <li><b>A new runtime dependency</b> needs a one-line justification and must not push the image past 16.40 MiB (<a href="https://github.com/paimonsoror/telltaledns/blob/main/AGENTS.md"><code>AGENTS.md</code></a>, rule 8).</li>
+    <li><b>A new runtime dependency</b> needs a one-line justification and must not push the image past 16.50 MiB (<a href="https://github.com/paimonsoror/telltaledns/blob/main/AGENTS.md"><code>AGENTS.md</code></a>, rule 8).</li>
     <li><b>Measure, don't assume.</b> Every number in an ADR came from a real build. If you cannot say how you measured it, it is a guess.</li>
   </ul>
 </section>
 
 <section id="image">
-  <h2>The image: 16.40 MiB per architecture</h2>
+  <h2>The image: 16.50 MiB per architecture</h2>
   <ul>
-    <li><b>The gate.</b> The <code>image</code> workflow builds every platform, then <a href="https://github.com/paimonsoror/telltaledns/blob/main/deploy/image/size.py"><code>deploy/image/size.py</code></a> adds up the <i>compressed</i> layer sizes per platform and fails over 16.40 MiB. Compressed is what a Pi downloads, so how well something compresses matters: the same bytes stored twice cost twice.</li>
+    <li><b>The gate.</b> The <code>image</code> workflow builds every platform, then <a href="https://github.com/paimonsoror/telltaledns/blob/main/deploy/image/size.py"><code>deploy/image/size.py</code></a> adds up the <i>compressed</i> layer sizes per platform and fails over 16.50 MiB. Compressed is what a Pi downloads, so how well something compresses matters: the same bytes stored twice cost twice.</li>
     <li><b>Why 16.</b> The limit was 15 MiB until the node moved its TLS, QUIC and DNSSEC crypto from <code>ring</code> to <code>aws-lc-rs</code>, the library that carries the hybrid post-quantum key exchange (<a href="decisions.html">ADR-247</a>). Protecting recorded traffic from later decryption comes before the old limit. The move added 0.68 MiB on amd64, 0.62 on arm64 and 0.34 on armv7, measured by the <code>image</code> run of the pull request, so the limit rises by one MiB and no more: it left about 0.6 MiB on amd64, the tightest architecture, which is little room for new features.</li>
     <li><b>Why 16.25.</b> The web UI's editors for the cluster-shared settings (sixteen sections, with their API operations and the texts in every language) added about 0.13 MiB on amd64 (15.94 to 16.07), which put it just over 16 MiB. The limit rises by a quarter of a MiB and no more (<a href="decisions.html">ADR-285</a>). Moving the cold modules of the main binary into a crate built for size is the lasting way to win room back.</li>
     <li><b>Why 16.40.</b> Three features of 0.14.0 (a search of the query log by a device's name, the last time each device was seen, and the read of a site's delivered query logs) add about 0.04 MiB on amd64 (45 KB of compressed binary), which puts the image at about 16.27 MiB, past 16.25. The limit rises by 0.15 MiB (<a href="decisions.html">ADR-304</a>), which leaves about 0.13 MiB on amd64.</li>
+    <li><b>Why 16.50.</b> Naming a zone's hosts from the routes of a Kubernetes Gateway needs one more reader of the cluster API and its merge into the zone; measured on its own it adds about 0.08 MiB of compressed binary even after the first version was cut by a quarter. The limit rises by 0.10 MiB (<a href="decisions.html">ADR-307</a>), which leaves about 0.08 MiB on amd64 once the feature is in.</li>
     <li><b>Where the bytes are.</b> About 97% of the image is the one static binary. Its largest parts are the DNS and TLS code, SQLite, and the embedded web UI.</li>
     <li><b>Where we are.</b> 16.21 MiB on amd64, 15.42 on arm64, and 15.68 on armv7 (the size gate on <code>main</code> at <code>ba4df567</code>, 18 December 2026; v0.13.0 differs from it in docs only; <code>main</code> at <code>50e00eed</code>, the same day, read 16.22, 15.42 and 15.67 in the <code>image</code> workflow's log of that run). That left 0.03 to 0.04 MiB on amd64 under the 16.25 MiB limit of that time, less than one feature. The 0.12.0 development build (the crypto library change above, the settings export and import, backup upstream members, the dnsmasq lease reader and the settings editors, less the cuts below) read 16.07, 15.29 and 15.52. With the crypto library change alone it was 15.40, 14.64, and 14.99, and <code>main</code> just before it was at 14.72, 14.02, and 14.65. The cuts below took it from 14.84, 14.16, and 14.82, when the margin ran out in November, to 13.0, 12.3, and 12.8. The size gate in the <code>image</code> run prints the real numbers for your commit.</li>
     <li><b>Measure it like CI does.</b> Build the image with BuildKit and OCI output as the <a href="https://github.com/paimonsoror/telltaledns/blob/main/.github/workflows/image.yml"><code>image</code> workflow</a> does, then run <code>python3 deploy/image/size.py --oci image.tar</code>. A debug build says nothing: the release profile uses fat LTO, one codegen unit, and abort on panic.</li>
@@ -91,9 +92,9 @@
 </section>
 
 <section id="ui">
-  <h2>The web UI: 425 KiB</h2>
+  <h2>The web UI: 430 KiB</h2>
   <ul>
-    <li><b>The budget</b> is 425 KiB gzipped for the core UI with English (raised from 400 KiB in ADR-283): everything in <code>ui/dist</code> outside <code>assets/locales/</code>, lazy chunks included. Each further language is one file in <code>assets/locales/</code> and may take 80 KiB gzipped, and all of them together 400 KiB (ADR-189). <code>npm run build</code> prints the figures and fails over any of them (<code>ui/scripts/postbuild.mjs</code>). The core UI is about 416 KiB gzipped now, and ships three language packs (French, Russian, and Simplified Chinese).</li>
+    <li><b>The budget</b> is 430 KiB gzipped for the core UI with English (raised from 400 KiB in ADR-283 and from 425 KiB in ADR-309): everything in <code>ui/dist</code> outside <code>assets/locales/</code>, lazy chunks included. Each further language is one file in <code>assets/locales/</code> and may take 80 KiB gzipped, and all of them together 400 KiB (ADR-189). <code>npm run build</code> prints the figures and fails over any of them (<code>ui/scripts/postbuild.mjs</code>). The core UI is about 426 KiB gzipped now, and ships three language packs (French, Russian, and Simplified Chinese).</li>
     <li><b>The template for translators</b> (<code>assets/locales/template-&lt;hash&gt;.json</code>, every English text of the build with its notes, ADR-190) has a line and a budget of its own, 64 KiB gzipped, outside both totals: about 41 KiB now. The build also fails if the entry chunk does not hold the template's file name.</li>
     <li><b>Big data goes in a lazy chunk</b> that loads when something needs it (the icon glyphs are one), so a page that never shows it never pays for it.</li>
     <li><b>The UI is embedded in the binary</b> as gzip only, so every KiB of UI is close to a KiB in the image.</li>

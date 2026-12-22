@@ -233,6 +233,11 @@ pub(crate) fn admin_settings_routes(backend: Arc<dyn Backend>, auth: Arc<Auth>) 
             "/api/v1/kubernetes-settings/default",
             put(put_kubernetes_settings).delete(delete_kubernetes_settings),
         )
+        // REQ: OBS-047, API-002 (ADR-305) — one switch for the whole deployment: administrators only.
+        .route(
+            "/api/v1/anomaly-settings/default",
+            put(put_anomaly_settings).delete(delete_anomaly_settings),
+        )
         // REQ: OBS-010, API-002 (T59.3, ADR-292) — external log & SIEM sinks hold endpoints,
         // credentials, and raw query/audit streams: administrators only, never agents.
         .route(
@@ -3516,6 +3521,78 @@ pub(crate) async fn delete_kubernetes_settings(
     .await
 }
 
+/// Switch off kinds of device anomaly finding and set a floor for volume findings (OBS-047).
+///
+/// The body has the config's own names: `{"disabled_kinds": ["drift"], "volume_floor": 500}`.
+/// `disabled_kinds` lists kinds (`rate_spike`, `domain_volume`, `drift`, `beacon`, `nxdomain_storm`,
+/// `reverse_sweep`, `dga`, `chatty_loop`) that record nothing from now on, on every node: no finding
+/// and no count; findings recorded before stay listed, marked `kindDisabled`. `volume_floor` (0 to
+/// 65535) is the number of queries in an hour below which a `rate_spike` or `domain_volume` finding
+/// is not raised; it can only raise the built-in minimums of 300 and 200. A PUT replaces both
+/// keys: a field left out takes its default and so shadows the configuration file's value for that
+/// key; `dryRun=true` shows before and after. A DELETE removes the entry and both keys revert to
+/// the file. The rest of `[telemetry.anomaly]` stays in the file. Admins only; never for agent
+/// tools.
+#[utoipa::path(put, path = "/api/v1/anomaly-settings/default", tag = "system",
+    params(DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change); `warnings` say what stays listed and what is not running."),
+        (status = 403, body = Problem, description = "Needs an administrator (never agent tools)."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "A kind is unknown or listed twice, or the floor is above 65535."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn put_anomaly_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    put_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        b,
+        "/anomaly-settings/default",
+        ManagedKind::AnomalySettings,
+    )
+    .await
+}
+
+/// Revert the anomaly switches to the configuration file (OBS-047).
+///
+/// Removes the stored `disabled_kinds` and `volume_floor` so the configuration file's values (or
+/// the defaults) apply again on every node. Admins only; returns 404 when no entry is stored.
+#[utoipa::path(delete, path = "/api/v1/anomaly-settings/default", tag = "system",
+    params(DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "The result."),
+        (status = 403, body = Problem, description = "Needs an administrator (never agent tools)."),
+        (status = 404, body = Problem, description = "No anomaly settings entry is stored."),
+        (status = 409, body = Problem, description = "GitOps-managed, Idempotency-Key conflict, or change in progress."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once."),
+    ))]
+pub(crate) async fn delete_anomaly_settings(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    delete_singleton(
+        ctx,
+        q,
+        headers,
+        ext,
+        "/anomaly-settings/default",
+        ManagedKind::AnomalySettings,
+    )
+    .await
+}
+
 /// What a write changes.
 enum Op {
     Client(Option<ClientInput>),
@@ -3563,6 +3640,7 @@ impl Op {
             Self::Managed(ManagedKind::FilterSettings, _) => "filter_settings",
             Self::Managed(ManagedKind::KubernetesSettings, _) => "kubernetes_settings",
             Self::Managed(ManagedKind::TelemetrySink, _) => "telemetry_sink",
+            Self::Managed(ManagedKind::AnomalySettings, _) => "anomaly_settings",
         }
     }
     fn deleting(&self) -> bool {

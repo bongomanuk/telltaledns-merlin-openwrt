@@ -1843,6 +1843,152 @@ fn t8_2_mikrotik_username_has_no_colon() {
     assert_eq!(paths(&errs), ["router[0].username"], "{errs:?}");
 }
 
+// REQ: DNS-023, CLU-003 — `[kubernetes.gateway_api]`: off by default and not written then (an
+// older replica refuses unknown keys); `HTTPRoute` and `GRPCRoute` are read, `TLSRoute` is not
+// supported yet, and a list is not empty or repeated.
+#[test]
+fn dns_023_gateway_api_config() {
+    let off = Config::default();
+    assert!(!off.kubernetes.gateway_api.enabled);
+    assert_eq!(off.kubernetes.gateway_api.routes.len(), 1);
+    let printed = toml::to_string(&off).unwrap();
+    assert!(!printed.contains("gateway_api"), "{printed}");
+    let shared = telltale_config::shared::shared_part(&off);
+    assert!(shared.get("kubernetes").is_none(), "defaults aren't sent");
+
+    let on = load_str(
+        "[kubernetes.gateway_api]\nenabled = true\nroutes = [\"HTTPRoute\", \"GRPCRoute\"]\n",
+    )
+    .unwrap()
+    .config;
+    assert!(on.kubernetes.gateway_api.enabled);
+    assert_eq!(on.kubernetes.gateway_api.routes.len(), 2);
+    let printed = toml::to_string(&on).unwrap();
+    assert!(printed.contains("[kubernetes.gateway_api]"), "{printed}");
+    let again = load_str(&printed).unwrap().config;
+    assert_eq!(again.kubernetes.gateway_api, on.kubernetes.gateway_api);
+    assert!(
+        telltale_config::shared::shared_part(&on)
+            .get("kubernetes")
+            .is_some()
+    );
+
+    for routes in [
+        "[]",
+        "[\"TLSRoute\"]",
+        "[\"Ingress\"]",
+        "[\"HTTPRoute\", \"HTTPRoute\"]",
+        "[\"HTTPRoute\", \"GRPCRoute\", \"HTTPRoute\"]",
+    ] {
+        let errs = load_str(&format!("[kubernetes.gateway_api]\nroutes = {routes}\n")).unwrap_err();
+        assert_eq!(paths(&errs), ["kubernetes.gateway_api.routes"], "{routes}");
+    }
+    assert!(load_str("[kubernetes.gateway_api]\nnope = 1\n").is_err());
+}
+
+// REQ: DNS-023 — `[zone.kubernetes]`: it needs a selector, valid names, a TTL in range and the
+// switch; a zone with it needs no file or records; a wildcard record beside it is warned about; a
+// zone without it is written as before.
+#[test]
+fn dns_023_config_validation() {
+    let on = "[kubernetes.gateway_api]\nenabled = true\n";
+    let zone = |body: &str| format!("{on}[[zone]]\nname = \"home.example\"\n{body}");
+    let ok = load_str(&zone(
+        "[zone.kubernetes]\ngateway_classes = [\"lan-a\"]\ngateways = [\"gateways/lan-b\"]\nttl = 30\n",
+    ))
+    .unwrap();
+    let k = ok.config.zone[0].kubernetes.as_ref().unwrap();
+    assert_eq!(k.gateway_classes.len(), 1);
+    assert_eq!(k.gateways[0].as_str(), "gateways/lan-b");
+    assert_eq!(k.ttl, 30);
+    assert!(
+        !ok.warnings.iter().any(|m| m.contains("zone[0]")),
+        "{:?}",
+        ok.warnings
+    );
+    let printed = toml::to_string(&ok.config).unwrap();
+    assert_eq!(
+        load_str(&printed).unwrap().config.zone,
+        ok.config.zone,
+        "{printed}"
+    );
+    // The default TTL; a plain zone is written without the table.
+    let d = load_str(&zone("[zone.kubernetes]\ngateway_classes = [\"x\"]\n"))
+        .unwrap()
+        .config;
+    assert_eq!(d.zone[0].kubernetes.as_ref().unwrap().ttl, 60);
+    let plain = load_str(
+        "[[zone]]\nname = \"a.example\"\n[[zone.record]]\nname = \"a.example\"\ntype = \"A\"\nvalue = \"192.0.2.1\"\n",
+    )
+    .unwrap()
+    .config;
+    assert!(
+        !serde_json::to_string(&plain.zone)
+            .unwrap()
+            .contains("kubernetes")
+    );
+
+    // Each refusal names its path.
+    for (body, path) in [
+        ("[zone.kubernetes]\n", "zone[0].kubernetes"),
+        (
+            "[zone.kubernetes]\ngateway_classes = [\"Not_Valid\"]\n",
+            "zone[0].kubernetes.gateway_classes[0]",
+        ),
+        (
+            "[zone.kubernetes]\ngateways = [\"no-slash\"]\n",
+            "zone[0].kubernetes.gateways[0]",
+        ),
+        (
+            "[zone.kubernetes]\ngateways = [\"a.b/name\"]\n",
+            "zone[0].kubernetes.gateways[0]",
+        ),
+        (
+            "[zone.kubernetes]\ngateway_classes = [\"a\"]\nttl = 0\n",
+            "zone[0].kubernetes.ttl",
+        ),
+        (
+            "[zone.kubernetes]\ngateway_classes = [\"a\"]\nttl = 86401\n",
+            "zone[0].kubernetes.ttl",
+        ),
+    ] {
+        let errs = load_str(&zone(body)).unwrap_err();
+        assert_eq!(paths(&errs), [path], "{body}");
+    }
+    let many = (0..17)
+        .map(|n| format!("\"c{n}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let errs = load_str(&zone(&format!(
+        "[zone.kubernetes]\ngateway_classes = [{many}]\n"
+    )))
+    .unwrap_err();
+    assert_eq!(paths(&errs), ["zone[0].kubernetes.gateway_classes"]);
+    // Without the switch the table is an error that says what to add.
+    let errs = load_str(
+        "[[zone]]\nname = \"home.example\"\n[zone.kubernetes]\ngateway_classes = [\"a\"]\n",
+    )
+    .unwrap_err();
+    assert_eq!(paths(&errs), ["zone[0].kubernetes"]);
+    assert!(errs[0].message.contains("gateway_api"), "{errs:?}");
+    // A wildcard record beside the table is a warning, not an error.
+    let w = load_str(&zone(
+        "[zone.kubernetes]\ngateway_classes = [\"a\"]\n[[zone.record]]\nname = \"*.home.example\"\ntype = \"A\"\nvalue = \"192.0.2.9\"\n",
+    ))
+    .unwrap();
+    assert!(
+        w.warnings.iter().any(|m| m.contains("wildcard")),
+        "{:?}",
+        w.warnings
+    );
+    assert!(
+        load_str(&zone(
+            "[zone.kubernetes]\ngateway_classes = [\"a\"]\nnope = 1\n"
+        ))
+        .is_err()
+    );
+}
+
 // REQ: FLT-017 (T15.1) — `[kubernetes]`: map rules name known groups and kinds; the section is
 // shared but left out of the shared part while at its defaults (older replicas).
 #[test]
@@ -3867,4 +4013,102 @@ fn dns_018_a_route_under_a_zone_is_warned_about() {
         ),
         1
     );
+}
+
+/// REQ: OBS-047 (ADR-305) — `disabled_kinds` and `volume_floor` default to today's behaviour (no kind
+/// off, only the built-in minimums), load as written, keep the order of the list, and are the only
+/// keys of `[telemetry.anomaly]` the check looks at.
+#[test]
+fn obs_047_the_keys_default_and_load() {
+    use telltale_config::AnomalyKind;
+    let d = load_str("").unwrap().config.telemetry.anomaly;
+    assert_eq!(d.disabled_kinds, Vec::<AnomalyKind>::new());
+    assert_eq!(d.volume_floor, 0);
+    assert_eq!(d, telltale_config::AnomalyConfig::default());
+    let set = load_str(
+        "[telemetry.anomaly]\ndisabled_kinds = [\"drift\", \"chatty_loop\"]\nvolume_floor = 500\nsensitivity = \"low\"\n",
+    )
+    .unwrap()
+    .config
+    .telemetry
+    .anomaly;
+    assert_eq!(
+        set.disabled_kinds,
+        [AnomalyKind::Drift, AnomalyKind::ChattyLoop]
+    );
+    assert_eq!(set.volume_floor, 500);
+    // An empty list is the default.
+    let empty = load_str("[telemetry.anomaly]\ndisabled_kinds = []\n").unwrap();
+    assert_eq!(
+        empty.config.telemetry.anomaly.disabled_kinds,
+        Vec::<AnomalyKind>::new()
+    );
+    // All eight kinds may be listed (the engine still learns).
+    let all = load_str(
+        "[telemetry.anomaly]\ndisabled_kinds = [\"rate_spike\", \"domain_volume\", \"drift\", \"beacon\", \"nxdomain_storm\", \"dga\", \"chatty_loop\", \"reverse_sweep\"]\n",
+    )
+    .unwrap();
+    assert_eq!(all.config.telemetry.anomaly.disabled_kinds.len(), 8);
+    // The shipped example doesn't name them, so it is unchanged by them.
+    assert!(!EXAMPLE.contains("disabled_kinds"));
+    // A file written before the keys existed loads as it did.
+    let old = load_str("[telemetry.anomaly]\nlearning_days = 3\nnxdomain_percent = 60\n").unwrap();
+    assert_eq!(
+        old.config.telemetry.anomaly.disabled_kinds,
+        Vec::<AnomalyKind>::new()
+    );
+    assert_eq!(old.config.telemetry.anomaly.volume_floor, 0);
+}
+
+/// REQ: OBS-047 (ADR-305) — the floor is 0 to 65,535 (the engine counts an hour's queries in 16
+/// bits): 0, 1, 199 and 65,535 load; 65,536 is refused at the key; a negative or fractional number
+/// or a string doesn't parse.
+#[test]
+fn obs_047_the_floor_bounds() {
+    for v in [0u32, 1, 199, 500, 65_535] {
+        let l = load_str(&format!("[telemetry.anomaly]\nvolume_floor = {v}\n")).unwrap();
+        assert_eq!(l.config.telemetry.anomaly.volume_floor, v);
+    }
+    let errs = load_str("[telemetry.anomaly]\nvolume_floor = 65536\n").unwrap_err();
+    assert!(
+        paths(&errs).contains(&"telemetry.anomaly.volume_floor"),
+        "{:?}",
+        paths(&errs)
+    );
+    for bad in ["-1", "2.5", "\"500\"", "4294967296"] {
+        assert!(
+            load_str(&format!("[telemetry.anomaly]\nvolume_floor = {bad}\n")).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+/// REQ: OBS-047 (ADR-305) — a kind listed twice is refused, naming the key and the kind.
+#[test]
+fn obs_047_a_kind_listed_twice_is_refused() {
+    let errs =
+        load_str("[telemetry.anomaly]\ndisabled_kinds = [\"drift\", \"beacon\", \"drift\"]\n")
+            .unwrap_err();
+    assert_eq!(paths(&errs), ["telemetry.anomaly.disabled_kinds[2]"]);
+    assert!(errs[0].message.contains("drift"), "{}", errs[0].message);
+}
+
+/// REQ: OBS-047 (ADR-305) — a kind that does not exist is a parse error, and the names are the mute's:
+/// `snake_case`, lower case, nothing around them.
+#[test]
+fn obs_047_an_unknown_kind_is_refused() {
+    for bad in [
+        "\"ddos\"",
+        "\"Drift\"",
+        "\"drift \"",
+        "\"rate-spike\"",
+        "\"\"",
+        "3",
+    ] {
+        assert!(
+            load_str(&format!("[telemetry.anomaly]\ndisabled_kinds = [{bad}]\n")).is_err(),
+            "{bad}"
+        );
+    }
+    assert!(load_str("[telemetry.anomaly]\ndisabled_kinds = \"drift\"\n").is_err());
 }

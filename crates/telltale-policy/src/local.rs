@@ -331,9 +331,77 @@ impl LocalData {
         None
     }
 
-    /// REQ: DNS-018 — some name below `name` has records (an empty non-terminal exists).
+    /// REQ: DNS-023 — `name` has records of its own, exact or by a wildcard.
+    #[must_use]
+    pub fn holds(&self, name: &NameBuf) -> bool {
+        self.lookup(name).is_some()
+    }
+
+    /// REQ: DNS-023 (ADR-306) — whether these records hide a name that comes from elsewhere: the
+    /// same owner (an exact owner for an exact name, a wildcard owner for `*.owner`) of any type,
+    /// or a wildcard `*.W` over it (`owner` strictly below `W`, or, for `*.owner`, `owner` equal
+    /// to `W` or below it).
+    #[must_use]
+    pub fn hides(&self, wildcard: bool, owner: &NameBuf) -> bool {
+        let wire = owner.as_wire();
+        let same = if wildcard {
+            &self.wildcard
+        } else {
+            &self.exact
+        };
+        if same.contains_key(wire) {
+            return true;
+        }
+        if self.wildcard.is_empty() {
+            return false;
+        }
+        let mut pos = if wildcard {
+            0
+        } else {
+            wire.first().map_or(wire.len(), |l| 1 + usize::from(*l))
+        };
+        while pos < wire.len() {
+            if self.wildcard.contains_key(&wire[pos..]) {
+                return true;
+            }
+            if wire[pos] == 0 {
+                break;
+            }
+            pos += 1 + usize::from(wire[pos]);
+        }
+        false
+    }
+
+    /// REQ: DNS-023 — every proper label-boundary suffix of every owner (the root included), and
+    /// the parent of every wildcard (an empty non-terminal, RFC 4592, RFC 8020): the names for
+    /// which [`Self::has_below`] is true, computed once so a query asks a set.
+    #[must_use]
+    pub fn ancestors(&self) -> std::collections::HashSet<Box<[u8]>> {
+        let mut set = std::collections::HashSet::new();
+        for k in self.wildcard.keys() {
+            set.insert(k.clone());
+        }
+        for k in self.exact.keys().chain(self.wildcard.keys()) {
+            let mut pos = 0;
+            while pos < k.len() && k[pos] != 0 {
+                pos += 1 + usize::from(k[pos]);
+                if let Some(rest) = k.get(pos..)
+                    && !set.contains(rest)
+                {
+                    set.insert(Box::from(rest));
+                }
+            }
+        }
+        set
+    }
+
+    /// REQ: DNS-018 — some name below `name` has records (an empty non-terminal exists), and so
+    /// does the parent of a wildcard (`*.W` makes `W` a name, with no data of its own).
     pub fn has_below(&self, name: &NameBuf) -> bool {
         let suffix = name.as_wire();
+        if self.wildcard.contains_key(suffix) {
+            return true;
+        }
         self.exact.keys().chain(self.wildcard.keys()).any(|k| {
             k.len() > suffix.len() && k.ends_with(suffix) && {
                 // `suffix` must start on a label boundary of `k`.

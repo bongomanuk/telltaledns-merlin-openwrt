@@ -411,6 +411,9 @@ impl Backend for Fake {
             records: Vec::new(),
             chain: Vec::new(),
             chain_note: None,
+            decided_by: None,
+            deciding_rule: None,
+            evaluated_on: None,
             notes: Vec::new(),
         })
     }
@@ -709,6 +712,7 @@ format = 1
             informational: false,
             muted_by: None,
             storm_mute: None,
+            kind_disabled: false,
             rhythm: None,
         }];
         // REQ: OBS-038 — one a mute matched: listed only with `muted=true`.
@@ -730,6 +734,7 @@ format = 1
             informational: false,
             muted_by: Some("tv-sweep".into()),
             storm_mute: None,
+            kind_disabled: false,
             rhythm: None,
         });
         self.annotate_acks(&mut v);
@@ -2531,8 +2536,9 @@ async fn api_001_openapi_is_served_and_documents_every_route() {
     // upstream_check, local, identify, alerts_settings, zones, access, agents, updates, probe,
     // drill, clients_settings, filter_settings, kubernetes_settings); 148 with OPS-005's
     // /settings/diff (ADR-287); 151 with OBS-010's /telemetry/sinks/{name},
-    // /telemetry/sinks/{name}/test, and /system/sinks (T59.3, ADR-292).
-    assert_eq!(paths.len(), 151);
+    // /telemetry/sinks/{name}/test, and /system/sinks (T59.3, ADR-292); 152 with OBS-047's
+    // /anomaly-settings/default (ADR-305).
+    assert_eq!(paths.len(), 152);
     for (path, ops) in paths {
         for (method, op) in ops.as_object().unwrap() {
             // AGT-001: every operation has a summary and a description for agents.
@@ -9429,7 +9435,7 @@ async fn clu_014_a_failover_drill_plan_is_made_and_keeps_the_config_version() {
 // ---- API-002, OPS-005, AGT-009 (ADR-284): the cluster-shared configuration endpoints.
 
 /// The settings only an administrator writes.
-const ADMIN_SETTINGS_PATHS: [&str; 9] = [
+const ADMIN_SETTINGS_PATHS: [&str; 10] = [
     "/api/v1/dnssec/default",
     "/api/v1/access/default",
     "/api/v1/agents-settings/default",
@@ -9439,6 +9445,7 @@ const ADMIN_SETTINGS_PATHS: [&str; 9] = [
     "/api/v1/clients-settings/default",
     "/api/v1/filter-settings/default",
     "/api/v1/kubernetes-settings/default",
+    "/api/v1/anomaly-settings/default",
 ];
 
 /// The settings and zones an operator writes.
@@ -9472,10 +9479,11 @@ fn from_peer(mut req: Request<Body>, ip: [u8; 4]) -> Request<Body> {
     req
 }
 
-/// REQ: API-002, AGT-009 (ADR-284) — the nine settings an administrator alone writes (`[dnssec]`,
-/// `[access]`, `[agents]`, `[updates]`, `[probe]`, `[drill]`, `[clients]`, `[filter]`,
-/// `[kubernetes]`) are refused to a viewer, an operator and an agent token (PUT and DELETE, 403, and
-/// the backend is never asked); an administrator's write reaches the backend. The settings an
+/// REQ: API-002, AGT-009, OBS-047 (ADR-284, ADR-305) — the ten settings an administrator alone writes
+/// (`[dnssec]`, `[access]`, `[agents]`, `[updates]`, `[probe]`, `[drill]`, `[clients]`, `[filter]`,
+/// `[kubernetes]`, and the switches of `[telemetry.anomaly]`) are refused to a viewer, an operator
+/// and an agent token (PUT and DELETE, 403, and the backend is never asked); an administrator's
+/// write reaches the backend. The settings an
 /// operator writes are refused to a viewer and an agent token, and reach the backend from an
 /// operator.
 #[tokio::test]
@@ -9525,6 +9533,35 @@ async fn api_002_the_admin_only_settings_are_refused_below_admin() {
         backend.writes().len(),
         2 * (ADMIN_SETTINGS_PATHS.len() + OPERATOR_SETTINGS_PATHS.len())
     );
+}
+
+/// REQ: OBS-047, API-006 (ADR-305) — an administrator's write and removal of the anomaly detector
+/// settings are in the audit log, by what they change (`anomaly_settings.put` and
+/// `anomaly_settings.delete`), on the target `default`, with the answer's before and after (as for
+/// every other setting) in the detail.
+#[tokio::test]
+async fn obs_047_the_write_is_audited() {
+    let backend = Arc::new(RemoveBackend::new());
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let path = "/api/v1/anomaly-settings/default";
+    for (method, action) in [
+        ("PUT", "anomaly_settings.put"),
+        ("DELETE", "anomaly_settings.delete"),
+    ] {
+        let (s, _, v) = send(&app, write_as(&app.bearer, method, path)).await;
+        assert_eq!(s, StatusCode::OK, "{method}: {v}");
+        let audit = app
+            .auth
+            .state()
+            .audit_page(None, 10, Some(action), None)
+            .unwrap();
+        assert_eq!(audit.len(), 1, "{action}: {audit:?}");
+        assert_eq!(audit[0].target, "default", "{action}: {audit:?}");
+        assert!(
+            audit[0].detail.contains("\"before\"") && audit[0].detail.contains("\"after\""),
+            "{action}: {audit:?}"
+        );
+    }
 }
 
 /// A backend that answers every managed write the way a cluster whose configuration comes from Git
@@ -10015,6 +10052,7 @@ async fn api_002_the_zone_list_shows_a_files_path_to_admins_only() {
         records: 12,
         file: Some("/data/example.zone".into()),
         negative_ttl_seconds: 300,
+        kubernetes: None,
     }];
     let app = app_over(Arc::clone(&backend) as Shared);
     let viewer = bearer_for(&app, "vic", auth::Role::Viewer, "read");
@@ -10436,4 +10474,51 @@ async fn obs_010_telemetry_sink_routes_enforce_admin_redaction_and_gitops() {
     let (s, _, _) = send(&git_app, test_git).await;
     // Fake backend returns 503 unavailable (proving it was NOT blocked by 403 or 409 gitops_managed).
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// REQ: OBS-048 (ADR-308) — the new explanation fields are additive: a rule that is not overridden,
+/// and an explanation with no deciding rule, deciding step or node, serialize as they did; the new
+/// fields show up (camelCase) only when set.
+#[test]
+fn obs_048_the_new_explain_fields_are_additive() {
+    use crate::model::{ExplainNode, ExplainQuickRule, ExplainRule};
+    let rule = |overridden| ExplainRule {
+        list: "ads".into(),
+        tier: "block".into(),
+        kind: "domain".into(),
+        scope: None,
+        name: None,
+        enabled: true,
+        shadow: false,
+        winner: true,
+        overridden,
+        lines: Vec::new(),
+    };
+    let plain = serde_json::to_value(rule(false)).unwrap();
+    assert!(plain.get("overridden").is_none(), "{plain}");
+    assert_eq!(plain["winner"], true, "{plain}");
+    let marked = serde_json::to_value(rule(true)).unwrap();
+    assert_eq!(marked["overridden"], true, "{marked}");
+    assert_eq!(marked["winner"], true, "winner is not cleared: {marked}");
+
+    let node = serde_json::to_value(ExplainNode {
+        node: "n1".into(),
+        site: None,
+    })
+    .unwrap();
+    assert_eq!(node, serde_json::json!({"node": "n1"}));
+    let q = serde_json::to_value(ExplainQuickRule {
+        id: "r-1".into(),
+        action: "allow".into(),
+        domain: "example.com".into(),
+        targets: vec!["tv".into()],
+        note: None,
+        expires: Some("2030-01-01T00:00:00Z".into()),
+        expires_in_seconds: Some(300),
+        created: None,
+        source: "api".into(),
+    })
+    .unwrap();
+    assert_eq!(q["expiresInSeconds"], 300, "{q}");
+    assert!(q.get("createdBy").is_none(), "{q}");
 }

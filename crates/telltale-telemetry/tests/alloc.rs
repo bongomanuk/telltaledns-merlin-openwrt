@@ -102,3 +102,47 @@ fn obs_009_a_repeated_sample_name_allocates_nothing() {
     });
     assert_eq!(info.count_total, 0);
 }
+
+/// OBS-047 (ADR-305): the switch and the floor are read when a finding is made, not per event: with
+/// two kinds off and a floor set, counting a sweep and a storm still allocates nothing per query.
+/// A guard only, since no finding is made in the loop.
+#[test]
+fn obs_047_observing_allocates_nothing_with_a_kind_off_and_a_floor() {
+    use telltale_telemetry::anomaly::{Engine, Kind, Settings};
+    fn wire(name: &str) -> Vec<u8> {
+        let mut w = Vec::new();
+        for l in name.split('.') {
+            w.push(u8::try_from(l.len()).unwrap());
+            w.extend_from_slice(l.as_bytes());
+        }
+        w.push(0);
+        w
+    }
+    let client = std::net::Ipv4Addr::new(192, 168, 1, 22)
+        .to_ipv6_mapped()
+        .octets();
+    let t = 1_790_000_000 / 86_400 * 86_400 + 600;
+    let mut e = Engine::new(Settings {
+        disabled: Kind::mask(&[Kind::ReverseSweep, Kind::NxdomainStorm]),
+        volume_floor: 500,
+        ..Settings::default()
+    });
+    for i in 1..=10 {
+        e.observe_answer(
+            t,
+            client,
+            &wire(&format!("{i}.20.0.10.in-addr.arpa")),
+            Some(3),
+        );
+    }
+    let names: Vec<Vec<u8>> = (11..=254)
+        .map(|i| wire(&format!("{i}.20.0.10.in-addr.arpa")))
+        .collect();
+    let info = allocation_counter::measure(|| {
+        for i in 0..1_000usize {
+            let rcode = if i % 4 == 0 { 0 } else { 3 };
+            e.observe_answer(t + 30, client, &names[i % names.len()], Some(rcode));
+        }
+    });
+    assert_eq!(info.count_total, 0);
+}

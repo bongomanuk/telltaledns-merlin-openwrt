@@ -154,7 +154,8 @@ pub(crate) const fn coverage(kind: ManagedKind) -> Coverage {
         | ManagedKind::Drill
         | ManagedKind::ClientsSettings
         | ManagedKind::FilterSettings
-        | ManagedKind::KubernetesSettings => Coverage::Later,
+        | ManagedKind::KubernetesSettings
+        | ManagedKind::AnomalySettings => Coverage::Later,
         ManagedKind::Router
         | ManagedKind::Rollout
         | ManagedKind::ListenInterfaces

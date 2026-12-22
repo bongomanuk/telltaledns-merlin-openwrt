@@ -57,7 +57,31 @@ fn settings(cfg: &Config) -> Settings {
             .collect(),
         nxdomain_per_minute: a.nxdomain_per_minute.max(1),
         nxdomain_percent: a.nxdomain_percent.min(100),
+        // REQ: OBS-047 (ADR-305) — the floor is clamped as a second net: the validation refuses
+        // more, and no hour has more than 65,535 queries in the engine's count.
+        disabled: Kind::mask(
+            &a.disabled_kinds
+                .iter()
+                .map(|k| kind(*k))
+                .collect::<Vec<_>>(),
+        ),
+        volume_floor: a.volume_floor.min(telltale_config::MAX_VOLUME_FLOOR),
     }
+}
+
+/// REQ: OBS-047 (ADR-305) — one line for the log: what is switched off and the floor.
+fn switches_text(disabled: u16, floor: u32) -> String {
+    let off: Vec<&str> = Kind::ALL
+        .iter()
+        .filter(|k| Kind::mask(&[**k]) & disabled != 0)
+        .map(|k| k.label())
+        .collect();
+    let kinds = if off.is_empty() {
+        "none".to_owned()
+    } else {
+        off.join(", ")
+    };
+    format!("anomaly detectors switched off: {kinds}; volume floor: {floor}")
 }
 
 /// REQ: OBS-038 (ADR-161) — a mute's kind, as the engine names it.
@@ -148,6 +172,10 @@ impl Anomalies {
         };
         let mut engine = engine;
         engine.set_mutes(mute_table(cfg));
+        let s = engine.settings();
+        if s.disabled != 0 || s.volume_floor != 0 {
+            info!("{}", switches_text(s.disabled, s.volume_floor));
+        }
         Some(Arc::new(Self {
             engine: Mutex::new(engine),
             path,
@@ -220,11 +248,30 @@ impl Anomalies {
             .collect()
     }
 
-    /// Applies new settings and mutes (a reload); learned state is kept.
+    /// REQ: OBS-047 (ADR-305) — for each kind whether it is switched on, and the volume floor (for
+    /// `/metrics`).
+    pub(crate) fn switches(&self) -> (Vec<(Kind, bool)>, u32) {
+        let e = self.lock();
+        let s = e.settings();
+        (
+            Kind::ALL.iter().map(|k| (*k, !s.kind_off(*k))).collect(),
+            s.volume_floor,
+        )
+    }
+
+    /// Applies new settings and mutes (a reload); learned state is kept. A change of what is
+    /// switched off, or of the floor, is logged (REQ: OBS-047).
     pub(crate) fn reconfigure(&self, cfg: &Config) {
+        let new = settings(cfg);
         let mut e = self.lock();
-        e.set_settings(settings(cfg));
+        let was = (e.settings().disabled, e.settings().volume_floor);
+        let now = (new.disabled, new.volume_floor);
+        e.set_settings(new);
         e.set_mutes(mute_table(cfg));
+        drop(e);
+        if was != now {
+            info!("{}", switches_text(now.0, now.1));
+        }
     }
 
     /// Writes the state atomically (temp file + rename).
@@ -317,6 +364,245 @@ impl Drop for AnomalySink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The wire form of a name.
+    fn wire(name: &str) -> Vec<u8> {
+        let mut w = Vec::new();
+        for l in name.split('.') {
+            w.push(u8::try_from(l.len()).unwrap());
+            w.extend_from_slice(l.as_bytes());
+        }
+        w.push(0);
+        w
+    }
+
+    /// 40 NXDOMAIN answers of 50 queries in the minute that starts at `t`, then the hour closes
+    /// (a query an hour later): one `nxdomain_storm` finding for a device that isn't muted.
+    fn storm(a: &Anomalies, t: u64) {
+        let mut e = a.lock();
+        for i in 0..50u64 {
+            let rc = if i < 40 { 3 } else { 0 };
+            e.observe_answer(
+                t + i % 60,
+                [9; 16],
+                &wire(&format!("q{i}.bad.example")),
+                Some(rc),
+            );
+        }
+        e.observe_answer(t + 3600, [8; 16], &wire("x.example"), Some(0));
+    }
+
+    fn started(cfg: &Config) -> (tempfile::TempDir, Arc<Anomalies>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = cfg.clone();
+        cfg.node.data_dir = telltale_config::SafeString::new(dir.path().to_str().unwrap()).unwrap();
+        let a = Anomalies::start(&cfg).unwrap();
+        (dir, a)
+    }
+
+    fn with_off(kinds: &[AnomalyKind], floor: u32) -> Config {
+        let mut cfg = Config::default();
+        cfg.telemetry.anomaly.disabled_kinds = kinds.to_vec();
+        cfg.telemetry.anomaly.volume_floor = floor;
+        cfg
+    }
+
+    /// REQ: OBS-047 (ADR-305) — the keys reach the engine: each listed kind is one bit, the floor is
+    /// clamped to what the engine can count, and the defaults are the engine's defaults.
+    #[test]
+    fn obs_047_the_keys_reach_the_engine_settings() {
+        let s = settings(&Config::default());
+        assert_eq!((s.disabled, s.volume_floor), (0, 0));
+        let all: Vec<AnomalyKind> = Kind::ALL
+            .iter()
+            .map(|k| serde_json::from_value(serde_json::json!(k.label())).unwrap())
+            .collect();
+        let s = settings(&with_off(&all, 500));
+        assert_eq!(s.disabled, Kind::mask(&Kind::ALL));
+        assert_eq!(s.volume_floor, 500);
+        let s = settings(&with_off(&[AnomalyKind::Dga], 0));
+        assert!(s.kind_off(Kind::Dga) && !s.kind_off(Kind::Drift));
+        // The validation refuses more than 65,535; the clamp is a second net.
+        assert_eq!(settings(&with_off(&[], 70_000)).volume_floor, 65_535);
+        assert_eq!(settings(&with_off(&[], u32::MAX)).volume_floor, 65_535);
+    }
+
+    /// REQ: OBS-047 (ADR-305) — a reload applies the switch to the running engine: no restart, the
+    /// findings already listed stay, the kind's counter stays where it was while it is off, the
+    /// gauge flips, and the kind counts again when it is switched back on.
+    #[test]
+    fn obs_047_a_reload_applies_the_switch_to_the_running_engine() {
+        let (_dir, a) = started(&Config::default());
+        let t0 = 1_790_000_000 / 86_400 * 86_400 + 600;
+        storm(&a, t0);
+        let total = |a: &Anomalies| {
+            a.counters()
+                .0
+                .into_iter()
+                .find(|(k, _)| *k == Kind::NxdomainStorm)
+                .map(|(_, n)| n)
+        };
+        assert_eq!(total(&a), Some(1));
+        let (kinds, floor) = a.switches();
+        assert!(kinds.iter().all(|(_, on)| *on) && kinds.len() == 8 && floor == 0);
+        // Off: a second storm, two hours later, records nothing and counts nothing.
+        a.reconfigure(&with_off(&[AnomalyKind::NxdomainStorm], 500));
+        let (kinds, floor) = a.switches();
+        assert_eq!(floor, 500);
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|(_, on)| !*on)
+                .map(|(k, _)| *k)
+                .collect::<Vec<_>>(),
+            [Kind::NxdomainStorm]
+        );
+        storm(&a, t0 + 7200);
+        assert_eq!(total(&a), Some(1), "flat while it is off");
+        let listed = a.findings_with_rhythm();
+        assert_eq!(listed.len(), 1, "the finding recorded before stays");
+        // On again: the next storm counts.
+        a.reconfigure(&Config::default());
+        assert!(a.switches().0.iter().all(|(_, on)| *on));
+        storm(&a, t0 + 14_400);
+        assert_eq!(total(&a), Some(2));
+        assert_eq!(a.findings_with_rhythm().len(), 2);
+    }
+
+    /// A finding as the API lists it, of `kind`.
+    fn listed(kind: &str) -> telltale_api::model::AnomalyFinding {
+        telltale_api::model::AnomalyFinding {
+            id: kind.into(),
+            kind: kind.into(),
+            client: "192.0.2.9".into(),
+            client_name: None,
+            domain: None,
+            window_start: "2026-10-17T03:00:00.000Z".into(),
+            window_seconds: 3600,
+            observed: 40.0,
+            baseline: 1.0,
+            spread: 1.0,
+            threshold: 10.0,
+            detail: String::new(),
+            nodes: Vec::new(),
+            acknowledged: None,
+            rhythm: None,
+            informational: false,
+            muted_by: None,
+            storm_mute: None,
+            kind_disabled: false,
+        }
+    }
+
+    /// REQ: OBS-047 (ADR-305) — open findings of a switched-off kind stay listed and are marked
+    /// `kindDisabled`; the mark follows the answering node's settings, so a finding another node
+    /// carried as disabled (or not) is set again here, and switching the kind back on clears it.
+    #[test]
+    fn obs_047_open_findings_of_a_switched_off_kind_stay_listed_and_are_marked() {
+        use crate::api_backend::mark_kind_disabled;
+        let (_dir, a) = started(&Config::default());
+        storm(&a, 1_790_000_000 / 86_400 * 86_400 + 600);
+        let mut items = vec![listed("nxdomain_storm"), listed("drift")];
+        mark_kind_disabled(&mut items, Some(&a));
+        assert_eq!(
+            items.iter().map(|f| f.kind_disabled).collect::<Vec<_>>(),
+            [false, false]
+        );
+        a.reconfigure(&with_off(&[AnomalyKind::NxdomainStorm], 0));
+        assert_eq!(a.findings_with_rhythm().len(), 1, "it stays listed");
+        // One carried a stale `true` from another node: the answering node's settings win, both ways.
+        items[1].kind_disabled = true;
+        mark_kind_disabled(&mut items, Some(&a));
+        assert_eq!(
+            items.iter().map(|f| f.kind_disabled).collect::<Vec<_>>(),
+            [true, false]
+        );
+        // Back on: the mark is gone.
+        a.reconfigure(&Config::default());
+        mark_kind_disabled(&mut items, Some(&a));
+        assert!(items.iter().all(|f| !f.kind_disabled));
+        // No engine on this node (detection is off): nothing is marked.
+        items[0].kind_disabled = true;
+        mark_kind_disabled(&mut items, None);
+        assert!(items.iter().all(|f| !f.kind_disabled));
+        // The flag is left out of the JSON when false (a client that does not know it sees no change).
+        let v = serde_json::to_value(&items[0]).unwrap();
+        assert!(v.get("kindDisabled").is_none(), "{v}");
+        items[0].kind_disabled = true;
+        let v = serde_json::to_value(&items[0]).unwrap();
+        assert_eq!(v["kindDisabled"], true, "{v}");
+    }
+
+    /// REQ: OBS-047 (ADR-305) — state saved by a run with a kind off carries no setting, so a start
+    /// takes the switch from the configuration, not from the file: off at the first start, on at
+    /// the second.
+    #[test]
+    fn obs_047_a_saved_state_takes_the_new_settings_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = with_off(&[AnomalyKind::Drift, AnomalyKind::Dga], 300);
+        cfg.node.data_dir = telltale_config::SafeString::new(dir.path().to_str().unwrap()).unwrap();
+        let a = Anomalies::start(&cfg).unwrap();
+        a.lock().observe(1_790_000_000, [9; 16], &wire("a.example"));
+        a.save();
+        let text = std::fs::read_to_string(dir.path().join("anomaly.json")).unwrap();
+        assert!(
+            !text.contains("disabled") && !text.contains("volume_floor"),
+            "{text}"
+        );
+        let again = Anomalies::start(&cfg).unwrap();
+        assert_eq!(again.counters().1, 1, "the state came back");
+        let off: Vec<Kind> = again
+            .switches()
+            .0
+            .into_iter()
+            .filter(|(_, on)| !*on)
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(off, [Kind::Drift, Kind::Dga]);
+        assert_eq!(again.switches().1, 300);
+        cfg.telemetry.anomaly.disabled_kinds.clear();
+        cfg.telemetry.anomaly.volume_floor = 0;
+        let third = Anomalies::start(&cfg).unwrap();
+        assert!(third.switches().0.iter().all(|(_, on)| *on));
+        assert_eq!(third.switches().1, 0);
+    }
+
+    /// REQ: OBS-047 (ADR-305) — a change of what is switched off, or of the floor, is one line at the
+    /// level of `info`, naming the kinds; a reload that changes neither logs nothing.
+    #[test]
+    fn obs_047_a_reload_logs_the_switched_off_kinds() {
+        let (_dir, a) = started(&Config::default());
+        let ((), lines) = crate::test_log::said(|| {
+            a.reconfigure(&with_off(&[AnomalyKind::Drift, AnomalyKind::Beacon], 500));
+        });
+        let ours: Vec<&(tracing::Level, String)> = lines
+            .iter()
+            .filter(|(_, l)| l.contains("switched off"))
+            .collect();
+        assert_eq!(ours.len(), 1, "{lines:?}");
+        assert_eq!(ours[0].0, tracing::Level::INFO);
+        assert!(
+            ours[0].1.contains("drift, beacon") && ours[0].1.contains("volume floor: 500"),
+            "{}",
+            ours[0].1
+        );
+        // The same settings again: nothing.
+        let ((), lines) = crate::test_log::said(|| {
+            a.reconfigure(&with_off(&[AnomalyKind::Drift, AnomalyKind::Beacon], 500));
+        });
+        assert!(
+            !lines.iter().any(|(_, l)| l.contains("switched off")),
+            "{lines:?}"
+        );
+        // Taking them away says so.
+        let ((), lines) = crate::test_log::said(|| a.reconfigure(&Config::default()));
+        assert!(
+            lines
+                .iter()
+                .any(|(_, l)| l.contains("switched off: none") && l.contains("volume floor: 0")),
+            "{lines:?}"
+        );
+    }
 
     #[test]
     fn obs_013_state_is_saved_and_loaded() {

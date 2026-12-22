@@ -127,6 +127,9 @@ const TABLE: &[(&str, Class)] = &[
     ("identify.signatures_file", Scan),
     ("kubernetes.default_group", Name(C::Group)),
     ("kubernetes.exclude_namespaces[]", Name(C::Namespace)),
+    // REQ: OPS-011, DNS-023 — the route kinds read are fixed words (`HTTPRoute`, `GRPCRoute`; the
+    // configuration refuses any other), like `kubernetes.map[].kind`.
+    ("kubernetes.gateway_api.routes[]", Plain),
     ("kubernetes.label", Plain),
     ("kubernetes.map[].group", Name(C::Group)),
     ("kubernetes.map[].kind", Plain),
@@ -247,6 +250,11 @@ const TABLE: &[(&str, Class)] = &[
     ("upstream_group[].name", Plain),
     ("zone[].file", Scan),
     ("zone[].groups[]", Name(C::Group)),
+    // REQ: OPS-011, DNS-023 — a Gateway class and a Gateway (`namespace/name`) are names of the
+    // cluster's objects the admin chose: pseudonyms at every level but `off`, as the namespaces
+    // beside them are (the manifest counts them with the namespaces).
+    ("zone[].kubernetes.gateway_classes[]", Name(C::Namespace)),
+    ("zone[].kubernetes.gateways[]", Name(C::Namespace)),
     ("zone[].name", Name(C::Zone)),
     ("zone[].record[].name", Free),
     ("zone[].record[].type", Plain),

@@ -42,7 +42,7 @@
     </div>
     <div class="card">
       <h3>Query log</h3>
-      <p>Every query on disk for 30 days (up to 2 GiB). Search it on the <b>Query log</b> page — with a browser-remembered display <b>Timezone</b>, multi-day separators, winning upstream attribution, sortable columns, one-click <b>Allow</b> on blocked rows, and <b>Explain &amp; rule</b> for each decision and its cached/local answer records — or from the shell with <code>telltale qlog search</code>.</p>
+      <p>Every query on disk for 30 days (up to 2 GiB). Search it on the <b>Query log</b> page — with a browser-remembered display <b>Timezone</b>, multi-day separators, winning upstream attribution, sortable columns, <b>Allow…</b> on blocked rows (it opens the quick rule form), and <b>Explain &amp; rule</b> for each decision and its cached/local answer records — or from the shell with <code>telltale qlog search</code>.</p>
     </div>
     <div class="card">
       <h3>Health icon</h3>
@@ -326,7 +326,10 @@ internal_names = ["lan", "home.arpa"]</code></pre>
 enabled = true
 learning_days = 7
 sensitivity = "normal"         # low | normal | high
-ignore_domains = ["apple.com"] # never reported (e.g. expected connectivity checks)</code></pre>
+ignore_domains = ["apple.com"] # never reported (e.g. expected connectivity checks)
+# disabled_kinds = ["drift"]   # example: kinds to switch off for every device (none by default)
+# volume_floor = 500           # example: rate_spike and domain_volume need this many queries in the hour (0 = no floor)</code></pre>
+  <p>A switched-off kind makes no new findings (the ones already listed stay, marked <code>kindDisabled</code>), and the floor only removes findings: an hour below it is never reported, and it is not learned into the device's usual level. Both are shared by a cluster and can be changed in <b>Settings → Audit &amp; logs → Anomaly detectors</b> or through the API (<code>PUT /api/v1/anomaly-settings/default</code>, administrators). <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/monitoring.md#switching-a-kind-off-and-the-volume-floor">Switching a kind off, and the volume floor</a> has the details, including the order to upgrade a cluster in.</p>
   <p class="muted">To hear about findings, add an alert rule with <code>when = "anomaly"</code>. Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/monitoring.md#device-anomalies">Device anomalies</a>.</p>
 </section>
 

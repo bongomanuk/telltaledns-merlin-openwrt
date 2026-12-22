@@ -171,6 +171,89 @@ pub(crate) struct Zone {
     pub(crate) ns: Vec<NameBuf>,
     /// TTL of the SOA and NS answers.
     pub(crate) ttl: u32,
+    /// REQ: DNS-023 (ADR-306) — `Some` for a zone that takes names from Kubernetes: the view
+    /// (the zone's records and those names, swapped in whole off the query path) answers instead
+    /// of `data`, which stays the zone's own records.
+    pub(crate) live: Option<Arc<telltale_policy::ZoneSlot>>,
+}
+
+/// REQ: DNS-018, DNS-023 (ADR-306) — what a zone says of a name it has no records answer for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ZoneState {
+    /// The name exists: it has records, or it is the apex or has a name below it.
+    Holds,
+    /// The zone does not have it: NXDOMAIN.
+    Missing,
+    /// A zone that takes names from Kubernetes has not received its first table: SERVFAIL.
+    NotReady,
+}
+
+impl Zone {
+    /// REQ: DNS-023 — the zone's records answer `q`: the zone's own, or those and the cluster names.
+    pub(crate) fn answer(
+        &self,
+        q: &Query<'_>,
+        out: &mut [u8],
+        edns: Option<EdnsOut<'_>>,
+    ) -> Option<Hit> {
+        match &self.live {
+            None => self.data.answer_chase(q, out, edns),
+            Some(slot) => slot.view().data.answer_chase(q, out, edns),
+        }
+    }
+
+    /// REQ: DNS-018, DNS-023 — what the zone says of `qname` after [`Self::answer`] had no records:
+    /// an empty non-terminal (the apex, or a name with a name below it) is `Holds`; else `Missing`,
+    /// or `NotReady` before the first table. One set lookup for a zone with cluster names.
+    pub(crate) fn miss(&self, qname: &NameBuf) -> ZoneState {
+        match &self.live {
+            None => {
+                if *qname == self.apex || self.data.has_below(qname) {
+                    ZoneState::Holds
+                } else {
+                    ZoneState::Missing
+                }
+            }
+            Some(slot) => {
+                let v = slot.view();
+                if *qname == self.apex || v.has_below(qname) {
+                    ZoneState::Holds
+                } else if v.ready {
+                    ZoneState::Missing
+                } else {
+                    ZoneState::NotReady
+                }
+            }
+        }
+    }
+
+    /// REQ: DNS-018, DNS-023 — what the zone says of `qname` in full (Explain, the simulation): the
+    /// same decision `zone_hit` takes.
+    pub(crate) fn state(&self, qname: &NameBuf) -> ZoneState {
+        let has = match &self.live {
+            None => self.data.holds(qname),
+            Some(slot) => slot.view().data.holds(qname),
+        };
+        if has {
+            ZoneState::Holds
+        } else {
+            self.miss(qname)
+        }
+    }
+}
+
+impl Policy {
+    /// REQ: DNS-018, DNS-023 — the most specific zone `qname` is under that a client of `groups`
+    /// sees: the one choice the pipeline, Explain, the simulation and the chain all make.
+    pub(crate) fn zone_for<G: AsRef<str>>(&self, qname: &NameBuf, groups: &[G]) -> Option<&Zone> {
+        self.zones.iter().find(|z| {
+            qname.is_subdomain_of(&z.apex)
+                && (z.groups.is_empty()
+                    || z.groups
+                        .iter()
+                        .any(|g| groups.iter().any(|c| c.as_ref() == &**g)))
+        })
+    }
 }
 
 impl Policy {

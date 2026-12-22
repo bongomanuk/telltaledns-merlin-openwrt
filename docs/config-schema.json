@@ -442,13 +442,15 @@
       "$ref": "#/$defs/TelemetryConfig",
       "default": {
         "anomaly": {
+          "disabled_kinds": [],
           "enabled": true,
           "ignore_domains": [],
           "learning_days": 7,
           "max_clients": 1024,
           "nxdomain_per_minute": 30,
           "nxdomain_percent": 50,
-          "sensitivity": "normal"
+          "sensitivity": "normal",
+          "volume_floor": 0
         },
         "dnstap": {
           "buffer": 10000,
@@ -889,6 +891,14 @@
       "description": "Device anomaly detection (OBS-013, ADR-019): rate spikes, heavy volume to one domain,\ndrift to many new domains, and regular phone-home beacons, each against the device's own\nlearned baseline. Findings never block anything.",
       "type": "object",
       "properties": {
+        "disabled_kinds": {
+          "description": "REQ: OBS-047 (ADR-305) — kinds of finding that record nothing: no finding, no count. Findings\nrecorded before stay listed. The same on every node (shared by the cluster, with\n`volume_floor`, when either is set).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/AnomalyKind"
+          }
+        },
         "enabled": {
           "type": "boolean",
           "default": true
@@ -933,6 +943,14 @@
         "sensitivity": {
           "$ref": "#/$defs/AnomalySensitivity",
           "default": "normal"
+        },
+        "volume_floor": {
+          "description": "REQ: OBS-047 (ADR-305) — queries in an hour below which a `rate_spike` or `domain_volume`\nfinding is not raised, whatever the device's baseline says (0 to 65535). It can only raise\nthe built-in minimums of 300 and 200; 0 leaves them as they are.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "maximum": 65535,
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -2094,6 +2112,29 @@
         "name"
       ]
     },
+    "GatewayApiConfig": {
+      "description": "REQ: DNS-023 — `[kubernetes.gateway_api]`: read Gateway API routes (read-only, by the same\nwatcher as the pods) to take zone names from their hostnames.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Read Gateways and routes.",
+          "type": "boolean",
+          "default": false
+        },
+        "routes": {
+          "description": "The route kinds read: `HTTPRoute`, and `GRPCRoute` when listed.",
+          "type": "array",
+          "default": [
+            "HTTPRoute"
+          ],
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "GitSourceConfig": {
       "description": "`[cluster.git]`: the cluster's configuration from a file in a Git repository (ADR-049).",
       "type": "object",
@@ -2419,6 +2460,10 @@
             "type": "string",
             "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
           }
+        },
+        "gateway_api": {
+          "description": "REQ: DNS-023 — zone names from Gateway API routes. Not written while it is the default,\nso a node that doesn't know it (a rolling upgrade) still reads the shared config\n(CLU-003).",
+          "$ref": "#/$defs/GatewayApiConfig"
         },
         "label": {
           "description": "The pod or namespace label that names a workload's group.",
@@ -4249,13 +4294,15 @@
           "description": "Per-device anomaly detection (OBS-013): alert-only, deterministic, explainable.",
           "$ref": "#/$defs/AnomalyConfig",
           "default": {
+            "disabled_kinds": [],
             "enabled": true,
             "ignore_domains": [],
             "learning_days": 7,
             "max_clients": 1024,
             "nxdomain_per_minute": 30,
             "nxdomain_percent": 50,
-            "sensitivity": "normal"
+            "sensitivity": "normal",
+            "volume_floor": 0
           }
         },
         "dnstap": {
@@ -4750,6 +4797,17 @@
             "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
           }
         },
+        "kubernetes": {
+          "description": "REQ: DNS-023 — names taken from the Gateway API routes of chosen Gateways (needs\n`[kubernetes.gateway_api] enabled`). Set in the configuration file only.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ZoneKubernetes"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "name": {
           "description": "The zone's apex (`home.example.com`).",
           "type": "string",
@@ -4774,6 +4832,36 @@
       "required": [
         "name"
       ]
+    },
+    "ZoneKubernetes": {
+      "description": "REQ: DNS-023 — which Gateways a zone takes names from: a Gateway is chosen when its class\nis in `gateway_classes` or its `namespace/name` is in `gateways` (either list may be empty,\nnot both).",
+      "type": "object",
+      "properties": {
+        "gateway_classes": {
+          "description": "`Gateway.spec.gatewayClassName` values.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+          }
+        },
+        "gateways": {
+          "description": "`namespace/name` of a Gateway.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+          }
+        },
+        "ttl": {
+          "description": "TTL of the answers, in seconds (1 to 86400).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 60,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
     }
   }
 }

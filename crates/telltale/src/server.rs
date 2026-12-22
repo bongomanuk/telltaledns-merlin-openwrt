@@ -244,6 +244,15 @@ pub(crate) fn build_candidate(cfg: &Config) -> Result<(Arc<Router>, Policy), Vec
 
 /// REQ: DNS-018 (T7.22) — `[[zone]]`: each zone's file and records, most specific first.
 pub(crate) fn load_zones(cfg: &Config) -> Result<Vec<crate::pipeline::Zone>, Vec<String>> {
+    load_zones_in(cfg, telltale_policy::cluster_names())
+}
+
+/// [`load_zones`] over `names`, the registry the zones that take names from Kubernetes register
+/// in (the process's own, but for a test's).
+pub(crate) fn load_zones_in(
+    cfg: &Config,
+    names: &telltale_policy::ClusterNames,
+) -> Result<Vec<crate::pipeline::Zone>, Vec<String>> {
     let mut zones = Vec::new();
     let mut errors = Vec::new();
     for (i, z) in cfg.zone.iter().enumerate() {
@@ -281,6 +290,26 @@ pub(crate) fn load_zones(cfg: &Config) -> Result<Vec<crate::pipeline::Zone>, Vec
         }
         info!(zone = %z.name.as_str(), records = data.len(), "zone loaded");
         let (soa, ns) = apex_soa_ns(&apex, &apex_records, z.negative_ttl);
+        // REQ: DNS-023 (ADR-306) — a zone that takes names from Kubernetes answers from a slot of
+        // the process's registry: its own records, and the names of the last table (kept across
+        // a reload), merged away from the query path.
+        let live = z.kubernetes.as_ref().map(|k| {
+            let key = telltale_policy::ZoneKey::new(
+                z.name.as_str(),
+                z.groups.iter().map(telltale_config::SafeString::as_str),
+            );
+            let slot = names.register(key, k.ttl, data.clone());
+            let v = slot.view();
+            if v.hidden > 0 {
+                info!(
+                    zone = %z.name.as_str(),
+                    hidden = v.hidden,
+                    "names from Kubernetes are hidden by the zone's own records"
+                );
+            }
+            drop(v);
+            slot
+        });
         zones.push(crate::pipeline::Zone {
             apex,
             data,
@@ -289,6 +318,7 @@ pub(crate) fn load_zones(cfg: &Config) -> Result<Vec<crate::pipeline::Zone>, Vec
             soa,
             ns,
             ttl,
+            live,
         });
     }
     if !errors.is_empty() {
@@ -1484,6 +1514,15 @@ struct ListenerStats {
     doq: Vec<Arc<telltale_net::DoqStats>>,
 }
 
+/// REQ: OBS-013, OBS-047 (ADR-305) — `[telemetry.anomaly]` as far as a reload can't change it:
+/// the `enabled` key alone, every other key at its default.
+fn anomaly_restart_part(a: &telltale_config::AnomalyConfig) -> telltale_config::AnomalyConfig {
+    telltale_config::AnomalyConfig {
+        enabled: a.enabled,
+        ..telltale_config::AnomalyConfig::default()
+    }
+}
+
 /// Settings a reload can't change without a restart; returns what differs.
 fn restart_only_changes(old: &Config, new: &Config) -> Vec<&'static str> {
     let mut v = Vec::new();
@@ -1496,6 +1535,10 @@ fn restart_only_changes(old: &Config, new: &Config) -> Vec<&'static str> {
     let mut new_telemetry = new.telemetry.clone();
     old_telemetry.sink.clear();
     new_telemetry.sink.clear();
+    // REQ: OBS-013, OBS-047 (ADR-305) — `Anomalies::reconfigure` applies every `[telemetry.anomaly]`
+    // key on a reload; only `enabled` (whether the engine starts) needs a restart.
+    old_telemetry.anomaly = anomaly_restart_part(&old_telemetry.anomaly);
+    new_telemetry.anomaly = anomaly_restart_part(&new_telemetry.anomaly);
     if old_telemetry != new_telemetry {
         v.push("[telemetry]");
     }
@@ -2689,6 +2732,47 @@ mod tests {
         let ((), lines) = crate::test_log::said(|| log_config_errors("", &["x".to_owned()]));
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].1, "x");
+    }
+
+    /// REQ: OBS-013, OBS-047 (ADR-305) — `Anomalies::reconfigure` applies every `[telemetry.anomaly]`
+    /// key on a reload, so only `enabled` is a restart change: a change of any other key of that
+    /// table says nothing about a restart, while `enabled` and the rest of `[telemetry]` still do.
+    #[test]
+    fn obs_047_every_anomaly_key_but_enabled_is_not_a_restart_change() {
+        let cfg = |t: &str| toml::from_str::<Config>(t).unwrap();
+        let base = cfg("");
+        for changed in [
+            "[telemetry.anomaly]\nsensitivity = \"high\"\n",
+            "[telemetry.anomaly]\nlearning_days = 3\n",
+            "[telemetry.anomaly]\nmax_clients = 64\n",
+            "[telemetry.anomaly]\nignore_domains = [\"example.com\"]\n",
+            "[telemetry.anomaly]\nnxdomain_per_minute = 60\n",
+            "[telemetry.anomaly]\nnxdomain_percent = 80\n",
+        ] {
+            assert_eq!(
+                restart_only_changes(&base, &cfg(changed)),
+                Vec::<&str>::new(),
+                "{changed}"
+            );
+        }
+        assert_eq!(
+            restart_only_changes(&base, &cfg("[telemetry.anomaly]\nenabled = false\n")),
+            ["[telemetry]"]
+        );
+        assert_eq!(
+            restart_only_changes(&base, &cfg("[telemetry.qlog]\nenabled = false\n")),
+            ["[telemetry]"]
+        );
+        // Another `[telemetry]` key alongside an anomaly key is still named.
+        assert_eq!(
+            restart_only_changes(
+                &base,
+                &cfg(
+                    "[telemetry.anomaly]\nsensitivity = \"low\"\n[telemetry.qlog]\nenabled = false\n"
+                )
+            ),
+            ["[telemetry]"]
+        );
     }
 
     /// REQ: DNS-009, DNS-011 — a cache dump is loaded only under the DNSSEC setting it was taken

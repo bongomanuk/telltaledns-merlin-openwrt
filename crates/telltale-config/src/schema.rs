@@ -1126,6 +1126,11 @@ pub struct KubernetesConfig {
     /// Groups by namespace (and optionally kind and name), first match wins, after the
     /// labels and before `default_group`.
     pub map: Vec<KubernetesMapRule>,
+    /// REQ: DNS-023 — zone names from Gateway API routes. Not written while it is the default,
+    /// so a node that doesn't know it (a rolling upgrade) still reads the shared config
+    /// (CLU-003).
+    #[serde(skip_serializing_if = "GatewayApiConfig::is_default")]
+    pub gateway_api: GatewayApiConfig,
 }
 
 impl Default for KubernetesConfig {
@@ -1137,7 +1142,35 @@ impl Default for KubernetesConfig {
             default_group: SafeString::default(),
             label: SafeString::from("telltaledns.io/group"),
             map: Vec::new(),
+            gateway_api: GatewayApiConfig::default(),
         }
+    }
+}
+
+/// REQ: DNS-023 — `[kubernetes.gateway_api]`: read Gateway API routes (read-only, by the same
+/// watcher as the pods) to take zone names from their hostnames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct GatewayApiConfig {
+    /// Read Gateways and routes.
+    pub enabled: bool,
+    /// The route kinds read: `HTTPRoute`, and `GRPCRoute` when listed.
+    pub routes: Vec<SafeString>,
+}
+
+impl Default for GatewayApiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            routes: vec![SafeString::from("HTTPRoute")],
+        }
+    }
+}
+
+impl GatewayApiConfig {
+    /// Whether this is what an absent table means.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
     }
 }
 
@@ -1416,10 +1449,35 @@ pub struct ZoneConfig {
     /// TTL of negative answers (NXDOMAIN, no data), in seconds.
     #[serde(default = "default_zone_negative_ttl")]
     pub negative_ttl: u32,
+    /// REQ: DNS-023 — names taken from the Gateway API routes of chosen Gateways (needs
+    /// `[kubernetes.gateway_api] enabled`). Set in the configuration file only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubernetes: Option<ZoneKubernetes>,
 }
 
 const fn default_zone_negative_ttl() -> u32 {
     300
+}
+
+/// REQ: DNS-023 — which Gateways a zone takes names from: a Gateway is chosen when its class
+/// is in `gateway_classes` or its `namespace/name` is in `gateways` (either list may be empty,
+/// not both).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ZoneKubernetes {
+    /// `Gateway.spec.gatewayClassName` values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateway_classes: Vec<SafeString>,
+    /// `namespace/name` of a Gateway.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateways: Vec<SafeString>,
+    /// TTL of the answers, in seconds (1 to 86400).
+    #[serde(default = "default_zone_kubernetes_ttl")]
+    pub ttl: u32,
+}
+
+const fn default_zone_kubernetes_ttl() -> u32 {
+    60
 }
 
 /// REQ: T8.2 — a router whose DHCP clients name devices.
@@ -3146,6 +3204,15 @@ pub struct AnomalyConfig {
     pub nxdomain_per_minute: u32,
     /// ...that are at least this percentage of its queries in that minute.
     pub nxdomain_percent: u32,
+    /// REQ: OBS-047 (ADR-305) — kinds of finding that record nothing: no finding, no count. Findings
+    /// recorded before stay listed. The same on every node (shared by the cluster, with
+    /// `volume_floor`, when either is set).
+    pub disabled_kinds: Vec<AnomalyKind>,
+    /// REQ: OBS-047 (ADR-305) — queries in an hour below which a `rate_spike` or `domain_volume`
+    /// finding is not raised, whatever the device's baseline says (0 to 65535). It can only raise
+    /// the built-in minimums of 300 and 200; 0 leaves them as they are.
+    #[schemars(range(max = 65535))]
+    pub volume_floor: u32,
 }
 
 impl Default for AnomalyConfig {
@@ -3158,6 +3225,8 @@ impl Default for AnomalyConfig {
             ignore_domains: Vec::new(),
             nxdomain_per_minute: 30,
             nxdomain_percent: 50,
+            disabled_kinds: Vec::new(),
+            volume_floor: 0,
         }
     }
 }

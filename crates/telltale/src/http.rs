@@ -943,6 +943,7 @@ pub(crate) fn render(src: &Sources) -> String {
             w.sample("telltale_anomalies_total", &[("kind", k.label())], n);
         }
         render_anomalies_muted(&mut w, a);
+        render_anomaly_switches(&mut w, a);
         w.family(
             "telltale_anomaly_devices",
             "gauge",
@@ -1002,6 +1003,31 @@ fn render_anomalies_muted(w: &mut PromWriter, a: &crate::anomaly::Anomalies) {
     for (k, n) in a.muted_totals() {
         w.sample("telltale_anomalies_muted_total", &[("kind", k.label())], n);
     }
+}
+
+/// REQ: OBS-047 (ADR-305) — what `[telemetry.anomaly]` switches off and the volume floor. A kind
+/// that is off adds nothing to `telltale_anomalies_total`, which looks like a quiet network; this
+/// says which it is.
+fn render_anomaly_switches(w: &mut PromWriter, a: &crate::anomaly::Anomalies) {
+    let (kinds, floor) = a.switches();
+    w.family(
+        "telltale_anomaly_kind_enabled",
+        "gauge",
+        "1 when the kind of device anomaly finding is switched on, 0 when [telemetry.anomaly] disabled_kinds lists it (it then records nothing).",
+    );
+    for (k, on) in kinds {
+        w.sample(
+            "telltale_anomaly_kind_enabled",
+            &[("kind", k.label())],
+            u8::from(on),
+        );
+    }
+    w.family(
+        "telltale_anomaly_volume_floor",
+        "gauge",
+        "Queries in an hour below which a rate_spike or domain_volume finding is not raised ([telemetry.anomaly] volume_floor; 0: the built-in minimums only).",
+    )
+    .sample("telltale_anomaly_volume_floor", &[], floor);
 }
 
 fn render_filter_index(src: &Sources, w: &mut PromWriter) {

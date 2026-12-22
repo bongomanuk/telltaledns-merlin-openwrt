@@ -8,7 +8,7 @@ use telltale_filter::parse::ListOptions;
 use telltale_filter::snapshot::Snapshot;
 use telltale_net::{QueryHandler, RequestMeta, Response, Transport};
 use telltale_policy::LocalData;
-use telltale_proto::{EdnsOut, rtype};
+use telltale_proto::{EdnsOut, rcode, rtype, summarize};
 use telltale_upstream::Router;
 
 use super::*;
@@ -669,6 +669,92 @@ value = "10.10.0.5"
         ask(&p, &sources, "intranet.corp.example", "10.0.0.9").outcome,
         Outcome::Resolved
     );
+}
+
+/// REQ: DNS-023 (ADR-306) — Explain says what the pipeline does with a zone that takes names from
+/// Kubernetes: before its first table a name it does not hold is SERVFAIL (a fixed sentence),
+/// after it a cluster name is answered from Kubernetes routes and a missing name is NXDOMAIN, and
+/// the pipeline's answer is the one Explain describes each time.
+#[test]
+fn dns_023_explain_and_the_pipeline_agree() {
+    let extra = "[kubernetes.gateway_api]\nenabled = true\n\
+        [[zone]]\nname = \"k.example\"\n[zone.kubernetes]\ngateway_classes = [\"lan\"]\n\
+        [[zone.record]]\nname = \"static.k.example\"\ntype = \"A\"\nvalue = \"192.0.2.99\"\n";
+    let cfg = telltale_config::Loader::new()
+        .toml_str("t.toml", format!("{CONFIG}{extra}"))
+        .env(Vec::<(String, String)>::new())
+        .load()
+        .unwrap()
+        .config;
+    let reg = telltale_policy::ClusterNames::new();
+    let (local, _) = LocalData::from_config(&cfg);
+    let mut policy = Policy::from_config(&cfg, local);
+    policy.zones = Arc::new(crate::server::load_zones_in(&cfg, &reg).unwrap());
+    let p = Pipeline::new(
+        Settings::default(),
+        Arc::new(Cache::new(CachePolicy::default())),
+        Arc::new(Router::from_config(&cfg).unwrap()),
+        policy,
+    );
+    let sources = HashMap::new();
+    let client = "10.0.4.5";
+    let rcode_of = |name: &str| {
+        summarize(&served(&p, name, client).expect("answered at once"))
+            .unwrap()
+            .rcode
+    };
+    // Before the first table.
+    let e = ask(&p, &sources, "app.k.example", client);
+    assert_eq!(e.outcome, Outcome::Local, "{}", e.summary);
+    assert!(
+        e.summary.contains("has not received its Kubernetes names"),
+        "{}",
+        e.summary
+    );
+    assert!(e.summary.contains("SERVFAIL"), "{}", e.summary);
+    assert_eq!(rcode_of("app.k.example"), rcode::SERVFAIL);
+    let e = ask(&p, &sources, "static.k.example", client);
+    assert!(!e.summary.contains("Kubernetes"), "{}", e.summary);
+    assert_eq!(rcode_of("static.k.example"), rcode::NOERROR);
+    // After it.
+    reg.set(
+        vec![(
+            telltale_policy::ZoneKey::new("k.example", Vec::<String>::new()),
+            vec![telltale_policy::ClusterName {
+                name: "app.k.example".into(),
+                target: telltale_policy::ClusterTarget::Addrs(vec!["192.0.2.10".parse().unwrap()]),
+            }],
+        )],
+        true,
+    );
+    let e = ask(&p, &sources, "app.k.example", client);
+    assert!(
+        e.summary.contains("taken from Kubernetes routes"),
+        "{}",
+        e.summary
+    );
+    assert!(contains(
+        &served(&p, "app.k.example", client).unwrap(),
+        &[192, 0, 2, 10]
+    ));
+    let e = ask(&p, &sources, "static.k.example", client);
+    assert!(
+        !e.summary.contains("taken from Kubernetes"),
+        "{}",
+        e.summary
+    );
+    let e = ask(&p, &sources, "nope.k.example", client);
+    assert_eq!(e.outcome, Outcome::Local, "{}", e.summary);
+    assert_eq!(rcode_of("nope.k.example"), rcode::NXDOMAIN);
+    // No fixed sentence carries a name from the cluster.
+    for name in ["app.k.example", "nope.k.example"] {
+        assert!(
+            !ask(&p, &sources, name, client)
+                .summary
+                .contains("192.0.2.10"),
+            "{name}"
+        );
+    }
 }
 
 /// REQ: FLT-013, FLT-014, FLT-011 — list `$dnsrewrite` rules (which win over blocking), the
@@ -1839,5 +1925,276 @@ fn dns_010_explain_says_a_too_long_chain_is_servfail() {
     assert_eq!(
         telltale_proto::summarize(&answer).unwrap().rcode,
         rcode::SERVFAIL
+    );
+}
+
+/// What the filter marks as the winner, and whether Explain calls it overridden.
+fn winner_of(e: &Explanation) -> Option<(&telltale_filter::explain::ExplainedRule, bool)> {
+    e.filter
+        .as_ref()?
+        .rules
+        .iter()
+        .find(|r| r.winner)
+        .map(|r| (r, overridden(e.decided_by, r)))
+}
+
+/// REQ: OBS-048 (ADR-308) — `decided_by` names the step that decided the filtering, for each step,
+/// and is absent for a query answered before filtering.
+#[test]
+fn obs_048_decided_by_names_the_step_that_decided() {
+    let extra = r#"
+[[rule]]
+id = "tablet-ads"
+action = "allow"
+domain = "ads.example.com"
+devices = ["tablet"]
+note = "tablet game"
+[[rule]]
+id = "kids-org"
+action = "block"
+domain = "example.org"
+groups = ["kids"]
+
+[[list]]
+name = "rw"
+rules = ["||rw.example^$dnsrewrite=192.0.2.55"]
+[[group]]
+name = "home"
+networks = ["10.0.6.0/24"]
+lists = ["rw"]
+
+[[group]]
+name = "night"
+networks = ["10.0.3.0/24"]
+schedules = ["always"]
+[[schedule]]
+name = "always"
+action = "block_all"
+tz = "UTC"
+window = [{ days = ["daily"], start = "00:00", end = "23:59" }]
+"#;
+    let (p, sources) = setup_with(extra);
+    let cfg = telltale_config::Loader::new()
+        .toml_str("t.toml", format!("{CONFIG}{extra}"))
+        .env(Vec::<(String, String)>::new())
+        .load()
+        .unwrap()
+        .config;
+    let compiled = telltale_config::schedule::compile(&cfg);
+    let clients = telltale_policy::ClientTable::from_config(&cfg);
+    p.schedules
+        .store(Arc::new(crate::pipeline::ScheduleNow::compute(
+            &cfg,
+            &compiled,
+            clients.groups(),
+            1_791_237_600, // inside the window
+        )));
+    let by = |name: &str, client: &str| ask(&p, &sources, name, client).decided_by;
+    // A quick allow and a quick block, before any list.
+    assert_eq!(
+        by("ads.example.com", "10.0.0.5"),
+        Some(DecidedBy::QuickRule)
+    );
+    assert_eq!(
+        by("www.example.org", "10.0.0.5"),
+        Some(DecidedBy::QuickRule)
+    );
+    // A block-everything schedule.
+    assert_eq!(by("www.example.net", "10.0.3.5"), Some(DecidedBy::Schedule));
+    // A list's `$dnsrewrite`.
+    assert_eq!(
+        by("www.rw.example", "10.0.6.5"),
+        Some(DecidedBy::ListRewrite)
+    );
+    // A list that blocks, and a list that allows.
+    assert_eq!(by("ads.example.com", "10.0.0.9"), Some(DecidedBy::List));
+    assert_eq!(
+        by("ok.tracker.example.net", "10.0.0.9"),
+        Some(DecidedBy::List)
+    );
+    // A match with blocking paused: nothing decides.
+    p.pause.pause_group("kids", unix_now() + 600);
+    assert_eq!(by("social.example", "10.0.0.5"), Some(DecidedBy::Paused));
+    // No rule applies.
+    assert_eq!(by("www.example.net", "10.0.0.9"), Some(DecidedBy::NoRule));
+    // Answered before filtering: refused, special, local.
+    assert_eq!(by("example.com", "203.0.113.9"), None);
+    assert_eq!(by("localhost", "10.0.0.9"), None);
+    assert_eq!(by("nas.home.arpa", "10.0.0.9"), None);
+    // The quick rule is named, with what the policy holds.
+    let e = ask(&p, &sources, "ads.example.com", "10.0.0.5");
+    let q = e.deciding_rule.expect("the deciding rule");
+    assert_eq!(
+        (q.id.as_str(), q.allow, q.domain.as_str(), q.note.as_deref()),
+        ("tablet-ads", true, "ads.example.com", Some("tablet game"))
+    );
+    assert_eq!(q.targets, ["tablet"]);
+    assert_eq!(q.expires, None);
+    assert!(
+        ask(&p, &sources, "ads.example.com", "10.0.0.9")
+            .deciding_rule
+            .is_none()
+    );
+}
+
+/// REQ: OBS-048 (ADR-308) — a quick rule, a schedule or a pause supersedes the list's winner, which
+/// stays the winner (`winner` keeps its meaning) and is marked overridden; where the list decides,
+/// nothing is marked; a winning `$dnsrewrite` modifier rule is not marked, a winning plain rule of
+/// a list that also rewrites is.
+#[test]
+fn obs_048_a_quick_rule_overrides_the_list_winner_and_winner_is_kept() {
+    let extra = r#"
+[[rule]]
+id = "tablet-ads"
+action = "allow"
+domain = "ads.example.com"
+devices = ["tablet"]
+
+[[list]]
+name = "rw"
+rules = ["||both.example^", "||both.example^$dnsrewrite=NOERROR;A;192.0.2.66", "||rw.example^$dnsrewrite=192.0.2.55"]
+[[group]]
+name = "home"
+networks = ["10.0.6.0/24"]
+lists = ["rw"]
+
+[[group]]
+name = "night"
+networks = ["10.0.3.0/24"]
+schedules = ["always"]
+[[schedule]]
+name = "always"
+action = "block_all"
+tz = "UTC"
+window = [{ days = ["daily"], start = "00:00", end = "23:59" }]
+"#;
+    let (p, sources) = setup_with(extra);
+    let cfg = telltale_config::Loader::new()
+        .toml_str("t.toml", format!("{CONFIG}{extra}"))
+        .env(Vec::<(String, String)>::new())
+        .load()
+        .unwrap()
+        .config;
+    let compiled = telltale_config::schedule::compile(&cfg);
+    let clients = telltale_policy::ClientTable::from_config(&cfg);
+    p.schedules
+        .store(Arc::new(crate::pipeline::ScheduleNow::compute(
+            &cfg,
+            &compiled,
+            clients.groups(),
+            1_791_237_600, // inside the window
+        )));
+    // The tablet's list still matches, and still wins among the lists; the quick rule decides.
+    let e = ask(&p, &sources, "ads.example.com", "10.0.0.5");
+    assert_eq!(e.outcome, Outcome::Allowed);
+    let (rule, over) = winner_of(&e).expect("the list's winner is kept");
+    assert_eq!(rule.list, "ads");
+    assert!(over, "a quick rule decides before the lists");
+    // Another device: the list decides; nothing is overridden.
+    let e = ask(&p, &sources, "ads.example.com", "10.0.0.9");
+    let (rule, over) = winner_of(&e).expect("a winner");
+    assert_eq!(rule.list, "ads");
+    assert!(!over, "the list decides");
+    assert!(
+        e.filter
+            .as_ref()
+            .unwrap()
+            .rules
+            .iter()
+            .all(|r| !overridden(e.decided_by, r))
+    );
+    // A block-everything schedule decides for a name no list matches, and nothing is marked overridden.
+    let e = ask(&p, &sources, "www.example.net", "10.0.3.5");
+    assert_eq!(e.decided_by, Some(DecidedBy::Schedule));
+    assert!(
+        e.filter
+            .iter()
+            .flat_map(|f| f.rules.iter())
+            .all(|r| overridden(e.decided_by, r) == r.winner),
+        "{:?}",
+        e.filter
+    );
+    // Paused: the match is there, nothing decides, and the winner is marked.
+    p.pause.pause_group("kids", unix_now() + 600);
+    let e = ask(&p, &sources, "social.example", "10.0.0.5");
+    let (_, over) = winner_of(&e).expect("a winner");
+    assert!(over, "blocking is paused: the match is not applied");
+    // A list that rewrites: the winner is the first enabled match; a plain rule is overridden by
+    // the rewrite, a modifier rule (the rewriting one, as far as the explanation can tell) is not.
+    let e = ask(&p, &sources, "both.example", "10.0.6.5");
+    assert_eq!(e.decided_by, Some(DecidedBy::ListRewrite));
+    let rows = &e.filter.as_ref().expect("the filter's rules").rules;
+    assert_eq!(
+        rows.iter().filter(|r| r.winner).count(),
+        1,
+        "one winner: {rows:?}"
+    );
+    for r in rows {
+        // Only the winning row can be marked, and not when it is the rewriting (modifier) rule.
+        let want = r.winner && r.kind != telltale_filter::explain::RuleKind::Modifier;
+        assert_eq!(overridden(e.decided_by, r), want, "{r:?}");
+    }
+    // A name only a modifier rule matches: whatever the explanation lists, none of it is marked.
+    let e = ask(&p, &sources, "www.rw.example", "10.0.6.5");
+    assert_eq!(e.decided_by, Some(DecidedBy::ListRewrite));
+    assert!(
+        e.filter
+            .as_ref()
+            .is_none_or(|f| f.rules.iter().all(|r| !overridden(e.decided_by, r))),
+        "a rule that rewrites is what decides, not overridden"
+    );
+}
+
+/// REQ: OBS-048 (ADR-308) — the internal explanation keeps every field it had (the CLI's `--json`
+/// is this), and adds `decided_by` and `deciding_rule` only when there is one; the text a person
+/// reads is unchanged.
+#[test]
+fn obs_048_explain_json_keeps_every_existing_field() {
+    let (p, sources) = setup_with(
+        r#"
+[[rule]]
+id = "tablet-ads"
+action = "allow"
+domain = "ads.example.com"
+devices = ["tablet"]
+note = "tablet game"
+"#,
+    );
+    let v = serde_json::to_value(ask(&p, &sources, "ads.example.com", "10.0.0.5")).unwrap();
+    for k in [
+        "name", "qtype", "client", "outcome", "summary", "filter", "notes",
+    ] {
+        assert!(v.get(k).is_some(), "`{k}` is still there: {v}");
+    }
+    assert_eq!(v["outcome"], "allowed");
+    assert_eq!(
+        v["summary"],
+        "allowed by a quick rule (tablet game, for tablet), before any list; resolved normally"
+    );
+    assert_eq!(v["filter"]["rules"][0]["winner"], true, "winner is kept");
+    assert_eq!(v["decided_by"], "quick_rule");
+    assert_eq!(v["deciding_rule"]["id"], "tablet-ads");
+    // Answered before filtering: neither field.
+    let v = serde_json::to_value(ask(&p, &sources, "example.com", "203.0.113.9")).unwrap();
+    assert!(
+        v.get("decided_by").is_none() && v.get("deciding_rule").is_none(),
+        "{v}"
+    );
+    // The CLI's text marks the quick rule and the overridden list rule.
+    let e = ask(&p, &sources, "ads.example.com", "10.0.0.5");
+    let mut out = Vec::new();
+    render(&e, "a", &[], &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("quick    * allow ads.example.com for tablet"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  = block"),
+        "the list rule is overridden: {text}"
+    );
+    assert!(
+        !text.contains("  * block"),
+        "no star on a list rule: {text}"
     );
 }

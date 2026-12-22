@@ -28,6 +28,7 @@ use telltale_policy::workloads::glob;
 use telltale_policy::{GroupOrigin, Interval, Pod, Workload, WorkloadTable};
 use tracing::{info, warn};
 
+mod gateway;
 #[cfg(test)]
 mod tests;
 
@@ -618,6 +619,11 @@ pub(crate) struct Wire {
     pub(crate) workloads: Vec<WireWorkload>,
     #[serde(default)]
     pub(crate) history: Vec<WireHistory>,
+    /// REQ: DNS-023 — the names of the zones that take them from Gateway API routes, once the
+    /// controller has listed every kind it reads. Absent from an older controller (and ignored by
+    /// an older node): the zones then answer from their own records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) names: Option<Vec<gateway::WireZone>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -700,6 +706,7 @@ pub(crate) fn to_wire(t: &WorkloadTable, built_s: u64, source: &str) -> Wire {
             })
             .collect(),
         history,
+        names: None,
     }
 }
 
@@ -765,6 +772,40 @@ pub(crate) fn from_wire(w: Wire) -> Result<WorkloadTable, String> {
         })
         .collect();
     Ok(WorkloadTable::new(workloads).with_history(history))
+}
+
+/// How far ahead of this node's clock a table's build time may be, in seconds.
+const BUILT_SLACK_S: u64 = 300;
+
+/// REQ: DNS-023 — seconds a controller whose Gateway API reader has not listed every kind holds
+/// back its table's announcement; past it the pod table goes out without the names (a missing
+/// permission on Gateways must not stop pods being named).
+const GW_WAIT_S: u64 = 20;
+/// Most bytes of a table sent to a peer: the cluster channel's frame limit less its headroom. The
+/// names are left out first when the body is over it, never the workloads.
+const MAX_BODY: usize = (1 << 20) - 1024 - 4096;
+
+/// REQ: DNS-023 — the table as it is sent or saved: the workloads and the zones' names.
+fn wire_of(src: &crate::http::Sources, built_s: u64) -> Wire {
+    let kube = &src.pipeline.kube;
+    let mut w = to_wire(&src.pipeline.workloads.snapshot(), built_s, &node_id(src));
+    w.names
+        .clone_from(&kube.names.lock().unwrap_or_else(PoisonError::into_inner));
+    w
+}
+
+/// REQ: DNS-023 (ADR-306) — `w` as bytes for a peer; the names are shed when the body is over the
+/// frame limit (counted in the status), the workloads never.
+fn body_of(src: &crate::http::Sources, mut w: Wire) -> Result<Vec<u8>, String> {
+    let mut body = serde_json::to_vec(&w).map_err(|e| e.to_string())?;
+    if body.len() > MAX_BODY && w.names.take().is_some() {
+        src.pipeline.kube.error(
+            "table",
+            "the names of the zones left out: the table is too large to send",
+        );
+        body = serde_json::to_vec(&w).map_err(|e| e.to_string())?;
+    }
+    Ok(body)
 }
 
 /// The history in a persisted or received table.
@@ -861,6 +902,16 @@ pub(crate) struct Kube {
     /// Pull rounds started: the tests count them, to check the cadence through `run`.
     #[cfg(test)]
     pulls: AtomicU64,
+    /// REQ: DNS-023 — what the Gateway API reader counts (empty while it is off).
+    pub(crate) gateway: Mutex<gateway::Stats>,
+    /// REQ: DNS-023 — the names of the zones in use, in their wire form (`None` until the first
+    /// table made from complete lists).
+    pub(crate) names: Mutex<Option<Vec<gateway::WireZone>>>,
+    /// REQ: DNS-023 — Unix seconds since the reader is on and has not yet listed every kind
+    /// (0: none pending): this node announces no table time for up to [`GW_WAIT_S`] meanwhile
+    /// (like a pod watcher before its first list, ADR-249), so a resolver pod does not turn
+    /// ready before it has the names; after it the pod table goes out alone.
+    gw_pending: AtomicU64,
     last_log: Mutex<Option<Instant>>,
 }
 
@@ -880,6 +931,12 @@ impl Kube {
     fn error(&self, what: &str, e: &str) {
         self.watch_errors.fetch_add(1, Ordering::Relaxed);
         let msg = format!("{what}: {e}");
+        self.log_once(&msg);
+        self.update(|s| s.last_error = Some(msg));
+    }
+
+    /// Logged at most once an hour.
+    fn log_once(&self, msg: &str) {
         let mut last = self.last_log.lock().unwrap_or_else(PoisonError::into_inner);
         if last.is_none_or(|t| t.elapsed() >= LOG_EVERY) {
             *last = Some(Instant::now());
@@ -887,8 +944,6 @@ impl Kube {
                 "kubernetes: {msg} (DNS keeps answering; pods keep their last names; logged once an hour)"
             );
         }
-        drop(last);
-        self.update(|s| s.last_error = Some(msg));
     }
 
     fn synced(&self, now: u64) {
@@ -896,6 +951,19 @@ impl Kube {
             s.last_sync_s = now;
             s.last_error = None;
         });
+    }
+
+    /// REQ: DNS-023 — a Gateway API loop confirmed its data: the table is as fresh as `now`, and
+    /// an error another loop set stays (each kind keeps its own, see `gateway::Model`).
+    fn touch(&self, now: u64) {
+        self.update(|s| s.last_sync_s = now);
+    }
+
+    /// REQ: DNS-023 — an error of a Gateway API loop: counted and logged like [`Self::error`],
+    /// and not written over the pod watcher's `last_error` (the kind keeps its own).
+    fn note_error(&self, what: &str, e: &str) {
+        self.watch_errors.fetch_add(1, Ordering::Relaxed);
+        self.log_once(&format!("{what}: {e}"));
     }
 
     /// Seconds since the table was last confirmed (watcher) or received (peer); `None` with
@@ -914,7 +982,9 @@ impl Kube {
     /// tables received.) Read this before the table: a non-zero answer then comes with that
     /// build's table or a later one.
     pub(crate) fn announced_s(&self) -> u64 {
-        if self.listed_build.load(Ordering::Acquire) {
+        let pending = self.gw_pending.load(Ordering::Acquire);
+        let waiting = pending > 0 && now_s().saturating_sub(pending) < GW_WAIT_S;
+        if self.listed_build.load(Ordering::Acquire) && !waiting {
             self.table_s.load(Ordering::Relaxed)
         } else {
             0
@@ -1007,6 +1077,51 @@ impl Kube {
             &[],
             self.dropped.load(Ordering::Relaxed),
         );
+        self.render_gateway(w);
+    }
+
+    /// REQ: DNS-023 — the Gateway API reader's counts, while `[kubernetes.gateway_api]` is on.
+    fn render_gateway(&self, w: &mut telltale_telemetry::prom::PromWriter) {
+        let g = self.gateway.lock().unwrap_or_else(PoisonError::into_inner);
+        if !g.enabled {
+            return;
+        }
+        w.family(
+            "telltale_kubernetes_gateways",
+            "gauge",
+            "Gateway API Gateways read from the API server.",
+        )
+        .sample("telltale_kubernetes_gateways", &[], g.gateways);
+        w.family(
+            "telltale_kubernetes_routes",
+            "gauge",
+            "Gateway API routes read from the API server.",
+        )
+        .sample("telltale_kubernetes_routes", &[], g.routes);
+        w.family(
+            "telltale_kubernetes_route_names",
+            "gauge",
+            "Names the routes the Gateways accepted give, by zone and its groups.",
+        );
+        for (zone, groups, n) in &g.zones {
+            w.sample(
+                "telltale_kubernetes_route_names",
+                &[("zone", zone.as_str()), ("groups", groups.as_str())],
+                *n,
+            );
+        }
+        w.family(
+            "telltale_kubernetes_routes_skipped",
+            "gauge",
+            "Routes and names left out, by reason.",
+        );
+        for why in gateway::Skip::ALL {
+            w.sample(
+                "telltale_kubernetes_routes_skipped",
+                &[("reason", why.label())],
+                g.skipped[why as usize],
+            );
+        }
     }
 }
 
@@ -1041,14 +1156,34 @@ fn state_file(data_dir: &str) -> PathBuf {
 
 fn load(data_dir: &str) -> Option<Wire> {
     let bytes = std::fs::read(state_file(data_dir)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let mut w: Wire = serde_json::from_slice(&bytes).ok()?;
+    // A time far ahead of the clock would make every later table "older" (DNS-023: the table now
+    // decides answers).
+    w.built_s = w.built_s.min(now_s() + BUILT_SLACK_S);
+    Some(w)
+}
+
+/// REQ: DNS-023 — what the Gateway API reader left out, by reason (for the status).
+pub(crate) fn gateway_skipped(g: &gateway::Stats) -> std::collections::BTreeMap<String, u64> {
+    gateway::Skip::ALL
+        .into_iter()
+        .map(|why| (why.label().to_string(), g.skipped[why as usize]))
+        .collect()
 }
 
 /// REQ: FLT-017 (ADR-150) — whether this node keeps workload analytics: the analytics then
 /// hold unknown addresses from the start, before the first table arrives (see
-/// [`telltale_telemetry::ring::WORKLOAD_HOLD`]).
+/// [`telltale_telemetry::ring::WORKLOAD_HOLD`]). Only `[kubernetes] enabled` asks for it: the
+/// Gateway API reader (DNS-023) has its own switch and no workload table.
 pub(crate) fn wanted(cfg: &telltale_config::Config) -> bool {
-    decide(cfg) != Role::Off
+    std::env::var_os(FIXTURE_ENV).is_some() || cfg.kubernetes.enabled
+}
+
+/// REQ: DNS-023 — whether some zone takes its names from Gateway API routes here: the nodes that
+/// wait for a table (like a resolver pod waits for the workload table, ADR-249) and the ones that
+/// apply the names of a table received.
+pub(crate) fn gateway_wanted(cfg: &telltale_config::Config) -> bool {
+    cfg.kubernetes.gateway_api.enabled && cfg.zone.iter().any(|z| z.kubernetes.is_some())
 }
 
 /// REQ: FLT-017 (ADR-150) — the persisted table and its address history, for keying the
@@ -1139,6 +1274,8 @@ pub(crate) enum ApiError {
     Gone,
     /// 401/403: the token (re-read at once next time) or the RBAC.
     Denied(String),
+    /// 404: the resource is not served (REQ: DNS-023 — the Gateway API CRDs are not installed).
+    NotFound(String),
     Other(String),
 }
 
@@ -1146,7 +1283,7 @@ impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Gone => f.write_str("410 Gone (resource version too old)"),
-            Self::Denied(e) | Self::Other(e) => f.write_str(e),
+            Self::Denied(e) | Self::NotFound(e) | Self::Other(e) => f.write_str(e),
         }
     }
 }
@@ -1247,6 +1384,7 @@ impl Api {
                     "{path}: HTTP {status} (the service account needs get/list/watch on pods and namespaces)"
                 ))
             }
+            404 => ApiError::NotFound(format!("{path}: HTTP 404")),
             _ => ApiError::Other(format!("{path}: HTTP {status}")),
         }
     }
@@ -1274,8 +1412,9 @@ impl Api {
             if !resp.status().is_success() {
                 return Err(self.status_error(resp.status(), path));
             }
+            // The parser's message can quote the text it choked on: it is not kept.
             let page: List<T> = serde_json::from_slice(resp.body())
-                .map_err(|e| ApiError::Other(format!("{path}: {e}")))?;
+                .map_err(|_| ApiError::Other(format!("{path}: not a valid list")))?;
             items.extend(page.items);
             if page.metadata.cont.is_empty() {
                 return Ok((items, page.metadata.resource_version));
@@ -1544,6 +1683,8 @@ struct Fixture {
     pods: List<PodObject>,
     namespaces: List<NamespaceObject>,
     items: Vec<PodObject>,
+    /// REQ: DNS-023 — the Gateways and routes (complete lists of every kind read).
+    gateway_api: gateway::FixtureLists,
 }
 
 fn read_fixture(path: &Path) -> Result<Fixture, String> {
@@ -1601,6 +1742,9 @@ async fn watch_main(
     let changed = Arc::new(tokio::sync::Notify::new());
     let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut scopes: Option<Vec<String>> = None;
+    // REQ: DNS-023 — the Gateway API reader: its model, its loops, and what its last pass was
+    // made from.
+    let mut reader = gateway::Reader::default();
     let mut fixture_mtime = None;
     let mut warned = HashSet::new();
     let mut last_built: Option<Stamp> = None;
@@ -1614,46 +1758,44 @@ async fn watch_main(
         }
         let cfg = src.config.load_full();
         let k = &cfg.kubernetes;
+        // The pod watcher follows `[kubernetes] enabled`, the Gateway API reader follows
+        // `[kubernetes.gateway_api] enabled`: either one runs without the other (DNS-023).
+        let pods_on = wanted(&cfg);
+        reader.retarget(
+            &cfg,
+            match &source {
+                Source::Api(api) => Some(api),
+                Source::Fixture(_) => None,
+            },
+            &kube,
+            &changed,
+        );
         match &source {
             Source::Api(api) => {
-                let want: Vec<String> = k.namespaces.iter().map(ToString::to_string).collect();
-                if scopes.as_ref() != Some(&want) {
+                let want: Option<Vec<String>> =
+                    pods_on.then(|| k.namespaces.iter().map(ToString::to_string).collect());
+                if scopes != want {
                     for t in tasks.drain(..) {
                         t.abort();
                     }
-                    let list: Vec<Option<String>> = if want.is_empty() {
-                        vec![None]
+                    if let Some(want) = &want {
+                        tasks = pods_tasks(api, want, &model, &kube, &changed);
+                        kube.update(|s| {
+                            s.namespaces = if want.is_empty() {
+                                vec!["*".into()]
+                            } else {
+                                want.clone()
+                            };
+                        });
                     } else {
-                        want.iter().cloned().map(Some).collect()
-                    };
-                    for s in list {
-                        tasks.push(tokio::spawn(pods_loop(
-                            Arc::clone(api),
-                            s,
-                            Arc::clone(&model),
-                            Arc::clone(&kube),
-                            Arc::clone(&changed),
-                        )));
+                        kube.update(|s| s.namespaces.clear());
                     }
-                    tasks.push(tokio::spawn(namespaces_loop(
-                        Arc::clone(api),
-                        Arc::clone(&model),
-                        Arc::clone(&kube),
-                        Arc::clone(&changed),
-                    )));
-                    kube.update(|s| {
-                        s.namespaces = if want.is_empty() {
-                            vec!["*".into()]
-                        } else {
-                            want.clone()
-                        };
-                    });
-                    scopes = Some(want);
+                    scopes = want;
                 }
             }
             Source::Fixture(path) => {
                 let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-                if mtime != fixture_mtime {
+                if mtime != fixture_mtime || reader.needs_fixture() {
                     fixture_mtime = mtime;
                     match read_fixture(path) {
                         Ok(f) => {
@@ -1662,6 +1804,7 @@ async fn watch_main(
                             m.pod_list(None, &f.pods.items, now);
                             m.namespace_list(&f.namespaces.items);
                             drop(m);
+                            reader.load_fixture(f.gateway_api);
                             kube.sync_ok.fetch_add(1, Ordering::Relaxed);
                         }
                         Err(e) => {
@@ -1675,24 +1818,75 @@ async fn watch_main(
                 kube.synced(now_s());
             }
         }
+        // REQ: DNS-023 — the Gateway API names: a pass that put a table in use moves the node's
+        // table time and wakes the pusher; a node that reads no pods is complete with it (what
+        // `listed_build` says for a pod watcher).
+        if reader.refresh(&cfg, &kube, now_s()) {
+            kube.table_s.store(now_s(), Ordering::Relaxed);
+            if !pods_on {
+                kube.listed_build.store(true, Ordering::Release);
+                table_arrived(&src, "this node's watcher");
+            }
+            kube.built.notify_one();
+        }
+        if !pods_on && reader.complete() {
+            kube.listed_build.store(true, Ordering::Release);
+        }
         // The pod scopes this pass is waiting on: every namespace, or each one named.
         let needed: Vec<Option<String>> = match &scopes {
             Some(w) if !w.is_empty() => w.iter().cloned().map(Some).collect(),
             _ => vec![None],
         };
-        rebuild(
-            &src,
-            &model,
-            &cfg,
-            &needed,
-            &mut last_built,
-            &mut warned,
-            now_s(),
-        );
+        if pods_on {
+            rebuild(
+                &src,
+                &model,
+                &cfg,
+                &needed,
+                &mut last_built,
+                &mut warned,
+                now_s(),
+            );
+        }
     }
+    reader.stop();
     for t in tasks {
         t.abort();
     }
+}
+
+/// The pod loops of the scopes in `want` (every namespace when it is empty) and the namespace loop.
+fn pods_tasks(
+    api: &Arc<Api>,
+    want: &[String],
+    model: &Arc<Mutex<Model>>,
+    kube: &Arc<Kube>,
+    changed: &Arc<tokio::sync::Notify>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let list: Vec<Option<String>> = if want.is_empty() {
+        vec![None]
+    } else {
+        want.iter().cloned().map(Some).collect()
+    };
+    let mut tasks: Vec<tokio::task::JoinHandle<()>> = list
+        .into_iter()
+        .map(|s| {
+            tokio::spawn(pods_loop(
+                Arc::clone(api),
+                s,
+                Arc::clone(model),
+                Arc::clone(kube),
+                Arc::clone(changed),
+            ))
+        })
+        .collect();
+    tasks.push(tokio::spawn(namespaces_loop(
+        Arc::clone(api),
+        Arc::clone(model),
+        Arc::clone(kube),
+        Arc::clone(changed),
+    )));
+    tasks
 }
 
 /// What a build was made from: the model's changes, the `[kubernetes]` section, the group
@@ -1783,9 +1977,7 @@ pub(crate) fn handle(
         }
         // The time first, then the table (see `Kube::announced_s`).
         let announced = kube.announced_s();
-        let t = src.pipeline.workloads.snapshot();
-        let w = to_wire(&t, announced, &node_id(src));
-        return serde_json::to_vec(&w).map_err(|e| e.to_string());
+        return body_of(src, wire_of(src, announced));
     }
     if !from_member {
         return Err("only a full cluster member sends the workload table".into());
@@ -1799,17 +1991,54 @@ pub(crate) fn handle(
     receive(src, body)
 }
 
+/// REQ: DNS-023 — the names of the saved table are in use from the start, whatever its age: a node
+/// that restarts while the controller is out of reach answers its last names, and its zones are
+/// ready. True when some were applied.
+fn apply_saved_names(cfg: &telltale_config::Config, kube: &Kube, saved: Option<&Wire>) -> bool {
+    if let Some(w) = saved
+        && gateway_wanted(cfg)
+        && let Some(z) = &w.names
+        && let Ok(tables) = gateway::from_wire_names(z)
+    {
+        kube.names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone_from(&w.names);
+        telltale_policy::cluster_names().set(tables, true);
+        return true;
+    }
+    false
+}
+
 fn receive(src: &crate::http::Sources, body: &[u8]) -> Result<Vec<u8>, String> {
     let kube = &src.pipeline.kube;
-    let w: Wire = serde_json::from_slice(body).map_err(|e| format!("bad table: {e}"))?;
+    let mut w: Wire = serde_json::from_slice(body).map_err(|e| format!("bad table: {e}"))?;
+    // REQ: DNS-023 — a time far ahead of this node's clock would freeze the later tables.
+    w.built_s = w.built_s.min(now_s() + BUILT_SLACK_S);
     if w.built_s < kube.table_s.load(Ordering::Relaxed) {
         return Ok(b"older than the table in use".to_vec());
     }
+    let cfg = src.config.load_full();
+    // The names are checked before anything is built or put in use; a section past the limits
+    // refuses the whole table (a peer's mistake must not grow this node).
+    let tables = match (&w.names, gateway_wanted(&cfg)) {
+        (Some(z), true) if w.built_s > 0 => Some(gateway::from_wire_names(z)?),
+        _ => None,
+    };
+    let names = w.names.take();
     let (built_s, source) = (w.built_s, w.source.clone());
     let pods = w.workloads.iter().map(|x| x.pods.len()).sum();
     let workloads = w.workloads.len();
     let t = from_wire(w)?;
-    install(&src.pipeline, t);
+    // REQ: DNS-023 — a node that reads only Gateway API routes keeps no workload table.
+    if wanted(&cfg) {
+        install(&src.pipeline, t);
+    }
+    if let Some(tables) = tables {
+        // The wire form first, then the zones, then the table's time (as the watcher does).
+        *kube.names.lock().unwrap_or_else(PoisonError::into_inner) = names;
+        telltale_policy::cluster_names().set(tables, true);
+    }
     kube.table_s.store(built_s, Ordering::Relaxed);
     kube.sync_ok.fetch_add(1, Ordering::Relaxed);
     kube.update(|s| {
@@ -1846,7 +2075,7 @@ fn table_arrived(src: &crate::http::Sources, from: &str) {
 /// names the pods yet, it stays unready until one arrives (pulled every 2 s meanwhile).
 /// Whether it waits; [`await_table`] then bounds the wait.
 pub(crate) fn hold_for_table(src: &crate::http::Sources) -> bool {
-    if !wanted(&src.config.load()) {
+    if !waits_for_table(&src.config.load()) {
         return false;
     }
     src.readiness.set_workloads_pending();
@@ -1862,6 +2091,12 @@ pub(crate) fn hold_for_table(src: &crate::http::Sources) -> bool {
     true
 }
 
+/// REQ: FLT-017, DNS-023 — a node that takes the table from the cluster waits for it when it
+/// names pods or zones.
+fn waits_for_table(cfg: &telltale_config::Config) -> bool {
+    wanted(cfg) || gateway_wanted(cfg)
+}
+
 /// REQ: FLT-017, CLU-009 (ADR-249) — the end of [`hold_for_table`]'s wait: after
 /// [`TABLE_WAIT`] without a table the node turns ready anyway, says so in its log, and its
 /// health is degraded until one comes. A controller that can't send one must not keep every
@@ -1873,7 +2108,7 @@ pub(crate) async fn await_table(src: &crate::http::Sources) {
         // `[kubernetes]` turned off by a reload (the task that follows the configuration
         // notices only on its next tick, or not at all in its first second): no table is
         // wanted, so the wait ends now and none is missing.
-        if !wanted(&src.config.load()) {
+        if !waits_for_table(&src.config.load()) {
             src.readiness.clear_workloads_pending();
             return;
         }
@@ -1905,9 +2140,7 @@ async fn push(src: &Arc<crate::http::Sources>) {
     };
     // The time first, then the table (see `Kube::announced_s`).
     let announced = src.pipeline.kube.announced_s();
-    let t = src.pipeline.workloads.snapshot();
-    let w = to_wire(&t, announced, &node_id(src));
-    let Ok(body) = serde_json::to_vec(&w) else {
+    let Ok(body) = body_of(src, wire_of(src, announced)) else {
         return;
     };
     for (peer, r) in cluster.call_all(KIND, &body, DEADLINE).await {
@@ -2004,12 +2237,26 @@ impl PullPace {
     }
 }
 
+/// `[kubernetes]` is off: no workload table, no analytics keys, nothing to wait for.
+fn forget_pods(src: &crate::http::Sources) {
+    let kube = &src.pipeline.kube;
+    src.pipeline.workloads.replace(WorkloadTable::default());
+    src.pipeline.telemetry.set_workload_keys(None);
+    // Turned off by a reload: no table to wait for.
+    src.readiness.clear_workloads_pending();
+    kube.missing_since_s.store(0, Ordering::SeqCst);
+    kube.has_table.store(false, Ordering::SeqCst);
+    kube.listed_build.store(false, Ordering::Release);
+}
+
 /// What this node should be for `cfg` (checked every second: no client is built here).
 fn decide(cfg: &telltale_config::Config) -> Role {
     if std::env::var_os(FIXTURE_ENV).is_some() {
         return Role::Fixture;
     }
-    if !cfg.kubernetes.enabled {
+    // REQ: DNS-023 — a node that only reads Gateway API routes watches (or takes the names from
+    // its peers) all the same; what it reads follows the two switches (`watch_main`).
+    if !cfg.kubernetes.enabled && !cfg.kubernetes.gateway_api.enabled {
         return Role::Off;
     }
     let in_pod = std::env::var_os("KUBERNETES_SERVICE_HOST").is_some()
@@ -2040,7 +2287,11 @@ pub(crate) async fn run(
     let data_dir = src.config.load().node.data_dir.to_string();
     let kube = Arc::clone(&src.pipeline.kube);
     let saved = load(&data_dir);
+    // REQ: DNS-023 — the names of the last table are in use from the start: a node that restarts
+    // while the controller is out of reach answers its last names (and its zones are ready).
+    apply_saved_names(&src.config.load(), &kube, saved.as_ref());
     let mut role = Role::Off;
+    let mut pods_on = false;
     let mut watcher: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> = None;
     let mut pace = PullPace::default();
     let mut last_persist = Instant::now();
@@ -2083,6 +2334,7 @@ pub(crate) async fn run(
             // Turned on by a reload: the analytics wait for pod addresses from now on.
             if role == Role::Off
                 && want != Role::Off
+                && wanted(&cfg)
                 && src.pipeline.telemetry.workload_keys().is_none()
             {
                 src.pipeline
@@ -2091,18 +2343,17 @@ pub(crate) async fn run(
             }
             match want {
                 Role::Off => {
-                    src.pipeline.workloads.replace(WorkloadTable::default());
-                    src.pipeline.telemetry.set_workload_keys(None);
+                    forget_pods(&src);
                     kube.update(|s| *s = State::default());
-                    // Turned off by a reload: no table to wait for.
-                    src.readiness.clear_workloads_pending();
-                    kube.missing_since_s.store(0, Ordering::SeqCst);
-                    kube.has_table.store(false, Ordering::SeqCst);
-                    kube.listed_build.store(false, Ordering::Release);
+                    // REQ: DNS-023 — no Gateway API names either: the zones that take them
+                    // answer from their own records (and are not ready).
+                    *kube.gateway.lock().unwrap_or_else(PoisonError::into_inner) =
+                        gateway::Stats::default();
+                    telltale_policy::cluster_names().clear();
                 }
                 Role::Peer => {
                     info!(
-                        "kubernetes: [kubernetes] is on, but this node can't watch the API server ({}); it takes the workload table from the cluster",
+                        "kubernetes: [kubernetes] or [kubernetes.gateway_api] is on, but this node can't watch the API server ({}); it takes the tables from the cluster",
                         why.unwrap_or_default()
                     );
                     kube.update(|s| s.role = Role::Peer);
@@ -2140,6 +2391,27 @@ pub(crate) async fn run(
             }
             role = want;
         }
+        // REQ: DNS-023 — `[kubernetes] enabled` changed while the Gateway API reader keeps the
+        // node watching (or the other way round): the workload side follows its own switch.
+        let pods_now = wanted(&cfg);
+        if pods_now != pods_on {
+            pods_on = pods_now;
+            if role != Role::Off {
+                if pods_on {
+                    if src.pipeline.telemetry.workload_keys().is_none() {
+                        src.pipeline
+                            .telemetry
+                            .set_workload_keys(Some(telltale_telemetry::workload::Keys::new()));
+                    }
+                } else {
+                    forget_pods(&src);
+                    kube.update(|s| {
+                        s.pods = 0;
+                        s.workloads = 0;
+                    });
+                }
+            }
+        }
         if role == Role::Peer && pace.due(&src, tokio::time::Instant::now()) {
             pull(&src).await;
         }
@@ -2170,14 +2442,11 @@ async fn persist(src: &Arc<crate::http::Sources>, data_dir: &str) {
         let _ = tokio::task::spawn_blocking(move || save_counts(&dir, &counts)).await;
     }
     let t = src.pipeline.workloads.snapshot();
-    if !t.has_any() {
+    let w = wire_of(src, src.pipeline.kube.table_s.load(Ordering::Relaxed));
+    // REQ: DNS-023 — a table with names but no pod address is saved too.
+    if !t.has_any() && w.names.is_none() {
         return;
     }
-    let w = to_wire(
-        &t,
-        src.pipeline.kube.table_s.load(Ordering::Relaxed),
-        &node_id(src),
-    );
     let dir = data_dir.to_owned();
     let _ = tokio::task::spawn_blocking(move || save(&dir, &w)).await;
 }

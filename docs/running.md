@@ -130,6 +130,9 @@ Moved to [Running on Kubernetes](running/kubernetes.md#scaling-in-kubernetes).
 
 ### Kubernetes workloads as devices
 Moved to [Running on Kubernetes](running/kubernetes.md#kubernetes-workloads-as-devices).
+
+### Names from Gateway API routes
+Moved to [Running on Kubernetes](running/kubernetes.md#names-from-gateway-api-routes).
 <!-- stubs:end Kubernetes (Helm) -->
 
 <!-- stubs:begin Seeing real client IPs -->
@@ -462,6 +465,9 @@ Moved to [Monitoring and alerts](running/monitoring.md#event-sinks).
 <!-- stubs:begin Device anomalies -->
 ## Device anomalies
 Moved to [Monitoring and alerts](running/monitoring.md#device-anomalies).
+
+### Switching a kind off, and the volume floor
+Moved to [Monitoring and alerts](running/monitoring.md#switching-a-kind-off-and-the-volume-floor).
 
 ### A device's rhythm
 Moved to [Monitoring and alerts](running/monitoring.md#a-devices-rhythm).

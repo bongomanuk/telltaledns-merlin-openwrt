@@ -2397,3 +2397,61 @@ fn nfr_007_qlog_writer_failing_gauge_is_zero_while_the_log_works() {
         "{text}"
     );
 }
+
+/// REQ: OBS-047 (ADR-305) — `/metrics` says which kinds of anomaly finding are switched off and
+/// what the volume floor is (a kind that is off adds nothing to `telltale_anomalies_total`, which
+/// looks like a quiet network): one sample per kind, 1 or 0, and the floor.
+#[test]
+fn obs_047_the_kind_gauge_and_the_floor_are_rendered() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = telltale_config::Config::default();
+    cfg.node.data_dir = telltale_config::SafeString::new(dir.path().to_str().unwrap()).unwrap();
+    let a = crate::anomaly::Anomalies::start(&cfg).unwrap();
+    let text = |a: &crate::anomaly::Anomalies| {
+        let mut w = PromWriter::new();
+        render_anomaly_switches(&mut w, a);
+        w.finish()
+    };
+    let t = text(&a);
+    assert!(
+        t.contains("# TYPE telltale_anomaly_kind_enabled gauge"),
+        "{t}"
+    );
+    for k in telltale_telemetry::anomaly::Kind::ALL {
+        let series = format!("telltale_anomaly_kind_enabled{{kind=\"{}\"}}", k.label());
+        assert_eq!(sample_value(&t, &series), Some(1), "{series}\n{t}");
+    }
+    assert_eq!(
+        sample_value(&t, "telltale_anomaly_volume_floor"),
+        Some(0),
+        "{t}"
+    );
+    cfg.telemetry.anomaly.disabled_kinds = vec![
+        telltale_config::AnomalyKind::Drift,
+        telltale_config::AnomalyKind::Beacon,
+    ];
+    cfg.telemetry.anomaly.volume_floor = 500;
+    a.reconfigure(&cfg);
+    let t = text(&a);
+    let on = |k: &str| {
+        sample_value(
+            &t,
+            &format!("telltale_anomaly_kind_enabled{{kind=\"{k}\"}}"),
+        )
+    };
+    assert_eq!(
+        (
+            on("drift"),
+            on("beacon"),
+            on("rate_spike"),
+            on("reverse_sweep")
+        ),
+        (Some(0), Some(0), Some(1), Some(1)),
+        "{t}"
+    );
+    assert_eq!(
+        sample_value(&t, "telltale_anomaly_volume_floor"),
+        Some(500),
+        "{t}"
+    );
+}

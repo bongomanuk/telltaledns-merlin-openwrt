@@ -303,7 +303,7 @@ test('flt_005 no MAC hint when editing a rule', async ({ page }) => {
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('quick-rule-form')).toHaveCount(0);
     await page.goto('/#/rules');
-    await page.getByTestId('rules-table').getByRole('row').filter({ hasText: 'mac-edit.e2e.test' }).getByRole('button', { name: 'Edit' }).click();
+    await page.getByTestId('rules-table').getByRole('row').filter({ hasText: 'mac-edit.e2e.test' }).getByRole('button', { name: 'Edit', exact: true }).click();
     const form = page.getByTestId('quick-rule-edit-form');
     await expect(deviceField(form)).toHaveValue(ADDR);
     await expect(page.getByTestId('quick-rule-mac-hint')).toHaveCount(0);
