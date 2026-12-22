@@ -88,6 +88,15 @@ def plan(files, **kw):
     return g.make_plan(files, CFG, GRAPH, RULES, **kw)
 
 
+def source_tree(tmp, git=False):
+    """Make `tmp` what an emitted script looks for, a source tree, with or without .git."""
+    os.makedirs(os.path.join(tmp, "tools", "gate"), exist_ok=True)
+    with open(os.path.join(tmp, "tools", "gate", "map.toml"), "w", encoding="utf-8") as f:
+        f.write("# a stand-in\n")
+    if git:
+        os.makedirs(os.path.join(tmp, ".git"), exist_ok=True)
+
+
 def ids(p, level="R"):
     return [s.id for s in p.ordered(level)]
 
@@ -704,7 +713,7 @@ class TestOutput(unittest.TestCase):
         for sid in ("one", "two", "three"):
             p.add(sid, "R", "test")
         with tempfile.TemporaryDirectory() as tmp:
-            subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+            source_tree(tmp, git=True)
             r = subprocess.run(["bash", "-c", g.render_script(p)], cwd=tmp, capture_output=True, text=True)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("RC_one=0", r.stdout)
@@ -880,7 +889,7 @@ class TestFailSafe(unittest.TestCase):
     def test_a_bad_base_is_an_error_and_its_script_fails(self):
         r = run_cli("--base", "no-such-ref-xyz")
         self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertIn("git fetch", r.stderr)
+        self.assertRegex(r.stderr, "git fetch|not a git checkout")
         self.assertEqual(r.stdout, "")
         r = run_cli("--base", "no-such-ref-xyz", "--emit-script")
         self.assertEqual(r.returncode, 2)
@@ -976,7 +985,7 @@ class TestFailSafe(unittest.TestCase):
         p.narrowing_override = True
         env = {k: v for k, v in os.environ.items() if k not in ("GATE_ALLOW_SKIP", "GATE_FOR_ACCEPT_OVERRIDE")}
         with tempfile.TemporaryDirectory() as tmp:
-            subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+            source_tree(tmp, git=True)
             r = subprocess.run([BASH, "-c", g.render_script(p)], cwd=tmp, capture_output=True, text=True, env=dict(env, GATE_ALLOW_SKIP="1", GATE_FOR_ACCEPT_OVERRIDE="1"))
             self.assertEqual(r.returncode, 0, r.stdout)
             last = r.stdout.strip().splitlines()[-1]
@@ -1007,7 +1016,7 @@ class TestFailSafe(unittest.TestCase):
         script = g.render_script(p)
         clean = {k: v for k, v in os.environ.items() if k not in ("GATE_ALLOW_SKIP", "GATE_FOR_ACCEPT_OVERRIDE")}
         with tempfile.TemporaryDirectory() as tmp:
-            subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+            source_tree(tmp, git=True)
             r = subprocess.run([BASH, "-c", script], cwd=tmp, capture_output=True, text=True, env=clean)
             self.assertNotEqual(r.returncode, 0, r.stdout)
             self.assertIn("GATE_FOR_OVERALL=3", r.stdout)
@@ -1020,7 +1029,7 @@ class TestFailSafe(unittest.TestCase):
         p.add("one", "R", "test")
         p.add("two", "A", "test")
         with tempfile.TemporaryDirectory() as tmp:
-            subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+            source_tree(tmp, git=True)
             r = subprocess.run([BASH, "-c", g.render_script(p, with_advisory=True)], cwd=tmp, capture_output=True, text=True, env=clean)
             self.assertEqual(r.returncode, 0, r.stdout)
 
@@ -1085,6 +1094,22 @@ def rule_representatives():
     return reps
 
 
+# One change of each kind.
+EVERY_KIND = [
+    ["docs/running/blocking.md"], ["docs/running/monitoring.md"], ["spec/11-decisions.md"], ["ui/src/pages/Health.svelte"],
+    ["ui/src/locales/fr-FR.json"], ["ui/src/lib/i18n/T.svelte"], ["ui/tests/e2e/12-health-overview.spec.ts"],
+    ["crates/telltale-support/src/package.rs"], ["crates/telltale/src/settings.rs"], ["crates/telltale/src/watchdog.rs"],
+    ["crates/telltale-recursor/src/proof.rs", "crates/telltale-recursor/tests/wildcard.rs"],
+    ["crates/telltale-cluster/src/election.rs"], ["crates/telltale-config/src/schema.rs", "docs/config-schema.json"],
+    ["crates/telltale-api/src/routes.rs", "docs/api/openapi.json", "ui/src/lib/api-types.ts"],
+    ["crates/telltale/src/metrics.rs", "deploy/grafana/telltale-dashboard.json"],
+    ["deploy/helm/telltale/values.yaml"], ["deploy/systemd/install.sh"], ["deploy/sinks-e2e.sh"], ["deploy/ctl-e2e.sh", "deploy/sinks-e2e.sh"],
+    ["presets/safesearch.toml"], ["presets/upstreams.toml"], ["crates/telltale-net/testdata/cert.pem"], ["bench/multisource.py"],
+    ["crates/telltale-net/src/udp.rs"], ["crates/telltale-upstream/src/validator.rs"], ["crates/telltale-proto/src/lib.rs"],
+    ["Cargo.lock"], ["Makefile"], ["weird/x.bin", "docs/x.md"], [".spectral.yaml"], ["fuzz/fuzz_targets/parse_query.rs"],
+]
+
+
 class TestFullIsASupersetOfNarrow(unittest.TestCase):
     """A full plan never holds fewer checks than the narrow plan for the same files (review MUST-FIX 3)."""
 
@@ -1114,21 +1139,8 @@ class TestFullIsASupersetOfNarrow(unittest.TestCase):
         self.assertEqual(bad, {})
 
     def test_every_feature_kind_scenario(self):
-        scenarios = [
-            ["docs/running/blocking.md"], ["docs/running/monitoring.md"], ["spec/11-decisions.md"], ["ui/src/pages/Health.svelte"],
-            ["ui/src/locales/fr-FR.json"], ["ui/src/lib/i18n/T.svelte"], ["ui/tests/e2e/12-health-overview.spec.ts"],
-            ["crates/telltale-support/src/package.rs"], ["crates/telltale/src/settings.rs"], ["crates/telltale/src/watchdog.rs"],
-            ["crates/telltale-recursor/src/proof.rs", "crates/telltale-recursor/tests/wildcard.rs"],
-            ["crates/telltale-cluster/src/election.rs"], ["crates/telltale-config/src/schema.rs", "docs/config-schema.json"],
-            ["crates/telltale-api/src/routes.rs", "docs/api/openapi.json", "ui/src/lib/api-types.ts"],
-            ["crates/telltale/src/metrics.rs", "deploy/grafana/telltale-dashboard.json"],
-            ["deploy/helm/telltale/values.yaml"], ["deploy/systemd/install.sh"], ["deploy/sinks-e2e.sh"], ["deploy/ctl-e2e.sh", "deploy/sinks-e2e.sh"],
-            ["presets/safesearch.toml"], ["presets/upstreams.toml"], ["crates/telltale-net/testdata/cert.pem"], ["bench/multisource.py"],
-            ["crates/telltale-net/src/udp.rs"], ["crates/telltale-upstream/src/validator.rs"], ["crates/telltale-proto/src/lib.rs"],
-            ["Cargo.lock"], ["Makefile"], ["weird/x.bin", "docs/x.md"], [".spectral.yaml"], ["fuzz/fuzz_targets/parse_query.rs"],
-        ]
         for extra in ([], ["Cargo.lock"], ["bench/test_soak.py"], ["ui/src/pages/Alerts.svelte"]):
-            for s in scenarios:
+            for s in EVERY_KIND:
                 self.assertEqual(narrow_steps_missing_from_full(s + extra), [], s + extra)
 
     def test_security_and_many_crate_plans_too(self):
@@ -1355,17 +1367,51 @@ class TestTheWordsAgreeWithTheMap(unittest.TestCase):
         missing = [sid for sid, d in CFG["step"].items() if d.get("full") and f"`{sid}`" not in section]
         self.assertEqual(missing, [], "bench/README.md 'The full gate' lists the map's full set: name these steps")
 
-    def test_rule_10_says_the_full_gate_runs_as_well_until_the_shadow_run_holds(self):
+    def test_rule_10_says_a_round_runs_its_narrow_gate_and_not_the_full_one(self):
         rule = [ln for ln in read("AGENTS.md").splitlines() if ln.startswith("10. ")][0]
-        self.assertIn("until ADR-314's shadow run holds (item 6)", rule)
-        self.assertIn("the full gate as well", rule)
+        for want in (
+            "in a round of work (one branch), the required steps `make gate-for` lists for your diff",
+            "not the full gate unless `gate-for` prints it",
+            "a security fix goes one level above its area",
+            "on the integration tree before a batch is pushed, and always before a release, the full gate",
+            "CI stays the full set on every push and is never narrowed",
+            "ADR-315",
+        ):
+            self.assertIn(want, rule)
 
-    def test_the_readme_leads_with_the_caveat(self):
+    def test_the_readme_says_what_a_round_runs_and_what_is_risked(self):
         section = _readme_section("## Before you push: the checks")
         head = section[: section.index("\n1. ")]
-        self.assertIn("full gate", head)
-        self.assertIn("until adr-314's shadow run holds (item 6)", head.lower())
+        self.assertIn("A round of work (one branch) does not run the full gate", head)
+        self.assertIn("ADR-315", head)
+        self.assertIn("second full gate", section)
         self.assertNotIn("never a release", read("bench", "README.md"))
+
+    def test_no_text_still_says_a_round_also_runs_the_full_gate(self):
+        stale = re.compile(
+            r"full gate as well|as well as the (full|narrow) |in addition to the full gate|until ADR-314's shadow run holds"
+            r"|narrow tiers (are|stay) advi|advisory until|a round (of work )?(also )?runs the full gate",
+            re.I,
+        )
+        for parts in (
+            ("AGENTS.md",), ("CONTRIBUTING.md",), ("Makefile",), ("bench", "README.md"), ("site", "dev-gates.html"),
+            ("tools", "gate", "gate_for.py"), ("tools", "gate", "gate-fast.sh"), ("tools", "gate", "map.toml"),
+            ("spec", "10-roadmap-and-tasks.md"),
+        ):
+            flat = " ".join(re.sub(r"<[^>]+>", "", read(*parts)).replace("**", "").split())
+            found = stale.search(flat)
+            self.assertIsNone(found, f"{'/'.join(parts)}: {found and flat[max(0, found.start() - 80): found.end() + 80]}")
+
+    def test_adr_314_points_at_its_amendment(self):
+        adr = read("spec", "11-decisions.md")
+        old = adr[adr.index("## ADR-314"): adr.index("## ADR-315")]
+        self.assertIn("Amended by ADR-315", old)
+        new = adr[adr.index("## ADR-315"):]
+        heading = new.splitlines()[0]
+        self.assertIn("amends ADR-314", heading)
+        self.assertTrue(heading.endswith("(Accepted)"), heading)
+        for want in ("second full gate", "integration", "after the push", "owner's signature", "no longer a precondition", "security fix"):
+            self.assertIn(want, new, want)
 
     def test_the_hot_cli_names_for_the_rule_text_exist(self):
         # the commands the rule text tells a reader to run are the ones the Makefile has
@@ -1484,6 +1530,240 @@ class TestShadowRunReplay(unittest.TestCase):
             f.write(json.dumps({"sha": self.shas["docs"], "failed": ["step:site-check"]}) + "\n")
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(g.main(["--replay", path, "--replay-root", self.tmp]), 0)
+
+
+def copied_tree(tmp):
+    """The parts of the repository gate_for.py reads to plan, copied without .git: a build machine's view."""
+    wanted = ["tools/gate/gate_for.py", "tools/gate/gate-fast.sh", "tools/gate/map.toml", "tools/gate/unchanged.sh", "fuzz/Cargo.toml"]
+    wanted += [f"crates/{c}/Cargo.toml" for c in sorted(GRAPH.names)]
+    for rel in wanted:
+        to = os.path.join(tmp, rel)
+        os.makedirs(os.path.dirname(to), exist_ok=True)
+        shutil.copyfile(os.path.join(ROOT, rel), to)
+
+
+def clean_env(**extra):
+    env = {k: v for k, v in os.environ.items() if k not in ("GATE_ALLOW_SKIP", "GATE_ALLOW_NO_GIT", "GATE_FOR_ACCEPT_OVERRIDE") and not k.startswith("GIT_")}
+    env.update(extra)
+    return env
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class TestASourceTreeWithoutGit(unittest.TestCase):
+    """REQ: DOC-006 (ADR-315) — what a build machine is sent has no .git."""
+
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.tmp = self._dir.name
+        copied_tree(self.tmp)
+
+    def tearDown(self):
+        self._dir.cleanup()
+
+    def cli(self, *args, tree=None):
+        script = os.path.join(tree or self.tmp, "tools", "gate", "gate_for.py")
+        return subprocess.run([sys.executable, "-I", script, *args], capture_output=True, text=True, cwd=tree or self.tmp, env=clean_env())
+
+    def bash(self, script, cwd=None, **env):
+        return subprocess.run([BASH], input=script, capture_output=True, text=True, cwd=cwd or self.tmp, env=clean_env(**env))
+
+    def test_files_plans_as_in_a_checkout(self):
+        for files, head in ((["docs/running/blocking.md"], "PLAN: NARROW"), (["Cargo.lock"], "PLAN: FULL GATE"), (["odd/file"], "PLAN: FULL GATE")):
+            r = self.cli("--files", *files)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(head, r.stdout, files)
+        r = self.cli("--files", "crates/telltale-support/src/package.rs", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = json.loads(r.stdout)
+        self.assertEqual(d["narrow_required_ids"], ids(plan(["crates/telltale-support/src/package.rs"])))
+        self.assertIs(d["files_unknown"], False)
+        r = self.cli("--files", "docs/running/blocking.md", "--emit-script")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("run_step docs_index", r.stdout)
+
+    def test_the_changed_files_cannot_be_asked_for(self):
+        for args in ([], ["--base", "HEAD", "--allow-empty"], ["--committed"], ["--allow-empty"], ["--json"]):
+            r = self.cli(*args)
+            self.assertEqual(r.returncode, 2, (args, r.stdout))
+            self.assertIn("not a git checkout", r.stderr, args)
+            self.assertEqual(r.stdout, "")
+        r = self.cli("--emit-script")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(self.bash(r.stdout).returncode, 2, "piped into bash the script must not be green")
+        for args in (["--full", "--base", "HEAD"], ["--full", "--committed"]):
+            r = self.cli(*args)
+            self.assertEqual(r.returncode, 2, args)
+            self.assertIn("no .git", r.stderr)
+
+    def test_a_repository_above_the_tree_does_not_answer_for_it(self):
+        with tempfile.TemporaryDirectory() as outer:
+            env = clean_env(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+            for args in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "x"]):
+                subprocess.run(["git", *args], cwd=outer, check=True, env=env, capture_output=True)
+            inner = os.path.join(outer, "copy")
+            os.makedirs(inner)
+            copied_tree(inner)
+            r = self.cli("--base", "HEAD", tree=inner)
+            self.assertEqual(r.returncode, 2, r.stdout)
+            self.assertIn("not a git checkout", r.stderr)
+            with self.assertRaises(g.GitError):
+                g.changed_files("HEAD", inner)
+
+    def test_the_full_gate_script_is_made_and_holds_every_step(self):
+        r = self.cli("--full", "--emit-script")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        script = r.stdout
+        self.assertEqual(subprocess.run([BASH, "-n"], input=script, capture_output=True, text=True).returncode, 0)
+        full = plan([], files_unknown=True)
+        for sid in ids(full):
+            name = re.sub(r"[^A-Za-z0-9_]", "_", sid)
+            self.assertRegex(script, rf"(run_step|manual_step) {name}\b", sid)
+        for want in ("bench_smoke", "bench_py_tests", "test_ws", "ui_e2e", "trace"):
+            self.assertIn(f"run_step {want} ", script)
+        self.assertIn("manual_step size_proxy", script)
+        self.assertNotIn("rev-parse", script)
+        self.assertIn("skip_nogit tracked_files", script)
+        self.assertIn("skip_nogit i18n_previous", script)
+        self.assertIn("the changed files are unknown", script)
+        text = self.cli("--full")
+        self.assertIn("PLAN: FULL GATE (asked for", text.stdout)
+        self.assertIn("no narrow plan for the shadow log", text.stdout)
+        d = json.loads(self.cli("--full", "--json").stdout)
+        self.assertEqual((d["files_unknown"], d["narrow_required_ids"], d["mode"]), (True, [], "full"))
+
+    def test_with_the_files_unknown_no_narrow_step_is_left_out(self):
+        unknown = plan([], files_unknown=True)
+        held, text = set(ids(unknown)), " ".join(cmds(unknown).values())
+        for files in EVERY_KIND:
+            for s in plan(files).ordered("R"):
+                covered = s.id in held or SUBSUMED_BY.get(s.id) in held
+                covered = covered or (s.id.startswith("reader:") and "test-ws" in held)
+                covered = covered or (s.id == "e2e-changed" and all(f in text for f in s.files))
+                self.assertTrue(covered, f"{files}: {s.id}")
+        for sid, d in CFG["step"].items():  # and every step a rule or a crate can require, not only these examples
+            can = any(sid in r.get("r", []) for r in CFG["rule"]) or any(sid in c.get("r", []) + c.get("src_r", []) for c in CFG["crate"].values())
+            if can and "{files}" not in d["cmd"] and "{ui_files}" not in d["cmd"]:
+                self.assertTrue(sid in held or SUBSUMED_BY.get(sid) in held, sid)
+
+    def small_script(self, *step_ids, make_in_checkout=False):
+        cfg = {"policy": {"rustflags": "-D warnings"}, "step": {sid: {"tier": "T0", "cmd": f"echo ran-{sid}", "why": "x"} for sid in step_ids}}
+        p = g.Plan(cfg)
+        for sid in step_ids:
+            p.add(sid, "R", "t")
+        return g.render_script(p)
+
+    def test_checks_that_need_git_are_skipped_loudly_and_not_green_unless_accepted(self):
+        script = self.small_script("gate-map", "site-selftest", "ui-static")
+        r = self.bash(script)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("SKIPPED_tracked_files:", r.stdout)
+        self.assertIn("SKIPPED_i18n_previous:", r.stdout)
+        self.assertIn("SKIPPED_NO_GIT: tracked_files i18n_previous", r.stdout)
+        self.assertIn("ran-gate-map", r.stdout, "the step itself still runs")
+        self.assertIn("GATE_FOR_OVERALL=3", r.stdout)
+        self.assertEqual(self.bash(script, GATE_ALLOW_SKIP="1").returncode, 3, "accepting missing programs does not accept this")
+        ok = self.bash(script, GATE_ALLOW_NO_GIT="1")
+        self.assertEqual(ok.returncode, 0, ok.stdout)
+        self.assertIn("ACCEPTED NO GIT: tracked_files i18n_previous", ok.stdout.strip().splitlines()[-1])
+        # the same script in a checkout says nothing of it (.git may be a file, as in a worktree)
+        with open(os.path.join(self.tmp, ".git"), "w", encoding="utf-8") as f:
+            f.write("gitdir: elsewhere\n")
+        r = self.bash(script)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("SKIPPED_tracked_files", r.stdout)
+        self.assertIn("SKIPPED_NO_GIT: none", r.stdout)
+        # a script without those steps has nothing to skip
+        self.assertNotIn("skip_nogit tracked_files", self.small_script("fmt"))
+
+    def test_a_script_finds_the_top_of_the_tree_and_fails_outside_one(self):
+        script = self.small_script("fmt")
+        sub = os.path.join(self.tmp, "crates", "telltale")
+        cfg_script = script.replace("run_step fmt bash -c 'echo ran-fmt'", "run_step fmt bash -c 'test -f tools/gate/map.toml'")
+        self.assertNotEqual(cfg_script, script)
+        self.assertEqual(self.bash(cfg_script, cwd=sub).returncode, 0)
+        with tempfile.TemporaryDirectory() as elsewhere:
+            r = self.bash(script, cwd=elsewhere)
+            self.assertEqual(r.returncode, 2, r.stdout)
+            self.assertNotIn("ran-fmt", r.stdout)
+            self.assertIn("source tree", r.stderr)
+
+    def test_gate_fast_does_not_call_a_partial_check_green(self):
+        stub = os.path.join(self.tmp, "stub")
+        os.makedirs(stub)
+        with open(os.path.join(stub, "python3"), "w") as f:
+            f.write("#!/bin/sh\ncase \"$*\" in\n  \"-I -c \"*) exit 0 ;;\n  *--get*) echo '-D warnings' ;;\n  *--list-fast*) printf 'gate-map\\t-\\techo map\\nsite-selftest\\t-\\techo self\\n' ;;\nesac\n")
+        os.chmod(os.path.join(stub, "python3"), 0o755)
+        script = os.path.join(self.tmp, "tools", "gate", "gate-fast.sh")
+        path = stub + os.pathsep + os.environ["PATH"]
+
+        def run(**env):
+            return subprocess.run([BASH, script, "t0"], capture_output=True, text=True, env=clean_env(PATH=path, **env))
+
+        r = run()
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count("SKIP  tracked_files"), 1)
+        self.assertEqual(run(GATE_ALLOW_SKIP="1").returncode, 3)
+        ok = run(GATE_ALLOW_NO_GIT="1")
+        self.assertEqual(ok.returncode, 0, ok.stdout)
+        self.assertIn("ACCEPTED NO GIT: tracked_files", ok.stdout.strip().splitlines()[-1])
+        source_tree(self.tmp, git=False)
+        os.makedirs(os.path.join(self.tmp, ".git"))
+        r = run()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("tracked_files", r.stdout)
+
+
+@unittest.skipUnless(BASH and shutil.which("cmp") and shutil.which("diff"), "needs bash, cmp and diff")
+class TestGeneratedFilesAreUnchanged(unittest.TestCase):
+    """REQ: DOC-006 (ADR-315) — tools/gate/unchanged.sh, what ui-static uses in place of `git diff`."""
+
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.tmp = self._dir.name
+        self.path = os.path.join(self.tmp, "api types.ts")
+        self.put("committed\n")
+
+    def tearDown(self):
+        self._dir.cleanup()
+
+    def put(self, text):
+        with open(self.path, "w") as f:
+            f.write(text)
+
+    def get(self):
+        with open(self.path) as f:
+            return f.read()
+
+    def run_it(self, command, *files):
+        script = os.path.join(HERE, "unchanged.sh")
+        return subprocess.run([BASH, script, *(files or ["api types.ts"]), "--", "bash", "-c", command], capture_output=True, text=True, cwd=self.tmp)
+
+    def test_a_generator_that_writes_the_same_file_passes(self):
+        r = self.run_it("printf 'committed\\n' > 'api types.ts'")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_a_stale_file_fails_every_time(self):
+        for _ in range(2):  # the file is put back, so the second run is not green on what the first one wrote
+            r = self.run_it("echo regenerated > 'api types.ts'")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("regenerate", r.stderr)
+            self.assertEqual(self.get(), "committed\n")
+
+    def test_a_removed_or_missing_file_and_a_failed_generator_fail(self):
+        self.assertEqual(self.run_it("rm 'api types.ts'").returncode, 1)
+        self.assertEqual(self.get(), "committed\n")
+        self.assertEqual(self.run_it("exit 7").returncode, 7)
+        self.assertEqual(self.run_it("true", "no-such-file").returncode, 1)
+        script = os.path.join(HERE, "unchanged.sh")
+        for args in ([], ["a"], ["--", "true"], ["api types.ts", "--"]):
+            self.assertEqual(subprocess.run([BASH, script, *args], capture_output=True, cwd=self.tmp).returncode, 2, args)
+
+    def test_no_step_needs_git_to_run(self):
+        # a step that calls git must ask for .git first: the build machine's tree has none
+        for sid, d in CFG["step"].items():
+            for m in re.finditer(r"\bgit (?:diff|status|log|show|rev-parse|ls-files)\b", d["cmd"]):
+                self.assertRegex(d["cmd"][: m.start()], r"\[ ! -e \.\./\.git \] \|\| $", f"{sid}: {m.group(0)}")
+        self.assertIn("unchanged.sh src/lib/api-types.ts -- npm run types", CFG["step"]["ui-static"]["cmd"])
 
 
 if __name__ == "__main__":

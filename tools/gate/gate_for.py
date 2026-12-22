@@ -9,7 +9,13 @@ read a changed file from outside their crate (the map's [[reader]] entries, chec
 crates/). The plan is the FULL gate when something escalates (a manifest or the lock file, a hot-path
 or shared crate's source, spec/01, AGENTS.md, a workflow, the release tooling, too many crates) or when
 a path no rule matches: an unmapped path always means the full gate. The release and CI are never
-narrowed: this tool advises a round of work, it is not a gate.
+narrowed. A round of work (one branch) runs the REQUIRED steps of its plan and no more; the full gate
+runs on the integration tree before a push, before a release, and when the plan escalates (ADR-315).
+
+A source tree without .git (what a build machine is sent): `--files` plans as in a checkout, `--full`
+plans with the changed files unknown (every step a change could require is in), and a plan from
+"the changed files" is an error. git is never asked about such a tree, so a repository above it
+cannot answer for it.
 
 Usage: python3 -I tools/gate/gate_for.py [options]
   --base REF         what to compare with (default: the map's `origin/main`); not fetched for you
@@ -301,6 +307,12 @@ class GitError(Exception):
     pass
 
 
+def is_checkout(root=ROOT):
+    """Does `root` itself hold .git (a directory, or the file of a worktree)? git's own search is not used:
+    it would answer from a repository above a copied tree."""
+    return os.path.exists(os.path.join(root, ".git"))
+
+
 def _git(root, *args):
     r = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
     if r.returncode != 0:
@@ -312,6 +324,8 @@ def changed_files(base, root=ROOT, committed_only=False):
     """(paths, info): the files changed since the merge base with `base` (committed), and, unless
     `committed_only`, the ones changed or new in the working tree. Deleted files count; a rename is
     its two paths."""
+    if not is_checkout(root):
+        raise GitError(f"{root} is not a git checkout (no .git), so the changed files cannot be read: pass --files F..., or --full for the whole gate")
     try:
         _git(root, "rev-parse", "--verify", "--quiet", base + "^{commit}")
     except GitError:
@@ -383,6 +397,7 @@ class Plan:
         self.notes = []
         self.narrow_ids = []
         self.overrides = []  # what the command line changed from a plain `make gate-for` (shown, never hidden)
+        self.files_unknown = False  # a full plan made with no list of changed files (no .git)
         self.narrowing_override = False  # an override that can turn a full plan into a narrow one
 
     def step_def(self, sid):
@@ -418,8 +433,10 @@ class Plan:
         return cmd.replace("{ui_files}", " ".join(shlex.quote(f) for f in uifiles))
 
 
-def make_plan(files, cfg, graph, rules=None, hot_path=None, security=False, force_full=False):
-    """The plan for a change of `files` (see the module docstring)."""
+def make_plan(files, cfg, graph, rules=None, hot_path=None, security=False, force_full=False, files_unknown=False):
+    """The plan for a change of `files` (see the module docstring). `files_unknown`: nobody can say what
+    changed, so the plan is the full gate plus every step some change could require."""
+    force_full = force_full or files_unknown
     policy = cfg["policy"]
     rules = rules or Rules(cfg)
     hot = set(policy["hot_path_crates"])
@@ -626,7 +643,42 @@ def make_plan(files, cfg, graph, rules=None, hot_path=None, security=False, forc
                     if req not in plan.sel:
                         plan.add(req, "R", f"needed by {sid}")
                         changed = True
+    if files_unknown:
+        _add_every_requirable(plan, cfg)
     return plan
+
+
+def _add_every_requirable(plan, cfg):
+    """REQ: DOC-006 (ADR-315) — with no list of changed files a full plan cannot say which of the steps outside
+    the full set a change needs (the bench tests, the manual size proxy ...), so it holds every one a rule or a
+    crate can ask for. A step that takes the changed files as arguments is left out: the named steps of the full
+    set run every script, and the whole Playwright suite every spec."""
+    plan.files_unknown = True
+    required = set(cfg["policy"]["always"]) | set(cfg["policy"]["src_steps"]) | {"bench-smoke", "deny"}
+    advisory = set()
+    for rule in cfg.get("rule", []):
+        required |= set(rule.get("r", []))
+        advisory |= set(rule.get("a", []))
+    for crate in cfg.get("crate", {}).values():
+        required |= set(crate.get("r", [])) | set(crate.get("src_r", []))
+        advisory |= set(crate.get("a", []))
+    why = "the changed files are unknown: every step a change could require is in"
+    for sid, d in cfg["step"].items():
+        level = "R" if sid in required else "A" if sid in advisory else None
+        if level is None or sid in plan.sel or _COVERED_BY.get(sid) in plan.sel:
+            continue
+        if "{files}" in d["cmd"] or "{ui_files}" in d["cmd"]:
+            continue
+        plan.add(sid, level, why)
+    changed = True
+    while changed:
+        changed = False
+        for sid, s in list(plan.sel.items()):
+            for req in plan.step_def(sid).get("requires", []):
+                if req not in plan.sel:
+                    plan.add(req, s.level, f"needed by {sid}")
+                    changed = True
+    plan.narrow_ids = []  # there is no narrow plan to compare a failure with
 
 
 # What a full plan runs in place of a narrow step: the whole-workspace step, the whole Playwright suite.
@@ -659,7 +711,7 @@ def not_run(plan):
                 out.append((f"{tier}: " + ", ".join(by[tier]), "no rule selected them; `make gate-full-script` on the integration tree runs them, and CI runs them on every push"))
     for c in plan.ci:
         out.append((c, "left to CI or the nightly workflows"))
-    out.append(("anything a narrow run can miss", "behaviour across crates the map does not connect, feature unification between -p and --workspace builds, timing only under load, arm64, real IdPs, kind and k3d, the image: the full gate on the integration tree and CI catch them (ADR-314)"))
+    out.append(("anything a narrow run can miss", "behaviour across crates the map does not connect, feature unification between -p and --workspace builds, timing only under load, arm64, real IdPs, kind and k3d, the image: the full gate on the integration tree and CI are there to find them, and a miss found there costs a fix and a second full gate (ADR-315)"))
     return out
 
 
@@ -676,6 +728,8 @@ def render_text(plan):
     lines = []
     info = plan.info
     head = f"gate-for: {len(plan.files)} changed file(s)"
+    if plan.files_unknown:
+        head = "gate-for: the changed files are unknown (no .git)"
     if info:
         head += f" ({info['base']} at {info['base_sha']} ... HEAD at {info['head_sha']}; {info['committed']} committed, {info['uncommitted']} more in the working tree)"
     lines.append(head)
@@ -685,12 +739,15 @@ def render_text(plan):
         lines += [f"  - {o}" for o in plan.overrides]
     lines.append("")
     if plan.mode == "full":
-        lines.append("PLAN: FULL GATE (an escalation applies; this is `make gate-full-script`)")
+        lines.append("PLAN: FULL GATE (" + ("an escalation applies" if plan.escalations else "asked for") + "; this is `make gate-full-script`)")
         for e in plan.escalations:
             lines.append(f"  - {e['rule']}: {e['reason']}" + (f" [{_fmt_files(e['files'])}]" if e["files"] else ""))
-        lines.append("  Without the escalation the plan would have been (kept for the shadow log): " + ", ".join(plan.narrow_ids))
+        if plan.files_unknown:
+            lines.append("  The changed files are unknown, so there is no narrow plan for the shadow log.")
+        else:
+            lines.append("  Without the escalation the plan would have been (kept for the shadow log): " + ", ".join(plan.narrow_ids))
     else:
-        lines.append("PLAN: NARROW (no escalation; advisory until ADR-314's shadow run holds (item 6): a round of work also runs the full gate, and the integration tree and the release always do)")
+        lines.append("PLAN: NARROW (no escalation): run every REQUIRED step; that is the gate of this round of work. The full gate runs on the integration tree before a push and before a release (ADR-315)")
     if plan.direct or plan.test_set:
         lines.append("")
         lines.append("Rust crates: changed " + (", ".join(plan.direct) or "none"))
@@ -746,6 +803,7 @@ def to_json(plan):
     return {
         "version": 1,
         "mode": plan.mode,
+        "files_unknown": plan.files_unknown,
         "overrides": plan.overrides,
         "narrowing_override": plan.narrowing_override,
         "base": plan.info.get("base"),
@@ -776,15 +834,24 @@ _PRELUDE = """#!/usr/bin/env bash
 # Same protocol as the coordinator's gate scripts: one run_step per check, RC_<name>=<rc> lines, and a
 # final GATE_FOR_OVERALL. Steps whose program is missing are SKIPPED_<name> (and listed), never silent, and a
 # skipped REQUIRED step ends the script non-zero (3) unless the runner accepts it with GATE_ALLOW_SKIP=1.
+# It needs no git: run it anywhere inside the source tree. In a tree without .git some checks do less; those are
+# SKIPPED_<name> too, and the script ends non-zero (3) unless the runner accepts that with GATE_ALLOW_NO_GIT=1.
 set -u
-cd "$(git rev-parse --show-toplevel)" || exit 2
+root=$PWD
+while [ ! -f "$root/tools/gate/map.toml" ]; do
+  if [ -z "$root" ]; then echo "gate-for: no tools/gate/map.toml here or above $PWD: run this script inside the source tree" >&2; exit 2; fi
+  root=${{root%/*}}
+done
+cd "$root" || exit 2
 export RUSTFLAGS="{rustflags}"
 overall=0
 skipped=""
+nogit=""
 skipped_adv=""
 manual=""
 run_step() {{ local name=$1; shift; local t0=$SECONDS; echo "=== STEP: $name ==="; "$@"; local rc=$?; echo "RC_${{name}}=${{rc}} ($((SECONDS - t0)) s)"; [ "$rc" -ne 0 ] && overall=1; return $rc; }}
 skip_step() {{ echo "=== STEP: $1 ==="; echo "SKIPPED_${{1}}: $2"; skipped="$skipped $1"; }}
+skip_nogit() {{ echo "=== CHECK: $1 ==="; echo "SKIPPED_${{1}}: $2"; nogit="$nogit $1"; }}
 skip_advisory() {{ echo "=== ADVISORY: $1 ==="; echo "SKIPPED_${{1}}: $2"; skipped_adv="$skipped_adv $1"; }}
 manual_step() {{ echo "=== MANUAL: $1 ==="; echo "$2"; manual="$manual $1"; }}
 """
@@ -800,6 +867,13 @@ def failing_script(message, rc=2):
     )
 
 
+# What a step checks only in a git checkout: the name it is reported under, the steps that hold it, and why.
+NEEDS_GIT = (
+    ("tracked_files", ("gate-map", "site-selftest"), "not a git checkout: the map's checks of the tracked files (every file mapped, every script named) do not run; CI runs them, and `make gate-t0` in a checkout"),
+    ("i18n_previous", ("ui-static", "ui-i18n"), "not a git checkout: the i18n check cannot compare the locale files with the previous commit; CI's ui job does"),
+)
+
+
 def render_script(plan, with_advisory=False):
     cfg = plan.cfg
     what = f"mode {plan.mode}, {len(plan.files)} changed file(s)"
@@ -808,6 +882,12 @@ def render_script(plan, with_advisory=False):
         out.append("# OVERRIDES: " + "; ".join(plan.overrides))
         out.append(f"echo {shlex.quote('OVERRIDES: ' + '; '.join(plan.overrides))}")
     sels = plan.ordered("R") + (plan.ordered("A") if with_advisory else [])
+    held = {s.id for s in sels}
+    partial = [(name, why) for name, steps, why in NEEDS_GIT if held & set(steps)]
+    if partial:  # asked when the script runs: it may be made in a checkout and run in a copy without .git
+        out.append("if [ ! -e .git ]; then")
+        out += [f"  skip_nogit {name} {shlex.quote(why)}" for name, why in partial]
+        out.append("fi")
     for s in sels:
         d = plan.step_def(s.id)
         name = re.sub(r"[^A-Za-z0-9_]", "_", s.id)
@@ -828,6 +908,7 @@ def render_script(plan, with_advisory=False):
             out.append(f"# advisory, not run: {s.id}: {plan.command(s)}")
     out.append('echo "SKIPPED_STEPS:${skipped:- none}"')
     out.append('echo "SKIPPED_ADVISORY:${skipped_adv:- none}"')
+    out.append('echo "SKIPPED_NO_GIT:${nogit:- none}"')
     out.append('echo "MANUAL_STEPS:${manual:- none}"')
     out.append('note=""')
     out.append(
@@ -835,6 +916,12 @@ def render_script(plan, with_advisory=False):
         'echo "A skipped required step is not a pass: run it where its program exists (or accept the skip with GATE_ALLOW_SKIP=1 and say so in the report)"; '
         '[ "$overall" -eq 0 ] && overall=3; '
         'else note="$note (ACCEPTED SKIP:$skipped)"; fi; fi'
+    )
+    out.append(
+        'if [ -n "$nogit" ]; then if [ "${GATE_ALLOW_NO_GIT:-0}" != 1 ]; then '
+        'echo "Without .git some checks did not run: run the script in a checkout (or accept that with GATE_ALLOW_NO_GIT=1 and say so in the report)"; '
+        '[ "$overall" -eq 0 ] && overall=3; '
+        'else note="$note (ACCEPTED NO GIT:$nogit)"; fi; fi'
     )
     if plan.narrowing_override:
         out.append(
@@ -1069,22 +1156,30 @@ def _main(argv, fail):
         return 1 if res["misses"] or res["errors"] else 0
     info = {}
     base = args.base or cfg["policy"]["base"]
+    # Only the full gate can be planned without knowing what changed; it then holds everything (ADR-315).
+    files_unknown = not args.files and args.full and not is_checkout(ROOT)
     try:
         if args.files:
             files = normalise_paths(args.files)
+        elif files_unknown:
+            if args.base or args.committed:
+                return fail("--base and --committed ask git, and this tree has no .git")
+            files = []
         else:
             files, info = changed_files(base, ROOT, args.committed)
     except (GitError, ValueError) as e:
         return fail(str(e))
-    if not files and not args.allow_empty:
+    if not files and not args.allow_empty and not files_unknown:
         where = f"{info['base']} at {info['base_sha']} (HEAD at {info['head_sha']})" if info else base
         return fail(
             f"no changes against {where}: is the base right (git fetch origin)? A plan for nothing is not a pass; "
             "--allow-empty prints the cheap checks anyway",
             3,
         )
-    plan = make_plan(files, cfg, graph, hot_path=args.hot_path, security=args.security, force_full=args.full)
+    plan = make_plan(files, cfg, graph, hot_path=args.hot_path, security=args.security, force_full=args.full, files_unknown=files_unknown)
     plan.info = info
+    if files_unknown:
+        plan.overrides.append("no .git: the changed files are unknown, so the plan holds every step a change could require")
     if args.files:
         plan.overrides.append("--files: the paths were given, not read from git")
     if args.hot_path and args.hot_path != cfg["policy"]["hot_path_escalates"]:

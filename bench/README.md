@@ -217,15 +217,18 @@ pair proves nothing. A comparison counts when it follows this method (`AGENTS.md
    aarch64-unknown-linux-musl` makes a static test binary for a Pi).
 
 ## Before you push: the checks
-**Until ADR-314's shadow run holds (item 6), a round of work runs the full gate as well as the narrow
-checks below: the narrow tiers are advice until then, and nothing here relaxes that.** The owner has
-accepted ADR-314 and the wording of `AGENTS.md` rule 10.
+**A round of work (one branch) does not run the full gate: it runs the required steps of its narrow plan
+(`make gate-for`). The full gate runs on the integration tree before a batch is pushed, always before a
+release, and whenever a plan escalates; CI is never narrowed** (ADR-315, which amends ADR-314;
+`AGENTS.md` rule 10). The risk taken: a failure the narrow plan did not select is found at integration or
+in CI, and costs a fix and a second full gate.
+
 Run the checks on a quiet build machine, one heavy job at a time, and read the whole
 output (a gate script exits non-zero on any failure; it does not just print it). There are three levels
 (ADR-314; [CONTRIBUTING.md](../CONTRIBUTING.md#narrow-checks-while-you-work) and
 `site/dev-gates.html` say the same for contributors):
 
-1. **A round of work** (a commit, a fix after a review): `make gate-t0` (10 to 20 seconds on a laptop with
+1. **A round of work** (one branch: its commits and the fixes after a review): `make gate-t0` (10 to 20 seconds on a laptop with
    warm caches, no compile: formatting, the lock file, the generated files, the docs index, the site, the
    requirement trace, this map's tests), then `make gate-for`, which reads your diff against
    `origin/main` and your working tree and prints the required steps, the advisory ones, and which rules
@@ -235,7 +238,8 @@ output (a gate script exits non-zero on any failure; it does not just print it).
    report. `make gate-fast` runs the cheap steps, then clippy for the workspace, then the UI's i18n check
    and the guards, so a lint or a stale generated file costs a minute and not a gate; **`gate-fast`
    compiles: run it on a build machine, not a laptop**. Both fail safe: no python3 3.11 or newer, an
-   empty step list, or a step skipped because its program is missing is a non-zero exit.
+   empty step list, or a step skipped because its program is missing is a non-zero exit. A security fix goes
+   one level above its area: `make gate-for ARGS=--security`.
 2. **The full gate**, below: on the integration tree before the owner pushes a batch; **always before
    a release**; and whenever `gate-for` prints `PLAN: FULL GATE` (it does for a change to `Cargo.toml`
    or `Cargo.lock`, to the source of a hot-path crate or of `telltale-proto`, to more than three
@@ -248,15 +252,30 @@ What a narrowed round can miss: a behaviour across crates the map does not conne
 builds and tests alone but not once the workspace unifies features (`-p` and `--workspace` builds
 differ); a test that fails only under load or on arm64; a Rust test that reads a file the map does
 not list (`tools/gate/test_gate_for.py` scans for those); the real identity providers, kind and k3d,
-the image and its size, and the live DNSSEC tree. The full gate and CI catch those, which should
-cost one more round and not a release, provided the integration tree really runs the full gate.
-A shadow run, forward and in replay (`python3 -I tools/gate/gate_for.py --replay FILE`, ADR-314 item 6),
-is what turns "should" into evidence. In a replay a red CI job (`job:test`, `job:ui`, ...) is covered only if
-the narrow plan holds every step of that job, so a record should name the step or crate.
+the image and its size, and the live DNSSEC tree. The full gate and CI are there to find those: a miss
+found there costs a fix and a second full gate, and this holds only while the integration tree really
+runs the full gate.
+
+**The shadow run is measured there** (ADR-315). Each branch keeps the `ARGS="--json"` plan of its final
+head. Every failure of the integration gate, and of CI after the push, is traced to the branch that
+introduced it; it is a miss if that step or crate was not in that branch's narrow plan. The record format
+is ADR-314's (item 6), a flake or infra label still needs the owner's signature, and a miss becomes a rule,
+a reader or an escalation before the next round. The replay of past red runs stays
+(`python3 -I tools/gate/gate_for.py --replay FILE`): a red CI job (`job:test`, `job:ui`, ...) is covered only
+if the narrow plan holds every step of that job, so a record should name the step or crate. ADR-314's
+numbers measure how far the map can be trusted; they are not a condition for running narrow.
 
 ### The full gate
 The map's `full` steps (`tools/gate/map.toml`; `make gate-full-script` prints them in order, and a test
 fails when this list and the map differ). The ids in backticks are the map's.
+
+**On a tree without `.git`** (what a build machine is sent) `make gate-full-script` and `--files` plans work
+(ADR-316). The changed files are unknown there, so the full plan holds every step a change could require.
+`ui-static` compares the generated API types before and after the generator. Two checks do less without
+history, the map's tracked-file tests (`gate-map`, `site-selftest`) and the i18n comparison with the previous
+commit: the script reports them as `SKIPPED_` and ends non-zero unless `GATE_ALLOW_NO_GIT=1`. Say so in the
+report, and run `make gate-t0` in the checkout that sent the tree; CI runs both.
+
 - `cargo fmt --all --check` (`fmt`), the lock file against the manifests (`lock-sync`: `cargo metadata
   --locked --offline`), and the checks that need no compile: this map's tests (`gate-map`), the Grafana
   dashboard (`grafana`), the Unraid template (`unraid`), the release bump script (`bump-test`), the docs

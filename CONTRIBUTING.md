@@ -58,8 +58,9 @@ holds at each level.
 
 ### The checks
 
-CI runs on every pull request ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Run the
-quick checks yourself first; [How we work: the gates](https://paimonsoror.github.io/telltaledns/dev-gates.html) explains every job.
+CI runs on every pull request ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Run the checks
+your branch needs first ([Narrow checks while you work](#narrow-checks-while-you-work));
+[How we work: the gates](https://paimonsoror.github.io/telltaledns/dev-gates.html) explains every job. The main ones:
 
 ```sh
 # Rust, from the repository root (make check runs all four)
@@ -101,10 +102,9 @@ The project turns on clippy's pedantic lints, and CI fails on any warning. A few
 
 ### Narrow checks while you work
 
-**Your pull request is always checked in full by CI, and the maintainer runs the full gate on the
-integration tree and before every release. The narrow checks below are advice, and until ADR-314's
-shadow run holds (item 6) they come in addition to the full gate, not in place of it.** While you iterate you don't have
-to run everything above after every commit. From the repository root:
+**For your branch, run what `make gate-for` requires; you do not need the full gate. Your pull request
+is always checked in full by CI, and the maintainer runs the full gate on the integration tree before a
+batch is pushed and always before a release** (ADR-315). From the repository root:
 
 ```sh
 make gate-t0       # 10 to 20 seconds on a laptop with warm caches, no compile: formatting, the lock file, generated files, docs index, site, trace, the map's tests
@@ -129,9 +129,10 @@ the release tooling, and any path the map does not know (`gate-for` says `PLAN: 
 full plan holds every step of the narrow one too).
 A narrow run can miss what the map does not connect: behaviour across crates, a feature that builds
 alone but not in the whole workspace, a test that fails only under load or on arm64, the real identity
-providers, kind and k3d, the image and its size. **Your pull request is always checked in full by CI**,
-and the maintainer runs the full gate on the integration tree and before every release; narrow
-checks are for your own rounds, never a replacement for either (ADR-314).
+providers, kind and k3d, the image and its size. CI or the integration gate finds it then, at the price of
+a fix and a second full gate. The narrow checks stand in for the full gate in your branch only, never at
+integration, in CI or before a release. A security fix goes one level above its area
+(`make gate-for ARGS=--security`).
 
 ### Write it yourself
 

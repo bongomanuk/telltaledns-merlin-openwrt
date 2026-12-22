@@ -48,8 +48,9 @@ always_test_crates = ["telltale"]
 src_steps = ["size-proxy"]
 # CI sets this for every job (ci.yml `env`); the emitted scripts export it so a local run is the same build.
 rustflags = "-D warnings"
-# The release and CI are never narrowed: `gate-for` is for rounds of work, and its plan is advice
-# for an implementer. A release runs `make gate-full` and every CI job (docs/releasing.md).
+# The release and CI are never narrowed: `gate-for` is for rounds of work (one branch), which run the
+# required steps of its plan (ADR-315). The full gate (`make gate-full-script`) runs on the integration
+# tree before a push and before a release, and every CI job runs on every push (docs/releasing.md).
 release_narrowed = false
 # T0 steps no plan leaves out.
 always = [
@@ -83,6 +84,7 @@ exempt = [".", "crates", "Cargo.toml", "Cargo.lock", "bench/lists"]
 # cargo, npm, npx, make, helm and ct commands ci.yml runs that no step of this map has (the test compares
 # every such command with the steps, so a step added to ci.yml is either mapped or listed here with a reason).
 "cargo build -p telltale" = "the ui and oidc jobs build the dev-profile binary for Playwright; the map's `binary` step builds the bench-fast profile with wedge-test, which the end-to-end scripts need"
+"npm run types && git diff --exit-code src/lib/api-types.ts" = "ui-static does the same through tools/gate/unchanged.sh, which also works in a source tree without .git (in a checkout it runs git diff too)"
 "npx playwright install --with-deps chromium" = "installs the browser on a runner; a build machine has it from `npm ci` and a one-time install"
 "ct lint --config ct.yaml --all" = "chart-testing lint on a runner; the map's helm-lint step runs `helm lint --strict` on the same chart"
 "ct install --config ct.yaml --all" = "installs the chart on kind or k3d (ci_only)"
@@ -324,7 +326,7 @@ why = "messages, contexts, locale files and the text ratchets (API-012, ADR-189)
 
 [step.ui-static]
 tier = "T3"
-cmd = "cd ui && npm run types && git diff --exit-code src/lib/api-types.ts && npx -y @stoplight/spectral-cli@6 lint ../docs/api/openapi.json --ruleset ../.spectral.yaml --fail-severity=warn && npm run check && npm run check:help && npm run check:i18n && npm run build"
+cmd = "cd ui && bash ../tools/gate/unchanged.sh src/lib/api-types.ts -- npm run types && { [ ! -e ../.git ] || git diff --exit-code src/lib/api-types.ts; } && npx -y @stoplight/spectral-cli@6 lint ../docs/api/openapi.json --ruleset ../.spectral.yaml --fail-severity=warn && npm run check && npm run check:help && npm run check:i18n && npm run build"
 requires = ["ui-install"]
 needs = ["npm"]
 full = true

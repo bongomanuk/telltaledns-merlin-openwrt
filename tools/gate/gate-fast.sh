@@ -14,8 +14,10 @@
 # Makefile's own targets do the Rust ones. Each step prints its time. The first failure stops the run
 # (GATE_KEEP_GOING=1 runs the rest). It fails SAFE: no usable python3 (3.11 or newer), no steps listed, or a
 # step skipped because its program is not installed here, is a non-zero exit (a skip can be accepted for one
-# run with GATE_ALLOW_SKIP=1, and is still printed). GATE_DRY_RUN=1 prints what would run. This is not the
-# full gate: see `make gate-full-script`, and ADR-314 for what is advisory until its shadow run holds (item 6).
+# run with GATE_ALLOW_SKIP=1, and is still printed). GATE_DRY_RUN=1 prints what would run. In a source tree
+# without .git some checks inside a step do not run: that is a non-zero exit too, unless GATE_ALLOW_NO_GIT=1.
+# This is not the full gate: a round of work runs what `make gate-for` requires; the full gate
+# (`make gate-full-script`) runs on the integration tree before a push and before a release (ADR-315).
 set -u
 here="${BASH_SOURCE[0]}"
 case "$here" in */*) here="${here%/*}" ;; *) here=. ;; esac
@@ -43,6 +45,7 @@ fi
 export RUSTFLAGS="${RUSTFLAGS:-$flags}"
 overall=0
 skipped=""
+nogit=""
 ran=0
 total_start=$SECONDS
 while IFS=$'\t' read -r id needs cmd; do
@@ -60,6 +63,17 @@ while IFS=$'\t' read -r id needs cmd; do
   if [ "${GATE_DRY_RUN:-0}" = 1 ]; then
     echo "--- WOULD RUN  $id: $cmd"
     continue
+  fi
+  if [ ! -e .git ]; then # what the step checks only in a checkout (the same names as gate_for.py's script)
+    partial=""
+    case "$id" in
+      gate-map | site-selftest) partial=tracked_files ;;
+      ui-i18n) partial=i18n_previous ;;
+    esac
+    if [ -n "$partial" ] && [[ " $nogit " != *" $partial "* ]]; then
+      echo "--- SKIP  $partial (not a git checkout: part of $id does not run)"
+      nogit="$nogit $partial"
+    fi
   fi
   echo "--- RUN   $id: $cmd"
   t0=$SECONDS
@@ -85,6 +99,14 @@ else
       [ "$overall" -eq 0 ] && overall=3
     else
       note=" (ACCEPTED SKIP:$skipped: those steps did not run)"
+    fi
+  fi
+  if [ -n "$nogit" ]; then
+    if [ "${GATE_ALLOW_NO_GIT:-0}" != 1 ]; then
+      echo "Without .git some checks did not run: run this in a checkout, or accept that with GATE_ALLOW_NO_GIT=1 and say so in the report."
+      [ "$overall" -eq 0 ] && overall=3
+    else
+      note="$note (ACCEPTED NO GIT:$nogit: those checks did not run)"
     fi
   fi
   if [ "$ran" -eq 0 ] && [ "$overall" -eq 0 ]; then

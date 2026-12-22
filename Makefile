@@ -4,7 +4,8 @@ check: fmt clippy test deny
 
 # REQ: DOC-006 (ADR-314) — which checks a change needs, and the cheap ones first. None of
 # these is the full gate: that is `make check` plus every extra CI step (bench/README.md), and it runs
-# on the integration tree and before a release. See tools/gate/map.toml and CONTRIBUTING.md.
+# on the integration tree and before a release. A round of work runs what gate-for requires (ADR-315).
+# See tools/gate/map.toml and CONTRIBUTING.md.
 #   make gate-for                      what the diff against origin/main needs, and why (ARGS="--json", "--emit-script", "--committed", "--base REF")
 #   make gate-t0                       seconds, no compile: fmt, lock file, the map's tests, generated files, docs index, site, trace
 #   make gate-fast                     gate-t0, clippy for the workspace, the UI's i18n check, the source-scan guards.

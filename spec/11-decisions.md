@@ -7145,6 +7145,8 @@ REQ: API-014, OPS-005, API-002, AGT-004, NFR-005.
 
 ## ADR-314 — Checks by tier for a round of work, chosen by a change-to-tools map; the full gate on the integration tree and before a release (Accepted)
 
+_Amended by ADR-315 (Accepted): a round of work runs the required steps of its narrow plan only. The shadow run of item 6 is no longer a precondition; its forward evidence comes from the integration gate and from CI after the push. What items 5 and 6 and the consequences below say about rounds also running the full gate no longer applies._
+
 **Context:** DOC-006, NFR-001, AGENTS.md rules 4 and 10, `bench/README.md` "Before you push". Rule 10 says a change is done when the implementer ran the whole gate first: every test, every extra CI step, `cargo deny check`, clippy last. In the 2026-12-21 batch (three branches, two build machines) that gate took about 34 minutes without the end-to-end scripts and about 59 with them (measured from the runner's event log); 11 gate runs took about 200 of the batch's 348 machine-minutes; and 5 of the 11 were red. Each red gate was found by a check of a minute or less and was reported at the end of 10 to 15 minutes of green work: a stale `docs/running.md` index (2 gates), a stale `docs/v1-requirements.md` (1), the CLU-004 guard count after a new `config_version` call (2), and clippy findings in test code (3, and a fourth in a log whose script ignored the exit status). Replaying the branches' commits through the cheap checks reproduces the two stale-file failures in about a second each (`python3 docs/index.py --check`, `python3 spec/trace.py --check`). The rest of the gate repeats work CI does again on every push, and CI is already the full set (`ci.yml` has no path filters). The suites grow with every feature (Playwright went from 540 to 855 tests, the workspace to 4,026 tests), so the full gate only gets longer.
 
 Three facts bound what may be narrowed. The crate graph does not show everything a test reads: some Rust tests read a docs page, the Alerts page, a preset, a unit file, or other crates' source (the guards of CLU-004, unsafe code, storage and crypto providers). Two lists had drifted: CONTRIBUTING.md named six of the seven hot-path crates of rule 4, and the three Python test files in `bench/` are run by nothing. And `spec/09` promises runs no workflow has (below).
@@ -7175,5 +7177,46 @@ Three facts bound what may be narrowed. The crate graph does not show everything
 - Rule 10 of AGENTS.md, "Before you push" in `bench/README.md`, CONTRIBUTING.md and `site/dev-gates.html` say this, and the owner has accepted the rule 10 wording. They keep the full gate for the integration tree and the release, and say that rounds also run it until ADR-314's shadow run holds (item 6).
 - Needs the owner's word, not done here: pushing a candidate branch and dispatching `ci.yml` on it, `cargo-nextest` or `sccache`, a nightly full benchmark, nightly `cargo deny` advisories, a `changes` job in CI, the release preflight checking the nightly runs.
 - **Number:** this was ADR-313 on its branch; at integration the settings export (#201 B) kept ADR-313 and this one became ADR-314. The branch's own commit messages still say ADR-313.
+
+REQ: DOC-006, NFR-001.
+
+## ADR-315 — A round of work runs only its narrow plan; the shadow run is measured at the integration gate and in CI; it amends ADR-314 (Accepted)
+
+**Context:** DOC-006, NFR-001, AGENTS.md rule 10. ADR-314 item 6 kept the full gate in every round of work until ten narrow-mode branches and a replay of 50 red runs showed no miss. Until then a round paid for the narrow steps and for the full gate (34 to 59 minutes on a build machine in the 2026-12-21 batch, measured), so the map saved nothing, and the integration tree then ran the full gate again. The shadow run had not met its criterion when this was decided (T70.2 is open).
+
+**Decision (the owner, 2026-12-22):**
+1. **A round of work (one branch) runs the required steps of its narrow plan (`make gate-for`) and no more.** The full gate is not run for each branch. A plan that escalates, an unmapped path included, is the full gate as before, and that round runs it. **A security fix still goes one level above its area** (`--security`: the whole Rust set and `cargo deny`, a mutation proof, and a reviewer who reads the plan).
+2. **The full gate still runs** on the integration tree before a batch is pushed, always before a release, and whenever a plan escalates. CI is never narrowed. Nothing changes in the release workflow.
+3. **The evidence of the shadow run is collected at the integration gate and in CI after the push.** Each branch keeps the `--json` plan of its final head (the first part of its line in `gate-shadow.jsonl`; the record format of ADR-314 item 6 is unchanged, and `full_failures` now comes from the integration gate). Every failure there, or in CI after the push, is traced to the branch that introduced it, a failure from the combination of branches included, and it is a **miss** if that step or crate was not in that branch's narrow plan. A flake or infra label still needs the owner's signature. A miss becomes a rule, a reader or an escalation **before the next round**.
+4. **The replay of past red runs stays** (`gate_for.py --replay`).
+5. **ADR-314's numbers stay as the measure of trust** (zero misses in ten narrow-mode branches and in the replay of 50 red runs, the count starting again after a miss; ten branches bound the miss rate only to about 26% at 95% confidence), and are **no longer a precondition** for a round to run narrow.
+
+**What is risked:** a failure that the narrow plan did not select is no longer found in the round. It is found at integration, after the branches are combined, and then costs a fix, a second full gate, a delay to every branch of the batch and the work of finding which branch caused it. What only CI runs (arm64, the OIDC providers, kind, k3d, the image) is found after the push, on `main`. The integration gate is now the only local run of everything, so it must not be skipped or narrowed.
+
+**Alternatives considered:**
+- *Keep ADR-314 item 6 as a precondition.* The evidence would come sooner relative to the risk taken, at the cost of two full gates for every batch until it held. Not chosen (owner).
+- *Drop the criterion and the records.* Nothing would then say whether the map can be trusted, and a miss would not have to become a rule. Not chosen.
+
+**Consequences:** AGENTS.md rule 10, `bench/README.md` "Before you push", CONTRIBUTING.md, `site/dev-gates.html` and the messages of `gate_for.py` and `gate-fast.sh` say this, and tests pin it. A round is shorter by the full gate; an integration failure is more likely than before.
+
+REQ: DOC-006, NFR-001.
+
+## ADR-316 — The planner and the gate scripts work in a source tree without `.git`, and say what such a tree cannot check (Proposed)
+
+**Context:** DOC-006, ADR-314. A build machine is sent the source tree without `.git`. There `gate_for.py` exited 2 (it asks git for the changed files even for `--full`), and the emitted script found its root with `git rev-parse` and compared the generated API types with `git diff`, which exits 129. Since ADR-315 the integration gate is where a round's misses are found, so it has to run there and must not be green by leaving something out.
+
+**Decision:**
+- git is never asked about a tree that has no `.git` of its own, so a repository above a copied tree cannot answer for it. A plan from "the changed files" is then an error (exit 2, and a failing script).
+- `--files` plans as in a checkout. `--full` plans with the changed files **unknown**: the full gate plus every step a rule or a crate can require (the Python tests of the bench, the manual size proxy and the like), except the steps that take the changed files as arguments, which the named steps and the whole Playwright suite cover.
+- The emitted script finds the top of the tree by `tools/gate/map.toml` and fails outside one.
+- "The generator changes nothing" is checked by `tools/gate/unchanged.sh` (a copy before, a comparison after, the copy put back on a difference so a second run fails too); in a checkout `git diff --exit-code` runs as well.
+- Two checks do less without history: the map's tracked-file tests (in `gate-map` and `site-selftest`) and the i18n check's comparison with the previous commit. The script and `gate-fast.sh` report them as `SKIPPED_` and end non-zero unless `GATE_ALLOW_NO_GIT=1` (its own switch: `GATE_ALLOW_SKIP`, for a missing program, does not accept them). CI runs both, and `make gate-t0` in a checkout runs the first.
+
+**Alternatives considered:**
+- *Send `.git` to the build machine.* A change to the runner outside this repository, and more to copy; it remains possible, and then nothing is skipped.
+- *Walk the file system in place of `git ls-files`.* It needs the ignore rules re-implemented and fails on whatever a build leaves behind.
+- *Leave the two checks to their warnings.* A full gate that ends 0 without them looks complete and is not.
+
+**Consequences:** a runner that uses a tree without `.git` has to set `GATE_ALLOW_NO_GIT=1`, or it gets exit 3 with every other step green.
 
 REQ: DOC-006, NFR-001.
