@@ -188,6 +188,15 @@ const ALLOWED: &[Allowed] = &[
         why: "not a backend: `e.clients()` is the anomaly engine's count of tracked devices",
     },
     Allowed {
+        file: "telltale/src/config_drift.rs",
+        in_fn: "compute",
+        method: "config_version",
+        count: 1,
+        why: "REQ: OBS-005 (ADR-311) — not a backend: `state.config_version()` is the `State` \
+              handle's own SQLite read, run on the drift gauge's blocking thread (a read failing \
+              is how a comparison is told it cannot trust the rows). It asks no peer",
+    },
+    Allowed {
         file: "telltale/src/api_backend.rs",
         in_fn: "*",
         method: "*",

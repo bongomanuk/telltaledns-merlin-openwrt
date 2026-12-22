@@ -84,6 +84,7 @@ pub(crate) fn sources_in(dir: &std::path::Path) -> Sources {
         files_unread: std::sync::atomic::AtomicBool::new(false),
         files_as_of: std::sync::atomic::AtomicU64::new(0),
         stored_refused: ArcSwapOption::empty(),
+        drift: Arc::default(),
         config_files: Vec::new(),
         update: Arc::new(std::sync::Mutex::new(crate::updates::initial(false))),
         rollups: None,

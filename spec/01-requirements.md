@@ -78,7 +78,7 @@ Detailed behavior lives in the referenced spec section. If this table and a sect
 | OBS-002 | P0 | The hot path never blocks on telemetry: per-worker lock-free ring buffers; overflow increments a drop counter that is itself exported. |
 | OBS-003 | P0 | Embedded query-log store: segmented, columnar, compressed, and indexed; retention by age and size (shipped logs of every sender expire by age and share one byte limit, ADR-299); searchable by the name of a device recognized by client ID on a node's own rows (ADR-301). |
 | OBS-004 | P0 | Real-time rollups: counts by status/qtype/rcode/upstream/client/group; top-K domains/clients/blocked (Space-Saving); latency histograms (HDR) per upstream, client, qtype, and stage. |
-| OBS-005 | P0 | Prometheus `/metrics` endpoint (low-cardinality by default; per-client series opt-in with a cap). |
+| OBS-005 | P0 | Prometheus `/metrics` endpoint (low-cardinality by default; per-client series opt-in with a cap). It carries `telltale_config_file_differences{kind,state}` and `telltale_config_file_compared` (ADR-311): the count of saved settings that differ from the config files the node holds, from memory only, absent on replicas and witnesses. |
 | OBS-006 | P1 | OpenTelemetry OTLP export (metrics; optional logs for QueryEvents). |
 | OBS-007 | P1 | dnstap output (Frame Streams over Unix socket or TCP). |
 | OBS-008 | P0 | Live query tail over WebSocket/SSE with server-side filters. |

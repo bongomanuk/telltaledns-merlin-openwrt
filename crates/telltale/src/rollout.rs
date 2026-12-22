@@ -560,6 +560,16 @@ impl Hub {
             .clone()
     }
 
+    /// Whether the publish loop reports the cluster as pinned (the one field the metrics read, without
+    /// a copy of the whole status).
+    pub(crate) fn is_pinned(&self) -> bool {
+        self.status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pinned
+            .is_some()
+    }
+
     pub(crate) fn set_status(&self, s: Status) {
         *self.status.lock().unwrap_or_else(PoisonError::into_inner) = s;
     }
