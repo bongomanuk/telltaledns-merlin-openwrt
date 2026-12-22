@@ -1347,6 +1347,9 @@ async fn dns_012_wildcard_proof_is_limited_to_the_signers_own_nsec3() {
         // In the zone, signed by another.
         ex.proof
             .extend(nsec3_pair("otherzonehash.example.com", "com"));
+        // Of a zone below it, signed by that zone (a direct child of its own signer).
+        ex.proof
+            .extend(nsec3_pair("childzonehash.sub.example.com", "sub.example.com"));
         // In the zone, with no signature.
         ex.proof
             .push(("unsignedhash.example.com", rtype::NSEC3, proof_rdata()));
