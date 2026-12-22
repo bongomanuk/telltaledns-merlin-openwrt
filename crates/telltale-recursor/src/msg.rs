@@ -624,4 +624,86 @@ mod tests {
         p.answer[1].rdata.extend([0xc0, 0x00]);
         assert_eq!(proof(&p, "www.example.com", true), none());
     }
+
+    /// `owner`'s signature over its record set of type `covered`, made with algorithm `alg` (a
+    /// zone in the middle of an algorithm rollover signs with two).
+    fn rrsig_alg(owner: &str, covered: u16, alg: u8) -> Rr {
+        let mut r = rrsig(owner, covered, 3, "example.com");
+        r.rdata[2] = alg;
+        r
+    }
+
+    /// The three NSEC3 owners of a closest-encloser proof, as direct children of `example.com`.
+    const HASHES: [&str; 3] = ["h1.example.com", "h2.example.com", "h3.example.com"];
+
+    /// For each NSEC3 record in `proof`, how many signatures over it are there too.
+    fn signatures_per_nsec3(proof: &[Rr]) -> Vec<usize> {
+        proof
+            .iter()
+            .filter(|r| r.rtype == rtype::NSEC3)
+            .map(|nsec| {
+                proof
+                    .iter()
+                    .filter(|s| s.name == nsec.name && s.covered() == Some(rtype::NSEC3))
+                    .count()
+            })
+            .collect()
+    }
+
+    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — when the cap of eight cuts a proof (three NSEC3
+    /// records, each signed with two algorithms during a rollover: nine records), what is kept is
+    /// each NSEC3 record with at least one of its own signatures, not whatever comes first in the
+    /// section: here a server sends the signatures first and the records last, and the third record
+    /// must not be the one that is lost.
+    #[test]
+    fn dns_012_wildcard_proof_cap_keeps_each_record_with_a_signature_of_its_own() {
+        let mut p = answer("www.example.com", 2);
+        p.authority = HASHES
+            .iter()
+            .flat_map(|h| {
+                [
+                    rrsig_alg(h, rtype::NSEC3, 13),
+                    rrsig_alg(h, rtype::NSEC3, 15),
+                ]
+            })
+            .collect();
+        p.authority
+            .extend(HASHES.iter().map(|h| rr(h, rtype::NSEC3, vec![1])));
+        let kept = proof(&p, "www.example.com", true);
+        assert_eq!(kept.len(), 8, "{kept:?}");
+        let found = signatures_per_nsec3(&kept);
+        assert_eq!(found.len(), 3, "all three NSEC3 records: {kept:?}");
+        assert!(
+            found.iter().all(|&sigs| sigs >= 1),
+            "each with a signature: {kept:?}"
+        );
+    }
+
+    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — the same cut, with the records first and then
+    /// their signatures (the usual order): eight records, all three NSEC3 records, each with a
+    /// signature of its own (the last signature is the one that goes).
+    #[test]
+    fn dns_012_wildcard_proof_cap_cuts_the_spare_signature_not_a_record() {
+        let mut p = answer("www.example.com", 2);
+        p.authority = HASHES
+            .iter()
+            .map(|h| rr(h, rtype::NSEC3, vec![1]))
+            .collect();
+        p.authority.extend(HASHES.iter().flat_map(|h| {
+            [
+                rrsig_alg(h, rtype::NSEC3, 13),
+                rrsig_alg(h, rtype::NSEC3, 15),
+            ]
+        }));
+        let kept = proof(&p, "www.example.com", true);
+        assert_eq!(kept.len(), 8, "{kept:?}");
+        let found = signatures_per_nsec3(&kept);
+        assert_eq!(found.len(), 3, "{kept:?}");
+        assert!(found.iter().all(|&sigs| sigs >= 1), "{kept:?}");
+        assert_eq!(
+            found.iter().sum::<usize>(),
+            5,
+            "three records, five of the six signatures: {kept:?}"
+        );
+    }
 }
