@@ -3,7 +3,7 @@
 # longer describes the repository (a tracked file no rule matches, a crate or a deploy script no step
 # names, a Rust test that reads a file no [[reader]] lists, a hot-path list that differs from AGENTS.md).
 #
-# How a plan is made (ADR-313, Proposed):
+# How a plan is made (ADR-314, Proposed):
 #   1. Every changed path takes the steps of ALL the [[rule]] entries whose globs fit, in order, up to and
 #      including the first one with `final = true` (a rule a later one must not widen: a Playwright spec
 #      is not the whole suite). No rule: the path is unmapped and the plan is the full gate (fail safe).
@@ -345,7 +345,7 @@ cmd = "cd ui && TELLTALE_BIN=\"$PWD/../target/bench-fast/telltale\" npm run test
 requires = ["ui-static", "binary"]
 needs = ["npm"]
 full = true
-est = "about 15 min (the whole suite; per-area subsets are phase 3 of ADR-313)"
+est = "about 15 min (the whole suite; per-area subsets are phase 3 of ADR-314)"
 why = "the whole Playwright suite against the real binary (one serial server; OIDC against real Keycloak and Authentik is CI-only)"
 
 [step.ui-e2e-specs]

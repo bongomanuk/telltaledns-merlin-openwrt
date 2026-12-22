@@ -102,7 +102,7 @@ The project turns on clippy's pedantic lints, and CI fails on any warning. A few
 ### Narrow checks while you work
 
 **Your pull request is always checked in full by CI, and the maintainer runs the full gate on the
-integration tree and before every release. The narrow checks below are advice, and until ADR-313 is
+integration tree and before every release. The narrow checks below are advice, and until ADR-314 is
 Accepted they come in addition to the full gate, not in place of it.** While you iterate you don't have
 to run everything above after every commit. From the repository root:
 
@@ -131,7 +131,7 @@ A narrow run can miss what the map does not connect: behaviour across crates, a 
 alone but not in the whole workspace, a test that fails only under load or on arm64, the real identity
 providers, kind and k3d, the image and its size. **Your pull request is always checked in full by CI**,
 and the maintainer runs the full gate on the integration tree and before every release; narrow
-checks are for your own rounds, never a replacement for either (ADR-313, Proposed).
+checks are for your own rounds, never a replacement for either (ADR-314, Proposed).
 
 ### Write it yourself
 

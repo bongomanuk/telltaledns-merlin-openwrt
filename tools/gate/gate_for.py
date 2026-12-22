@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""REQ: DOC-006 (ADR-313, Proposed) — which checks a change needs: the selector behind `make gate-for`.
+"""REQ: DOC-006 (ADR-314, Proposed) — which checks a change needs: the selector behind `make gate-for`.
 
 Reads the files a branch changed (`git diff <base>...HEAD` plus the working tree, or the files given),
 matches each against the rules of `tools/gate/map.toml` and prints the tiers and tools a round of work
@@ -659,7 +659,7 @@ def not_run(plan):
                 out.append((f"{tier}: " + ", ".join(by[tier]), "no rule selected them; `make gate-full-script` on the integration tree runs them, and CI runs them on every push"))
     for c in plan.ci:
         out.append((c, "left to CI or the nightly workflows"))
-    out.append(("anything a narrow run can miss", "behaviour across crates the map does not connect, feature unification between -p and --workspace builds, timing only under load, arm64, real IdPs, kind and k3d, the image: the full gate on the integration tree and CI catch them (ADR-313)"))
+    out.append(("anything a narrow run can miss", "behaviour across crates the map does not connect, feature unification between -p and --workspace builds, timing only under load, arm64, real IdPs, kind and k3d, the image: the full gate on the integration tree and CI catch them (ADR-314)"))
     return out
 
 
@@ -690,7 +690,7 @@ def render_text(plan):
             lines.append(f"  - {e['rule']}: {e['reason']}" + (f" [{_fmt_files(e['files'])}]" if e["files"] else ""))
         lines.append("  Without the escalation the plan would have been (kept for the shadow log): " + ", ".join(plan.narrow_ids))
     else:
-        lines.append("PLAN: NARROW (no escalation; advisory until ADR-313 is Accepted: a round of work also runs the full gate, and the integration tree and the release always do)")
+        lines.append("PLAN: NARROW (no escalation; advisory until ADR-314 is Accepted: a round of work also runs the full gate, and the integration tree and the release always do)")
     if plan.direct or plan.test_set:
         lines.append("")
         lines.append("Rust crates: changed " + (", ".join(plan.direct) or "none"))
@@ -886,7 +886,7 @@ def normalise_paths(files):
     return out
 
 
-# --- the shadow run, retrospectively (ADR-313) -----------------------------------------------------------
+# --- the shadow run, retrospectively (ADR-314) -----------------------------------------------------------
 
 
 def miss_rate_bound(n, confidence=0.95):
@@ -984,7 +984,7 @@ def render_replay(res):
     if res["narrow"] and not res["misses"] and not res["errors"]:
         lines.append(f"No miss in {res['narrow']} narrow-mode failure(s): the miss rate is below {miss_rate_bound(res['narrow']) * 100:.1f}% at 95% confidence (1 - 0.05^(1/n)).")
     elif res["misses"]:
-        lines.append("There are misses: each becomes a rule, a reader or an escalation in tools/gate/map.toml, and the count starts again (ADR-313).")
+        lines.append("There are misses: each becomes a rule, a reader or an escalation in tools/gate/map.toml, and the count starts again (ADR-314).")
     lines.append("job: tokens are STRICT: a red CI job is covered only if the narrow plan holds every step of that job (map [ci_job]); test, ui, native, migration and oidc are therefore misses for a narrow plan (the cluster's e2e needs all of its steps; oidc is CI-only) unless the record names the step or crate (step:, clippy:, test:).")
     lines.append("This is a floor, not proof: a bound over a few records is wide, the failures of a past run are the ones that happened to occur, and a post-push CI failure counts as a miss.")
     return "\n".join(lines) + "\n"

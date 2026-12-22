@@ -1442,7 +1442,7 @@ def selftest():
     """Runs the tests of the docs checks: site/test_docs_links.py (links, anchors, size),
     site/test_docs_index.py (docs/index.py: the start page's contents list and stubs) and
     site/test_brand_mark.py (the four copies of the brand mark) and site/test_gate_map.py (the tests of
-    tools/gate: the change-to-tools map still describes the repository, ADR-313)."""
+    tools/gate: the change-to-tools map still describes the repository, ADR-314)."""
     import unittest
     sys.path.insert(0, SITE)
     suite = unittest.defaultTestLoader.loadTestsFromNames(["test_docs_links", "test_docs_index", "test_brand_mark", "test_gate_map"])

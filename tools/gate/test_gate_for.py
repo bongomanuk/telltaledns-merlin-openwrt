@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""REQ: DOC-006 (ADR-313, Proposed) — tests for tools/gate/gate_for.py and for the map it reads.
+"""REQ: DOC-006 (ADR-314, Proposed) — tests for tools/gate/gate_for.py and for the map it reads.
 
 Two kinds. The map tests read the real repository and fail when `tools/gate/map.toml` no longer
 describes it: a tracked file no rule matches, a crate without an entry, a deploy script or a bench
@@ -242,7 +242,7 @@ class TestTheMapIsHonest(unittest.TestCase):
         self.assertTrue([p for p in tracked() if p.startswith("presets/") and rules.classify(p) is None])
 
     def test_the_policy_matches_the_documents(self):
-        self.assertIs(CFG["policy"]["release_narrowed"], False, "the release and CI are never narrowed (ADR-313)")
+        self.assertIs(CFG["policy"]["release_narrowed"], False, "the release and CI are never narrowed (ADR-314)")
         self.assertEqual(CFG["policy"]["base"], "origin/main")
         ci = read(".github", "workflows", "ci.yml")
         flags = re.search(r"RUSTFLAGS:\s*(.+)", ci).group(1).strip()
@@ -1280,11 +1280,11 @@ def _readme_section(title):
 
 def _rule_text_drafted():
     """The rule text (AGENTS.md rule 10, bench/README.md, CONTRIBUTING.md, the gates page) is a draft in a separate
-    commit that the owner may drop (ADR-313): its tests apply only while the draft is there."""
+    commit that the owner may drop (ADR-314): its tests apply only while the draft is there."""
     return "make gate-for" in read("AGENTS.md")
 
 
-@unittest.skipUnless(_rule_text_drafted(), "the rule-text draft (ADR-313) is not in this tree")
+@unittest.skipUnless(_rule_text_drafted(), "the rule-text draft (ADR-314) is not in this tree")
 class TestTheWordsAgreeWithTheMap(unittest.TestCase):
     def test_the_readmes_full_gate_names_every_full_step(self):
         section = _readme_section("### The full gate")
@@ -1293,14 +1293,14 @@ class TestTheWordsAgreeWithTheMap(unittest.TestCase):
 
     def test_rule_10_says_the_full_gate_runs_as_well_until_the_adr_is_accepted(self):
         rule = [ln for ln in read("AGENTS.md").splitlines() if ln.startswith("10. ")][0]
-        self.assertIn("until ADR-313 is Accepted", rule)
+        self.assertIn("until ADR-314 is Accepted", rule)
         self.assertIn("the full gate as well", rule)
 
     def test_the_readme_leads_with_the_caveat(self):
         section = _readme_section("## Before you push: the checks")
         head = section[: section.index("\n1. ")]
         self.assertIn("full gate", head)
-        self.assertIn("until adr-313 is accepted", head.lower())
+        self.assertIn("until adr-314 is accepted", head.lower())
         self.assertNotIn("never a release", read("bench", "README.md"))
 
     def test_the_hot_cli_names_for_the_rule_text_exist(self):
@@ -1313,13 +1313,13 @@ class TestTheWordsAgreeWithTheMap(unittest.TestCase):
 class TestTheAdrDefinesTheShadowRun(unittest.TestCase):
     def test_the_adr_defines_the_shadow_run_strictly(self):
         adr = read("spec", "11-decisions.md")
-        adr = adr[adr.index("## ADR-313"):]
+        adr = adr[adr.index("## ADR-314"):]
         for want in ("plan_mode", "narrow", "retrospective", "signed by the owner", "26%", "floor, not proof", "after the push"):
             self.assertIn(want, adr, want)
 
 
 class TestShadowRunReplay(unittest.TestCase):
-    """`gate_for.py --replay`: the retrospective half of the shadow run (ADR-313), from records the coordinator pastes."""
+    """`gate_for.py --replay`: the retrospective half of the shadow run (ADR-314), from records the coordinator pastes."""
 
     def setUp(self):
         self._dir = tempfile.TemporaryDirectory()
