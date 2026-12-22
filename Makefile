@@ -7,7 +7,9 @@ check: fmt clippy test deny
 # on the integration tree and before a release. See tools/gate/map.toml and CONTRIBUTING.md.
 #   make gate-for                      what the diff against origin/main needs, and why (ARGS="--json", "--emit-script", "--committed", "--base REF")
 #   make gate-t0                       seconds, no compile: fmt, lock file, the map's tests, generated files, docs index, site, trace
-#   make gate-fast                     gate-t0, the UI's i18n check, the source-scan guards, then clippy for the workspace
+#   make gate-fast                     gate-t0, clippy for the workspace, the UI's i18n check, the source-scan guards.
+#                                      It COMPILES: run it on a build machine, not a laptop. Both fail safe (no python 3.11,
+#                                      no steps, a skipped step: non-zero; GATE_ALLOW_SKIP=1 accepts a skip for one run).
 #   make gate-full-script              prints the shell script of the full gate, for a build machine's runner
 gate-for:
 	python3 -I tools/gate/gate_for.py $(ARGS)

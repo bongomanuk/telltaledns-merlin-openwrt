@@ -12,6 +12,8 @@ the full gate). Standard library only; needs Python 3.11 and git.
 Usage: python3 -I tools/gate/test_gate_for.py   (or: python3 site/build.py --selftest, which runs it)
 Set GATE_FOR_CARGO=1 to also compare the crate graph with `cargo metadata` (needs the pinned toolchain).
 """
+import contextlib
+import io
 import json
 import os
 import re
@@ -37,9 +39,19 @@ def read(*parts):
         return f.read()
 
 
+MIN_TRACKED = 500  # a checkout has about 1,300; a shallow or empty `git ls-files` must fail, not pass vacuously
+
+
+def sane_tracked(paths):
+    """The tracked files, or an AssertionError when the list is too short to prove anything."""
+    if len(paths) < MIN_TRACKED:
+        raise AssertionError(f"git ls-files gave {len(paths)} files (fewer than {MIN_TRACKED}): a shallow or broken checkout cannot prove the map is complete")
+    return paths
+
+
 def tracked():
     out = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
-    return [p for p in out.split("\0") if p and os.path.exists(os.path.join(ROOT, p))]
+    return sane_tracked([p for p in out.split("\0") if p and os.path.exists(os.path.join(ROOT, p))])
 
 
 def plan(files, **kw):
@@ -242,14 +254,15 @@ class TestTheMapIsHonest(unittest.TestCase):
         mk = read("Makefile")
         self.assertIn("cargo clippy --workspace --all-targets -- -D warnings", mk)
 
-    def test_gate_fast_steps_start_cheap_and_end_with_clippy(self):
+    def test_gate_fast_steps_start_cheap_and_run_clippy_first_after_tier_zero(self):
+        # 5 of the 11 red gates of the 2026-12-21 batch were clippy: it comes before everything that compiles tests.
         fast = [s for s, _, _ in g.fast_steps(CFG)]
         self.assertEqual(fast[0], "fmt")
-        self.assertEqual(fast[-1], "clippy-ws")
-        self.assertLess(fast.index("trace"), fast.index("guard-clu004"))
+        t0_end = max(fast.index(s) for s in CFG["policy"]["always"] + ["lock-sync", "trace"] if s in fast)
+        self.assertEqual(fast[t0_end + 1], "clippy-ws", "clippy is the first step after tier 0")
+        for guard in ("guard-clu004", "guard-unsafe", "guard-storage", "guard-crypto"):
+            self.assertLess(fast.index("clippy-ws"), fast.index(guard))
         self.assertLess(fast.index("ui-install"), fast.index("ui-i18n"))
-        self.assertLess(fast.index("ui-i18n"), fast.index("guard-clu004"))
-        self.assertLess(fast.index("guard-crypto"), fast.index("clippy-ws"))
         t0 = [s for s, _, _ in g.fast_steps(CFG, "T0")]
         self.assertNotIn("clippy-ws", t0)
         self.assertNotIn("guard-clu004", t0)
@@ -485,11 +498,22 @@ class TestMapping(unittest.TestCase):
         self.assertIn("deny", ids(p))
         self.assertTrue(any("mutation proof" in n for n in p.notes))
 
-    def test_spec_requirements_agents_workflows_and_release_tooling_escalate(self):
-        for f in ("spec/01-requirements.md", "AGENTS.md", ".github/workflows/ci.yml", ".github/dependabot.yml", "deploy/release/preflight.sh"):
+    def test_agents_workflows_release_tooling_and_the_gates_own_files_escalate(self):
+        for f in (
+            "AGENTS.md", ".github/workflows/ci.yml", ".github/dependabot.yml", "deploy/release/preflight.sh",
+            "Makefile", "tools/gate/map.toml", "tools/gate/gate_for.py", "tools/gate/gate-fast.sh",
+        ):
             self.assertEqual(plan([f]).mode, "full", f)
-        for f in ("spec/10-roadmap-and-tasks.md", "spec/11-decisions.md", "CONTRIBUTING.md", "site/dev-gates.html", "docs/releasing.md"):
+        # spec/01 is not an escalation: nothing but the T0 checks reads it (review of feat/gate-for)
+        for f in ("spec/01-requirements.md", "spec/10-roadmap-and-tasks.md", "spec/11-decisions.md", "CONTRIBUTING.md", "site/dev-gates.html", "docs/releasing.md", "tools/other/thing.py"):
             self.assertEqual(plan([f]).mode, "narrow", f)
+        p = plan(["spec/01-requirements.md"])
+        self.assertTrue({"trace", "site-check", "docs-index"} <= set(ids(p)))
+
+    def test_spectral_config_selects_the_ui_static_checks(self):
+        p = plan([".spectral.yaml"])
+        self.assertEqual(p.mode, "narrow")
+        self.assertIn("ui-static", ids(p))
 
     def test_an_unmapped_file_escalates_to_the_full_gate(self):
         for f in ("somewhere/new.txt", "crates/telltale-newcrate/src/lib.rs", "newtop.md"):
@@ -665,6 +689,608 @@ class TestChangedFiles(unittest.TestCase):
         with self.assertRaises(g.GitError) as cm:
             g.changed_files("origin/main", self.tmp)
         self.assertIn("git fetch", str(cm.exception))
+
+
+BASH = shutil.which("bash")
+GATE_FOR_PY = os.path.join(HERE, "gate_for.py")
+GATE_FAST_SH = os.path.join(HERE, "gate-fast.sh")
+
+
+def run_cli(*args, env=None):
+    return subprocess.run([sys.executable, "-I", GATE_FOR_PY, *args], capture_output=True, text=True, cwd=ROOT, env=env)
+
+
+def main_out(*argv):
+    """(rc, stdout, stderr) of gate_for.main in this process."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = g.main(list(argv))
+    return rc, out.getvalue(), err.getvalue()
+
+
+class TestFailSafe(unittest.TestCase):
+    """Any doubt is the full plan or a non-zero exit, never a quiet green (review of feat/gate-for, MUST-FIX 1, 2, 5)."""
+
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.tmp = self._dir.name
+
+    def tearDown(self):
+        self._dir.cleanup()
+
+    def link_tools(self, *names):
+        for name in names:
+            os.symlink(shutil.which(name), os.path.join(self.tmp, name))
+
+    def stub_python(self, c_rc=0, steps=""):
+        """A python3 that answers the three calls of gate-fast.sh: the version check (-c), --get and --list-fast."""
+        path = os.path.join(self.tmp, "python3")
+        with open(path, "w") as f:
+            f.write(f"#!/bin/sh\ncase \"$*\" in\n  \"-I -c \"*) exit {c_rc} ;;\n  *--get*) echo '-D warnings' ;;\n  *--list-fast*) printf '{steps}' ;;\nesac\n")
+        os.chmod(path, 0o755)
+
+    def gate_fast(self, mode="t0", **env):
+        e = {"PATH": self.tmp, "HOME": self.tmp}
+        e.update(env)
+        return subprocess.run([BASH, GATE_FAST_SH, mode], capture_output=True, text=True, env=e)
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_gate_fast_without_python3_fails_instead_of_running_zero_steps(self):
+        self.link_tools("bash", "dirname")
+        r = self.gate_fast()
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("python", (r.stdout + r.stderr).lower())
+        self.assertNotIn("overall=0", r.stdout)
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_gate_fast_with_python_older_than_3_11_fails(self):
+        self.link_tools("bash", "dirname")
+        self.stub_python(c_rc=1, steps="one\\t-\\techo hi\\n")
+        r = self.gate_fast()
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("3.11", r.stdout + r.stderr)
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_gate_fast_with_an_empty_step_list_fails(self):
+        self.link_tools("bash", "dirname")
+        self.stub_python(steps="")
+        r = self.gate_fast()
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("overall=0", r.stdout)
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_gate_fast_a_skipped_required_step_is_not_green_unless_accepted(self):
+        self.link_tools("bash", "dirname")
+        self.stub_python(steps="one\\t-\\techo hi\\ntwo\\tno-such-program-xyz\\techo no\\n")
+        r = self.gate_fast()
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("SKIP", r.stdout)
+        self.assertIn("two", r.stdout)
+        accepted = self.gate_fast(GATE_ALLOW_SKIP="1")
+        self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+        self.assertIn("skipped: two", accepted.stdout, "an accepted skip is still printed")
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_gate_fast_runs_steps_and_reports_a_failure(self):
+        self.link_tools("bash", "dirname")
+        self.stub_python(steps="one\\t-\\techo hi\\ntwo\\t-\\texit 3\\nthree\\t-\\techo never\\n")
+        r = self.gate_fast()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("FAIL  two", r.stdout)
+        self.assertNotIn("never", r.stdout.replace("echo never", ""), "the first failure stops the run")
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_gate_fast_dry_run_lists_the_real_steps(self):
+        r = subprocess.run([BASH, GATE_FAST_SH, "t0"], capture_output=True, text=True, env=dict(os.environ, GATE_DRY_RUN="1"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertGreaterEqual(r.stdout.count("WOULD RUN") + r.stdout.count("SKIP"), 9)
+
+    def test_python_older_than_3_11_is_named(self):
+        self.assertIn("3.11", g.python_problem((3, 10, 12)))
+        self.assertIsNone(g.python_problem((3, 11, 0)))
+        self.assertIsNone(g.python_problem((3, 12, 3)))
+
+    def test_a_bad_base_is_an_error_and_its_script_fails(self):
+        r = run_cli("--base", "no-such-ref-xyz")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("git fetch", r.stderr)
+        self.assertEqual(r.stdout, "")
+        r = run_cli("--base", "no-such-ref-xyz", "--emit-script")
+        self.assertEqual(r.returncode, 2)
+        self.assertNotEqual(r.stdout.strip(), "", "an empty script is a green `| bash`")
+        if BASH:
+            self.assertEqual(subprocess.run([BASH, "-n"], input=r.stdout, capture_output=True, text=True).returncode, 0)
+            run = subprocess.run([BASH], input=r.stdout, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 2, "piped into bash the script must not be green")
+            self.assertIn("gate-for", run.stderr)
+
+    def test_a_bad_option_with_emit_script_still_prints_a_failing_script(self):
+        r = run_cli("--emit-script", "--no-such-option")
+        self.assertNotEqual(r.returncode, 0)
+        if BASH:
+            self.assertEqual(subprocess.run([BASH], input=r.stdout, capture_output=True, text=True).returncode, 2)
+
+    def test_an_empty_diff_is_not_a_quiet_plan(self):
+        r = run_cli("--base", "HEAD", "--committed")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("no changes", r.stderr)
+        self.assertNotIn("PLAN", r.stdout)
+        r = run_cli("--base", "HEAD", "--committed", "--emit-script")
+        self.assertEqual(r.returncode, 3)
+        if BASH:
+            self.assertNotEqual(subprocess.run([BASH], input=r.stdout, capture_output=True, text=True).returncode, 0)
+        r = run_cli("--base", "HEAD", "--committed", "--json")
+        self.assertEqual(r.returncode, 3)
+        # asking for it is allowed, and says what it is
+        r = run_cli("--base", "HEAD", "--committed", "--allow-empty")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("allow-empty", r.stdout)
+
+    def test_files_are_normalised_before_they_are_matched(self):
+        for f in ("docs/../Cargo.lock", "./Cargo.lock", "docs/x/../../Cargo.toml"):
+            rc, out, _ = main_out("--files", f)
+            self.assertEqual(rc, 0, f)
+            self.assertIn("PLAN: FULL GATE", out, f)
+        rc, out, _ = main_out("--files", "docs//running/blocking.md")
+        self.assertIn("PLAN: NARROW", out)
+        self.assertEqual(g.normalise_paths(["docs//running/./blocking.md"]), ["docs/running/blocking.md"])
+        for bad in ("../Cargo.lock", "/etc/passwd", "docs/../../x", "", "C:\\x"):
+            rc, out, err = main_out("--files", bad)
+            self.assertEqual(rc, 2, bad)
+            self.assertEqual(out, "")
+
+    def test_an_override_is_shown_in_text_json_and_script(self):
+        rc, out, _ = main_out("--hot-path", "off", "--files", "crates/telltale-net/src/udp.rs")
+        self.assertIn("OVERRIDE", out)
+        self.assertIn("hot-path off", out)
+        self.assertIn("--files", out)
+        rc, out, _ = main_out("--hot-path", "off", "--files", "crates/telltale-net/src/udp.rs", "--json")
+        d = json.loads(out)
+        self.assertTrue(any("hot-path" in o for o in d["overrides"]))
+        rc, out, _ = main_out("--files", "docs/running/blocking.md", "--map", g.MAP)
+        self.assertIn("--files", out)
+        self.assertNotIn("--map", out, "the default map is no override")
+        _, plain, _ = main_out("--base", "HEAD", "--committed", "--allow-empty")
+        self.assertIn("--base", plain)  # a base other than the map's is an override too
+        # a script made with a narrowing override is not green unless the runner accepts it
+        rc, out, _ = main_out("--hot-path", "off", "--files", "crates/telltale-net/src/udp.rs", "--emit-script")
+        self.assertIn("GATE_FOR_ACCEPT_OVERRIDE", out)
+        self.assertIn("OVERRIDES", out)
+
+    def test_a_skipped_required_step_makes_the_script_exit_non_zero(self):
+        if not BASH:
+            self.skipTest("no bash")
+        cfg = {
+            "policy": {"rustflags": "-D warnings"},
+            "step": {"one": {"tier": "T0", "cmd": "echo hi", "why": "x"},
+                     "two": {"tier": "T0", "cmd": "echo no", "needs": ["no-such-program-xyz"], "why": "x"}},
+        }
+        p = g.Plan(cfg)
+        for sid in ("one", "two"):
+            p.add(sid, "R", "test")
+        script = g.render_script(p)
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+            r = subprocess.run([BASH, "-c", script], cwd=tmp, capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            self.assertIn("GATE_FOR_OVERALL=3", r.stdout)
+            self.assertIn("SKIPPED_STEPS: two", r.stdout)
+            ok = subprocess.run([BASH, "-c", script], cwd=tmp, capture_output=True, text=True, env=dict(os.environ, GATE_ALLOW_SKIP="1"))
+            self.assertEqual(ok.returncode, 0, ok.stdout)
+            self.assertIn("SKIPPED_STEPS: two", ok.stdout)
+        # a skipped ADVISORY step does not fail the script
+        p = g.Plan(cfg)
+        p.add("one", "R", "test")
+        p.add("two", "A", "test")
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+            r = subprocess.run([BASH, "-c", g.render_script(p, with_advisory=True)], cwd=tmp, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_the_map_tests_do_not_skip_quietly_without_tomllib(self):
+        # site/test_gate_map.py under a Python without tomllib: a loud notice, a skip, and a failure where CI says so.
+        code = (
+            "import sys, unittest\n"
+            "sys.modules['tomllib'] = None\n"
+            "sys.path.insert(0, 'site')\n"
+            "suite = unittest.defaultTestLoader.loadTestsFromName('test_gate_map')\n"
+            "res = unittest.TextTestRunner(verbosity=0).run(suite)\n"
+            "print('SKIPPED', len(res.skipped), 'FAILED', len(res.failures) + len(res.errors))\n"
+            "sys.exit(0 if res.wasSuccessful() else 1)\n"
+        )
+        base_env = {k: v for k, v in os.environ.items() if k not in ("CI", "GATE_FOR_REQUIRE")}
+        r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, env=base_env)
+        self.assertIn("did NOT run", r.stderr + r.stdout)
+        self.assertIn("SKIPPED 1", r.stdout)
+        r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, env=dict(base_env, CI="true"))
+        self.assertNotEqual(r.returncode, 0, "in CI the check must fail, not skip")
+        r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, env=dict(base_env, GATE_FOR_REQUIRE="1"))
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_the_tracked_file_list_must_be_long_enough_to_prove_anything(self):
+        with self.assertRaises(AssertionError):
+            sane_tracked([])
+        with self.assertRaises(AssertionError):
+            sane_tracked(["a"] * (MIN_TRACKED - 1))
+        self.assertEqual(len(sane_tracked(["a"] * MIN_TRACKED)), MIN_TRACKED)
+
+
+# What a full plan runs in place of a narrow step (the whole-workspace step, the whole suite). Written out here on
+# purpose: the property below must not borrow the selector's own idea of what is covered.
+SUBSUMED_BY = {"clippy": "clippy-ws", "test": "test-ws", "ui-e2e-specs": "ui-e2e", "ui-e2e-i18n": "ui-e2e"}
+
+
+def narrow_steps_missing_from_full(files):
+    """The required steps of the narrow plan for `files` that the full plan for the same files does not hold
+    (directly, or through the step that covers them)."""
+    narrow = plan(files)
+    full = plan(files, force_full=True)
+    full_ids = set(ids(full))
+    full_cmds = " ".join(cmds(full).values())
+    missing = []
+    for s in narrow.ordered("R"):
+        if s.id in full_ids or SUBSUMED_BY.get(s.id) in full_ids:
+            continue
+        if s.id.startswith("reader:") and "test-ws" in full_ids:
+            continue
+        if s.id == "e2e-changed" and all(f in full_cmds for f in s.files):
+            continue
+        missing.append(s.id)
+    return missing
+
+
+def rule_representatives():
+    """One tracked file for each rule (the first that rule matches)."""
+    reps = {}
+    for p in tracked():
+        for r in RULES.match_all(p):
+            reps.setdefault(r["id"], p)
+    return reps
+
+
+class TestFullIsASupersetOfNarrow(unittest.TestCase):
+    """A full plan never holds fewer checks than the narrow plan for the same files (review MUST-FIX 3)."""
+
+    def test_the_review_counterexample(self):
+        files = ["bench/test_soak.py", "Cargo.lock"]
+        p = plan(files)
+        self.assertEqual(p.mode, "full")
+        for want in ("bench-py-tests", "bench-smoke"):
+            self.assertIn(want, ids(p), want)
+        self.assertEqual(narrow_steps_missing_from_full(files), [])
+
+    def test_every_rule_alone_and_in_pairs(self):
+        reps = rule_representatives()
+        self.assertGreater(len(reps), 30)
+        kinds = list(reps.values())
+        bad = {}
+        for f in kinds:
+            m = narrow_steps_missing_from_full([f])
+            if m:
+                bad[f] = m
+        for i, a in enumerate(kinds):
+            for b in kinds[i + 1:]:
+                m = narrow_steps_missing_from_full([a, b])
+                if m:
+                    bad[(a, b)] = m
+        self.assertEqual(bad, {})
+
+    def test_every_feature_kind_scenario(self):
+        scenarios = [
+            ["docs/running/blocking.md"], ["docs/running/monitoring.md"], ["spec/11-decisions.md"], ["ui/src/pages/Health.svelte"],
+            ["ui/src/locales/fr-FR.json"], ["ui/src/lib/i18n/T.svelte"], ["ui/tests/e2e/12-health-overview.spec.ts"],
+            ["crates/telltale-support/src/package.rs"], ["crates/telltale/src/settings.rs"], ["crates/telltale/src/watchdog.rs"],
+            ["crates/telltale-recursor/src/proof.rs", "crates/telltale-recursor/tests/wildcard.rs"],
+            ["crates/telltale-cluster/src/election.rs"], ["crates/telltale-config/src/schema.rs", "docs/config-schema.json"],
+            ["crates/telltale-api/src/routes.rs", "docs/api/openapi.json", "ui/src/lib/api-types.ts"],
+            ["crates/telltale/src/metrics.rs", "deploy/grafana/telltale-dashboard.json"],
+            ["deploy/helm/telltale/values.yaml"], ["deploy/systemd/install.sh"], ["deploy/sinks-e2e.sh"], ["deploy/ctl-e2e.sh", "deploy/sinks-e2e.sh"],
+            ["presets/safesearch.toml"], ["presets/upstreams.toml"], ["crates/telltale-net/testdata/cert.pem"], ["bench/multisource.py"],
+            ["crates/telltale-net/src/udp.rs"], ["crates/telltale-upstream/src/validator.rs"], ["crates/telltale-proto/src/lib.rs"],
+            ["Cargo.lock"], ["Makefile"], ["weird/x.bin", "docs/x.md"], [".spectral.yaml"], ["fuzz/fuzz_targets/parse_query.rs"],
+        ]
+        for extra in ([], ["Cargo.lock"], ["bench/test_soak.py"], ["ui/src/pages/Alerts.svelte"]):
+            for s in scenarios:
+                self.assertEqual(narrow_steps_missing_from_full(s + extra), [], s + extra)
+
+    def test_security_and_many_crate_plans_too(self):
+        files = [f"crates/{c}/src/lib.rs" for c in ("telltale-api", "telltale-store", "telltale-support", "telltale-git")] + ["bench/test_multi.py"]
+        self.assertEqual(narrow_steps_missing_from_full(files), [])
+        full = plan(["crates/telltale-support/src/redact.rs"], security=True, force_full=True)
+        self.assertIn("deny", ids(full))
+
+
+class TestAllMatchingRulesAreUnioned(unittest.TestCase):
+    """The first rule no longer wins and hides a stricter one (review SHOULD-FIX 6)."""
+
+    def test_the_i18n_library_needs_the_ui_static_checks_the_end_to_end_suite_and_the_size(self):
+        p = plan(["ui/src/lib/i18n/T.svelte"])
+        self.assertEqual(p.mode, "narrow")
+        for want in ("ui-i18n", "ui-static", "ui-e2e", "size-proxy", "binary"):
+            self.assertIn(want, ids(p), want)
+
+    def test_a_locale_file_is_still_only_the_i18n_check(self):
+        p = plan(["ui/src/locales/fr-FR.json"])
+        self.assertIn("ui-i18n", ids(p))
+        self.assertNotIn("ui-e2e", ids(p))
+        self.assertEqual(plan(["ui/src/locales/fr-FR.json"]).mode, "narrow")
+
+    def test_a_final_rule_stops_the_search(self):
+        p = plan(["ui/tests/e2e/12-health-overview.spec.ts"])
+        self.assertIn("ui-e2e-specs", ids(p))
+        self.assertNotIn("ui-e2e", ids(p), "the spec rule is final: not the whole suite for one spec")
+        p = plan(["ui/tests/e2e/server.ts"])
+        self.assertIn("ui-e2e", ids(p))
+
+    def test_match_all_collects_every_rule_up_to_a_final_one(self):
+        self.assertEqual([r["id"] for r in RULES.match_all("ui/src/lib/i18n/T.svelte")], ["ui-i18n-code", "ui-source"])
+        self.assertEqual([r["id"] for r in RULES.match_all("ui/tests/e2e/12-health-overview.spec.ts")], ["ui-specs"])
+        self.assertEqual(RULES.match_all("weird/x.bin"), [])
+        self.assertEqual(RULES.classify("ui/src/lib/i18n/T.svelte")["id"], "ui-i18n-code", "classify is the first rule")
+
+    def test_a_plan_holds_the_steps_of_every_rule_that_matches_each_file(self):
+        # For every tracked file the plan requires the union of its matching rules' required steps.
+        checked = 0
+        for f in tracked():
+            matching = RULES.match_all(f)
+            if len(matching) < 2:
+                continue
+            p = plan([f])
+            held = {s.id for s in p.sel.values() if s.level == "R"} | set(p.narrow_ids)
+            for r in matching:
+                for sid in r.get("r", []):
+                    covered = sid in held or any(sid == sub and cover in held for sub, cover in SUBSUMED_BY.items())
+                    self.assertTrue(covered or p.mode == "full", f"{f}: rule {r['id']} requires {sid}")
+            checked += 1
+        self.assertGreater(checked, 50)
+
+    def test_the_overlaps_between_rules_are_the_expected_ones(self):
+        # A new overlap must be looked at: does the later rule add what it should, or does it need `final`?
+        seen = {}
+        for f in tracked():
+            m = tuple(r["id"] for r in RULES.match_all(f))
+            if len(m) > 1:
+                seen[m] = seen.get(m, 0) + 1
+        self.assertEqual(sorted(seen), sorted(EXPECTED_OVERLAPS))
+
+
+EXPECTED_OVERLAPS = [
+    ("manifests", "crates"),
+    ("docs-generated", "docs-text"),
+    ("openapi", "docs-generated", "docs-text"),
+    ("ui-i18n-code", "ui-source"),
+    ("crates", "telltale-cluster-files"),
+    ("crates", "telltale-sinks-files"),
+    ("crates", "telltale-routers-files"),
+    ("crates", "telltale-doh-files"),
+    ("crates", "telltale-ctl-files"),
+    ("crates", "telltale-backup-files"),
+    ("crates", "telltale-watchdog-files"),
+    ("crates", "telltale-git-files"),
+    ("crates", "telltale-mcp-files"),
+]
+
+
+class TestFuzzFeaturesAndEndToEnd(unittest.TestCase):
+    """Steps no CI job runs are selected by the changes that can break them (review SHOULD-FIX 8)."""
+
+    def test_the_fuzz_crate_depends_on_what_its_manifest_says(self):
+        self.assertEqual(
+            GRAPH.fuzz_deps,
+            {"telltale-proto", "telltale-cache", "telltale-config", "telltale-filter", "telltale-store", "telltale-telemetry",
+             "telltale-support", "telltale-net", "telltale-cluster", "telltale-upstream"},
+        )
+        self.assertLessEqual(GRAPH.fuzz_deps, GRAPH.names)
+
+    def test_a_source_change_in_a_crate_the_fuzz_crate_builds_requires_the_fuzz_check(self):
+        for c in ("telltale-config", "telltale-store", "telltale-telemetry", "telltale-support", "telltale-cluster", "telltale-cache", "telltale-filter"):
+            p = plan([f"crates/{c}/src/lib.rs"])
+            if p.mode == "narrow":
+                self.assertIn("fuzz-check", ids(p), c)
+            else:  # an escalation: the full plan holds it
+                self.assertIn("fuzz-check", ids(p), c)
+        # a crate the fuzz crate does not build does not
+        self.assertNotIn("fuzz-check", ids(plan(["crates/telltale-api/src/routes.rs"])))
+        self.assertNotIn("fuzz-check", ids(plan(["crates/telltale-config/tests/config.rs"])), "a test file is not in the fuzz build")
+
+    def test_the_binary_crates_source_requires_the_feature_builds_and_an_end_to_end_step(self):
+        p = plan(["crates/telltale/src/settings.rs"])
+        self.assertEqual(p.mode, "narrow")
+        for want in ("feature-wedge", "feature-dhat", "binary", "e2e-ctl"):
+            self.assertIn(want, ids(p), want)
+        p = plan(["crates/telltale/tests/datadir_lock.rs"])
+        self.assertNotIn("feature-dhat", ids(p), "a test file does not change the feature builds")
+
+    def test_the_binary_crates_files_select_the_end_to_end_scripts_of_their_area(self):
+        for path, want in (
+            ("crates/telltale/src/watchdog.rs", "e2e-watchdog"),
+            ("crates/telltale/src/replication.rs", "e2e-cluster"),
+            ("crates/telltale/src/node_removal.rs", "e2e-cluster-remove"),
+            ("crates/telltale/src/sinks.rs", "e2e-sinks"),
+            ("crates/telltale/src/server_doh_tests.rs", "e2e-doh"),
+            ("crates/telltale/src/backup.rs", "e2e-backup"),
+            ("crates/telltale/src/routers.rs", "e2e-routers"),
+            ("crates/telltale/src/gitsource.rs", "e2e-cluster-git"),
+            ("crates/telltale/src/ctl.rs", "e2e-ctl"),
+            ("crates/telltale/src/mcp_stdio.rs", "e2e-mcp"),
+        ):
+            p = plan([path])
+            self.assertIn(want, ids(p) + ids(p, "A"), path)
+
+    def test_an_end_to_end_script_that_needs_docker_or_the_internet_is_not_run_by_e2e_changed(self):
+        ci_only = [p for p in CFG["ci_only"] if re.match(r"^deploy/[a-z-]+-e2e\.sh$", p)]
+        self.assertTrue(ci_only)
+        for script in ci_only:
+            p = plan([script])
+            self.assertNotIn("e2e-changed", ids(p), script)
+            self.assertTrue(any(script in c for c in p.ci), f"{script} is left to CI, and the plan says so")
+        # a runnable script still runs, with its CI-only neighbour left out
+        p = plan(["deploy/sinks-e2e.sh", "deploy/ecs-e2e.sh"])
+        self.assertIn("deploy/sinks-e2e.sh", cmds(p)["e2e-changed"])
+        self.assertNotIn("ecs-e2e", cmds(p)["e2e-changed"])
+        self.assertIn("-f", cmds(p)["e2e-changed"], "a script that was deleted in the diff is not run")
+
+
+def _ci_run_commands(text=None):
+    """The cargo, npm, npx, make, helm and ct commands of ci.yml's run steps, normalised: no env prefix, no `| tee`."""
+    lines = (text if text is not None else read(".github", "workflows", "ci.yml")).splitlines()
+    cmds_, i = [], 0
+    while i < len(lines):
+        m = re.match(r"^(\s*)(- )?run:\s*(.*)$", lines[i])
+        if not m:
+            i += 1
+            continue
+        key_indent = len(m.group(1)) + (2 if m.group(2) else 0)
+        rest = m.group(3).strip()
+        block = []
+        if rest and rest not in ("|", ">", "|-"):
+            block.append(rest)
+            i += 1
+        else:
+            i += 1
+            while i < len(lines) and (not lines[i].strip() or len(lines[i]) - len(lines[i].lstrip()) > key_indent):
+                block.append(lines[i].strip())
+                i += 1
+        text = "\n".join(block).replace("\\\n", " ")
+        for line in text.splitlines():
+            line = re.sub(r"^(?:[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|\S+)\s+)+", "", line.strip())
+            line = re.sub(r"\s*2>&1\s*\|\s*tee\b.*$", "", line)
+            line = re.sub(r"\s+", " ", line).strip()
+            if re.match(r"^(cargo|npm|npx|make|helm|ct)\b", line):
+                cmds_.append(line)
+    return cmds_
+
+
+def _expand_make(cmd):
+    """`make fmt` and the like, plus the recipe of that Makefile target."""
+    mk = read("Makefile")
+    out = [cmd]
+    for target in re.findall(r"\bmake ([a-z][a-z-]*)", cmd):
+        m = re.search(rf"^{re.escape(target)}:[^\n]*\n((?:\t[^\n]*\n)+)", mk, re.M)
+        if m:
+            out += [re.sub(r"\s+", " ", x.strip()) for x in m.group(1).splitlines()]
+    return out
+
+
+class TestCiAndTheFullGateAgree(unittest.TestCase):
+    """A cargo, npm or make step added to ci.yml is in the full gate or named in the map (review, vacuity (d))."""
+
+    def test_every_ci_command_is_in_a_step_or_listed_with_a_reason(self):
+        found = _ci_run_commands()
+        self.assertGreater(len(found), 20, found)
+        haystack = "\n".join(re.sub(r"\s+", " ", x) for d in CFG["step"].values() for x in _expand_make(d["cmd"]))
+        listed = CFG.get("ci_commands", {})
+        missing = [c for c in found if c not in haystack and c not in listed]
+        self.assertEqual(missing, [], "ci.yml runs commands that no step of tools/gate/map.toml has: add a step, or a [ci_commands] entry with the reason")
+        stale = [c for c in listed if c not in found]
+        self.assertEqual(stale, [], "[ci_commands] names commands ci.yml no longer runs")
+        for c, why in listed.items():
+            self.assertTrue(why.strip(), c)
+
+    def test_every_ci_job_is_in_the_job_table_and_its_steps_exist(self):
+        text = read(".github", "workflows", "ci.yml")
+        jobs = set(re.findall(r"^  ([a-z][a-z0-9-]*):\s*$", text[text.index("\njobs:"):], re.M))
+        self.assertTrue({"fmt", "clippy", "test", "deny", "site", "ui", "helm", "native", "migration"} <= jobs, jobs)
+        self.assertEqual(sorted(jobs), sorted(CFG["ci_job"]), "[ci_job] names each job of ci.yml (the replay reads it)")
+        for job, steps in CFG["ci_job"].items():
+            for sid in steps:
+                self.assertIn(sid, CFG["step"], f"{job}: {sid}")
+
+    def test_the_command_reader_notices_a_new_step(self):
+        # the reader finds a command a workflow gains (a mutation of ci.yml's text)
+        text = "jobs:\n  x:\n    steps:\n      - run: cargo doc --no-deps\n      - name: y\n        run: |\n          set -e\n          npm run lint \\\n            --fix\n"
+        self.assertEqual(_ci_run_commands(text), ["cargo doc --no-deps", "npm run lint --fix"])
+
+
+def _readme_section(title):
+    text = read("bench", "README.md")
+    start = text.index(title)
+    m = re.search(r"^#{2,3} ", text[start + len(title):], re.M)
+    return text[start: start + len(title) + (m.start() if m else len(text))]
+
+
+class TestShadowRunReplay(unittest.TestCase):
+    """`gate_for.py --replay`: the retrospective half of the shadow run (ADR-313), from records the coordinator pastes."""
+
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.tmp = self._dir.name
+        self.git("init", "-q", "-b", "main")
+        self.shas = {}
+        for label, path in (("support", "crates/telltale-support/src/x.rs"), ("docs", "docs/x.md"), ("lock", "Cargo.lock")):
+            full = os.path.join(self.tmp, path)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w") as f:
+                f.write(label + "\n")
+            self.git("add", "-A")
+            self.git("commit", "-q", "-m", label)
+            self.shas[label] = self.git("rev-parse", "HEAD").strip()
+
+    def tearDown(self):
+        self._dir.cleanup()
+
+    def git(self, *args):
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+        return subprocess.run(["git", *args], cwd=self.tmp, capture_output=True, text=True, check=True, env=env).stdout
+
+    def replay(self, records):
+        return g.replay(records, self.tmp, CFG, GRAPH, RULES)
+
+    def test_a_failure_inside_the_narrow_plan_is_covered_and_one_outside_is_a_miss(self):
+        r = self.replay([
+            {"sha": self.shas["support"], "failed": ["clippy:telltale-support"]},
+            {"sha": self.shas["support"], "failed": ["test:telltale"]},
+            {"sha": self.shas["support"], "failed": ["clippy:telltale-recursor"]},
+            {"sha": self.shas["support"], "failed": ["step:ui-e2e"]},
+            {"sha": self.shas["docs"], "failed": ["step:site-check"]},
+            {"sha": self.shas["docs"], "failed": ["job:site"]},
+            {"sha": self.shas["docs"], "failed": ["job:oidc"]},
+        ])
+        verdicts = [row["verdict"] for row in r["rows"]]
+        self.assertEqual(verdicts, ["covered", "covered", "miss", "miss", "covered", "covered", "miss"])
+        self.assertEqual((r["narrow"], r["misses"], r["covered"]), (7, 3, 4))
+
+    def test_a_record_whose_plan_is_the_full_gate_is_not_a_narrow_claim(self):
+        r = self.replay([{"sha": self.shas["lock"], "failed": ["step:ui-e2e"]}])
+        self.assertEqual(r["rows"][0]["verdict"], "full-mode")
+        self.assertEqual((r["narrow"], r["misses"], r["full_mode"]), (0, 0, 1))
+
+    def test_flake_and_infra_labels_count_only_with_the_owners_signature(self):
+        r = self.replay([
+            {"sha": self.shas["support"], "failed": ["step:ui-e2e"], "kind": "flake"},
+            {"sha": self.shas["support"], "failed": ["step:ui-e2e"], "kind": "flake", "signed_by": "owner"},
+            {"sha": self.shas["support"], "failed": ["step:ui-e2e"], "kind": "infra", "signed_by": "someone else"},
+        ])
+        self.assertEqual([row["verdict"] for row in r["rows"]], ["miss", "excluded", "miss"])
+        self.assertEqual(r["misses"], 2)
+
+    def test_an_unknown_commit_is_an_error_not_a_pass(self):
+        r = self.replay([{"sha": "0" * 40, "failed": ["step:fmt"]}])
+        self.assertEqual(r["rows"][0]["verdict"], "error")
+        self.assertEqual(r["errors"], 1)
+
+    def test_the_summary_bounds_the_miss_rate_and_says_it_is_a_floor(self):
+        self.assertAlmostEqual(g.miss_rate_bound(10), 0.259, places=3)
+        self.assertAlmostEqual(g.miss_rate_bound(100), 0.0295, places=3)
+        text = g.render_replay(self.replay([{"sha": self.shas["docs"], "failed": ["step:site-check"]}]))
+        self.assertIn("floor, not proof", text)
+        self.assertIn("95%", text)
+
+    def test_the_command_line_reads_json_lines_and_exits_non_zero_on_a_miss(self):
+        path = os.path.join(self.tmp, "records.jsonl")
+        with open(path, "w") as f:
+            f.write(json.dumps({"sha": self.shas["docs"], "failed": ["step:site-check"]}) + "\n")
+            f.write("\n# a comment line\n")
+            f.write(json.dumps({"sha": self.shas["docs"], "failed": ["step:ui-e2e"]}) + "\n")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = g.main(["--replay", path, "--replay-root", self.tmp])
+        self.assertEqual(rc, 1, out.getvalue() + err.getvalue())
+        self.assertIn("miss", out.getvalue())
+        with open(path, "w") as f:
+            f.write(json.dumps({"sha": self.shas["docs"], "failed": ["step:site-check"]}) + "\n")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(g.main(["--replay", path, "--replay-root", self.tmp]), 0)
 
 
 if __name__ == "__main__":

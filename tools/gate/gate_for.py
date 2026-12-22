@@ -87,16 +87,26 @@ def glob_match(glob, path):
 
 
 class Rules:
-    """The map's [[rule]] entries in order: the first whose globs fit a path is its rule."""
+    """The map's [[rule]] entries in order. A path takes ALL the rules whose globs fit it (their steps are
+    unioned, so a later, stricter rule is never hidden by an earlier one), up to and including the first
+    rule with `final = true`."""
 
     def __init__(self, cfg):
         self.rules = [(r, [glob_re(g) for g in r["globs"]]) for r in cfg.get("rule", [])]
 
-    def classify(self, path):
+    def match_all(self, path):
+        out = []
         for rule, res in self.rules:
             if any(r.match(path) for r in res):
-                return rule
-        return None
+                out.append(rule)
+                if rule.get("final"):
+                    break
+        return out
+
+    def classify(self, path):
+        """The first rule that fits, or None (see match_all for the rules a plan uses)."""
+        found = self.match_all(path)
+        return found[0] if found else None
 
 
 def crate_of(path):
@@ -128,9 +138,21 @@ def is_crate_src(path):
 class Graph:
     """Workspace crates and what each depends on (dependencies, dev- and build-dependencies)."""
 
-    def __init__(self, deps):
+    def __init__(self, deps, fuzz_deps=()):
         self.deps = {k: set(v) for k, v in deps.items()}
         self.names = set(self.deps)
+        # The workspace crates the fuzz crate (outside the workspace, fuzz/Cargo.toml) depends on.
+        self.fuzz_deps = set(fuzz_deps) & self.names
+
+    def fuzz_reach(self):
+        """The crates whose source the fuzz crate compiles: its dependencies and what they depend on."""
+        out, todo = set(), list(self.fuzz_deps)
+        while todo:
+            c = todo.pop()
+            if c not in out:
+                out.add(c)
+                todo += list(self.deps.get(c, ()))
+        return out
 
     @classmethod
     def from_repo(cls, root=ROOT):
@@ -154,7 +176,17 @@ class Graph:
                         if name in names:
                             found.add(name)
             deps[m["package"]["name"]] = found
-        return cls(deps)
+        fuzz = set()
+        fuzz_toml = os.path.join(root, "fuzz", "Cargo.toml")
+        if os.path.isfile(fuzz_toml):
+            with open(fuzz_toml, "rb") as f:
+                fm = tomllib.load(f)
+            for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
+                for key, val in fm.get(kind, {}).items():
+                    name = val.get("package", key) if isinstance(val, dict) else key
+                    if name in names:
+                        fuzz.add(name)
+        return cls(deps, fuzz)
 
     def reverse_closure(self, crates):
         """The crates, and every crate that depends on one of them, directly or not."""
@@ -249,8 +281,7 @@ def unexplained_reads(cfg, reads, graph, rules=None):
         owner = crate_of(t + "/x") if t.startswith("crates/") else None
         if t in exempt or (t.startswith("crates/") and owner not in graph.names):
             continue
-        rule = rules.classify(t)
-        if rule is not None and rule.get("escalate"):
+        if any(r.get("escalate") for r in rules.match_all(t)):
             continue
         ok = False
         for rd in cfg.get("reader", []):
@@ -351,6 +382,8 @@ class Plan:
         self.ci = []
         self.notes = []
         self.narrow_ids = []
+        self.overrides = []  # what the command line changed from a plain `make gate-for` (shown, never hidden)
+        self.narrowing_override = False  # an override that can turn a full plan into a narrow one
 
     def step_def(self, sid):
         return self.dynamic.get(sid) or self.cfg["step"][sid]
@@ -399,47 +432,53 @@ def make_plan(files, cfg, graph, rules=None, hot_path=None, security=False, forc
     hot_any, src_files = [], []
     reader_hits = []  # (reader, matching test entries, file)
     for f in plan.files:
-        rule = rules.classify(f)
-        if rule is None:
+        matched = rules.match_all(f)
+        if not matched:
             plan.unmapped.append(f)
             continue
-        if rule.get("escalate"):
-            plan.escalations.append({"rule": rule["id"], "reason": rule["escalate"], "files": [f]})
-        why = rule.get("why", "")
-        for sid in rule.get("r", []):
-            plan.add(sid, "R", f"rule {rule['id']}: {why or 'a file it covers changed'}", [f])
-        for sid in rule.get("a", []):
-            plan.add(sid, "A", f"rule {rule['id']}: {why or 'a file it covers changed'}", [f])
-        for c in rule.get("ci", []):
-            if c not in plan.ci:
-                plan.ci.append(c)
-        if rule.get("crate_from_path"):
-            c = crate_of(f)
-            if c not in graph.names or c not in cfg.get("crate", {}):
-                plan.unmapped.append(f)
-                continue
-            direct.add(c)
-            test_only = is_test_only(f)
-            if not test_only:
-                src_direct.add(c)
-            if f.endswith(".rs") or posixpath.basename(f) == "build.rs":
-                rs_changed.add(c)
-            if c in shared:
-                plan.escalations.append({"rule": "shared-crate", "reason": f"{c} is shared: everything depends on it", "files": [f]})
-            if c in hot:
-                hot_any.append(f)
+        for rule in matched:
+            if rule.get("escalate"):
+                plan.escalations.append({"rule": rule["id"], "reason": rule["escalate"], "files": [f]})
+            why = rule.get("why", "")
+            for sid in rule.get("r", []):
+                plan.add(sid, "R", f"rule {rule['id']}: {why or 'a file it covers changed'}", [f])
+            for sid in rule.get("a", []):
+                plan.add(sid, "A", f"rule {rule['id']}: {why or 'a file it covers changed'}", [f])
+            for c in rule.get("ci", []):
+                if c not in plan.ci:
+                    plan.ci.append(c)
+            if rule.get("crate_from_path"):
+                c = crate_of(f)
+                if c not in graph.names or c not in cfg.get("crate", {}):
+                    plan.unmapped.append(f)
+                    continue
+                direct.add(c)
+                test_only = is_test_only(f)
                 if not test_only:
-                    plan.hot_src.append(f)
-            if is_crate_src(f):
-                src_files.append(f)
-            cc = cfg["crate"][c]
-            for sid in cc.get("r", []):
-                plan.add(sid, "R", f"crate {c} changed: {cc.get('why', '')}", [f])
-            for sid in cc.get("a", []):
-                plan.add(sid, "A", f"crate {c} changed: {cc.get('why', '')}", [f])
-            for ci in cc.get("ci", []):
-                if ci not in plan.ci:
-                    plan.ci.append(ci)
+                    src_direct.add(c)
+                if f.endswith(".rs") or posixpath.basename(f) == "build.rs":
+                    rs_changed.add(c)
+                if c in shared:
+                    plan.escalations.append({"rule": "shared-crate", "reason": f"{c} is shared: everything depends on it", "files": [f]})
+                if c in hot:
+                    hot_any.append(f)
+                    if not test_only:
+                        plan.hot_src.append(f)
+                if is_crate_src(f):
+                    src_files.append(f)
+                    if c in graph.fuzz_reach() and not test_only:
+                        plan.add("fuzz-check", "R", f"crate {c} is built by the fuzz crate (fuzz/Cargo.toml), and no CI job builds it", [f])
+                cc = cfg["crate"][c]
+                for sid in cc.get("r", []):
+                    plan.add(sid, "R", f"crate {c} changed: {cc.get('why', '')}", [f])
+                for sid in cc.get("a", []):
+                    plan.add(sid, "A", f"crate {c} changed: {cc.get('why', '')}", [f])
+                if is_crate_src(f):
+                    for sid in cc.get("src_r", []):
+                        plan.add(sid, "R", f"source of crate {c} changed: {cc.get('why', '')}", [f])
+                for ci in cc.get("ci", []):
+                    if ci not in plan.ci:
+                        plan.ci.append(ci)
         for rd in cfg.get("reader", []):
             if any(glob_match(g, f) for g in rd["globs"]):
                 reader_hits.append((rd, f))
@@ -523,8 +562,15 @@ def make_plan(files, cfg, graph, rules=None, hot_path=None, security=False, forc
                 del plan.sel[sid]
     if "e2e-changed" in plan.sel:
         named = " ".join(cfg["step"][s]["cmd"] for s, v in plan.sel.items() if v.level == "R" and s != "e2e-changed" and s in cfg["step"])
-        plan.sel["e2e-changed"].files = {f for f in plan.sel["e2e-changed"].files if f not in named}
-        if not plan.sel["e2e-changed"].files:
+        ci_only = cfg.get("ci_only", {})
+        runnable = set()
+        for f in plan.sel["e2e-changed"].files:
+            if f in ci_only:  # Docker, the internet, sudo, a cluster: only CI runs it, and the plan says so
+                plan.ci.append(f"{f}: {ci_only[f]} (left to CI)")
+            elif f not in named:
+                runnable.add(f)
+        plan.sel["e2e-changed"].files = runnable
+        if not runnable:
             del plan.sel["e2e-changed"]
 
     # Prerequisites.
@@ -542,6 +588,7 @@ def make_plan(files, cfg, graph, rules=None, hot_path=None, security=False, forc
         plan.mode = "full"
         why = "requested" if force_full and not plan.escalations else "escalation: " + "; ".join(sorted({e["rule"] for e in plan.escalations}))
         narrow = plan.sel
+        narrow_dynamic = plan.dynamic
         plan.sel = {}
         plan.dynamic = {}
         for sid, d in cfg["step"].items():
@@ -559,12 +606,44 @@ def make_plan(files, cfg, graph, rules=None, hot_path=None, security=False, forc
         plan.whole_workspace = True
         plan.test_set = sorted(graph.names)
         plan.clippy_set = sorted(graph.names)
+        # A full plan is a superset of the narrow plan for the same files: advisory and manual steps are kept,
+        # and so is every required step the whole-workspace steps do not already cover (bench-py-tests, the
+        # hot-path benchmark, a changed end-to-end script no named step runs).
         for sid, s in narrow.items():
-            if sid not in plan.sel and s.level == "A":
+            if sid in plan.sel:
+                continue
+            if s.level == "A" or (sid in cfg["step"] and cfg["step"][sid].get("manual")):
                 plan.sel[sid] = s
-            elif sid not in plan.sel and sid in cfg["step"] and cfg["step"][sid].get("manual"):
-                plan.sel[sid] = s
+            elif not _covered_by_full(sid, s, plan, cfg):
+                plan.add(sid, "R", f"the full gate holds every step of the narrow plan too ({why})", s.files)
+                if sid in narrow_dynamic:
+                    plan.dynamic[sid] = narrow_dynamic[sid]
+        changed = True
+        while changed:
+            changed = False
+            for sid, s in list(plan.sel.items()):
+                for req in plan.step_def(sid).get("requires", []):
+                    if req not in plan.sel:
+                        plan.add(req, "R", f"needed by {sid}")
+                        changed = True
     return plan
+
+
+# What a full plan runs in place of a narrow step: the whole-workspace step, the whole Playwright suite.
+_COVERED_BY = {"clippy": "clippy-ws", "test": "test-ws", "ui-e2e-specs": "ui-e2e", "ui-e2e-i18n": "ui-e2e"}
+
+
+def _covered_by_full(sid, sel, plan, cfg):
+    """Is the narrow step `sid` already done by a step the full plan holds?"""
+    held = {i for i, v in plan.sel.items() if v.level == "R"}
+    if sid in held or _COVERED_BY.get(sid) in held:
+        return True
+    if sid.startswith("reader:"):  # a test of one crate: the whole workspace runs it
+        return "test-ws" in held
+    if sid == "e2e-changed":  # every changed script is run by a named step of the full plan
+        text = " ".join(cfg["step"][i]["cmd"] for i in held if i in cfg["step"])
+        return all(f in text for f in sel.files)
+    return False
 
 
 def not_run(plan):
@@ -600,6 +679,10 @@ def render_text(plan):
     if info:
         head += f" ({info['base']} at {info['base_sha']} ... HEAD at {info['head_sha']}; {info['committed']} committed, {info['uncommitted']} more in the working tree)"
     lines.append(head)
+    if plan.overrides:
+        lines.append("")
+        lines.append("OVERRIDES (this is not what a plain `make gate-for` prints" + (": a narrowing override makes this plan advice for a study, not a round's checks" if plan.narrowing_override else "") + "):")
+        lines += [f"  - {o}" for o in plan.overrides]
     lines.append("")
     if plan.mode == "full":
         lines.append("PLAN: FULL GATE (an escalation applies; this is `make gate-full-script`)")
@@ -607,7 +690,7 @@ def render_text(plan):
             lines.append(f"  - {e['rule']}: {e['reason']}" + (f" [{_fmt_files(e['files'])}]" if e["files"] else ""))
         lines.append("  Without the escalation the plan would have been (kept for the shadow log): " + ", ".join(plan.narrow_ids))
     else:
-        lines.append("PLAN: NARROW (no escalation: a round of work may run just these; the integration tree and the release run the full gate)")
+        lines.append("PLAN: NARROW (no escalation; advisory until ADR-313 is Accepted: a round of work also runs the full gate, and the integration tree and the release always do)")
     if plan.direct or plan.test_set:
         lines.append("")
         lines.append("Rust crates: changed " + (", ".join(plan.direct) or "none"))
@@ -661,6 +744,8 @@ def to_json(plan):
     return {
         "version": 1,
         "mode": plan.mode,
+        "overrides": plan.overrides,
+        "narrowing_override": plan.narrowing_override,
         "base": plan.info.get("base"),
         "base_sha": plan.info.get("base_sha"),
         "head_sha": plan.info.get("head_sha"),
@@ -687,23 +772,39 @@ def to_json(plan):
 _PRELUDE = """#!/usr/bin/env bash
 # Made by tools/gate/gate_for.py --emit-script: {what}.
 # Same protocol as the coordinator's gate scripts: one run_step per check, RC_<name>=<rc> lines, and a
-# final GATE_FOR_OVERALL. Steps whose program is missing are SKIPPED_<name> (and listed), never silent.
+# final GATE_FOR_OVERALL. Steps whose program is missing are SKIPPED_<name> (and listed), never silent, and a
+# skipped REQUIRED step ends the script non-zero (3) unless the runner accepts it with GATE_ALLOW_SKIP=1.
 set -u
 cd "$(git rev-parse --show-toplevel)" || exit 2
 export RUSTFLAGS="{rustflags}"
 overall=0
 skipped=""
+skipped_adv=""
 manual=""
 run_step() {{ local name=$1; shift; local t0=$SECONDS; echo "=== STEP: $name ==="; "$@"; local rc=$?; echo "RC_${{name}}=${{rc}} ($((SECONDS - t0)) s)"; [ "$rc" -ne 0 ] && overall=1; return $rc; }}
 skip_step() {{ echo "=== STEP: $1 ==="; echo "SKIPPED_${{1}}: $2"; skipped="$skipped $1"; }}
+skip_advisory() {{ echo "=== ADVISORY: $1 ==="; echo "SKIPPED_${{1}}: $2"; skipped_adv="$skipped_adv $1"; }}
 manual_step() {{ echo "=== MANUAL: $1 ==="; echo "$2"; manual="$manual $1"; }}
 """
+
+
+def failing_script(message, rc=2):
+    """What `--emit-script` prints when it cannot make a plan: a script that fails, so that `| bash` is never green."""
+    return (
+        "#!/usr/bin/env bash\n"
+        "# gate-for could not make a plan; this script fails on purpose (an empty script piped into bash is a green run).\n"
+        f"echo {shlex.quote('gate-for: ' + message)} >&2\n"
+        f"exit {rc}\n"
+    )
 
 
 def render_script(plan, with_advisory=False):
     cfg = plan.cfg
     what = f"mode {plan.mode}, {len(plan.files)} changed file(s)"
     out = [_PRELUDE.format(what=what, rustflags=cfg["policy"]["rustflags"])]
+    if plan.overrides:
+        out.append("# OVERRIDES: " + "; ".join(plan.overrides))
+        out.append(f"echo {shlex.quote('OVERRIDES: ' + '; '.join(plan.overrides))}")
     sels = plan.ordered("R") + (plan.ordered("A") if with_advisory else [])
     for s in sels:
         d = plan.step_def(s.id)
@@ -716,14 +817,27 @@ def render_script(plan, with_advisory=False):
         needs = [n for n in d.get("needs", [])]
         if needs:
             cond = " && ".join(f"command -v {shlex.quote(n)} >/dev/null 2>&1" for n in needs)
-            out.append(f"if {cond}; then {run}; else skip_step {name} {shlex.quote('needs ' + ', '.join(needs))}; fi")
+            skip = "skip_step" if s.level == "R" else "skip_advisory"
+            out.append(f"if {cond}; then {run}; else {skip} {name} {shlex.quote('needs ' + ', '.join(needs))}; fi")
         else:
             out.append(run)
     if not with_advisory:
         for s in plan.ordered("A"):
             out.append(f"# advisory, not run: {s.id}: {plan.command(s)}")
     out.append('echo "SKIPPED_STEPS:${skipped:- none}"')
+    out.append('echo "SKIPPED_ADVISORY:${skipped_adv:- none}"')
     out.append('echo "MANUAL_STEPS:${manual:- none}"')
+    out.append(
+        'if [ -n "$skipped" ] && [ "${GATE_ALLOW_SKIP:-0}" != 1 ]; then '
+        'echo "A skipped required step is not a pass: run it where its program exists (or accept the skip with GATE_ALLOW_SKIP=1 and say so in the report)"; '
+        '[ "$overall" -eq 0 ] && overall=3; fi'
+    )
+    if plan.narrowing_override:
+        out.append(
+            'if [ "${GATE_FOR_ACCEPT_OVERRIDE:-0}" != 1 ]; then '
+            'echo "This plan was made with a narrowing override (see OVERRIDES): it is not a gate. GATE_FOR_ACCEPT_OVERRIDE=1 accepts it"; '
+            '[ "$overall" -eq 0 ] && overall=3; fi'
+        )
     out.append('echo "GATE_FOR_OVERALL=$overall"')
     out.append("exit $overall")
     return "\n".join(out) + "\n"
@@ -749,11 +863,163 @@ def fast_steps(cfg, tier=None):
     return [(sid, steps[sid].get("needs", []), steps[sid]["cmd"]) for sid in out]
 
 
+# --- paths from the command line -----------------------------------------------------------------
+
+
+def normalise_paths(files):
+    """The `--files` paths as git would print them: no `./`, no `//`, no `a/../b`. A path that is absolute,
+    empty, uses a backslash or climbs out of the repository is refused (ValueError): a plan for a path
+    that was never matched is a plan for nothing."""
+    out = []
+    for f in files:
+        if not f or "\\" in f or f.startswith("/") or re.match(r"^[A-Za-z]:", f):
+            raise ValueError(f"{f!r} is not a path relative to the repository root, as git prints them")
+        n = posixpath.normpath(f)
+        if n == ".." or n.startswith("../") or n == ".":
+            raise ValueError(f"{f!r} leaves the repository")
+        out.append(n)
+    return out
+
+
+# --- the shadow run, retrospectively (ADR-313) -----------------------------------------------------------
+
+
+def miss_rate_bound(n, confidence=0.95):
+    """With 0 misses in n independent branches, the per-branch miss rate is below this at `confidence`
+    (1 - (1 - confidence) ** (1 / n)): 10 branches bound it only to about 26%."""
+    return 1.0 - (1.0 - confidence) ** (1.0 / n)
+
+
+def _failure_covered(plan, failure, cfg):
+    """(covered?, detail) for one failure token of a record: step:<id>, clippy:<crate>, test:<crate>, job:<ci job>."""
+    kind, _, name = failure.partition(":")
+    ids = set(plan.narrow_ids)
+    if kind == "step":
+        ok = name in ids or (name in ("clippy-ws", "test-ws") and plan.whole_workspace)
+        return ok, f"step {name} is " + ("in" if ok else "not in") + " the narrow plan"
+    if kind == "clippy":
+        ok = name in plan.clippy_set
+        return ok, f"clippy of {name} is " + ("in" if ok else "not in") + " the narrow plan's crates"
+    if kind == "test":
+        ok = name in plan.test_set
+        return ok, f"tests of {name} are " + ("in" if ok else "not in") + " the narrow plan's crates"
+    if kind == "job":
+        job = re.sub(r"\s*\(.*\)$", "", name).strip()  # `test (ubuntu-24.04-arm)` is the job `test`
+        jobs = cfg.get("ci_job", {})
+        if job not in jobs:
+            return None, f"CI job {job!r} is not in the map's [ci_job] table: add it"
+        steps = set(jobs[job])
+        ok = bool(steps & ids)
+        return ok, (f"the narrow plan holds a step of CI job {job}" if ok else f"the narrow plan holds no step of CI job {job}" + ("" if steps else " (CI-only: nothing a round can run)"))
+    return None, f"unknown failure token {failure!r} (use step:, clippy:, test: or job:)"
+
+
+def replay(records, root, cfg, graph, rules=None):
+    """The retrospective half of the shadow run: for each record (a commit and the checks that failed on it),
+    was every failure inside the NARROW plan of that commit's diff? Only narrow-mode commits make a claim;
+    a commit whose plan is the full gate is listed and not counted. Flake and infra labels count only with
+    the owner's signature (`"signed_by": "owner"`). Reads the local repository only: no network."""
+    rows = []
+    for rec in records:
+        sha = rec.get("sha", "")
+        row = {"sha": sha[:10], "kind": rec.get("kind", "real"), "signed_by": rec.get("signed_by"), "source": rec.get("source", "ci")}
+        try:
+            out = _git(root, "show", "-m", "--first-parent", "--no-renames", "--name-only", "--format=", sha)
+        except GitError as e:
+            for failure in rec.get("failed", []) or [""]:
+                rows.append({**row, "failure": failure, "verdict": "error", "detail": f"cannot read the commit: {e}", "mode": None})
+            continue
+        files = [x for x in out.splitlines() if x]
+        if not files:
+            rows.append({**row, "failure": ",".join(rec.get("failed", [])), "verdict": "error", "detail": "the commit changes no file: nothing to plan", "mode": None})
+            continue
+        plan = make_plan(files, cfg, graph, rules)
+        for failure in rec.get("failed", []):
+            r = {**row, "failure": failure, "mode": plan.mode}
+            if plan.mode == "full":
+                r.update(verdict="full-mode", detail="the plan is the full gate (" + ", ".join(sorted({e["rule"] for e in plan.escalations})) + "): not a narrow claim")
+            elif row["kind"] in ("flake", "infra") and row["signed_by"] == "owner":
+                r.update(verdict="excluded", detail=f"{row['kind']}, signed by the owner")
+            else:
+                ok, detail = _failure_covered(plan, failure, cfg)
+                if ok is None:
+                    r.update(verdict="error", detail=detail)
+                else:
+                    if row["kind"] in ("flake", "infra"):
+                        detail += f" ({row['kind']} label without the owner's signature counts as real)"
+                    r.update(verdict="covered" if ok else "miss", detail=detail)
+            rows.append(r)
+    count = lambda v: sum(1 for r in rows if r["verdict"] == v)  # noqa: E731
+    return {
+        "rows": rows,
+        "covered": count("covered"),
+        "misses": count("miss"),
+        "narrow": count("covered") + count("miss"),
+        "full_mode": count("full-mode"),
+        "excluded": count("excluded"),
+        "errors": count("error"),
+    }
+
+
+def render_replay(res):
+    lines = ["gate-for --replay: was each failure inside the narrow plan of its commit?", ""]
+    for r in res["rows"]:
+        lines.append(f"  {r['sha']:<10}  {r['verdict']:<9}  {r['failure']}  ({r['detail']})")
+    lines.append("")
+    lines.append(
+        f"{len(res['rows'])} failure(s): {res['narrow']} in narrow-mode commits ({res['covered']} covered, {res['misses']} miss), "
+        f"{res['full_mode']} in full-mode commits (not counted), {res['excluded']} owner-signed flake or infra (not counted), {res['errors']} error(s)"
+    )
+    if res["narrow"] and not res["misses"] and not res["errors"]:
+        lines.append(f"No miss in {res['narrow']} narrow-mode failure(s): the miss rate is below {miss_rate_bound(res['narrow']) * 100:.1f}% at 95% confidence (1 - 0.05^(1/n)).")
+    elif res["misses"]:
+        lines.append("There are misses: each becomes a rule, a reader or an escalation in tools/gate/map.toml, and the count starts again (ADR-313).")
+    lines.append("This is a floor, not proof: a bound over a few records is wide, the failures of a past run are the ones that happened to occur, and a post-push CI failure counts as a miss.")
+    return "\n".join(lines) + "\n"
+
+
+def read_records(text):
+    """JSON lines (blank lines and lines starting with # are skipped), or one JSON array."""
+    text = text.strip()
+    if text.startswith("["):
+        return json.loads(text)
+    return [json.loads(ln) for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+
+
 # --- command line ---------------------------------------------------------------------------------
 
 
+class _Args(argparse.ArgumentParser):
+    def error(self, message):
+        raise _UsageError(message)
+
+
+class _UsageError(Exception):
+    pass
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Which checks a change needs (tools/gate/map.toml).")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    want_script = "--emit-script" in argv
+
+    def fail(msg, rc=2):
+        print(f"gate-for: {msg}", file=sys.stderr)
+        if want_script:  # an empty script piped into bash is a green run: print one that fails
+            sys.stdout.write(failing_script(msg, rc))
+        return rc
+
+    try:
+        return _main(argv, fail)
+    except _UsageError as e:
+        return fail(f"usage: {e}")
+    except SystemExit as e:  # --help
+        return int(e.code or 0)
+    except Exception as e:  # noqa: BLE001 — any doubt is an error, never a quiet plan
+        return fail(f"internal error: {type(e).__name__}: {e}")
+
+
+def _main(argv, fail):
+    ap = _Args(description="Which checks a change needs (tools/gate/map.toml).")
     ap.add_argument("--base")
     ap.add_argument("--committed", action="store_true")
     ap.add_argument("--files", nargs="+")
@@ -763,11 +1029,14 @@ def main(argv=None):
     ap.add_argument("--full", action="store_true")
     ap.add_argument("--security", action="store_true")
     ap.add_argument("--hot-path", choices=["src", "any", "off"])
+    ap.add_argument("--allow-empty", action="store_true", help="plan for a diff with no changed file (otherwise an error: is the base right?)")
     ap.add_argument("--list-fast", action="store_true")
     ap.add_argument("--tier")
     ap.add_argument("--get")
     ap.add_argument("--explain", action="store_true", help="the default output, accepted for symmetry")
     ap.add_argument("--map", default=MAP)
+    ap.add_argument("--replay", metavar="FILE", help="records of failures (JSON lines; - is stdin): was each inside the narrow plan of its commit?")
+    ap.add_argument("--replay-root", default=ROOT, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     cfg = load_map(args.map)
     if args.get:
@@ -778,17 +1047,50 @@ def main(argv=None):
             print(f"{sid}\t{','.join(needs) or '-'}\t{cmd}")  # "-": an empty field would not survive `read`
         return 0
     graph = Graph.from_repo()
+    if args.replay:
+        try:
+            text = sys.stdin.read() if args.replay == "-" else open(args.replay, encoding="utf-8").read()
+            res = replay(read_records(text), args.replay_root, cfg, graph)
+        except (OSError, ValueError) as e:
+            return fail(f"cannot read the records: {e}")
+        sys.stdout.write(render_replay(res))
+        return 1 if res["misses"] or res["errors"] else 0
     info = {}
+    base = args.base or cfg["policy"]["base"]
     try:
         if args.files:
-            files = args.files
+            files = normalise_paths(args.files)
         else:
-            files, info = changed_files(args.base or cfg["policy"]["base"], ROOT, args.committed)
-    except GitError as e:
-        print(f"gate-for: {e}", file=sys.stderr)
-        return 2
+            files, info = changed_files(base, ROOT, args.committed)
+    except (GitError, ValueError) as e:
+        return fail(str(e))
+    if not files and not args.allow_empty:
+        where = f"{info['base']} at {info['base_sha']} (HEAD at {info['head_sha']})" if info else base
+        return fail(
+            f"no changes against {where}: is the base right (git fetch origin)? A plan for nothing is not a pass; "
+            "--allow-empty prints the cheap checks anyway",
+            3,
+        )
     plan = make_plan(files, cfg, graph, hot_path=args.hot_path, security=args.security, force_full=args.full)
     plan.info = info
+    if args.files:
+        plan.overrides.append("--files: the paths were given, not read from git")
+    if args.hot_path and args.hot_path != cfg["policy"]["hot_path_escalates"]:
+        plan.overrides.append(f"--hot-path {args.hot_path} (the map says {cfg['policy']['hot_path_escalates']})")
+        plan.narrowing_override = plan.narrowing_override or args.hot_path == "off"
+    if os.path.abspath(args.map) != os.path.abspath(MAP):
+        plan.overrides.append(f"--map {args.map} (not tools/gate/map.toml)")
+        plan.narrowing_override = True
+    if args.base and args.base != cfg["policy"]["base"]:
+        plan.overrides.append(f"--base {args.base} (the map says {cfg['policy']['base']})")
+    if args.committed:
+        plan.overrides.append("--committed: uncommitted and untracked files are ignored")
+    if args.full:
+        plan.overrides.append("--full: the full gate was asked for")
+    if args.security:
+        plan.overrides.append("--security: one level up from the area's tiers")
+    if args.allow_empty and not files:
+        plan.overrides.append("--allow-empty: the diff has no changed file")
     if args.json:
         print(json.dumps(to_json(plan), indent=2))
     elif args.emit_script:

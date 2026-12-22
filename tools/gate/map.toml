@@ -4,8 +4,10 @@
 # names, a Rust test that reads a file no [[reader]] lists, a hot-path list that differs from AGENTS.md).
 #
 # How a plan is made (ADR-313, Proposed):
-#   1. Every changed path matches the FIRST [[rule]] whose globs fit. No rule: the path is unmapped and
-#      the plan is the full gate (fail safe). A rule with `escalate` makes the plan the full gate too.
+#   1. Every changed path takes the steps of ALL the [[rule]] entries whose globs fit, in order, up to and
+#      including the first one with `final = true` (a rule a later one must not widen: a Playwright spec
+#      is not the whole suite). No rule: the path is unmapped and the plan is the full gate (fail safe).
+#      A rule with `escalate` makes the plan the full gate too.
 #   2. A rule's `r` steps are REQUIRED, its `a` steps ADVISORY (run if time allows, report if skipped).
 #      `ci` names what only CI (or the nightly workflows) can run for that area.
 #   3. The `crates/**` rule is special: the crate comes from the path, [crate.<name>] says what the crate
@@ -14,7 +16,8 @@
 #   4. [[reader]] entries are the hidden dependencies the crate graph does not show: a Rust test that
 #      reads a file outside its crate (include_str!, CARGO_MANIFEST_DIR joins). The test scans crates/
 #      for such reads and fails when one has no entry here.
-#   5. The cheap checks of tier T0 always run. The full gate (`make gate-full`) is the `full` steps.
+#   5. The cheap checks of tier T0 always run. The full gate (`make gate-full-script`) is the `full` steps
+#      plus every required step of the narrow plan for the same files: a full plan is never smaller.
 #
 # Tiers (the strategy's T0..T5): T0 instant checks (seconds, no compile); T1 clippy and tests of the
 # crates; T2 area suites; T3 the web UI; T4 deploy and end-to-end scripts; T5 performance, size, long.
@@ -73,6 +76,37 @@ always = [
 # Read-only reads the scan finds that need no [[reader]]: the whole repository or the crates directory
 # (the source-scan guards below), the manifests (every change to them is the full gate) and files not in git.
 exempt = [".", "crates", "Cargo.toml", "Cargo.lock", "bench/lists"]
+
+[ci_commands]
+# cargo, npm, npx, make, helm and ct commands ci.yml runs that no step of this map has (the test compares
+# every such command with the steps, so a step added to ci.yml is either mapped or listed here with a reason).
+"cargo build -p telltale" = "the ui and oidc jobs build the dev-profile binary for Playwright; the map's `binary` step builds the bench-fast profile with wedge-test, which the end-to-end scripts need"
+"npx playwright install --with-deps chromium" = "installs the browser on a runner; a build machine has it from `npm ci` and a one-time install"
+"ct lint --config ct.yaml --all" = "chart-testing lint on a runner; the map's helm-lint step runs `helm lint --strict` on the same chart"
+"ct install --config ct.yaml --all" = "installs the chart on kind or k3d (ci_only)"
+
+[ci_job]
+# Which steps of this map each job of ci.yml runs (for `gate_for.py --replay`: a red CI job is covered when the
+# narrow plan of its commit holds a step of that job). A job with no step is only CI: a failure there is a miss.
+# A test fails when ci.yml has a job this table does not name.
+fmt = ["fmt"]
+clippy = ["clippy", "clippy-ws"]
+test = ["test", "test-ws", "dnssec-noprefetch", "election-sim"]
+deny = ["deny"]
+bench-smoke = ["bench-smoke"]
+site = ["gate-map", "grafana", "unraid", "bump-test", "docs-index", "site-check", "site-selftest", "trace"]
+ui = ["ui-static", "ui-i18n", "ui-e2e", "ui-e2e-specs", "ui-e2e-i18n"]
+oidc = []
+helm = ["helm-lint", "helm-render-tests", "helm-alerts", "slo-rules"]
+native = [
+  "binary", "e2e-doh", "e2e-watchdog", "e2e-systemd-guided", "e2e-systemd-units", "e2e-cluster", "e2e-cluster-router-macs",
+  "e2e-cluster-failover", "e2e-cluster-gitops-failover", "e2e-cluster-remove", "e2e-cluster-rotate", "e2e-cluster-rollout",
+  "e2e-cluster-git", "feature-wedge",
+]
+migration = [
+  "e2e-backup", "e2e-agent", "e2e-mcp", "e2e-sinks", "e2e-ctl", "e2e-email", "e2e-routers", "e2e-dhcp-push", "e2e-dnsmasq-file",
+  "e2e-routers-ui",
+]
 
 # ---------------------------------------------------------------------------------------------------
 # Steps. Order in this file is the order a plan runs them (within a tier, clippy before tests).
@@ -172,17 +206,17 @@ why = "clippy with warnings denied for the crates changed and the crates that de
 tier = "T1"
 cmd = "make clippy"
 needs = ["cargo"]
-fast = 20
+fast = 11
 full = true
 est = "about 1 min once built"
-why = "clippy for the whole workspace, CI's flags (run first in the full gate: a lint is found in a minute, not after the tests)"
+why = "clippy for the whole workspace, CI's flags (first after tier 0 in the full gate and in `make gate-fast`: a lint is found in a minute, not after the tests; 5 of the 11 red gates of 2026-12-21 were clippy)"
 
 [step.guard-clu004]
 tier = "T1"
 cmd = "cargo test -p telltale clu_004_every_federating_backend_call_sits_behind_blocking"
 crate = "telltale"
 needs = ["cargo"]
-fast = 12
+fast = 13
 full = true
 why = "source-scan guard (CLU-004): DNS never depends on the cluster; reads telltale-api/src and telltale/src"
 
@@ -191,7 +225,7 @@ tier = "T1"
 cmd = "cargo test -p telltale --test nfr_003_unsafe"
 crate = "telltale"
 needs = ["cargo"]
-fast = 13
+fast = 14
 full = true
 why = "source-scan guard (NFR-003): unsafe only in telltale-net; reads the whole repository"
 
@@ -200,7 +234,7 @@ tier = "T1"
 cmd = "cargo test -p telltale --test api_002_storage_unwritable"
 crate = "telltale"
 needs = ["cargo"]
-fast = 14
+fast = 15
 full = true
 why = "source-scan guard (API-002): reads every crate's source"
 
@@ -209,7 +243,7 @@ tier = "T1"
 cmd = "cargo test -p telltale-net --test crypto_provider_sites"
 crate = "telltale-net"
 needs = ["cargo"]
-fast = 15
+fast = 16
 full = true
 why = "source-scan guard (NFR-005): every crypto provider site, in every crate"
 
@@ -281,7 +315,7 @@ tier = "T3"
 cmd = "cd ui && npm run check:i18n"
 requires = ["ui-install"]
 needs = ["npm"]
-fast = 11
+fast = 12
 why = "messages, contexts, locale files and the text ratchets (API-012, ADR-189)"
 
 [step.ui-static]
@@ -503,9 +537,9 @@ why = "install.sh writes the node's data directory into the update units (CI job
 
 [step.e2e-changed]
 tier = "T4"
-cmd = "for f in {files}; do bash \"$f\" target/bench-fast/telltale || exit 1; done"
+cmd = "for f in {files}; do [ -f \"$f\" ] || { echo \"$f is gone: nothing to run\"; continue; }; bash \"$f\" target/bench-fast/telltale || exit 1; done"
 requires = ["binary"]
-why = "a changed end-to-end script (the one a rule has no named step for): run it against the binary"
+why = "a changed end-to-end script (the one a rule has no named step for): run it against the binary; a script that needs Docker or the internet is in [ci_only], never run here"
 
 [step.bench-smoke]
 tier = "T5"
@@ -601,6 +635,9 @@ a = ["e2e-cluster-git"]
 
 [crate.telltale]
 why = "the binary, the biggest crate: every other crate's change reaches it"
+# `src_r`: required only when a non-test source file of the crate changed. The two feature builds are in no
+# CI job; the end-to-end smoke is the one script that starts the real binary (per-file rules below add the area's).
+src_r = ["feature-wedge", "feature-dhat", "e2e-ctl"]
 
 # ---------------------------------------------------------------------------------------------------
 # Rules. First match wins. Keep the escalations first.
@@ -620,17 +657,83 @@ globs = [
 ]
 escalate = "a dependency or build setting changed: the whole Rust set, cargo deny, the size, the fuzz lock"
 r = ["size-proxy"]
-a = ["perf-compare"]
+a = ["perf-compare", "bench-smoke"]
 
 [[rule]]
 id = "contract"
-globs = ["spec/01-requirements.md", "AGENTS.md", "deploy/release/**"]
-escalate = "the requirements, the agents' rules or the release tooling changed: the checks that read them are broad (and rule text needs the owner)"
+globs = ["AGENTS.md", "deploy/release/**"]
+escalate = "the agents' rules or the release tooling changed: the checks that read them are broad (and rule text needs the owner). spec/01 is not here: only the T0 checks read it"
+
+[[rule]]
+id = "gate-tooling"
+globs = ["Makefile", "tools/gate/**"]
+escalate = "the Makefile and tools/gate/ define what the gate commands run: a change to them is checked by the full gate (and by the map's own tests, tier 0)"
+final = true
 
 [[rule]]
 id = "crates"
 crate_from_path = true
 globs = ["crates/**"]
+
+# The binary crate's files that belong to an area with an end-to-end script. They add to the `crates` rule
+# above (all matching rules count), so a change to them runs the script that starts the real binary.
+[[rule]]
+id = "telltale-cluster-files"
+globs = [
+  "crates/telltale/src/replication*", "crates/telltale/src/cluster*", "crates/telltale/src/ship*", "crates/telltale/src/federated*",
+  "crates/telltale/src/maintenance*", "crates/telltale/src/node_removal*", "crates/telltale/src/rollout*",
+]
+r = ["e2e-cluster", "e2e-cluster-failover"]
+a = ["e2e-cluster-router-macs", "e2e-cluster-gitops-failover", "e2e-cluster-remove", "e2e-cluster-rotate", "e2e-cluster-rollout"]
+why = "cluster code of the binary crate"
+
+[[rule]]
+id = "telltale-sinks-files"
+globs = ["crates/telltale/src/sinks*", "crates/telltale/src/smtp*", "crates/telltale/src/alerts*"]
+r = ["e2e-sinks", "e2e-email"]
+why = "event sinks, alert mail and alerts"
+
+[[rule]]
+id = "telltale-routers-files"
+globs = ["crates/telltale/src/routers*", "crates/telltale/src/router_secrets*", "crates/telltale/src/api_backend_router*"]
+r = ["e2e-routers", "e2e-routers-ui"]
+why = "router integrations"
+
+[[rule]]
+id = "telltale-doh-files"
+globs = ["crates/telltale/src/server_doh*", "crates/telltale/src/http*", "crates/telltale/src/api_tls*", "crates/telltale/src/tls_policy*"]
+r = ["e2e-doh"]
+why = "DNS over HTTPS and the HTTP front"
+
+[[rule]]
+id = "telltale-ctl-files"
+globs = ["crates/telltale/src/ctl*"]
+r = ["e2e-ctl"]
+why = "telltale ctl"
+
+[[rule]]
+id = "telltale-backup-files"
+globs = ["crates/telltale/src/backup*", "crates/telltale/src/archive*"]
+r = ["e2e-backup"]
+why = "backup and restore"
+
+[[rule]]
+id = "telltale-watchdog-files"
+globs = ["crates/telltale/src/watchdog*"]
+r = ["e2e-watchdog"]
+why = "the hang watchdog"
+
+[[rule]]
+id = "telltale-git-files"
+globs = ["crates/telltale/src/gitsource*"]
+r = ["e2e-cluster-git"]
+why = "the Git configuration source"
+
+[[rule]]
+id = "telltale-mcp-files"
+globs = ["crates/telltale/src/mcp_stdio*"]
+r = ["e2e-mcp"]
+why = "the MCP server"
 
 [[rule]]
 id = "fuzz-targets"
@@ -646,15 +749,24 @@ why = "seed files: read by Rust tests (see [[reader]]) and by the nightly fuzz"
 
 [[rule]]
 id = "ui-locales"
-globs = ["ui/src/locales/**", "ui/src/lib/i18n/**", "ui/i18n-baseline.json", "ui/tests/i18n-fixtures/**"]
+globs = ["ui/src/locales/**", "ui/i18n-baseline.json", "ui/tests/i18n-fixtures/**"]
 r = ["ui-i18n"]
 a = ["ui-static", "ui-e2e-i18n"]
-why = "translations and the i18n library"
+final = true
+why = "translation files and the baseline (data: no code, so no end-to-end suite)"
+
+[[rule]]
+id = "ui-i18n-code"
+globs = ["ui/src/lib/i18n/**"]
+r = ["ui-i18n"]
+a = ["ui-e2e-i18n"]
+why = "the i18n library is code: the rule below (ui-source) adds the static checks, the suite and the size"
 
 [[rule]]
 id = "ui-specs"
 globs = ["ui/tests/e2e/*.spec.ts"]
 r = ["ui-e2e-specs"]
+final = true
 ci = ["the OIDC job (real Keycloak and Authentik) runs the suite again"]
 why = "a Playwright spec"
 
@@ -681,6 +793,12 @@ ci = ["the OIDC job (real Keycloak and Authentik)"]
 why = "the web UI (it is compiled into the binary, so it counts for size)"
 
 [[rule]]
+id = "spectral"
+globs = [".spectral.yaml"]
+r = ["ui-static"]
+why = "the OpenAPI lint ruleset ui-static runs"
+
+[[rule]]
 id = "ui-docs"
 globs = ["ui/README.md", "ui/DESIGN-HANDOFF.md"]
 why = "UI notes"
@@ -704,7 +822,7 @@ why = "documentation: T0 only, plus the Rust tests that read a docs file (see [[
 [[rule]]
 id = "spec"
 globs = ["spec/**"]
-why = "the specification (spec/01 is an escalation; the trace and site checks read the rest)"
+why = "the specification (the trace and site checks read it; spec/11 is read by a Rust test: see [[reader]])"
 
 [[rule]]
 id = "site"
@@ -792,10 +910,10 @@ why = "the benchmark harness (nothing in CI runs its Python tests)"
 [[rule]]
 id = "repo-meta"
 globs = [
-  "CONTRIBUTING.md", "README.md", "SECURITY.md", "EXECUTIVE-SUMMARY.md", "LICENSE-*", "Makefile",
-  ".gitignore", ".gitattributes", ".spectral.yaml", "tools/**",
+  "CONTRIBUTING.md", "README.md", "SECURITY.md", "EXECUTIVE-SUMMARY.md", "LICENSE-*",
+  ".gitignore", ".gitattributes", "tools/**",
 ]
-why = "repository files: T0 (the site check reads the docs links; this map's own test runs)"
+why = "repository files: T0 (the site check reads the docs links; this map's own tests run; tools/gate/ and the Makefile are the gate-tooling rule)"
 
 # ---------------------------------------------------------------------------------------------------
 # Hidden dependencies: a Rust test (or build script) reads a file outside its crate. A change to the
