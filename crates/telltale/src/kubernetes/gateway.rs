@@ -904,12 +904,7 @@ impl Reader {
                     self.tasks = spawn(api, kinds, &shared);
                 }
             }
-            None => reset(
-                &self.model,
-                kube,
-                telltale_policy::cluster_names(),
-                &mut self.applied,
-            ),
+            None => reset(&self.model, kube, kube.names_registry(), &mut self.applied),
         }
         self.want = want;
     }
@@ -945,7 +940,7 @@ impl Reader {
         refresh(
             &self.model,
             kube,
-            telltale_policy::cluster_names(),
+            kube.names_registry(),
             &zones_of(cfg),
             kinds,
             &mut self.applied,

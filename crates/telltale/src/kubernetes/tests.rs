@@ -1498,6 +1498,8 @@ fn names_body(built_s: u64, zones: Vec<gateway::WireZone>) -> Vec<u8> {
 }
 
 /// A node that takes its names from the cluster: one zone `apex` that takes them from Gateways.
+/// Its names go into a registry of its own: a table replaces all a registry holds, so in the
+/// process's one, another test's node could remove them between two steps of a test.
 fn names_node(apex: &str) -> Arc<crate::http::Sources> {
     let src = Arc::new(crate::http::tests::sources());
     let cfg = kcfg(&format!(
@@ -1506,6 +1508,8 @@ fn names_node(apex: &str) -> Arc<crate::http::Sources> {
     ));
     src.config.store(Arc::new(cfg));
     src.pipeline.kube.update(|s| s.role = Role::Peer);
+    let own = Box::leak(Box::new(telltale_policy::ClusterNames::new()));
+    src.pipeline.kube.registry.set(own).unwrap();
     src
 }
 
@@ -1636,7 +1640,7 @@ fn dns_023_the_names_are_shed_before_the_workloads() {
 fn dns_023_a_peer_applies_the_names_of_a_table() {
     let src = names_node("wire.example");
     let key = telltale_policy::ZoneKey::new("wire.example", Vec::<&str>::new());
-    let slot = telltale_policy::cluster_names().register(
+    let slot = src.pipeline.kube.names_registry().register(
         key.clone(),
         60,
         telltale_policy::LocalData::default(),
@@ -1678,6 +1682,25 @@ fn dns_023_a_peer_applies_the_names_of_a_table() {
         vec![wire_zone("wire.example", "next.wire.example", "192.0.2.8")],
     );
     assert_eq!(handle(&src, &next, true).unwrap(), b"ok");
+}
+
+// REQ: DNS-023 — a table that one node takes leaves another node's names as they are, so the
+// tests here cannot remove each other's (in the process's one registry, the second table did).
+#[test]
+fn dns_023_one_test_nodes_table_leaves_anothers_names() {
+    let take = |apex: &str| {
+        let src = names_node(apex);
+        let key = telltale_policy::ZoneKey::new(apex, Vec::<&str>::new());
+        let registry = src.pipeline.kube.names_registry();
+        let slot = registry.register(key, 60, telltale_policy::LocalData::default());
+        let zones = vec![wire_zone(apex, &format!("app.{apex}"), "192.0.2.5")];
+        handle(&src, &names_body(2_000, zones), true).unwrap();
+        (src, slot)
+    };
+    let (_first, slot) = take("first.example");
+    assert_eq!(slot.view().names, 1);
+    let _second = take("second.example");
+    assert_eq!(slot.view().names, 1);
 }
 
 // REQ: DNS-023, FLT-017 (ADR-249) — a resolver pod whose zones take names waits for the table (and
@@ -1750,7 +1773,8 @@ fn dns_023_saved_names_are_applied_at_start_whatever_their_age() {
     let key = telltale_policy::ZoneKey::new("restart.example", std::iter::empty::<&str>());
     let off = telltale_config::Config::default();
     assert!(!apply_saved_names(&off, &src.pipeline.kube, Some(&saved)));
-    assert!(!telltale_policy::cluster_names().is_ready(&key));
+    let names = src.pipeline.kube.names_registry();
+    assert!(!names.is_ready(&key));
     assert!(!apply_saved_names(
         &src.config.load(),
         &src.pipeline.kube,
@@ -1761,8 +1785,8 @@ fn dns_023_saved_names_are_applied_at_start_whatever_their_age() {
         &src.pipeline.kube,
         Some(&saved)
     ));
-    assert!(telltale_policy::cluster_names().is_ready(&key));
-    assert_eq!(telltale_policy::cluster_names().names_for(&key), 1);
+    assert!(names.is_ready(&key));
+    assert_eq!(names.names_for(&key), 1);
     assert_eq!(
         src.pipeline
             .kube
