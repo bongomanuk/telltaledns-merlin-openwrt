@@ -3,7 +3,7 @@
 # longer describes the repository (a tracked file no rule matches, a crate or a deploy script no step
 # names, a Rust test that reads a file no [[reader]] lists, a hot-path list that differs from AGENTS.md).
 #
-# How a plan is made (ADR-314, Proposed):
+# How a plan is made (ADR-314):
 #   1. Every changed path takes the steps of ALL the [[rule]] entries whose globs fit, in order, up to and
 #      including the first one with `final = true` (a rule a later one must not widen: a Playwright spec
 #      is not the whole suite). No rule: the path is unmapped and the plan is the full gate (fail safe).

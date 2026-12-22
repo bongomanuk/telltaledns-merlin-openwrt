@@ -217,13 +217,12 @@ pair proves nothing. A comparison counts when it follows this method (`AGENTS.md
    aarch64-unknown-linux-musl` makes a static test binary for a Pi).
 
 ## Before you push: the checks
-**Until ADR-314 is Accepted, a round of work runs the full gate as well as the narrow checks below: the
-narrow tiers are advice, and nothing here relaxes rule 10 of `AGENTS.md` until the shadow run (ADR-314,
-item 6) has held.** This section, `AGENTS.md` rule 10, CONTRIBUTING.md and `site/dev-gates.html` are a
-draft for the owner: the rule 10 wording is in commits 1443e2d2, 751b3bf1 and 27d28516; drop all three
-together to leave rule 10 unchanged. Run the checks on a quiet build machine, one heavy job at a time, and read the whole
+**Until ADR-314's shadow run holds (item 6), a round of work runs the full gate as well as the narrow
+checks below: the narrow tiers are advice until then, and nothing here relaxes that.** The owner has
+accepted ADR-314 and the wording of `AGENTS.md` rule 10.
+Run the checks on a quiet build machine, one heavy job at a time, and read the whole
 output (a gate script exits non-zero on any failure; it does not just print it). There are three levels
-(ADR-314, Proposed; [CONTRIBUTING.md](../CONTRIBUTING.md#narrow-checks-while-you-work) and
+(ADR-314; [CONTRIBUTING.md](../CONTRIBUTING.md#narrow-checks-while-you-work) and
 `site/dev-gates.html` say the same for contributors):
 
 1. **A round of work** (a commit, a fix after a review): `make gate-t0` (10 to 20 seconds on a laptop with

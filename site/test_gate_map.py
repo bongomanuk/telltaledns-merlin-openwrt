@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""REQ: DOC-006 (ADR-314, Proposed) — the tests of the change-to-tools map (tools/gate), run with the
+"""REQ: DOC-006 (ADR-314) — the tests of the change-to-tools map (tools/gate), run with the
 docs checks' tests so CI's `site` job (`python3 site/build.py --selftest`) fails when the map stops
 describing the repository: a tracked file no rule matches, a crate or a deploy script no step names,
 a Rust test that reads a file no [[reader]] lists, a hot-path list that differs from AGENTS.md.

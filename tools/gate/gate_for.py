@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""REQ: DOC-006 (ADR-314, Proposed) — which checks a change needs: the selector behind `make gate-for`.
+"""REQ: DOC-006 (ADR-314) — which checks a change needs: the selector behind `make gate-for`.
 
 Reads the files a branch changed (`git diff <base>...HEAD` plus the working tree, or the files given),
 matches each against the rules of `tools/gate/map.toml` and prints the tiers and tools a round of work
@@ -690,7 +690,7 @@ def render_text(plan):
             lines.append(f"  - {e['rule']}: {e['reason']}" + (f" [{_fmt_files(e['files'])}]" if e["files"] else ""))
         lines.append("  Without the escalation the plan would have been (kept for the shadow log): " + ", ".join(plan.narrow_ids))
     else:
-        lines.append("PLAN: NARROW (no escalation; advisory until ADR-314 is Accepted: a round of work also runs the full gate, and the integration tree and the release always do)")
+        lines.append("PLAN: NARROW (no escalation; advisory until ADR-314's shadow run holds (item 6): a round of work also runs the full gate, and the integration tree and the release always do)")
     if plan.direct or plan.test_set:
         lines.append("")
         lines.append("Rust crates: changed " + (", ".join(plan.direct) or "none"))

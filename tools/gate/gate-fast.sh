@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# REQ: DOC-006 (ADR-314, Proposed) — the cheap checks first, so a mistake costs seconds and not a gate.
+# REQ: DOC-006 (ADR-314) — the cheap checks first, so a mistake costs seconds and not a gate.
 #
 #   make gate-t0     the checks that need no compile: formatting, the lock file, this map's tests, the generated
 #                    files (Grafana, Unraid, the bump script, the docs index, the site, the requirement trace)
@@ -15,7 +15,7 @@
 # (GATE_KEEP_GOING=1 runs the rest). It fails SAFE: no usable python3 (3.11 or newer), no steps listed, or a
 # step skipped because its program is not installed here, is a non-zero exit (a skip can be accepted for one
 # run with GATE_ALLOW_SKIP=1, and is still printed). GATE_DRY_RUN=1 prints what would run. This is not the
-# full gate: see `make gate-full-script`, and ADR-314 for what is advisory until it is Accepted.
+# full gate: see `make gate-full-script`, and ADR-314 for what is advisory until its shadow run holds (item 6).
 set -u
 here="${BASH_SOURCE[0]}"
 case "$here" in */*) here="${here%/*}" ;; *) here=. ;; esac

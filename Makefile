@@ -2,7 +2,7 @@
 
 check: fmt clippy test deny
 
-# REQ: DOC-006 (ADR-314, Proposed) — which checks a change needs, and the cheap ones first. None of
+# REQ: DOC-006 (ADR-314) — which checks a change needs, and the cheap ones first. None of
 # these is the full gate: that is `make check` plus every extra CI step (bench/README.md), and it runs
 # on the integration tree and before a release. See tools/gate/map.toml and CONTRIBUTING.md.
 #   make gate-for                      what the diff against origin/main needs, and why (ARGS="--json", "--emit-script", "--committed", "--base REF")
