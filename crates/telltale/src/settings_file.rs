@@ -29,12 +29,24 @@
 //! configuration also has (`[[client]]`) is an ordinary configuration and loads (the format's own
 //! readers refuse a file with no header). The types refuse unknown fields, so an import can refuse
 //! a file from a newer version instead of ignoring a part of it.
+//!
+//! REQ: API-014, OPS-005 (ADR-312; GitHub issue #201, step B) — the same file in a second, explicit
+//! mode, `differing`: what the stored entries differ in from the config files, for a person to paste
+//! into `telltale.toml` (the node never writes that file). It is NOT a file to import: its header
+//! says `differing = true` and an import refuses it. The classification is the settings comparison's
+//! own (`settings_diff`): an entry the files do not have (`added`) and one that replaces a file's
+//! entry (`override`, named in the header's `overrides` with the fields that differ) are written; one
+//! the files hide (`hidden`), one with nothing left to hide (`stale_hidden`) and a stored entry the
+//! files win over (`shadowed`) are named in `left_out`; an equal one (`same`) is not a difference and
+//! is not named. Credentials are taken out exactly as in the plain export, so the header comments say,
+//! for each override, which file entry it replaces and which values to keep from the file.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 use telltale_api::ManagedKind;
+use telltale_api::model::SettingsDiffEntry;
 use telltale_config::url_secrets::{self, Shape};
 use telltale_config::{
     AnomalyMuteConfig, ClientConfig, Config, FilterList, GroupConfig, RuleConfig, SafeString,
@@ -226,6 +238,13 @@ pub(crate) enum Reason {
     /// It holds a value the file cannot carry: a control character, an address in which a
     /// credential cannot be told from the rest, or an expiry that cannot be read.
     Invalid,
+    /// Only in a `differing` file: a marker with no file entry left to hide (ADR-280). It does
+    /// nothing; remove it here, there is nothing to carry over.
+    StaleHidden,
+    /// Only in a `differing` file: a stored entry the config files win over (a device, a local name,
+    /// a forwarded domain or a quick rule whose name a file defines). It is stored and not in
+    /// effect; remove it here, it is not carried over.
+    Shadowed,
 }
 
 /// One entry that is not in the file.
@@ -247,8 +266,18 @@ pub(crate) struct ValuesRemoved {
     pub(crate) fields: Vec<String>,
 }
 
-/// The header of the file. Nothing here names this node or its addresses; `left_out` and
-/// `values_removed` name entries (by kind and name), and a name can be a person's.
+/// An entry of a `differing` file that REPLACES an entry of the config files, and what differs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Override {
+    pub(crate) kind: String,
+    pub(crate) name: String,
+    /// The top-level fields in which it differs from the file's entry (names only).
+    pub(crate) fields: Vec<String>,
+}
+
+/// The header of the file. Nothing here names this node or its addresses; `left_out`,
+/// `values_removed` and `overrides` name entries (by kind and name), and a name can be a person's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Header {
@@ -265,12 +294,22 @@ pub(crate) struct Header {
     /// are not named in `left_out` either.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) inherited_left_out: bool,
+    /// REQ: API-014, OPS-005 (ADR-312) — written only when true: this file lists what DIFFERS from
+    /// the config files, to be pasted into a config file. It is not a settings file to import (an
+    /// import refuses it), and a client that asked for it checks that this is set, so an older node
+    /// that ignored the request is not taken for one that answered it. An older reader refuses the
+    /// field (`deny_unknown_fields`), which is the safe way round.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) differing: bool,
     /// What was left out, and why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) left_out: Vec<LeftOut>,
     /// Entries written without a credential, and which.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) values_removed: Vec<ValuesRemoved>,
+    /// Only in a `differing` file: the entries that replace an entry of a config file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) overrides: Vec<Override>,
 }
 
 /// One record of a local name, as the config writes a `[[record]]` (one table per record).
@@ -573,9 +612,202 @@ pub(crate) fn strip_servers(servers: &[String]) -> Option<(Vec<SafeString>, Vec<
     Some((out, fields))
 }
 
+/// How one stored entry stands against the config files: the settings comparison's own answer
+/// (`settings_diff::State`, with the fields that differ for an override).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Class {
+    Added,
+    Override(Vec<String>),
+    Same,
+    Hidden,
+    StaleHidden,
+    Shadowed,
+}
+
+/// The comparison's rows by kind and name: what a `differing` file is chosen by.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Classes(HashMap<(String, String), Class>);
+
+impl Classes {
+    /// From the rows of the settings comparison (`SettingsDiff.entries`, every row, not the 500 a
+    /// reader is shown). A row whose state is not one of the six is not entered: it is then left out
+    /// as `invalid` rather than guessed at.
+    pub(crate) fn from_diff(rows: &[SettingsDiffEntry]) -> Self {
+        let mut by = HashMap::new();
+        for r in rows {
+            let class = match r.state.as_str() {
+                "added" => Class::Added,
+                "override" => Class::Override(r.fields.clone()),
+                "same" => Class::Same,
+                "hidden" => Class::Hidden,
+                "stale_hidden" => Class::StaleHidden,
+                "shadowed" => Class::Shadowed,
+                _ => continue,
+            };
+            by.insert((r.kind.clone(), r.name.clone()), class);
+        }
+        Self(by)
+    }
+
+    fn get(&self, kind: Kind, name: &str) -> Option<&Class> {
+        self.0.get(&(kind.name().to_owned(), name.to_owned()))
+    }
+}
+
+/// What [`build_in`] writes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Mode<'a> {
+    /// The settings made here that no config file defines (ADR-268).
+    Plain,
+    /// REQ: API-014, OPS-005 (ADR-312) — what differs from the config files, chosen by the
+    /// comparison's rows.
+    Differing(&'a Classes),
+}
+
 /// The file for `input`, deterministic but for `created`.
-#[allow(clippy::too_many_lines)] // one block per kind of entry
 pub(crate) fn build(input: &Input<'_>) -> SettingsFile {
+    build_in(input, Mode::Plain)
+}
+
+/// The stored rows of one kind that a `differing` file writes (an entry the files do not have, or
+/// one that replaces theirs), with the others named in `left` and each override in `over`.
+fn pick<T: Clone>(
+    kind: Kind,
+    rows: &[(String, Ovr<T>)],
+    classes: &Classes,
+    left: &mut Vec<LeftOut>,
+    over: &mut Vec<Override>,
+) -> Vec<(String, Ovr<T>)> {
+    let mut kept = Vec::new();
+    for (name, row) in rows {
+        match (classes.get(kind, name), row) {
+            (Some(Class::Added), Ovr::Set(_)) => kept.push((name.clone(), row.clone())),
+            (Some(Class::Override(fields)), Ovr::Set(_)) => {
+                over.push(Override {
+                    kind: kind.name().to_owned(),
+                    name: name.clone(),
+                    fields: fields.clone(),
+                });
+                kept.push((name.clone(), row.clone()));
+            }
+            // Equal to the file's: not a difference, so not named either.
+            (Some(Class::Same), _) => {}
+            (Some(Class::Hidden), _) => left.push(out(kind, name, Reason::Hidden)),
+            (Some(Class::StaleHidden), _) => left.push(out(kind, name, Reason::StaleHidden)),
+            (Some(Class::Shadowed), _) => left.push(out(kind, name, Reason::Shadowed)),
+            // No row, or a row that contradicts its class: named, never guessed at.
+            _ => left.push(out(kind, name, Reason::Invalid)),
+        }
+    }
+    kept
+}
+
+/// [`build`] in a `mode`.
+pub(crate) fn build_in(input: &Input<'_>, mode: Mode<'_>) -> SettingsFile {
+    let Mode::Differing(classes) = mode else {
+        return build_plain(input);
+    };
+    // REQ: API-014, OPS-005 (ADR-312) — the entries to write are chosen here, by the comparison's
+    // rows (`own()` cannot tell an override from an equal or shadowed entry: it only knows whether a
+    // file defines the name). What is chosen is then written by the same code as the plain export,
+    // with a base that defines nothing, so every chosen entry is written (and left out, with the same
+    // reasons, when it names a path or holds a value a file cannot carry) and has its credentials
+    // taken out the same way.
+    let (mut left, mut over) = (Vec::new(), Vec::new());
+    let (stored, kinds) = (input.entries, input.kinds);
+    let wanted = |k: Kind| kinds.contains(&k);
+    let mut chosen = Entries::default();
+    if wanted(Kind::Upstream) {
+        chosen.upstreams = pick(
+            Kind::Upstream,
+            &stored.upstreams,
+            classes,
+            &mut left,
+            &mut over,
+        );
+    }
+    if wanted(Kind::UpstreamGroup) {
+        chosen.upstream_groups = pick(
+            Kind::UpstreamGroup,
+            &stored.upstream_groups,
+            classes,
+            &mut left,
+            &mut over,
+        );
+    }
+    if wanted(Kind::List) {
+        chosen.lists = pick(Kind::List, &stored.lists, classes, &mut left, &mut over);
+    }
+    if wanted(Kind::Schedule) {
+        chosen.schedules = pick(
+            Kind::Schedule,
+            &stored.schedules,
+            classes,
+            &mut left,
+            &mut over,
+        );
+    }
+    if wanted(Kind::Group) {
+        chosen.groups = pick(Kind::Group, &stored.groups, classes, &mut left, &mut over);
+    }
+    if wanted(Kind::Client) {
+        chosen.clients = pick(Kind::Client, &stored.clients, classes, &mut left, &mut over);
+    }
+    if wanted(Kind::Record) {
+        chosen.records = pick(Kind::Record, &stored.records, classes, &mut left, &mut over);
+    }
+    if wanted(Kind::Forward) {
+        chosen.forwards = pick(
+            Kind::Forward,
+            &stored.forwards,
+            classes,
+            &mut left,
+            &mut over,
+        );
+    }
+    if wanted(Kind::Rule) {
+        chosen.rules = pick(Kind::Rule, &stored.rules, classes, &mut left, &mut over);
+    }
+    if wanted(Kind::AnomalyMute) {
+        chosen.anomaly_mutes = pick(
+            Kind::AnomalyMute,
+            &stored.anomaly_mutes,
+            classes,
+            &mut left,
+            &mut over,
+        );
+    }
+    let nothing_defined = Config::default();
+    let mut file = build_plain(&Input {
+        entries: &chosen,
+        base: &nothing_defined,
+        kinds: input.kinds,
+        now: input.now,
+        created: input.created.clone(),
+        from: input.from.clone(),
+        inherited: input.inherited,
+    });
+    let head = &mut file.telltale_settings;
+    head.differing = true;
+    head.left_out.append(&mut left);
+    let rank = |kind: &str, name: &str| (Kind::from_name(kind), name.to_owned());
+    head.left_out.sort_by_key(|l| rank(&l.kind, &l.name));
+    // An override that could not be written (it names a path, or holds a value a file cannot carry)
+    // is named in `left_out` with its reason and is no replacement of anything.
+    over.retain(|o| {
+        !head
+            .left_out
+            .iter()
+            .any(|l| l.kind == o.kind && l.name == o.name)
+    });
+    over.sort_by_key(|o| rank(&o.kind, &o.name));
+    head.overrides = over;
+    file
+}
+
+/// The file for `input` in [`Mode::Plain`].
+#[allow(clippy::too_many_lines)] // one block per kind of entry
+fn build_plain(input: &Input<'_>) -> SettingsFile {
     // REQ: API-014 (ADR-268) — the order an import applies the kinds in, whatever was asked.
     let mut kinds = input.kinds.to_vec();
     kinds.sort();
@@ -593,8 +825,10 @@ pub(crate) fn build(input: &Input<'_>) -> SettingsFile {
             // REQ: API-014 (ADR-268) — what a promoted primary inherited is not a stored row, so
             // nothing names it in `left_out`: the header says the file is incomplete that way.
             inherited_left_out: input.inherited,
+            differing: false,
             left_out: Vec::new(),
             values_removed: Vec::new(),
+            overrides: Vec::new(),
         },
         upstream: Vec::new(),
         upstream_group: Vec::new(),
@@ -772,11 +1006,133 @@ const PREAMBLE: &str = "\
 # out of what is written (see values_removed).
 ";
 
+/// REQ: API-014, OPS-005 (ADR-312) — the lines a `differing` file starts with: what it is, what to
+/// do with it, and what it never does. One line each, none long, none made of an entry's text.
+const DIFFERING_PREAMBLE: &str = "\
+# TelltaleDNS: the settings stored on this node that DIFFER from your config files.
+# It is for PASTING INTO your config file (telltale.toml). This node never writes that file, and this
+# is not a settings file to import: an import refuses it.
+# Delete the [telltale_settings] header (it and its [[telltale_settings.*]] tables, up to the first
+# table of an entry) before you paste.
+# A table marked as an override below REPLACES the table of the same name in your file: do not add a
+# second one. Credentials are never written (no user name or password in an address, no query value,
+# no fragment, no header value), so a table pasted over yours would DELETE them from your file: keep
+# your own values where the notes below say so.
+# A [[forward]] table is not a table of telltale.toml: write the domain as an [[upstream]] for each
+# server, an [[upstream_group]] of them and a [[route]] whose match_suffix is the domain.
+# Named under left_out and not written: `hidden` (your file defines it and this node hides it: remove
+# it from your file to match), and `shadowed` and `stale_hidden` (stored here and not in effect:
+# remove them here, there is nothing to carry over).
+# It still names your devices (with their MAC addresses and client IDs), local names, addresses and
+# notes: keep it private, like a backup, and delete it when it has been used.
+";
+
+/// Text from a stored name, as it may stand in a comment line or a sentence: a control character,
+/// a line break of any kind and a text-direction control become `?`, and a long name is cut.
+pub(crate) fn plain(text: &str) -> String {
+    const MAX: usize = 80;
+    let mut out = String::new();
+    for (n, c) in text.chars().enumerate() {
+        if n == MAX {
+            out.push('…');
+            break;
+        }
+        let hidden = c.is_control()
+            || matches!(
+                c,
+                '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
+            )
+            || ('\u{202a}'..='\u{202e}').contains(&c)
+            || ('\u{2066}'..='\u{2069}').contains(&c);
+        out.push(if hidden { '?' } else { c });
+    }
+    out
+}
+
+/// The key a config file's table of `kind` is named by.
+fn table_key(kind: &str) -> &'static str {
+    match kind {
+        "rule" => "id",
+        "forward" => "domain",
+        _ => "name",
+    }
+}
+
+/// REQ: API-014, OPS-005 (ADR-312) — one sentence for an entry that replaces an entry of a config
+/// file: which table it replaces, what differs, and which values to keep from the file because a
+/// credential is never written (pasting the table as it is would delete them from the file).
+pub(crate) fn override_sentence(o: &Override, removed: &[ValuesRemoved]) -> String {
+    let fields = if o.fields.is_empty() {
+        "the whole definition".to_owned()
+    } else {
+        o.fields
+            .iter()
+            .map(|f| plain(f))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut s = format!(
+        "[[{}]] {} = \"{}\" replaces your file's table of that name (it differs in: {fields}).",
+        plain(&o.kind),
+        table_key(&o.kind),
+        plain(&o.name)
+    );
+    let taken: Vec<String> = removed
+        .iter()
+        .filter(|r| r.kind == o.kind && r.name == o.name)
+        .flat_map(|r| r.fields.iter().map(|f| plain(f)))
+        .collect();
+    if taken.is_empty() {
+        s.push_str(" No credential was taken out of it.");
+    } else {
+        let _ = write!(
+            s,
+            " Keep YOUR values of {}: this table does not have them, so pasting it over yours would delete them.",
+            taken.join(", ")
+        );
+    }
+    s
+}
+
+/// [`override_sentence`] for every override of the file, in the file's order.
+pub(crate) fn override_sentences(file: &SettingsFile) -> Vec<String> {
+    let head = &file.telltale_settings;
+    head.overrides
+        .iter()
+        .map(|o| override_sentence(o, &head.values_removed))
+        .collect()
+}
+
+/// REQ: API-014, OPS-005 (ADR-312) — why a settings file is not read as an import, or `Ok`: a
+/// `differing` file lists changes for a config file; read as a settings file it would store its
+/// entries, with their credentials taken out, and its overrides would be refused as conflicts.
+pub(crate) fn refuse_differing(file: &SettingsFile) -> Result<(), String> {
+    if file.telltale_settings.differing {
+        return Err("this file lists the settings that differ from a config file (`differing = true`): it is for pasting into telltale.toml, not a settings file to import. Export without --differing to move settings to another install.".to_owned());
+    }
+    Ok(())
+}
+
 /// The file as text (the preamble, then the TOML).
 pub(crate) fn render(file: &SettingsFile) -> Result<String, String> {
     let body =
         toml::to_string(file).map_err(|e| format!("the settings file can't be written: {e}"))?;
-    let text = format!("{PREAMBLE}{body}");
+    let preamble = if file.telltale_settings.differing {
+        let mut p = String::from(DIFFERING_PREAMBLE);
+        let notes = override_sentences(file);
+        if !notes.is_empty() {
+            p.push_str("# Overrides (each table below that replaces one of your file's, and what to keep):\n");
+        }
+        for s in notes {
+            p.push_str("# - ");
+            p.push_str(&s);
+            p.push('\n');
+        }
+        p
+    } else {
+        PREAMBLE.to_owned()
+    };
+    let text = format!("{preamble}{body}");
     if text.len() > MAX_BYTES {
         return Err(format!(
             "the settings file would be {} bytes, more than the {MAX_BYTES} a file may hold: ask for fewer kinds",
@@ -913,3 +1269,7 @@ fn refuse_date_time<'a>(value: &'a toml::Value, way: &mut Vec<Step<'a>>) -> Resu
 #[cfg(test)]
 #[path = "settings_file_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "settings_file_differing_tests.rs"]
+mod differing_tests;
