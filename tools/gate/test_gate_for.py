@@ -1209,6 +1209,14 @@ def _readme_section(title):
     return text[start: start + len(title) + (m.start() if m else len(text))]
 
 
+class TestTheAdrDefinesTheShadowRun(unittest.TestCase):
+    def test_the_adr_defines_the_shadow_run_strictly(self):
+        adr = read("spec", "11-decisions.md")
+        adr = adr[adr.index("## ADR-313"):]
+        for want in ("plan_mode", "narrow", "retrospective", "signed by the owner", "26%", "floor, not proof", "after the push"):
+            self.assertIn(want, adr, want)
+
+
 class TestShadowRunReplay(unittest.TestCase):
     """`gate_for.py --replay`: the retrospective half of the shadow run (ADR-313), from records the coordinator pastes."""
 
