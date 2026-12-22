@@ -38,6 +38,26 @@ struct Zone {
     /// While true the server reads and logs every question and says nothing (changeable while
     /// running). Unlike a long `delay_ms`, it goes on reading, so a second question to it is seen.
     mute: Option<Arc<AtomicBool>>,
+    /// REQ: DNS-011, DNS-012, UPS-012 — signatures added to the answer section beside the
+    /// records of the name asked, whatever DO says (a signed zone's answer).
+    sigs: Vec<(&'static str, u16, Vec<u8>)>,
+    /// REQ: DNS-011, DNS-012, UPS-012 — records added to the authority section of every
+    /// positive answer, whatever DO says (what a signed zone sends beside a wildcard's answer,
+    /// plus whatever else the test wants a server to put there).
+    proof: Vec<(&'static str, u16, Vec<u8>)>,
+}
+
+/// RRSIG RDATA: covers `covered`, with `labels` in the labels field, signed by `signer`.
+fn rrsig_rdata(covered: u16, labels: u8, signer: &str) -> Vec<u8> {
+    let mut d = covered.to_be_bytes().to_vec();
+    d.extend([15, labels]);
+    d.extend(300u32.to_be_bytes());
+    d.extend(0xffff_ffffu32.to_be_bytes());
+    d.extend(0u32.to_be_bytes());
+    d.extend(1u16.to_be_bytes());
+    d.extend(wire(signer));
+    d.extend([0xab; 8]);
+    d
 }
 
 fn wire(name: &str) -> Vec<u8> {
@@ -67,6 +87,7 @@ fn under(name: &str, zone: &str) -> bool {
 }
 
 /// The response of `z` to `query`.
+#[allow(clippy::too_many_lines)] // one fake server, many quirks
 fn respond(z: &Zone, query: &[u8]) -> Vec<u8> {
     let mut n = NameBuf::default();
     let end = read_name(query, HEADER_LEN, &mut n).unwrap();
@@ -115,6 +136,14 @@ fn respond(z: &Zone, query: &[u8]) -> Vec<u8> {
         {
             rr(&mut an, c.0, rtype::CNAME, 300, &c.2);
             na += 1;
+            for s in z.sigs.iter().filter(|s| s.0 == qname) {
+                rr(&mut an, s.0, s.1, 300, &s.2);
+                na += 1;
+            }
+            for p in &z.proof {
+                rr(&mut ns, p.0, p.1, 300, &p.2);
+                nn += 1;
+            }
         } else if at.iter().any(|r| r.1 == qtype) {
             for r in at.iter().filter(|r| r.1 == qtype) {
                 rr(&mut an, r.0, r.1, 300, &r.2);
@@ -130,6 +159,14 @@ fn respond(z: &Zone, query: &[u8]) -> Vec<u8> {
                         nd += 1;
                     }
                 }
+            }
+            for s in z.sigs.iter().filter(|s| s.0 == qname) {
+                rr(&mut an, s.0, s.1, 300, &s.2);
+                na += 1;
+            }
+            for p in &z.proof {
+                rr(&mut ns, p.0, p.1, 300, &p.2);
+                nn += 1;
             }
             if z.poison {
                 rr(&mut an, "www.victim.net", rtype::A, 300, &[6, 6, 6, 6]);
@@ -1185,5 +1222,337 @@ async fn dns_022_a_stub_zones_silent_servers_have_all_the_time_and_no_parent_que
     assert!(
         !seen.is_empty() && seen.iter().all(|(ip, _)| *ip == 12 || *ip == 14),
         "only the stub's servers were asked, no parent question: {seen:?}"
+    );
+}
+
+// ---- REQ: DNS-011, DNS-012, UPS-012 — the proof of a wildcard-expanded positive answer -------
+
+/// An NSEC3 or NSEC record's RDATA: the recursor reads none of it.
+fn proof_rdata() -> Vec<u8> {
+    vec![1, 0, 0, 0, 0, 1, 0xaa]
+}
+
+/// `owner`'s NSEC3 and the signature over it by `signer`.
+fn nsec3_pair(owner: &'static str, signer: &str) -> [(&'static str, u16, Vec<u8>); 2] {
+    [
+        (owner, rtype::NSEC3, proof_rdata()),
+        (owner, rtype::RRSIG, rrsig_rdata(rtype::NSEC3, 3, signer)),
+    ]
+}
+
+/// `www.example.com` is answered from `*.example.com`: its address is signed with a labels
+/// field of 2 (not 3), and the zone sends the NSEC3 of the next closer name, signed.
+fn wildcard_in_example(z: &mut Zone) {
+    z.sigs = vec![(
+        "www.example.com",
+        rtype::RRSIG,
+        rrsig_rdata(rtype::A, 2, "example.com"),
+    )];
+    z.proof = nsec3_pair(
+        "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom.example.com",
+        "example.com",
+    )
+    .to_vec();
+}
+
+fn types_and_owners(rrs: &[telltale_recursor::msg::Rr]) -> Vec<(u16, String)> {
+    rrs.iter()
+        .map(|r| (r.rtype, r.name.display().to_string()))
+        .collect()
+}
+
+/// REQ: DNS-011, DNS-012, UPS-012 — a wildcard-expanded positive answer (the signature's labels
+/// field is below the owner's label count) keeps the NSEC3 that proves the next closer name does
+/// not exist, with its signature, for the validator above: without it the answer is bogus.
+#[tokio::test]
+async fn dns_012_wildcard_answer_keeps_its_nsec3_proof() {
+    let (s, _) = tree(|z| wildcard_in_example(&mut z[2].1)).await;
+    let r = Recursor::new(s);
+    let res = r
+        .resolve(name("www.example.com"), rtype::A, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        res.answer.iter().map(|x| x.rtype).collect::<Vec<_>>(),
+        vec![rtype::A, rtype::RRSIG]
+    );
+    let owner = "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom.example.com".to_owned();
+    assert_eq!(
+        types_and_owners(&res.authority),
+        vec![(rtype::NSEC3, owner.clone()), (rtype::RRSIG, owner)]
+    );
+    assert_eq!(res.authority[1].covered(), Some(rtype::NSEC3));
+    assert_eq!(addrs(&res), vec![IpAddr::from([10, 0, 0, 1])]);
+}
+
+/// REQ: DNS-011, DNS-012, UPS-012 — an NSEC zone's proof (the NSEC covering the next closer name,
+/// at any name of the zone) is kept too.
+#[tokio::test]
+async fn dns_012_wildcard_answer_keeps_its_nsec_proof() {
+    let (s, _) = tree(|z| {
+        let ex = &mut z[2].1;
+        wildcard_in_example(ex);
+        ex.proof = vec![
+            ("a.example.com", rtype::NSEC, proof_rdata()),
+            (
+                "a.example.com",
+                rtype::RRSIG,
+                rrsig_rdata(rtype::NSEC, 3, "example.com"),
+            ),
+        ];
+    })
+    .await;
+    let r = Recursor::new(s);
+    let res = r
+        .resolve(name("www.example.com"), rtype::A, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        types_and_owners(&res.authority),
+        vec![
+            (rtype::NSEC, "a.example.com".to_owned()),
+            (rtype::RRSIG, "a.example.com".to_owned())
+        ]
+    );
+}
+
+/// REQ: DNS-011, DNS-012, UPS-012 — only the answering zone's own NSEC3 proof is kept: not the SOA
+/// or NS, not an NSEC3 outside the zone, not one that is not a direct child of the signer, not one
+/// signed by another zone, not an unsigned one. (A proof of another zone could turn an answer that
+/// is secure today into a validator error.)
+#[tokio::test]
+async fn dns_012_wildcard_proof_is_limited_to_the_signers_own_nsec3() {
+    let (s, _) = tree(|z| {
+        let ex = &mut z[2].1;
+        wildcard_in_example(ex);
+        ex.proof.extend([
+            ("example.com", rtype::SOA, soa("example.com")),
+            ("example.com", rtype::NS, wire("ns1.example.com")),
+            (
+                "example.com",
+                rtype::RRSIG,
+                rrsig_rdata(rtype::SOA, 2, "example.com"),
+            ),
+            (
+                "example.com",
+                rtype::RRSIG,
+                rrsig_rdata(rtype::NS, 2, "example.com"),
+            ),
+        ]);
+        // Outside the zone, signed by the zone above.
+        ex.proof.extend(nsec3_pair("nnnnhash.com", "com"));
+        // Below a name of the zone, not a direct child of the apex.
+        ex.proof
+            .extend(nsec3_pair("hash.sub.example.com", "example.com"));
+        // In the zone, signed by another.
+        ex.proof
+            .extend(nsec3_pair("otherzonehash.example.com", "com"));
+        // Of a zone below it, signed by that zone (a direct child of its own signer).
+        ex.proof.extend(nsec3_pair(
+            "childzonehash.sub.example.com",
+            "sub.example.com",
+        ));
+        // In the zone, with no signature.
+        ex.proof
+            .push(("unsignedhash.example.com", rtype::NSEC3, proof_rdata()));
+    })
+    .await;
+    let r = Recursor::new(s);
+    let res = r
+        .resolve(name("www.example.com"), rtype::A, true)
+        .await
+        .unwrap();
+    let owner = "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom.example.com".to_owned();
+    assert_eq!(
+        types_and_owners(&res.authority),
+        vec![(rtype::NSEC3, owner.clone()), (rtype::RRSIG, owner)],
+        "{:?}",
+        res.authority
+    );
+}
+
+/// REQ: DNS-011, DNS-012, UPS-012 — a CNAME chain: the proof of a wildcard-expanded CNAME in one
+/// zone and the proof of a wildcard-expanded address in the zone it leads to both come back, once
+/// each.
+#[tokio::test]
+async fn dns_012_wildcard_proofs_of_a_cname_chain_are_all_kept() {
+    let (s, _) = tree(|z| {
+        let ex = &mut z[2].1;
+        ex.sigs = vec![(
+            "alias.example.com",
+            rtype::RRSIG,
+            rrsig_rdata(rtype::CNAME, 2, "example.com"),
+        )];
+        ex.proof = nsec3_pair("aliashash.example.com", "example.com").to_vec();
+        let other = &mut z[3].1;
+        other.sigs = vec![(
+            "www.other.net",
+            rtype::RRSIG,
+            rrsig_rdata(rtype::A, 2, "other.net"),
+        )];
+        other.proof = nsec3_pair("wwwhash.other.net", "other.net").to_vec();
+    })
+    .await;
+    let r = Recursor::new(s);
+    let res = r
+        .resolve(name("alias.example.com"), rtype::A, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        res.answer.iter().map(|x| x.rtype).collect::<Vec<_>>(),
+        vec![rtype::CNAME, rtype::RRSIG, rtype::A, rtype::RRSIG]
+    );
+    assert_eq!(
+        types_and_owners(&res.authority),
+        vec![
+            (rtype::NSEC3, "aliashash.example.com".to_owned()),
+            (rtype::RRSIG, "aliashash.example.com".to_owned()),
+            (rtype::NSEC3, "wwwhash.other.net".to_owned()),
+            (rtype::RRSIG, "wwwhash.other.net".to_owned()),
+        ]
+    );
+}
+
+/// REQ: DNS-011, DNS-012, UPS-012 — without DO nothing is added, even from a server that sends
+/// the proof anyway; and an ordinary positive answer (the labels field is the owner's label
+/// count), signed or not, gets no authority records, whatever the server puts there.
+#[tokio::test]
+async fn dns_012_no_proof_without_do_or_without_a_wildcard() {
+    let (s, _) = tree(|z| wildcard_in_example(&mut z[2].1)).await;
+    let r = Recursor::new(s);
+    let res = r
+        .resolve(name("www.example.com"), rtype::A, false)
+        .await
+        .unwrap();
+    assert_eq!(res.authority.len(), 0, "no DO: {:?}", res.authority);
+    assert_eq!(addrs(&res), vec![IpAddr::from([10, 0, 0, 1])]);
+
+    let (s, _) = tree(|z| {
+        let ex = &mut z[2].1;
+        wildcard_in_example(ex);
+        ex.sigs = vec![(
+            "www.example.com",
+            rtype::RRSIG,
+            rrsig_rdata(rtype::A, 3, "example.com"),
+        )];
+    })
+    .await;
+    let r = Recursor::new(s);
+    let res = r
+        .resolve(name("www.example.com"), rtype::A, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        res.answer.iter().map(|x| x.rtype).collect::<Vec<_>>(),
+        vec![rtype::A, rtype::RRSIG]
+    );
+    assert_eq!(
+        res.authority.len(),
+        0,
+        "not a wildcard: {:?}",
+        res.authority
+    );
+
+    // Unsigned zone: no signatures at all.
+    let (s, _) = tree(|z| {
+        let ex = &mut z[2].1;
+        wildcard_in_example(ex);
+        ex.sigs.clear();
+    })
+    .await;
+    let r = Recursor::new(s);
+    let res = r
+        .resolve(name("www.example.com"), rtype::A, true)
+        .await
+        .unwrap();
+    assert_eq!(res.authority.len(), 0, "unsigned: {:?}", res.authority);
+}
+
+/// REQ: DNS-011, DNS-012, UPS-012 — a server that sends many proof records gets at most eight of
+/// them kept (a cap of its own, beside the limit on answer records): the validator then refuses
+/// the answer, which fails closed.
+#[tokio::test]
+async fn dns_012_wildcard_proof_is_capped() {
+    let (s, _) = tree(|z| {
+        let ex = &mut z[2].1;
+        wildcard_in_example(ex);
+        for i in 0..12 {
+            let owner: &'static str = Box::leak(format!("h{i}.example.com").into_boxed_str());
+            ex.proof.extend(nsec3_pair(owner, "example.com"));
+        }
+    })
+    .await;
+    let r = Recursor::new(s);
+    let res = r
+        .resolve(name("www.example.com"), rtype::A, true)
+        .await
+        .unwrap();
+    assert_eq!(res.authority.len(), 8, "{:?}", res.authority);
+}
+
+/// REQ: DNS-011, DNS-012, UPS-012 — negative control for an NSEC proof: an NSEC record with no
+/// signature over it (none at all, or only one over another type at that owner) is left out, so a
+/// server cannot get an unsigned record passed on in the zone's name.
+#[tokio::test]
+async fn dns_012_wildcard_proof_drops_an_nsec_without_a_signature_over_it() {
+    for (what, sigs) in [
+        ("no signature", vec![]),
+        (
+            "a signature over another type",
+            vec![(
+                "a.example.com",
+                rtype::RRSIG,
+                rrsig_rdata(rtype::A, 3, "example.com"),
+            )],
+        ),
+    ] {
+        let (s, _) = tree(|z| {
+            let ex = &mut z[2].1;
+            wildcard_in_example(ex);
+            ex.proof = vec![("a.example.com", rtype::NSEC, proof_rdata())];
+            ex.proof.extend(sigs.clone());
+        })
+        .await;
+        let r = Recursor::new(s);
+        let res = r
+            .resolve(name("www.example.com"), rtype::A, true)
+            .await
+            .unwrap();
+        assert_eq!(res.authority.len(), 0, "{what}: {:?}", res.authority);
+        assert_eq!(addrs(&res), vec![IpAddr::from([10, 0, 0, 1])], "{what}");
+    }
+}
+
+/// REQ: DNS-011, DNS-012, UPS-012 — negative control for an NSEC3 proof: the record that would
+/// be the right one, owned directly below the signer, but without a signature over it, is left
+/// out; the signed record beside it is kept. (The validator above would refuse the answer for the
+/// missing cover; the recursor passes on nothing it cannot tie to a signature.)
+#[tokio::test]
+async fn dns_012_wildcard_proof_drops_the_right_nsec3_without_its_signature() {
+    let (s, _) = tree(|z| {
+        let ex = &mut z[2].1;
+        wildcard_in_example(ex);
+        // The proof of `wildcard_in_example`, minus the signature of its NSEC3 record, then
+        // another NSEC3 record of the zone with its signature.
+        ex.proof = vec![(
+            "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom.example.com",
+            rtype::NSEC3,
+            proof_rdata(),
+        )];
+        ex.proof
+            .extend(nsec3_pair("signedhash.example.com", "example.com"));
+    })
+    .await;
+    let r = Recursor::new(s);
+    let res = r
+        .resolve(name("www.example.com"), rtype::A, true)
+        .await
+        .unwrap();
+    let owner = "signedhash.example.com".to_owned();
+    assert_eq!(
+        types_and_owners(&res.authority),
+        vec![(rtype::NSEC3, owner.clone()), (rtype::RRSIG, owner)],
+        "{:?}",
+        res.authority
     );
 }

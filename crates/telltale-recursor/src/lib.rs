@@ -27,8 +27,15 @@
 //!   instead of the root (BIND's `static-stub`, Unbound's `stub-zone`), so an internal zone's
 //!   own delegations are followed; names outside it are resolved from the root as usual.
 //!
-//! DNSSEC: with DO set, signatures, DS sets, and NSEC/NSEC3 proofs are passed through, so the
-//! validator above (DNS-011) checks the chain from the root's trust anchor.
+//! DNSSEC: with DO set, the signatures that come with an answer are passed through, and so are
+//! the DS set of a signed delegation asked for as a DS question, and the SOA, NSEC and NSEC3
+//! records of a NODATA or NXDOMAIN answer (in the answering zone's bailiwick), so the validator
+//! above (DNS-011) checks the chain from the root's trust anchor. A positive answer carries no
+//! authority records, with one exception (ADR-311): when it was made from a wildcard (its
+//! signature has fewer labels than the name), the zone's NSEC or NSEC3 records that show the name
+//! itself doesn't exist, and their signatures, are passed through too, as the validator refuses
+//! such an answer without them. Nothing else of the authority section of a positive answer, nor
+//! its additional section, is kept. The recursor does no validation of its own.
 
 // REQ: NFR-003 — no unsafe outside telltale-net.
 #![forbid(unsafe_code)]
@@ -528,6 +535,9 @@ impl Recursor {
     ) -> Boxed<'a, Result<Resolved, Error>> {
         Box::pin(async move {
             let mut answer: Vec<Rr> = Vec::new();
+            // REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — wildcard proofs from each answer of a
+            // CNAME chain.
+            let mut proof: Vec<Rr> = Vec::new();
             let mut current = name;
             let mut hops = 0u32;
             'chase: loop {
@@ -622,8 +632,13 @@ impl Recursor {
                                 _ => minimize = false,
                             }
                         }
-                        Outcome::Answer { records, next } => {
+                        Outcome::Answer {
+                            records,
+                            next,
+                            proof: more,
+                        } => {
                             answer.extend(records);
+                            keep_proof(&mut proof, more);
                             match next {
                                 Some(t) => {
                                     hops += 1;
@@ -637,7 +652,7 @@ impl Recursor {
                                     return Ok(Resolved {
                                         rcode: rcode::NOERROR,
                                         answer,
-                                        authority: Vec::new(),
+                                        authority: proof,
                                     });
                                 }
                             }
@@ -904,9 +919,23 @@ impl Recursor {
         let Some(p) = msg::parse(&resp) else {
             return Err(Unusable::Lame);
         };
-        match msg::classify(&p, qn, qt, zone) {
+        match msg::classify(&p, qn, qt, zone, dnssec_ok) {
             Outcome::Lame => Err(Unusable::Lame),
             o => Ok((o, ip)),
+        }
+    }
+}
+
+/// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — adds the proof records of one answer to those of the
+/// lookup: each once, and no more than [`msg::MAX_PROOF`] (what is left out makes the validator
+/// refuse the answer).
+fn keep_proof(all: &mut Vec<Rr>, more: Vec<Rr>) {
+    for r in more {
+        if all.len() >= msg::MAX_PROOF {
+            break;
+        }
+        if !all.contains(&r) {
+            all.push(r);
         }
     }
 }
@@ -952,6 +981,25 @@ mod tests {
         );
         assert_eq!(suffix(&n, 0), NameBuf::default());
         assert_eq!(suffix(&n, 9), n);
+    }
+
+    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — the proof records of a CNAME chain's answers are
+    /// kept once each, and no more than the cap.
+    #[test]
+    fn dns_012_proof_of_a_chain_is_deduplicated_and_capped() {
+        let rr = |i: usize| Rr {
+            name: NameBuf::from_presentation(&format!("h{i}.example.com")).unwrap(),
+            rtype: rtype::NSEC3,
+            class: 1,
+            ttl: 300,
+            rdata: vec![1],
+        };
+        let mut all = Vec::new();
+        keep_proof(&mut all, vec![rr(0), rr(1)]);
+        keep_proof(&mut all, vec![rr(1), rr(2)]);
+        assert_eq!(all, vec![rr(0), rr(1), rr(2)]);
+        keep_proof(&mut all, (3..100).map(rr).collect());
+        assert_eq!(all.len(), msg::MAX_PROOF);
     }
 
     /// REQ: UPS-006, DNS-012 (ADR-265) — a lookup that spends its whole query budget with nothing
