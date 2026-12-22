@@ -220,8 +220,8 @@ pair proves nothing. A comparison counts when it follows this method (`AGENTS.md
 **Until ADR-314 is Accepted, a round of work runs the full gate as well as the narrow checks below: the
 narrow tiers are advice, and nothing here relaxes rule 10 of `AGENTS.md` until the shadow run (ADR-314,
 item 6) has held.** This section, `AGENTS.md` rule 10, CONTRIBUTING.md and `site/dev-gates.html` are a
-draft for the owner: the rule 10 wording is in commits 1443e2d2 and 751b3bf1; drop both together to
-leave rule 10 unchanged. Run the checks on a quiet build machine, one heavy job at a time, and read the whole
+draft for the owner: the rule 10 wording is in commits 1443e2d2, 751b3bf1 and 27d28516; drop all three
+together to leave rule 10 unchanged. Run the checks on a quiet build machine, one heavy job at a time, and read the whole
 output (a gate script exits non-zero on any failure; it does not just print it). There are three levels
 (ADR-314, Proposed; [CONTRIBUTING.md](../CONTRIBUTING.md#narrow-checks-while-you-work) and
 `site/dev-gates.html` say the same for contributors):
