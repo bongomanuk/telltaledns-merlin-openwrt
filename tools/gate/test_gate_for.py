@@ -736,7 +736,7 @@ class TestFailSafe(unittest.TestCase):
 
     @unittest.skipUnless(BASH, "needs bash")
     def test_gate_fast_without_python3_fails_instead_of_running_zero_steps(self):
-        self.link_tools("bash", "dirname")
+        self.link_tools("bash")  # not even dirname: the script must not depend on it to find the repository
         r = self.gate_fast()
         self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("python", (r.stdout + r.stderr).lower())

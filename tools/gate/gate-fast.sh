@@ -17,7 +17,9 @@
 # run with GATE_ALLOW_SKIP=1, and is still printed). GATE_DRY_RUN=1 prints what would run. This is not the
 # full gate: see `make gate-full-script`, and ADR-313 for what is advisory until it is Accepted.
 set -u
-cd "$(dirname "$0")/../.." || exit 2
+here="${BASH_SOURCE[0]}"
+case "$here" in */*) here="${here%/*}" ;; *) here=. ;; esac
+cd "$here/../.." || exit 2
 mode="${1:-fast}"
 case "$mode" in
   t0) tier_args=(--tier T0) ;;
