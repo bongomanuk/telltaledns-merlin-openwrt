@@ -517,16 +517,27 @@ fn own<'a, T>(
     choice: &mut Choice<'_>,
     left: &mut Vec<LeftOut>,
 ) -> Vec<(&'a str, &'a T)> {
+    // The rows by name, sorted as a list of `(name, index)` (one sort for every kind: sorting the
+    // typed rows would instantiate the sort once for each type of entry), so what `choice` notes of
+    // them (overrides) is in name order too.
+    let mut order: Vec<(&str, usize)> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| (name.as_str(), i))
+        .collect();
+    order.sort_by(|a, b| a.0.cmp(b.0));
     let mut kept = Vec::new();
-    for (name, row) in rows {
+    for (name, i) in order {
+        let Some((_, row)) = rows.get(i) else {
+            continue;
+        };
         let set = matches!(row, Ovr::Set(_));
         match (choice.verdict(kind, name, set, defined(name)), row) {
-            (Ok(true), Ovr::Set(v)) => kept.push((name.as_str(), v)),
+            (Ok(true), Ovr::Set(v)) => kept.push((name, v)),
             (Ok(_), _) => {}
             (Err(reason), _) => left.push(out(kind, name, reason)),
         }
     }
-    kept.sort_by(|a, b| a.0.cmp(b.0));
     kept
 }
 
@@ -737,11 +748,10 @@ pub(crate) fn build_in(input: &Input<'_>, mode: Mode<'_>) -> SettingsFile {
     let head = &mut file.telltale_settings;
     head.differing = true;
     // An override that could not be written is named in `left_out` and is no replacement of anything.
+    // (`overrides` is in file order already: the kinds in order, each kind's rows by name.)
     let left = &head.left_out;
     head.overrides
         .retain(|o| !left.iter().any(|l| l.kind == o.kind && l.name == o.name));
-    head.overrides
-        .sort_by_key(|o| (Kind::from_name(&o.kind), o.name.clone()));
     file
 }
 
