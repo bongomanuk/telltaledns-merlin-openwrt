@@ -1808,7 +1808,7 @@ impl Backend for Federated {
         self.local.settings_export(kinds)
     }
 
-    // REQ: API-014, OPS-005, CLU-003 (ADR-312) — what differs from the config files is of this node's
+    // REQ: API-014, OPS-005, CLU-003 (ADR-313) — what differs from the config files is of this node's
     // own files and rows, like the comparison it is made from: not forwarded.
     fn settings_export_differing(
         &self,

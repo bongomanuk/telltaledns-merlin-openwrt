@@ -709,7 +709,7 @@ pub(crate) fn build(i: &Input<'_>) -> Diff {
 }
 
 /// [`build`] listing at most `max_rows` rows (the counts are complete either way). The settings
-/// export of what differs (ADR-312) asks for every row: a row left out of the list would be an
+/// export of what differs (ADR-313) asks for every row: a row left out of the list would be an
 /// entry left out of a file that is meant to be complete.
 #[allow(clippy::too_many_lines)] // one pass over every kind of row, in the order the answer lists them
 pub(crate) fn build_with(i: &Input<'_>, max_rows: usize) -> Diff {

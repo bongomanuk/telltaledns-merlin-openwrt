@@ -66,7 +66,7 @@
   // ---- Export
   let exportKinds = $state(ticks());
   const asked = $derived(KINDS.filter((k) => exportKinds[k]));
-  /** REQ: API-014, OPS-005 (ADR-312) — ask for what differs from the config files (to paste into one), not for a file to import. */
+  /** REQ: API-014, OPS-005 (ADR-313) — ask for what differs from the config files (to paste into one), not for a file to import. */
   let differing = $state(false);
   let exporting = $state(false);
   let exportError = $state<unknown>(null);

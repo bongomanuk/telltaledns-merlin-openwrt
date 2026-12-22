@@ -1,4 +1,4 @@
-// REQ: API-014, OPS-005 (ADR-312; GitHub issue #201, step B) — Settings → Backup & restore → Export, "Only what differs from the
+// REQ: API-014, OPS-005 (ADR-313; GitHub issue #201, step B) — Settings → Backup & restore → Export, "Only what differs from the
 // config files": the real server compares what is stored with its config file and writes the entries that differ, for pasting
 // into the config file (never for importing). The page asks for it, requires the answer to say `differing = true` (an older node
 // ignores the option and answers with the full export: nothing is saved then), downloads the file, and says which entries

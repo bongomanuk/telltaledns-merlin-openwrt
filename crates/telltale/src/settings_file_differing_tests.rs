@@ -1,4 +1,4 @@
-// REQ: API-014, OPS-005 (ADR-312; GitHub issue #201, step B) — the file of what DIFFERS from the config
+// REQ: API-014, OPS-005 (ADR-313; GitHub issue #201, step B) — the file of what DIFFERS from the config
 // files: which stored entries it writes for each state of the comparison, what it names and leaves
 // out, the sentences for an override, and that an import refuses it. Nothing here touches a node:
 // the fixture is entries, a base configuration and the comparison's rows, as the backend reads them.
@@ -382,7 +382,7 @@ fn api_014_differing_names_an_entry_the_comparison_does_not_know() {
     assert!(has_left(&f, "upstream", "quad", Reason::Invalid));
 }
 
-/// REQ: API-014, OPS-005 (ADR-312; review S1) — an entry the config file does not have is written
+/// REQ: API-014, OPS-005 (ADR-313; review S1) — an entry the config file does not have is written
 /// without the value and the person is told to SUPPLY it (there is nothing of the file's to keep);
 /// "keep" is said only of an override of a file's table.
 #[test]
@@ -415,7 +415,7 @@ fn api_014_differing_says_supply_for_an_added_entry_and_keep_for_an_override() {
     assert!(supply.iter().all(|s| !s.contains("\"quad\"")));
 }
 
-/// REQ: API-014, OPS-005 (ADR-312; review S2, S4) — the file does not claim to hold no credential: it
+/// REQ: API-014, OPS-005 (ADR-313; review S2, S4) — the file does not claim to hold no credential: it
 /// says which values are left out, that a token in an address path and a DNS stamp are written (and
 /// they are), that the file is to be reviewed before it goes into Git, and that a credential-only
 /// difference reads as the same.
@@ -483,7 +483,7 @@ fn carrier_row(kind: &str, carrier: &str) -> serde_json::Value {
     }
 }
 
-/// REQ: API-014, OPS-005, API-002 (ADR-312, ADR-261; review S5) — the export takes out every field
+/// REQ: API-014, OPS-005, API-002 (ADR-313, ADR-261; review S5) — the export takes out every field
 /// `secret_fields` calls a carrier of a credential, for an added entry and for an override alike
 /// (proxy, relay and header values included). A field added to `UPSTREAM_CARRIERS` or
 /// `LIST_CARRIERS` has no probe above and fails here until the export handles it.

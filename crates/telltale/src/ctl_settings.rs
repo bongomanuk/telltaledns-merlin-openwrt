@@ -47,7 +47,7 @@ pub(crate) struct ExportSettingsArgs {
     /// Replace the file when it exists.
     #[arg(long)]
     pub(crate) force: bool,
-    /// Write what DIFFERS from the config files instead (ADR-312), as tables to paste into your
+    /// Write what DIFFERS from the config files instead (ADR-313), as tables to paste into your
     /// config file (the node never writes it; the file is not one to import). Known credential
     /// values are left out: the command says which to keep and which to supply. Needs a node that
     /// knows the option.
@@ -89,7 +89,7 @@ pub(crate) async fn export_settings(api: &Api, a: &ExportSettingsArgs) -> Result
     };
     // What the node sent is not trusted to be free of control characters either.
     let file = settings_file::parse(&text).map_err(|e| file_error(&e))?;
-    // REQ: API-014, OPS-005 (ADR-312) — a node that does not know `differing` ignores it and answers
+    // REQ: API-014, OPS-005 (ADR-313) — a node that does not know `differing` ignores it and answers
     // with the plain export, which would be written and read as the snippet of what differs. What was
     // asked for is checked in what came back, before a file is written.
     if a.differing != file.telltale_settings.differing {
@@ -122,7 +122,7 @@ pub(crate) fn summary(output: &Path, bytes: usize, file: &settings_file::Setting
             .map(|r| json!({"kind": r.kind, "name": r.name, "fields": r.fields}))
             .collect::<Vec<_>>(),
     });
-    // REQ: API-014, OPS-005 (ADR-312) — the summary of a file of what differs says so; for each
+    // REQ: API-014, OPS-005 (ADR-313) — the summary of a file of what differs says so; for each
     // override which table it replaces and which values to keep, and for each new entry written
     // without a value, that the person supplies it.
     if head.differing
@@ -304,7 +304,7 @@ pub(crate) fn export_text(v: &Value) -> String {
     out
 }
 
-/// REQ: API-014, OPS-005 (ADR-312) — what a person does with a file of what differs: the file's own
+/// REQ: API-014, OPS-005 (ADR-313) — what a person does with a file of what differs: the file's own
 /// words ([`settings_file::HOW`] and the rest), for each entry that replaces one of the config file's
 /// what to keep, and for each new entry written without a value, that it is supplied. The names are
 /// the node's: they reach the terminal without control characters.
@@ -530,7 +530,7 @@ pub(crate) async fn import_settings_with(
     // file, which is somebody else's text until it has been looked at: it is printed without control
     // characters.
     let file = settings_file::parse(&text).map_err(|e| file_error(&e))?;
-    // REQ: API-014, OPS-005 (ADR-312) — a file of what differs from a config file is not imported.
+    // REQ: API-014, OPS-005 (ADR-313) — a file of what differs from a config file is not imported.
     settings_file::refuse_differing(&file)?;
     let kinds = (!a.kinds.is_empty()).then(|| a.kinds.join(","));
     let preview_query = query(&[

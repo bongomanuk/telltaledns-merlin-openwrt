@@ -1963,7 +1963,7 @@ async fn api_014_ctl_config_diff_against_a_node() {
     assert!(e.contains("HTTP 400"), "{e}");
 }
 
-// ---- API-014, OPS-005 (ADR-312; GitHub issue #201, step B): `export-settings --differing`.
+// ---- API-014, OPS-005 (ADR-313; GitHub issue #201, step B): `export-settings --differing`.
 
 /// REQ: API-014, OPS-005 — `--differing` is an option of `export-settings`, off by default, and
 /// combines with kinds.
@@ -1995,7 +1995,7 @@ async fn plain_export_only(text: &'static str) -> String {
     format!("http://{addr}")
 }
 
-/// REQ: API-014, OPS-005 (ADR-312, review condition) — an older node ignores `differing=true` and
+/// REQ: API-014, OPS-005 (ADR-313, review condition) — an older node ignores `differing=true` and
 /// answers with the plain export, which would be read as the snippet of what differs: the command
 /// requires `differing = true` in what came back, and writes nothing.
 #[tokio::test]
@@ -2059,7 +2059,7 @@ async fn api_014_ctl_export_settings_refuses_a_differing_answer_it_did_not_ask_f
     assert!(!out.exists());
 }
 
-/// REQ: API-014, OPS-005 (ADR-312) — the whole path against a real node: what is stored and no file
+/// REQ: API-014, OPS-005 (ADR-313) — the whole path against a real node: what is stored and no file
 /// defines is written, the file says it is for pasting, the command says what to do with it, a viewer's
 /// token is refused, and `import-settings` refuses the file it wrote.
 #[tokio::test]
@@ -2152,7 +2152,7 @@ async fn api_014_ctl_export_settings_differing_writes_a_snippet_and_import_refus
     );
 }
 
-/// REQ: API-014, OPS-005 (ADR-312) — what the command prints of each override: which table of the
+/// REQ: API-014, OPS-005 (ADR-313) — what the command prints of each override: which table of the
 /// config file it replaces, what differs, and which values to keep; nothing from the node reaches the
 /// terminal with a control character in it.
 #[test]

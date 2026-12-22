@@ -564,7 +564,7 @@ format = 1
             overrides: 0,
         })
     }
-    /// REQ: API-014, OPS-005 (ADR-312) — what the route passes on for `differing=true`: the kinds, as
+    /// REQ: API-014, OPS-005 (ADR-313) — what the route passes on for `differing=true`: the kinds, as
     /// one line the tests read back (a different one from the plain export's, so a test can tell which
     /// the route called), and a canned answer whose header says `differing = true`.
     fn settings_export_differing(
@@ -7737,7 +7737,7 @@ async fn api_014_export_is_audited_with_counts_and_passes_kinds_and_refusals_thr
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
 
-/// REQ: API-014, OPS-005 (ADR-312) — `differing=true` asks for the export of what differs from the
+/// REQ: API-014, OPS-005 (ADR-313) — `differing=true` asks for the export of what differs from the
 /// config files: it reaches the backend as its own call (never the plain export), keeps the roles and
 /// the group restriction of the export, is named in the attachment's file name and in the audit entry
 /// (counts, never the file), and what the backend refuses is the answer.
@@ -7824,7 +7824,7 @@ async fn api_014_export_differing_is_its_own_call_with_the_exports_gates() {
     assert_eq!(fake.seen.lock().unwrap().len(), calls);
 }
 
-/// REQ: API-014, OPS-005, NFR-005 (ADR-312) — the export of what differs takes the comparison's one
+/// REQ: API-014, OPS-005, NFR-005 (ADR-313) — the export of what differs takes the comparison's one
 /// place on the node (it reads the files and every stored row): while another holds it the answer is
 /// `503` with `Retry-After` and the backend is not called; the plain export does not wait for it; the
 /// place is given back afterwards.

@@ -30,7 +30,7 @@
 //! readers refuse a file with no header). The types refuse unknown fields, so an import can refuse
 //! a file from a newer version instead of ignoring a part of it.
 //!
-//! REQ: API-014, OPS-005 (ADR-312; GitHub issue #201, step B) — the same file in a second, explicit
+//! REQ: API-014, OPS-005 (ADR-313; GitHub issue #201, step B) — the same file in a second, explicit
 //! mode, `differing`: what the stored entries differ in from the config files, for a person to paste
 //! into `telltale.toml` (the node never writes that file). It is NOT a file to import: its header
 //! says `differing = true` and an import refuses it. The classification is the settings comparison's
@@ -294,7 +294,7 @@ pub(crate) struct Header {
     /// are not named in `left_out` either.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) inherited_left_out: bool,
-    /// REQ: API-014, OPS-005 (ADR-312) — written only when true: this file lists what DIFFERS from
+    /// REQ: API-014, OPS-005 (ADR-313) — written only when true: this file lists what DIFFERS from
     /// the config files, to be pasted into a config file. It is not a settings file to import (an
     /// import refuses it), and a client that asked for it checks that this is set, so an older node
     /// that ignored the request is not taken for one that answered it. An older reader refuses the
@@ -464,7 +464,7 @@ fn out(kind: Kind, name: &str, reason: Reason) -> LeftOut {
 }
 
 /// Which stored rows a file writes: in the plain export those no config file defines (`classes`
-/// is `None`), in a `differing` one those the comparison says differ (ADR-312), with each one that
+/// is `None`), in a `differing` one those the comparison says differ (ADR-313), with each one that
 /// replaces a file's entry noted in `over`.
 struct Choice<'a> {
     classes: Option<&'a Classes>,
@@ -724,7 +724,7 @@ impl Classes {
 pub(crate) enum Mode<'a> {
     /// The settings made here that no config file defines (ADR-268).
     Plain,
-    /// REQ: API-014, OPS-005 (ADR-312) — what differs from the config files, chosen by the
+    /// REQ: API-014, OPS-005 (ADR-313) — what differs from the config files, chosen by the
     /// comparison's rows.
     Differing(&'a Classes),
 }
@@ -739,7 +739,7 @@ pub(crate) fn build_in(input: &Input<'_>, mode: Mode<'_>) -> SettingsFile {
     let Mode::Differing(classes) = mode else {
         return build_plain(input, input.base, None);
     };
-    // REQ: API-014, OPS-005 (ADR-312) — the entries to write are chosen by the comparison's rows
+    // REQ: API-014, OPS-005 (ADR-313) — the entries to write are chosen by the comparison's rows
     // (a config file's name alone cannot tell an override from an equal or shadowed entry). They are
     // then written by the same code as the plain export, with a base that defines nothing, so every
     // chosen entry is written (and left out, with the same reasons, when it names a path or holds a
@@ -967,7 +967,7 @@ const PREAMBLE: &str = "\
 # out of what is written (see values_removed).
 ";
 
-/// REQ: API-014, OPS-005 (ADR-312) — what a `differing` file is and what to do with it. Each text is
+/// REQ: API-014, OPS-005 (ADR-313) — what a `differing` file is and what to do with it. Each text is
 /// said once, here, and the command line repeats these very words.
 pub(crate) const HOW: &str = "It is for PASTING INTO your config file (telltale.toml); this node never writes that file. It is not a settings file to import: an import refuses it. Delete the [telltale_settings] header (it and its [[telltale_settings.*]] tables, up to the first table of an entry) before you paste.";
 /// What is left out of the values, and what is not (ADR-268: a path token and a DNS stamp stay).
@@ -1029,7 +1029,7 @@ fn listed(fields: &[String]) -> String {
         .join(", ")
 }
 
-/// REQ: API-014, OPS-005 (ADR-312) — one sentence for an entry that replaces an entry of a config
+/// REQ: API-014, OPS-005 (ADR-313) — one sentence for an entry that replaces an entry of a config
 /// file: which table it replaces, what differs, and which values to keep from the file because a
 /// credential is never written (pasting the table as it is would delete them from the file).
 pub(crate) fn override_sentence(o: &Override, removed: &[ValuesRemoved]) -> String {
@@ -1070,7 +1070,7 @@ pub(crate) fn override_sentences(file: &SettingsFile) -> Vec<String> {
         .collect()
 }
 
-/// REQ: API-014, OPS-005 (ADR-312) — one sentence for each entry that the config file does not have
+/// REQ: API-014, OPS-005 (ADR-313) — one sentence for each entry that the config file does not have
 /// and that was written without a value: there is no value of the file's to keep, so the person
 /// supplies it (an upstream with its header value empty loads, and fails to authenticate).
 pub(crate) fn supply_sentences(file: &SettingsFile) -> Vec<String> {
@@ -1090,7 +1090,7 @@ pub(crate) fn supply_sentences(file: &SettingsFile) -> Vec<String> {
         .collect()
 }
 
-/// REQ: API-014, OPS-005 (ADR-312) — why a settings file is not read as an import, or `Ok`: a
+/// REQ: API-014, OPS-005 (ADR-313) — why a settings file is not read as an import, or `Ok`: a
 /// `differing` file lists changes for a config file; read as a settings file it would store its
 /// entries, with their credentials taken out, and its overrides would be refused as conflicts.
 pub(crate) fn refuse_differing(file: &SettingsFile) -> Result<(), String> {

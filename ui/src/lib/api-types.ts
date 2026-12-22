@@ -3140,7 +3140,7 @@ export interface paths {
          *     operator role, and no restriction to a group); audited as `settings.export` (counts only).
          *     Changes nothing.
          *
-         *     With `differing=true` (ADR-312) it writes what the stored settings DIFFER in from the config
+         *     With `differing=true` (ADR-313) it writes what the stored settings DIFFER in from the config
          *     files, to paste into one (the node never writes it): the entries the files lack, and those that
          *     replace a file's (`overrides` in the header, each with a comment saying what to keep). It is not
          *     a file to import. It takes the comparison's one place (`503` with `Retry-After` while another
@@ -19582,7 +19582,7 @@ export interface operations {
                  */
                 kinds?: string;
                 /**
-                 * @description `true` writes what DIFFERS from the config files instead (ADR-312), to paste into one. The
+                 * @description `true` writes what DIFFERS from the config files instead (ADR-313), to paste into one. The
                  *     header says `differing = true`; a client must check it, as an older server ignores this
                  *     parameter and answers with the plain export. Default `false`.
                  */

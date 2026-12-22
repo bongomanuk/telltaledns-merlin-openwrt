@@ -7105,7 +7105,7 @@ REQ: OBS-005, OPS-005, CLU-004, NFR-001.
 
 REQ: DNS-011, DNS-012, UPS-012.
 
-## ADR-312 — A file of what differs from the config files can be exported, for pasting into them; it amends ADR-268 (Proposed)
+## ADR-313 — A file of what differs from the config files can be exported, for pasting into them; it amends ADR-268 (Proposed)
 
 **Context:** API-014, OPS-005, API-002, AGT-004, NFR-005, ADR-268, ADR-287, GitHub issue #201 (step B). The comparison of ADR-287 says how each stored row stands against the config files. A person who keeps the configuration in files (or in Git) and made changes in the web UI then has to copy each difference into the files by hand, from a table that shows field names and never a value. The settings export of ADR-268 is no help: it writes what the files do **not** define and leaves out, as `file`, every name a file defines, which includes exactly the entries that override a file's entry. The owner decided (2026-12-21, "Yes, amend ADR-268 for step B") that a new, explicit mode may write those, and decided earlier and in public that the node **never writes `telltale.toml` and never commits to Git**: this feature only produces output.
 
@@ -7137,7 +7137,7 @@ REQ: DNS-011, DNS-012, UPS-012.
 - A credential-only difference is invisible to this mode (as to `config-diff`); an override's sentence says which values to keep, and an added entry's which to supply.
 - `docs/api/openapi.json` and `ui/src/lib/api-types.ts` gain the `differing` query parameter and the description of the route (the answer is the file, so `SettingsExport` is the backend trait's model and is not in the OpenAPI document); the export card gains one box and eight strings (with the French ones).
 - **Size (release build, stripped, then gzip -9; the method of ADR-287 and ADR-309; same VM, base built the same way):** origin/main `59c2cc95` 39,803,440 and 16,764,544 bytes; first version of this change 39,892,784 and 16,797,657 (+89,344 and +33,113); after the review's reductions 39,862,576 and 16,793,584 (**+59,136 and +29,040 bytes, +28.4 KiB gzipped**, about 0.028 MiB of the image cap of ADR-307). The reductions taken: the per-kind selection pass folded into `own()`, a sorted `Vec` for the comparison's rows in place of a hash map, one sort of `(name, index)` pairs in place of one stable sort for each of the ten kinds of entry, the texts said once and shared by the file and the command, and shorter route documentation. They saved 30,208 bytes stripped and 4,073 gzipped (the review expected 15 to 20 KiB gzipped; a symbol-size comparison of base and head shows what is left is spread over the new code (the file writer, the command's output, the route, a derived `Deserialize` for `overrides`) and not one function). The web UI core is 426.7 KiB gzipped (budget 430, ADR-309), +0.8 KiB for the box, the column and the French strings.
-- **Possible number collision:** other open branches use ADR-311 (the drift gauge, and possibly a recursor change); the numbers are settled at integration.
+- **Number:** this was ADR-312 on its branch; at integration the drift gauge kept ADR-311, the recursor change became ADR-312 and this one ADR-313.
 
 **Not done:** a `--format config` expansion of forwards; a write-back or a pull request (the owner decided against both); an MCP tool; the comparison of credentials.
 

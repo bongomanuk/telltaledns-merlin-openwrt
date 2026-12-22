@@ -2237,7 +2237,7 @@ impl Backend for ApiBackend {
         })
     }
 
-    // REQ: API-014, OPS-005 (ADR-312; GitHub issue #201, step B) — what the stored settings differ in
+    // REQ: API-014, OPS-005 (ADR-313; GitHub issue #201, step B) — what the stored settings differ in
     // from the config files, as the settings file's tables for a person to paste into a config file.
     // The classification is the comparison's own (`diff_run`: the files read as `settings_diff` reads
     // them, every row listed), and the file is written from the stored entries that reading used, so
@@ -6149,7 +6149,7 @@ fn managed_base(src: &Sources) -> Arc<telltale_config::Config> {
         .unwrap_or_else(|| src.file_config.load_full())
 }
 
-/// REQ: OPS-005, API-014 (ADR-287, ADR-312) — one reading of the settings comparison: the answer,
+/// REQ: OPS-005, API-014 (ADR-287, ADR-313) — one reading of the settings comparison: the answer,
 /// and what it was made from.
 struct DiffRun {
     answer: telltale_api::model::SettingsDiff,
@@ -9952,7 +9952,7 @@ impl ApiBackend {
             .answer
     }
 
-    /// REQ: OPS-005, API-014 (ADR-287, ADR-312) — [`Self::diff_once`] listing at most `max_rows` rows,
+    /// REQ: OPS-005, API-014 (ADR-287, ADR-313) — [`Self::diff_once`] listing at most `max_rows` rows,
     /// and with the stored entries and the base it compared them with (what the export of what
     /// differs writes its file from, so the file and the classification are of one reading).
     #[allow(clippy::too_many_lines)] // the files, the role, the reasons, the comparison, the answer
@@ -10103,7 +10103,7 @@ impl ApiBackend {
         }
     }
 
-    /// REQ: API-014, OPS-005 (ADR-312) — why the stored settings are not in effect on this node (the
+    /// REQ: API-014, OPS-005 (ADR-313) — why the stored settings are not in effect on this node (the
     /// reason `applied: false` carries), in words for a refusal.
     fn not_applied_words(reason: &str) -> &'static str {
         match reason {

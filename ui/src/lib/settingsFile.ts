@@ -23,7 +23,7 @@ export type Info = {
   inherited: boolean;
   left: LeftOut[];
   removed: Removed[];
-  /** ADR-312: the file lists what differs from the config files (`differing = true`), and which entries replace a file's own. */
+  /** ADR-313: the file lists what differs from the config files (`differing = true`), and which entries replace a file's own. */
   differing: boolean;
   overrides: Removed[];
   /** Entries per kind (a local name once, whatever its number of records). */

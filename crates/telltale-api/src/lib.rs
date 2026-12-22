@@ -129,7 +129,7 @@ pub trait Backend: Send + Sync + 'static {
             "exporting settings isn't available on this node",
         ))
     }
-    /// REQ: API-014, OPS-005 (ADR-312; GitHub issue #201, step B) — what the settings stored on this
+    /// REQ: API-014, OPS-005 (ADR-313; GitHub issue #201, step B) — what the settings stored on this
     /// node differ in from the config files, as a settings file (`differing = true` in its header)
     /// for a person to paste into a config file: entries the files do not have and entries that
     /// replace theirs, credentials taken out. Refuses (`Conflict`) where the node does not apply its

@@ -2656,7 +2656,7 @@ async fn api_014_the_cost_of_reference_notes_grows_with_the_file() {
     about_in_proportion("a group's references beside many lists", small, large);
 }
 
-/// REQ: API-014, OPS-005 (ADR-312) — a file of what differs from the config files is for pasting
+/// REQ: API-014, OPS-005 (ADR-313) — a file of what differs from the config files is for pasting
 /// into one, not for importing: the node refuses it whole, whether it is a preview or an apply, and
 /// stores nothing.
 #[tokio::test]

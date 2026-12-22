@@ -782,7 +782,7 @@ async fn ops_005_a_row_that_cannot_be_decoded_is_left_out_and_said() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// REQ: API-014, OPS-005 (ADR-312; GitHub issue #201, step B) — the export of what DIFFERS from the
+// REQ: API-014, OPS-005 (ADR-313; GitHub issue #201, step B) — the export of what DIFFERS from the
 // config files: classified by the comparison's own rows, the files read as the comparison reads them,
 // refused where the comparison says the stored settings are not applied, and never a credential.
 // ---------------------------------------------------------------------------------------------
@@ -865,7 +865,7 @@ fn left_reason(f: &crate::settings_file::SettingsFile, kind: &str, name: &str) -
         .and_then(|v| v.as_str().map(str::to_owned))
 }
 
-/// REQ: API-014, OPS-005 (ADR-312) — each state of the comparison has its place in the file: `added`
+/// REQ: API-014, OPS-005 (ADR-313) — each state of the comparison has its place in the file: `added`
 /// and `override` are written, an override is named with its fields, `same` is neither written nor
 /// named, `hidden`, `stale_hidden` and `shadowed` are named under their own reason and written
 /// nowhere. It is a read: nothing is stored and no reload starts.
@@ -921,7 +921,7 @@ async fn api_014_export_differing_each_state_has_its_place() {
     assert!(!plain.text.contains("differing"));
 }
 
-/// REQ: API-014, OPS-005 (ADR-312, review condition) — the files are read when the export is asked,
+/// REQ: API-014, OPS-005 (ADR-313, review condition) — the files are read when the export is asked,
 /// as the comparison reads them: a list an operator has just added to the file by hand reads `same`
 /// and is no longer a difference, with no reload in between.
 #[tokio::test]
@@ -938,7 +938,7 @@ async fn api_014_export_differing_reads_the_files_when_asked() {
     assert!(out.text.contains("file-list"));
 }
 
-/// REQ: API-014, OPS-005 (ADR-312) — what is written is what the files get when pasted: replace the
+/// REQ: API-014, OPS-005 (ADR-313) — what is written is what the files get when pasted: replace the
 /// override's table, add the rest, and the node loads the result (`config check` passes) and compares
 /// it as `same` for every name that was written.
 #[tokio::test]
@@ -1018,7 +1018,7 @@ async fn api_014_export_differing_round_trips_through_the_config_files() {
     }
 }
 
-/// REQ: API-014, OPS-005, API-002 (ADR-312, ADR-261) — no credential is in the file (user part, query
+/// REQ: API-014, OPS-005, API-002 (ADR-313, ADR-261) — no credential is in the file (user part, query
 /// value, header value, URL userinfo), the marker is not either, an override says which of the file's
 /// values to keep, in the header's comments and in `values_removed`.
 #[tokio::test]
@@ -1082,7 +1082,7 @@ async fn api_014_export_differing_never_holds_a_credential() {
     assert!(out.text.contains("is not a table of telltale.toml"));
 }
 
-/// REQ: API-014, OPS-005, API-002 (ADR-312; review S5) — a credentialed override, pasted the way the
+/// REQ: API-014, OPS-005, API-002 (ADR-313; review S5) — a credentialed override, pasted the way the
 /// file says (header deleted, the table replacing the file's), goes through the real loader: the
 /// credential is not in the snippet, the table loads, and what the loader makes of it is what the
 /// docs say (a header whose value was taken out is an EMPTY header, which loads: the person keeps the
@@ -1143,7 +1143,7 @@ async fn api_014_export_differing_credentialed_override_goes_through_the_loader(
     assert!(refused.is_err());
 }
 
-/// REQ: API-014, OPS-005 (ADR-312, ADR-287) — where the node does not apply its stored settings the
+/// REQ: API-014, OPS-005 (ADR-313, ADR-287) — where the node does not apply its stored settings the
 /// export of what differs is refused with the reason and nothing is exported: a comparison of settings
 /// that do not run says nothing about what runs.
 #[tokio::test]
@@ -1198,7 +1198,7 @@ async fn api_014_export_differing_is_refused_where_the_stored_settings_do_not_ap
     assert!(n.differing(&[]).unwrap().text.contains("tablet"));
 }
 
-/// REQ: API-014, OPS-005, CLU-003 (ADR-312, ADR-243) — on a primary promoted from a replica, an
+/// REQ: API-014, OPS-005, CLU-003 (ADR-313, ADR-243) — on a primary promoted from a replica, an
 /// entry that replaces one of the INHERITED cluster version is refused (a snippet for it can't be
 /// pasted into a file) and its name is not in the answer; asking for kinds without such entries works.
 #[tokio::test]
@@ -1230,7 +1230,7 @@ async fn api_014_export_differing_refuses_what_replaces_an_inherited_entry() {
     assert!(!out.text.contains("inherited-list"));
 }
 
-/// REQ: API-014, OPS-005 (ADR-312) — a replica refuses and says where the primary is.
+/// REQ: API-014, OPS-005 (ADR-313) — a replica refuses and says where the primary is.
 #[tokio::test]
 async fn api_014_export_differing_on_a_replica_is_refused() {
     use telltale_api::problem::Code;
@@ -1243,7 +1243,7 @@ async fn api_014_export_differing_on_a_replica_is_refused() {
     assert!(e.detail.contains("replica") || e.hint.clone().unwrap_or_default().contains("primary"));
 }
 
-/// REQ: API-014, OPS-005 (ADR-312) — an unknown kind is refused before anything is read.
+/// REQ: API-014, OPS-005 (ADR-313) — an unknown kind is refused before anything is read.
 #[tokio::test]
 async fn api_014_export_differing_refuses_kinds_the_file_does_not_have() {
     use telltale_api::problem::Code;
@@ -1252,7 +1252,7 @@ async fn api_014_export_differing_refuses_kinds_the_file_does_not_have() {
     assert_eq!(e.code, Code::InvalidParameter, "{e:?}");
 }
 
-/// REQ: API-014, OPS-005, NFR-005 (ADR-312) — it takes no configuration lock and starts no reload: it
+/// REQ: API-014, OPS-005, NFR-005 (ADR-313) — it takes no configuration lock and starts no reload: it
 /// answers while a configuration change holds the lock.
 #[tokio::test]
 async fn api_014_export_differing_does_not_wait_for_the_configuration_lock() {
@@ -1275,7 +1275,7 @@ async fn api_014_export_differing_does_not_wait_for_the_configuration_lock() {
     assert!(out.text.contains("tablet"));
 }
 
-/// REQ: API-014, OPS-005 (ADR-312) — the file is complete however many entries differ: the comparison
+/// REQ: API-014, OPS-005 (ADR-313) — the file is complete however many entries differ: the comparison
 /// a reader sees stops at 500 rows (`truncated`), the file that is carried into a config file does not.
 #[tokio::test]
 async fn api_014_export_differing_is_not_cut_at_the_comparisons_row_limit() {

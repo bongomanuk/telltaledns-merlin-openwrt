@@ -74,7 +74,7 @@ ctl config-diff --kind rule > "$E/diff.txt" || rc=$?
 [ "$rc" = 3 ] || fail "config-diff with a stored rule ended with $rc: $(cat "$E/diff.txt")"
 grep -q "block-safe-ctl-test" "$E/diff.txt" && grep -q "added" "$E/diff.txt" || fail "config-diff table: $(cat "$E/diff.txt")"
 ctl config-diff --kind rule --exit-zero >/dev/null || fail "config-diff --exit-zero"
-# REQ: API-014, OPS-005 (ADR-312) — the same rule, as a snippet for the config files: the file says
+# REQ: API-014, OPS-005 (ADR-313) — the same rule, as a snippet for the config files: the file says
 # `differing = true` and holds the rule, the command says what to do with it, and the importer
 # refuses the very file the command wrote.
 ctl export-settings --differing --kind rule -o "$E/differing.toml" > "$E/differing.txt"

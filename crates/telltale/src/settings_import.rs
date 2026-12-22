@@ -1360,7 +1360,7 @@ pub(crate) async fn run(
         let gitops = src.config.load().cluster.config_source.as_str() == "gitops";
         tokio::task::spawn_blocking(move || {
             let file = settings_file::parse(&text).map_err(|e| Problem::invalid(shown(&e)))?;
-            // REQ: API-014, OPS-005 (ADR-312) — a file that lists what differs from a config file is
+            // REQ: API-014, OPS-005 (ADR-313) — a file that lists what differs from a config file is
             // for pasting into one, never an import.
             settings_file::refuse_differing(&file).map_err(Problem::invalid)?;
             let plan = self::plan(&src, &state, &file, &kinds, &by, now, budget)?;
