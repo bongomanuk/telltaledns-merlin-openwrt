@@ -93,7 +93,8 @@ const RRSIG_FIXED: usize = 18;
 /// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — the most proof records kept from one server's answer.
 /// A wildcard's proof is one or two NSEC or NSEC3 records and their signatures; more is a server
 /// sending what it shouldn't, and what is left out makes the answer fail the validator's check
-/// (bogus), not pass it.
+/// (bogus), not pass it. Counted in records: a signature is one, so a rollover that signs each of
+/// three NSEC3 records twice (nine records) loses one signature.
 pub const MAX_PROOF_PER_ANSWER: usize = 8;
 
 /// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — the most proof records kept for one client question,
@@ -292,8 +293,10 @@ fn negative(authority: &[Rr], zone: &NameBuf) -> Vec<Rr> {
 /// What is kept is only what that check reads, so that an answer which validates today still does:
 /// an NSEC3 record owned directly below the signer of a wildcard signature, an NSEC record owned at
 /// or below it, and the signatures over those made by that signer, which each kept record needs.
-/// No SOA, no NS, nothing of another zone or outside the answering server's `zone`. Nothing is trusted: the validator verifies every
-/// record kept, so this can add records to an answer but never make a bogus one secure.
+/// No SOA, no NS, nothing of another zone or outside the answering server's `zone`. A record is
+/// kept with its own signatures, and when the cap of [`MAX_PROOF_PER_ANSWER`] cuts, with at least
+/// one of them or not at all. Nothing is trusted: the validator verifies every record kept, so
+/// this can add records to an answer but never make a bogus one secure.
 fn wildcard_proof(authority: &[Rr], records: &[Rr], zone: &NameBuf) -> Vec<Rr> {
     // The signer of a signature is the zone of the record set, so a name above or at its owner.
     let signers: Vec<NameBuf> = records
@@ -328,20 +331,53 @@ fn wildcard_proof(authority: &[Rr], records: &[Rr], zone: &NameBuf) -> Vec<Rr> {
         .map(|(i, _)| i)
         .take(MAX_PROOF_SIGNATURES)
         .collect();
-    let signed = |r: &Rr| {
-        signatures
-            .iter()
-            .any(|&i| authority[i].name == r.name && authority[i].covered() == Some(r.rtype))
-    };
-    authority
+    // Each NSEC or NSEC3 record set (the records of one owner and type) that has a signature
+    // among `signatures`, with those signatures: (first record, all records, signatures).
+    let mut sets: Vec<(&Rr, Vec<&Rr>, Vec<&Rr>)> = Vec::new();
+    for r in authority
         .iter()
-        .enumerate()
-        .filter(|(i, r)| match r.rtype {
-            rtype::NSEC | rtype::NSEC3 => signed(r),
-            _ => signatures.contains(i),
-        })
-        .map(|(_, r)| r.clone())
-        .take(MAX_PROOF_PER_ANSWER)
+        .filter(|r| matches!(r.rtype, rtype::NSEC | rtype::NSEC3))
+    {
+        if sets
+            .iter()
+            .any(|(head, _, _)| head.name == r.name && head.rtype == r.rtype)
+        {
+            continue;
+        }
+        let sigs: Vec<&Rr> = signatures
+            .iter()
+            .map(|&i| &authority[i])
+            .filter(|s| s.name == r.name && s.covered() == Some(r.rtype))
+            .collect();
+        if sigs.is_empty() {
+            continue; // unsigned: not passed on
+        }
+        let records = authority
+            .iter()
+            .filter(|x| x.name == r.name && x.rtype == r.rtype)
+            .collect();
+        sets.push((r, records, sigs));
+    }
+    // When the cap cuts, a record is kept with a signature of its own or not at all: first each
+    // set with its first signature, in the order of the section, then more signatures while
+    // there is room (ADR-311).
+    let mut room = MAX_PROOF_PER_ANSWER;
+    let mut kept: Vec<(usize, usize)> = Vec::new(); // (set, signatures kept)
+    for (k, (_, records, _)) in sets.iter().enumerate() {
+        let need = records.len() + 1;
+        if need <= room {
+            room -= need;
+            kept.push((k, 1));
+        }
+    }
+    for (k, n) in &mut kept {
+        let spare = sets[*k].2.len().saturating_sub(1).min(room);
+        *n += spare;
+        room -= spare;
+    }
+    kept.iter()
+        .flat_map(|&(k, n)| sets[k].1.iter().chain(sets[k].2.iter().take(n)))
+        .map(|r| (*r).clone())
         .collect()
 }
 
@@ -705,5 +741,59 @@ mod tests {
             5,
             "three records, five of the six signatures: {kept:?}"
         );
+    }
+
+    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — only the first four signers of the wildcard
+    /// signatures of an answer are looked at: the proof signed by the fifth is not kept (a
+    /// legitimate answer has one signer, or two while a zone's keys roll over).
+    #[test]
+    fn dns_012_wildcard_proof_looks_at_four_signers_only() {
+        let owner = "a.b.c.d.example.com";
+        let signers = [
+            owner,
+            "b.c.d.example.com",
+            "c.d.example.com",
+            "d.example.com",
+            "example.com",
+        ];
+        let mut p = answer(owner, 2);
+        p.answer = vec![rr(owner, rtype::A, vec![10, 0, 0, 1])];
+        p.answer
+            .extend(signers.iter().map(|s| rrsig(owner, rtype::A, 2, s)));
+        // A proof signed by the fourth signer (a direct child of it), and one by the fifth.
+        p.authority = vec![
+            rr("h.d.example.com", rtype::NSEC3, vec![1]),
+            rrsig("h.d.example.com", rtype::NSEC3, 3, "d.example.com"),
+            rr("h.example.com", rtype::NSEC3, vec![1]),
+            rrsig("h.example.com", rtype::NSEC3, 3, "example.com"),
+        ];
+        let kept = proof(&p, owner, true);
+        assert_eq!(
+            kept.iter().map(|r| r.name).collect::<Vec<_>>(),
+            vec![n("h.d.example.com"); 2],
+            "{kept:?}"
+        );
+    }
+
+    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — only the first 32 signatures of the authority
+    /// section that could belong to a proof are read: an NSEC3 record whose signature comes after
+    /// thirty-two others is unsigned as far as the recursor goes, and is left out; the same record
+    /// with its signature at the front is kept.
+    #[test]
+    fn dns_012_wildcard_proof_reads_at_most_32_signatures() {
+        let others = || {
+            (0..MAX_PROOF_SIGNATURES)
+                .map(|i| rrsig(&format!("o{i}.example.com"), rtype::NSEC3, 3, "example.com"))
+        };
+        let late = [
+            rr("late.example.com", rtype::NSEC3, vec![1]),
+            rrsig("late.example.com", rtype::NSEC3, 3, "example.com"),
+        ];
+        let mut p = answer("www.example.com", 2);
+        p.authority = others().chain(late.clone()).collect();
+        assert_eq!(proof(&p, "www.example.com", true), none());
+        p.authority = late.into_iter().chain(others()).collect();
+        let kept = proof(&p, "www.example.com", true);
+        assert_eq!(kept.len(), 2, "{kept:?}");
     }
 }
