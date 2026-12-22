@@ -1489,3 +1489,70 @@ async fn dns_012_wildcard_proof_is_capped() {
         .unwrap();
     assert_eq!(res.authority.len(), 8, "{:?}", res.authority);
 }
+
+/// REQ: DNS-011, DNS-012, UPS-012 — negative control for an NSEC proof: an NSEC record with no
+/// signature over it (none at all, or only one over another type at that owner) is left out, so a
+/// server cannot get an unsigned record passed on in the zone's name.
+#[tokio::test]
+async fn dns_012_wildcard_proof_drops_an_nsec_without_a_signature_over_it() {
+    for (what, sigs) in [
+        ("no signature", vec![]),
+        (
+            "a signature over another type",
+            vec![(
+                "a.example.com",
+                rtype::RRSIG,
+                rrsig_rdata(rtype::A, 3, "example.com"),
+            )],
+        ),
+    ] {
+        let (s, _) = tree(|z| {
+            let ex = &mut z[2].1;
+            wildcard_in_example(ex);
+            ex.proof = vec![("a.example.com", rtype::NSEC, proof_rdata())];
+            ex.proof.extend(sigs.clone());
+        })
+        .await;
+        let r = Recursor::new(s);
+        let res = r
+            .resolve(name("www.example.com"), rtype::A, true)
+            .await
+            .unwrap();
+        assert_eq!(res.authority.len(), 0, "{what}: {:?}", res.authority);
+        assert_eq!(addrs(&res), vec![IpAddr::from([10, 0, 0, 1])], "{what}");
+    }
+}
+
+/// REQ: DNS-011, DNS-012, UPS-012 — negative control for an NSEC3 proof: the record that would
+/// be the right one, owned directly below the signer, but without a signature over it, is left
+/// out; the signed record beside it is kept. (The validator above would refuse the answer for the
+/// missing cover; the recursor passes on nothing it cannot tie to a signature.)
+#[tokio::test]
+async fn dns_012_wildcard_proof_drops_the_right_nsec3_without_its_signature() {
+    let (s, _) = tree(|z| {
+        let ex = &mut z[2].1;
+        wildcard_in_example(ex);
+        // The proof of `wildcard_in_example`, minus the signature of its NSEC3 record, then
+        // another NSEC3 record of the zone with its signature.
+        ex.proof = vec![(
+            "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom.example.com",
+            rtype::NSEC3,
+            proof_rdata(),
+        )];
+        ex.proof
+            .extend(nsec3_pair("signedhash.example.com", "example.com"));
+    })
+    .await;
+    let r = Recursor::new(s);
+    let res = r
+        .resolve(name("www.example.com"), rtype::A, true)
+        .await
+        .unwrap();
+    let owner = "signedhash.example.com".to_owned();
+    assert_eq!(
+        types_and_owners(&res.authority),
+        vec![(rtype::NSEC3, owner.clone()), (rtype::RRSIG, owner)],
+        "{:?}",
+        res.authority
+    );
+}
