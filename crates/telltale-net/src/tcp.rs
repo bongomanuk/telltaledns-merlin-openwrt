@@ -140,6 +140,17 @@ pub(crate) fn listen(addr: SocketAddr, interface: Option<&str>) -> io::Result<Tc
     TcpListener::from_std(sock.into())
 }
 
+/// REQ: OPS-009 (ADR-200) — closes a listening socket so that its port is free on return.
+/// Dropping it alone isn't enough while a child that another thread is starting still holds a
+/// copy of the descriptor (until its `exec`, although it is close-on-exec): the socket goes on
+/// listening, and neither the listener that replaces this one nor the previous one can bind.
+/// `shutdown` stops the socket itself, whatever copies of the descriptor there are.
+pub(crate) fn close_listener(listener: TcpListener) {
+    // On an error there is nothing more to do than closing it, which follows.
+    let _ = socket2::SockRef::from(&listener).shutdown(std::net::Shutdown::Both);
+    drop(listener);
+}
+
 /// Runs `f` with this thread's response buffer (never hold it across an `.await`).
 pub(crate) fn with_scratch<R>(f: impl FnOnce(&mut [u8]) -> R) -> R {
     SCRATCH.with(|s| f(&mut s.borrow_mut()[..]))
@@ -248,6 +259,8 @@ async fn accept_loop<H: QueryHandler>(
     }
     // Let in-flight connections notice the stop signal and finish.
     while conns.join_next().await.is_some() {}
+    // After the drain: until then new connections wait in the socket's queue (ADR-200).
+    close_listener(listener);
 }
 
 /// What `open` needs besides the connection itself.
@@ -450,5 +463,36 @@ async fn written<W: AsyncWrite + Unpin>(
             stats.stalled_closed.fetch_add(1, Ordering::Relaxed);
             false
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::os::fd::AsFd as _;
+
+    use super::*;
+
+    /// REQ: OPS-009 (ADR-200) — the port is free once a listener has stopped, even while
+    /// another descriptor still refers to its socket, as one does in a child between the fork
+    /// and the `exec`. The copy is made with `dup`, and kept until the port is bound again.
+    #[tokio::test]
+    async fn ops_009_a_stopped_listener_frees_its_port_while_its_descriptor_is_copied() {
+        let listener = listen("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let copy = listener.as_fd().try_clone_to_owned().unwrap();
+        let handler = Arc::new(|_: &[u8], _: &RequestMeta, _: &mut [u8]| Response::Drop);
+        let (stop, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(accept_loop(
+            listener,
+            TcpConfig::new(addr),
+            handler,
+            stop_rx,
+            Arc::new(TcpStats::default()),
+        ));
+        stop.send(true).unwrap();
+        task.await.unwrap();
+        let again = listen(addr, None);
+        assert!(again.is_ok(), "{again:?}");
+        drop(copy);
     }
 }

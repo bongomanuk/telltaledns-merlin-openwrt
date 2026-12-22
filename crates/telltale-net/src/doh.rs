@@ -653,6 +653,8 @@ async fn accept_tcp_loop<H: QueryHandler>(
         while conns.try_join_next().is_some() {}
     }
     while conns.join_next().await.is_some() {}
+    // REQ: OPS-009 (ADR-200) — the port is free when this returns.
+    crate::tcp::close_listener(listener);
 }
 
 #[cfg(unix)]
@@ -1430,6 +1432,33 @@ mod deadline_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// REQ: OPS-009 (ADR-200) — as for the TCP listener: a stopped DoH listener's port is
+    /// free while a copy of its descriptor is still open, as in a child between fork and `exec`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn ops_009_a_stopped_doh_listener_frees_its_port_while_its_descriptor_is_copied() {
+        use std::os::fd::AsFd as _;
+
+        let listener = crate::tcp::listen("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let copy = listener.as_fd().try_clone_to_owned().unwrap();
+        let handler = Arc::new(|_: &[u8], _: &RequestMeta, _: &mut [u8]| Response::Drop);
+        let (stop, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(accept_tcp_loop(
+            listener,
+            None,
+            Arc::new(DohConfig::plain_tcp(addr)),
+            handler,
+            stop_rx,
+            Arc::new(DohStats::default()),
+        ));
+        stop.send(true).unwrap();
+        task.await.unwrap();
+        let again = crate::tcp::listen(addr, None);
+        assert!(again.is_ok(), "{again:?}");
+        drop(copy);
+    }
 
     #[test]
     fn dns_003_base64url() {
