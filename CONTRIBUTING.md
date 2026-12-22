@@ -99,6 +99,32 @@ The project turns on clippy's pedantic lints, and CI fails on any warning. A few
   [the gates page](https://paimonsoror.github.io/telltaledns/dev-gates.html#generated) lists the
   commands.
 
+### Narrow checks while you work
+
+While you iterate you don't have to run everything above after every commit. From the repository root:
+
+```sh
+make gate-t0       # about 10 seconds, no compile: formatting, the lock file, generated files, docs index, site, trace
+make gate-for      # what your diff against origin/main needs, and why (ARGS="--json" or "--emit-script" for scripts)
+make gate-fast     # the cheap checks first, then the UI's i18n check, the source-scan guards and clippy last
+```
+
+`make gate-for` reads the files you changed (committed since `origin/main`, plus your working tree),
+adds the crates that depend on the ones you touched, the Rust tests that read a file outside their
+crate (a docs page, a preset), and the end-to-end scripts for the area, and prints the required steps,
+the advisory ones and the rule that chose each. The map is `tools/gate/map.toml`; `python3 -I
+tools/gate/test_gate_for.py` (also part of `python3 site/build.py --selftest`) fails when it stops
+describing the repository, so a new crate or directory must be added to it.
+
+Some changes are always the full set: `Cargo.toml` or `Cargo.lock`, the source of a hot-path crate
+or of `telltale-proto`, more than three crates, `spec/01-requirements.md`, `AGENTS.md`, `.github/`,
+the release tooling, and any path the map does not know (`gate-for` says `PLAN: FULL GATE` and why).
+A narrow run can miss what the map does not connect: behaviour across crates, a feature that builds
+alone but not in the whole workspace, a test that fails only under load or on arm64, the real identity
+providers, kind and k3d, the image and its size. **Your pull request is always checked in full by CI**,
+and the maintainer runs the full gate on the integration tree and before every release; narrow
+checks are for your own rounds, never a replacement for either (ADR-313, Proposed).
+
 ### Write it yourself
 
 TelltaleDNS learned from Pi-hole and Technitium by reading their public documentation and data
