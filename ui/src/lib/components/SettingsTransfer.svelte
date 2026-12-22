@@ -47,6 +47,8 @@
     plugin: t('It runs a program or uses a local socket: those are set in the config file only.'),
     hidden: t('It hides an entry of a config file on this node.'),
     invalid: t("It holds a value a file can't carry."),
+    shadowed: t('A config file defines this name and wins, so this entry has no effect. Remove it here; it is not carried over.'),
+    stale_hidden: t('It hides nothing now. Remove it here.'),
   };
   const OUTCOMES = ['add', 'unchanged', 'conflict', 'refused', 'needs_value', 'left_out'] as const;
   const outcomeName: Record<string, string> = {
@@ -64,6 +66,8 @@
   // ---- Export
   let exportKinds = $state(ticks());
   const asked = $derived(KINDS.filter((k) => exportKinds[k]));
+  /** REQ: API-014, OPS-005 (ADR-312) — ask for what differs from the config files (to paste into one), not for a file to import. */
+  let differing = $state(false);
   let exporting = $state(false);
   let exportError = $state<unknown>(null);
   let exported = $state.raw<{ label: string; kinds: string[]; info: Info | null } | null>(null);
@@ -84,9 +88,15 @@
     exported = null;
     const kinds = [...asked];
     try {
-      const r = await api.settingsExport(kinds);
+      const r = await api.settingsExport(kinds, differing);
+      const info = readExport(r.text);
+      // An older node ignores `differing` and answers with the full export: what was asked for is checked in what came back,
+      // before anything is saved.
+      if (differing !== (info?.differing ?? false)) {
+        throw new Error(t('The node answered with the full export, not the one for what differs from the config files (it may be older). Nothing was saved.'));
+      }
       save(r.text, r.name);
-      exported = { label: `${r.name} (${bytes(new Blob([r.text]).size)})`, kinds, info: readExport(r.text) };
+      exported = { label: `${r.name} (${bytes(new Blob([r.text]).size)})`, kinds, info };
     } catch (e) {
       exportError = e;
     } finally {
@@ -287,6 +297,11 @@
       {@render kindBoxes(exportKinds, 'export-kind')}
     </fieldset>
     <p class="muted small">{t('Anomaly mutes name particular devices, so they are in the file only when ticked.')}</p>
+    <label class="check">
+      <input type="checkbox" bind:checked={differing} data-testid="export-differing" />
+      <span>{t('Only what differs from the config files')}</span>
+    </label>
+    <p class="muted small">{t('For pasting into your config file: it is not a file to import, and it has no credentials. This node never writes your config file.')}</p>
     <div class="notice warn small" data-testid="export-privacy">
       <strong>{t('Treat the file like a backup.')}</strong>
       {t("It names your devices with their MAC addresses and client IDs, your local names, addresses and notes. It holds no user names, passwords or header values, but a token that is part of an address's path, or of a DNS stamp, is in it. Keep it private and delete it when it has been used.")}
@@ -314,6 +329,28 @@
             <p class="notice warn small">
               {t("This node was promoted from a replica: the entries it inherited from the cluster's earlier version are not in this file, and nothing names them. Export from a node that made them, or copy them by hand.")}
             </p>
+          {/if}
+          {#if info.differing}
+            <p class="notice small" data-testid="export-differing-note">
+              {t('Delete the [telltale_settings] header of the file and paste its tables into your config file. A table listed below replaces the table of the same name there, so keep your own credential values: the file has none.')}
+            </p>
+            {#if info.overrides.length > 0}
+              <h4>{t('Replaces a table of your config file ({n})', { n: num(info.overrides.length) })}</h4>
+              <div class="table-wrap">
+                <table class="compact" data-testid="export-overrides">
+                  <thead><tr><th>{t('Kind')}</th><th>{t('Name')}</th><th>{t('Differs in')}</th></tr></thead>
+                  <tbody>
+                    {#each info.overrides.slice(0, LIST_MAX) as o, i (i)}
+                      <tr>
+                        <td>{kindName(o.kind)}</td>
+                        <td class="name mono" translate="no">{shown(o.name)}</td>
+                        <td class="name mono small" translate="no">{o.fields.map(shown).join(', ')}</td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              </div>
+            {/if}
           {/if}
           {#if info.left.length > 0}
             <h4>{t('Left out ({n})', { n: num(info.left.length) })}</h4>
