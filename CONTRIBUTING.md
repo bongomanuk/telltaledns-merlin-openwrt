@@ -85,8 +85,8 @@ The project turns on clippy's pedantic lints, and CI fails on any warning. A few
 - **Performance comes first.** Don't add allocation, locking, or I/O to the query path
   ([`spec/02-architecture.md` §3](spec/02-architecture.md#3-threading-and-io-model)) without a
   benchmark that shows it stays within budget. If you change `telltale-proto`, `telltale-net`,
-  `telltale-cache`, `telltale-filter`, `telltale-policy`, or `telltale-telemetry`, run
-  `make bench-smoke` (it needs `dnsperf` and Python 3.10 or later) on `main` and on your branch, on
+  `telltale-cache`, `telltale-filter`, `telltale-policy`, `telltale-telemetry`, or
+  `telltale-upstream`, run `make bench-smoke` (it needs `dnsperf` and Python 3.10 or later) on `main` and on your branch, on
   the same machine. Each run writes a file under `bench/results/`; compare the two with
   `python3 bench/bench.py compare base.json new.json` and put the result in the pull request. CI
   runs the benchmark too, but hosted runners are too noisy to judge speed. See
