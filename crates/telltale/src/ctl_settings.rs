@@ -47,11 +47,10 @@ pub(crate) struct ExportSettingsArgs {
     /// Replace the file when it exists.
     #[arg(long)]
     pub(crate) force: bool,
-    /// Write what DIFFERS from the config files instead (ADR-312): the stored settings the files do
-    /// not have and the ones that replace a file's entry, as tables to paste into your config file
-    /// (the node never writes it). Credentials are never in the file: for each override the command
-    /// says which of the file's values to keep. The file is not one to import. Needs a node that
-    /// knows the option: an older node's answer is refused.
+    /// Write what DIFFERS from the config files instead (ADR-312), as tables to paste into your
+    /// config file (the node never writes it; the file is not one to import). Known credential
+    /// values are left out: the command says which to keep and which to supply. Needs a node that
+    /// knows the option.
     #[arg(long)]
     pub(crate) differing: bool,
 }
@@ -123,8 +122,9 @@ pub(crate) fn summary(output: &Path, bytes: usize, file: &settings_file::Setting
             .map(|r| json!({"kind": r.kind, "name": r.name, "fields": r.fields}))
             .collect::<Vec<_>>(),
     });
-    // REQ: API-014, OPS-005 (ADR-312) — the summary of a file of what differs says so, and for each
-    // override which table of the config file it replaces and which values to keep.
+    // REQ: API-014, OPS-005 (ADR-312) — the summary of a file of what differs says so; for each
+    // override which table it replaces and which values to keep, and for each new entry written
+    // without a value, that the person supplies it.
     if head.differing
         && let Some(o) = summary.as_object_mut()
     {
@@ -138,6 +138,10 @@ pub(crate) fn summary(output: &Path, bytes: usize, file: &settings_file::Setting
                     .map(|(x, said)| json!({"kind": x.kind, "name": x.name, "fields": x.fields, "says": said}))
                     .collect::<Vec<_>>()
             ),
+        );
+        o.insert(
+            "supply".to_owned(),
+            json!(settings_file::supply_sentences(file)),
         );
     }
     summary
@@ -276,16 +280,13 @@ pub(crate) fn export_text(v: &Value) -> String {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    if !removed.is_empty() {
+    // In a file of what differs the sentences above and below say, for each entry, whether to keep
+    // the file's value or to supply one; the list of fields is for the other file.
+    if !removed.is_empty() && !differing {
         let _ = writeln!(
             out,
-            "User names and passwords in addresses, header values, query values and fragments were taken out of {} entries; {}:",
-            removed.len(),
-            if differing {
-                "keep your own values for them in your config file"
-            } else {
-                "supply them again where they are used"
-            }
+            "User names and passwords in addresses, header values, query values and fragments were taken out of {} entries; supply them again where they are used:",
+            removed.len()
         );
         for r in removed {
             let _ = writeln!(
@@ -303,31 +304,42 @@ pub(crate) fn export_text(v: &Value) -> String {
     out
 }
 
-/// REQ: API-014, OPS-005 (ADR-312) — what a person does with a file of what differs, and for each
-/// entry that replaces one of the config file's what it replaces and which values to keep. The names
-/// are the node's: they reach the terminal without control characters.
+/// REQ: API-014, OPS-005 (ADR-312) — what a person does with a file of what differs: the file's own
+/// words ([`settings_file::HOW`] and the rest), for each entry that replaces one of the config file's
+/// what to keep, and for each new entry written without a value, that it is supplied. The names are
+/// the node's: they reach the terminal without control characters.
 fn write_differing_notes(out: &mut String, v: &Value) {
     use std::fmt::Write as _;
-    out.push_str(
-        "Paste the tables into your config file (telltale.toml) after deleting the [telltale_settings] header; this node never writes that file. `import-settings` refuses this file.\n",
-    );
-    let overrides = v["overrides"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    if !overrides.is_empty() {
-        let _ = writeln!(
-            out,
-            "{} of the entries replace a table of your config file; replace it, do not add a second one:",
-            overrides.len()
-        );
-        for o in overrides {
-            let _ = writeln!(out, "  {}", printable(&s(o, "says")));
+    let _ = writeln!(out, "{}", settings_file::HOW);
+    for (what, key) in [
+        (
+            "Replace a table of your config file; replace it, do not add a second one",
+            "overrides",
+        ),
+        (
+            "New entries written without a value; supply it yourself",
+            "supply",
+        ),
+    ] {
+        let rows = v[key].as_array().map(Vec::as_slice).unwrap_or_default();
+        if !rows.is_empty() {
+            let _ = writeln!(out, "{what} ({}):", rows.len());
+        }
+        for r in rows {
+            let _ = writeln!(
+                out,
+                "  {}",
+                printable(&r.as_str().map_or_else(|| s(r, "says"), str::to_owned))
+            );
         }
     }
-    out.push_str(
-        "A credential is never written to the file, so a table pasted over yours would delete it: keep your own values where it says so. A [[forward]] table is not a table of telltale.toml: write the domain as [[upstream]], [[upstream_group]] and [[route]]. `hidden`, `shadowed` and `stale_hidden` entries are named below and not written (see the file's comments).\n",
-    );
+    for note in [
+        settings_file::CREDENTIALS,
+        settings_file::SAME,
+        settings_file::FORWARD,
+    ] {
+        let _ = writeln!(out, "{note}");
+    }
 }
 
 // ---- import-settings

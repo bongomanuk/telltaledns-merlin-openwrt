@@ -1028,7 +1028,8 @@ async fn api_014_export_differing_never_holds_a_credential() {
         "upstream",
         "corp",
         &json!({"name": "corp", "url": "https://u:SECRET-USER@dns.example/other-query?key=SECRET-KEY",
-            "headers": {"Authorization": "Bearer SECRET-HEADER"}}),
+            "headers": {"Authorization": "Bearer SECRET-HEADER"},
+            "proxy": "socks5://pu:SECRET-PROXY@10.0.0.1:1080"}),
     );
     n.store(
         "list",
@@ -1065,10 +1066,81 @@ async fn api_014_export_differing_never_holds_a_credential() {
         said[0]
     );
     assert!(said[0].contains("Keep YOUR values of"), "{}", said[0]);
+    assert!(said[0].contains("proxy"), "{}", said[0]);
     assert!(out.text.contains(&format!("# - {}", said[0])));
+    // The entries the files do not have are told to be supplied, not kept (the file has no value).
+    let supply = crate::settings_file::supply_sentences(&f);
+    assert_eq!(supply.len(), 2, "{supply:?}");
+    assert!(
+        supply
+            .iter()
+            .all(|s| s.contains("supply the value yourself") && !s.contains("Keep"))
+    );
+    assert!(supply.iter().any(|s| s.contains("[[list]] name = \"ads\"")));
     // A forward is written as the settings file writes it, and the file says what it is for a config file.
     assert_eq!(f.forward.len(), 1);
     assert!(out.text.contains("is not a table of telltale.toml"));
+}
+
+/// REQ: API-014, OPS-005, API-002 (ADR-312; review S5) — a credentialed override, pasted the way the
+/// file says (header deleted, the table replacing the file's), goes through the real loader: the
+/// credential is not in the snippet, the table loads, and what the loader makes of it is what the
+/// docs say (a header whose value was taken out is an EMPTY header, which loads: the person keeps the
+/// file's value, as the override's sentence says). A `[[forward]]` table is refused by the loader.
+#[tokio::test]
+async fn api_014_export_differing_credentialed_override_goes_through_the_loader() {
+    let n = Node::on_disk(FILES);
+    n.store(
+        "upstream",
+        "corp",
+        &json!({"name": "corp", "url": "https://u:SECRET-USER@dns.example/other-query?key=SECRET-KEY",
+            "headers": {"Authorization": "Bearer SECRET-HEADER"},
+            "proxy": "socks5://pu:SECRET-PROXY@10.0.0.1:1080"}),
+    );
+    let out = n.differing(&["upstream"]).unwrap();
+    assert_eq!(out.overrides, 1, "{}", out.text);
+    assert!(!out.text.contains("SECRET"), "{}", out.text);
+    let mut snippet: toml::Table = out.text.parse().unwrap();
+    snippet.remove("telltale_settings");
+    let corp = snippet["upstream"][0].clone();
+    assert_eq!(
+        corp["headers"]["Authorization"].as_str(),
+        Some(""),
+        "{corp}"
+    );
+    // Replace the file's table of that name.
+    let mut merged: toml::Table = FILES.parse().unwrap();
+    let mine = merged["upstream"].as_array_mut().unwrap();
+    let slot = mine
+        .iter_mut()
+        .find(|m| m.get("name").and_then(toml::Value::as_str) == Some("corp"))
+        .unwrap();
+    *slot = corp;
+    let merged_text = toml::to_string(&merged).unwrap();
+    let loaded = telltale_config::Loader::new()
+        .toml_str("merged.toml", &merged_text)
+        .env(Vec::<(String, String)>::new())
+        .load()
+        .map_err(|e| format!("{e:?}"))
+        .unwrap_or_else(|e| panic!("the pasted table does not load: {e}\n{merged_text}"));
+    let up = loaded
+        .config
+        .upstream
+        .iter()
+        .find(|u| u.name.as_str() == "corp")
+        .unwrap();
+    assert_eq!(up.url.as_str(), "https://dns.example/other-query?key=");
+    assert!(up.headers.values().all(|v| v.as_str().is_empty()));
+    assert!(!merged_text.contains("SECRET"));
+    // A pasted `[[forward]]` is refused by the loader, loudly: it is not a table of telltale.toml.
+    let refused = telltale_config::Loader::new()
+        .toml_str(
+            "forward.toml",
+            "[[forward]]\ndomain = \"corp.example\"\nservers = [\"udp://10.0.0.53\"]\n",
+        )
+        .env(Vec::<(String, String)>::new())
+        .load();
+    assert!(refused.is_err());
 }
 
 /// REQ: API-014, OPS-005 (ADR-312, ADR-287) — where the node does not apply its stored settings the

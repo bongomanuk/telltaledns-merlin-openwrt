@@ -51,7 +51,7 @@ pub(super) fn base() -> Config {
     c
 }
 
-fn set<T>(name: &str, v: serde_json::Value) -> (String, Ovr<T>)
+pub(super) fn set<T>(name: &str, v: serde_json::Value) -> (String, Ovr<T>)
 where
     T: DeserializeOwned,
 {

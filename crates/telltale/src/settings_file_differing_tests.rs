@@ -7,15 +7,27 @@ use serde::Deserialize;
 use serde_json::json;
 use telltale_config::Config;
 
-use super::tests::{NOW, base, input, stored, t};
+use super::tests::{NOW, base, input, set, stored, t};
 use super::*;
 
 fn classes(rows: &[(&str, &str, Class)]) -> Classes {
-    Classes(
-        rows.iter()
-            .map(|(k, n, c)| (((*k).to_owned(), (*n).to_owned()), c.clone()))
-            .collect(),
-    )
+    let mut by: Vec<(String, String, Class)> = rows
+        .iter()
+        .map(|(k, n, c)| ((*k).to_owned(), (*n).to_owned(), c.clone()))
+        .collect();
+    by.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    Classes(by)
+}
+
+/// `c` with `kind`/`name` as `class` (a row that was there is replaced).
+fn with(c: &Classes, kind: &str, name: &str, class: Class) -> Classes {
+    let mut rows: Vec<(&str, &str, Class)> =
+        c.0.iter()
+            .filter(|(k, n, _)| !(k == kind && n == name))
+            .map(|(k, n, c)| (k.as_str(), n.as_str(), c.clone()))
+            .collect();
+    rows.push((kind, name, class));
+    classes(&rows)
 }
 
 /// The comparison's answer for the shared fixture: what each stored entry stands as against `base()`.
@@ -126,8 +138,7 @@ fn api_014_differing_writes_added_and_override_not_same() {
 fn api_014_differing_names_hidden_shadowed_and_stale_hidden() {
     let mut e = stored();
     e.upstreams.push(("ghost".into(), Ovr::Hidden));
-    let mut c = fixture_classes();
-    c.0.insert(("upstream".into(), "ghost".into()), Class::StaleHidden);
+    let c = with(&fixture_classes(), "upstream", "ghost", Class::StaleHidden);
     let f = differing_of(&e, &c);
     assert!(has_left(&f, "upstream", "file-hidden", Reason::Hidden));
     assert!(has_left(&f, "upstream", "ghost", Reason::StaleHidden));
@@ -168,10 +179,11 @@ fn api_014_differing_names_hidden_shadowed_and_stale_hidden() {
 /// not named as one: it replaces nothing.
 #[test]
 fn api_014_differing_leaves_out_what_a_file_cannot_carry() {
-    let mut c = fixture_classes();
     // An override that names a path: left out as `path`, so no replacement is promised.
-    c.0.insert(
-        ("upstream".into(), "with-ca".into()),
+    let c = with(
+        &fixture_classes(),
+        "upstream",
+        "with-ca",
         Class::Override(vec!["tls_ca".into()]),
     );
     let f = differing_of(&stored(), &c);
@@ -368,4 +380,166 @@ fn api_014_differing_names_an_entry_the_comparison_does_not_know() {
     let f = differing_of(&stored(), &Classes::default());
     assert_eq!(f.upstream.len(), 0);
     assert!(has_left(&f, "upstream", "quad", Reason::Invalid));
+}
+
+/// REQ: API-014, OPS-005 (ADR-312; review S1) — an entry the config file does not have is written
+/// without the value and the person is told to SUPPLY it (there is nothing of the file's to keep);
+/// "keep" is said only of an override of a file's table.
+#[test]
+fn api_014_differing_says_supply_for_an_added_entry_and_keep_for_an_override() {
+    let f = differing();
+    let text = render(&f).unwrap();
+    let supply = supply_sentences(&f);
+    assert_eq!(
+        supply,
+        [
+            "[[list]] name = \"ads\" is new (your file has no such table) and was written without url: supply the value yourself.",
+            "[[forward]] domain = \"corp.example\" is new (your file has no such table) and was written without servers[1]: supply the value yourself.",
+        ]
+    );
+    for s in &supply {
+        assert!(!s.contains("Keep") && !s.contains("keep"), "{s}");
+        assert!(text.contains(&format!("# - {s}\n")), "{text}");
+    }
+    // The override of a file's table keeps the file's values, and is not asked to be supplied.
+    let keep = override_sentences(&f);
+    assert!(
+        keep[0].contains("Keep YOUR values of") && !keep[0].contains("supply"),
+        "{}",
+        keep[0]
+    );
+    assert!(supply.iter().all(|s| !s.contains("corp-dns")));
+    // The old wording, which told a person to keep values the file never had, is gone.
+    assert!(!text.contains("keep your own values where the notes below say so"));
+    // No entry without a removed value gets a sentence of either kind.
+    assert!(supply.iter().all(|s| !s.contains("\"quad\"")));
+}
+
+/// REQ: API-014, OPS-005 (ADR-312; review S2, S4) — the file does not claim to hold no credential: it
+/// says which values are left out, that a token in an address path and a DNS stamp are written (and
+/// they are), that the file is to be reviewed before it goes into Git, and that a credential-only
+/// difference reads as the same.
+#[test]
+fn api_014_differing_says_what_is_left_out_and_what_is_written() {
+    let mut e = Entries::default();
+    e.upstreams.push(set(
+        "pathtok",
+        json!({"name": "pathtok", "url": "https://dns.example/dns-query/PATH-TOKEN-77"}),
+    ));
+    e.upstreams.push(set(
+        "stamp",
+        json!({"name": "stamp", "url": "tls://10.0.0.8", "relay": "sdns://AgcAAAAAAAAABzEuMS4xLjE"}),
+    ));
+    let c = classes(&[
+        ("upstream", "pathtok", Class::Added),
+        ("upstream", "stamp", Class::Added),
+    ]);
+    let text = render(&differing_of(&e, &c)).unwrap();
+    // What the file says it writes, it writes.
+    assert!(text.contains("PATH-TOKEN-77"), "{text}");
+    assert!(text.contains("sdns://AgcAAAAAAAAABzEuMS4xLjE"), "{text}");
+    assert!(
+        CREDENTIALS.contains("path")
+            && CREDENTIALS.contains("sdns://")
+            && CREDENTIALS.contains("ARE written"),
+        "{CREDENTIALS}"
+    );
+    assert!(CREDENTIALS.contains("commit it to Git"));
+    for words in [CREDENTIALS, SAME, HOW, FORWARD] {
+        assert!(text.contains(&format!("# {words}\n")), "{words}");
+    }
+    assert!(SAME.contains("only in a credential") && SAME.contains("reads as the same"));
+    // The over-claim of the first version is gone, in the file's notes and in the sentences.
+    assert!(!text.contains("Credentials are never written"), "{text}");
+    assert!(!text.contains("no credentials"), "{text}");
+}
+
+/// A stored upstream or list whose `carrier` field holds [`PROBE`], in the shapes the field takes.
+const PROBE: &str = "PROBE-9f3c21";
+
+fn carrier_row(kind: &str, carrier: &str) -> serde_json::Value {
+    match (kind, carrier) {
+        ("upstream", "url") => {
+            json!({"name": "c", "url": format!("https://u:{PROBE}@h.example/p?k={PROBE}#{PROBE}")})
+        }
+        ("upstream", "proxy") => {
+            json!({"name": "c", "url": "tls://10.0.0.9", "proxy": format!("socks5://u:{PROBE}@10.0.0.1:1080")})
+        }
+        ("upstream", "relay") => {
+            json!({"name": "c", "url": "tls://10.0.0.9", "relay": format!("https://u:{PROBE}@relay.example:8443/x?k={PROBE}")})
+        }
+        ("upstream", "headers") => {
+            json!({"name": "c", "url": "https://h.example/dns-query", "headers": {"X-Key": PROBE}})
+        }
+        ("upstream", "args") => json!({"name": "c", "url": "tls://10.0.0.9", "args": [PROBE]}),
+        ("list", "url") => {
+            json!({"name": "c", "url": format!("https://u:{PROBE}@lists.example/a.txt?t={PROBE}#{PROBE}")})
+        }
+        // A new field of an upstream or a list that holds a credential: the export has to take it out
+        // (`strip_upstream`, `strip_list`) and a probe for it belongs here, or this fails.
+        (kind, other) => panic!(
+            "`{kind}.{other}` is a carrier of a credential (secret_fields) and the export of what differs has no probe for it: take it out in strip_upstream/strip_list and add it here"
+        ),
+    }
+}
+
+/// REQ: API-014, OPS-005, API-002 (ADR-312, ADR-261; review S5) — the export takes out every field
+/// `secret_fields` calls a carrier of a credential, for an added entry and for an override alike
+/// (proxy, relay and header values included). A field added to `UPSTREAM_CARRIERS` or
+/// `LIST_CARRIERS` has no probe above and fails here until the export handles it.
+#[test]
+fn api_014_differing_takes_out_every_carrier_secret_fields_names() {
+    let sets: [(&str, &[&str]); 2] = [
+        ("upstream", &telltale_api::secret_fields::UPSTREAM_CARRIERS),
+        ("list", &telltale_api::secret_fields::LIST_CARRIERS),
+    ];
+    for (kind, carriers) in sets {
+        for carrier in carriers {
+            for class in [Class::Added, Class::Override(vec![(*carrier).to_owned()])] {
+                let mut e = Entries::default();
+                let row = carrier_row(kind, carrier);
+                if kind == "upstream" {
+                    e.upstreams.push(set("c", row));
+                } else {
+                    e.lists.push(set("c", row));
+                }
+                let kind_enum = Kind::from_name(kind).unwrap();
+                let c = classes(&[(kind, "c", class.clone())]);
+                let f = build_in(
+                    &input(&e, &Config::default(), &[kind_enum]),
+                    Mode::Differing(&c),
+                );
+                let text = render(&f).unwrap();
+                assert!(
+                    !text.contains(PROBE),
+                    "{kind}.{carrier} ({class:?}) is written with its credential:\n{text}"
+                );
+                if *carrier == "args" {
+                    // Arguments of a program upstream: the entry is a plugin, written nowhere.
+                    assert!(has_left(&f, "upstream", "c", Reason::Plugin), "{text}");
+                } else {
+                    // Written, and the field is named as one the credential was taken out of (the test
+                    // is not vacuous: an entry left out whole would pass the check above).
+                    assert_eq!(
+                        f.upstream.len() + f.list.len(),
+                        1,
+                        "{kind}.{carrier}: {text}"
+                    );
+                    let said =
+                        f.telltale_settings.values_removed.iter().any(|r| {
+                            r.name == "c" && r.fields.iter().any(|x| x.starts_with(carrier))
+                        });
+                    assert!(said, "{kind}.{carrier} is not in values_removed: {text}");
+                    // An override says to keep the file's value of that very field.
+                    if matches!(class, Class::Override(_)) {
+                        let keep = override_sentences(&f).join("\n");
+                        assert!(
+                            keep.contains("Keep YOUR values of") && keep.contains(*carrier),
+                            "{keep}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

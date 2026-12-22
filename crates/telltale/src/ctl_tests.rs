@@ -2099,12 +2099,25 @@ async fn api_014_ctl_export_settings_differing_writes_a_snippet_and_import_refus
     );
     assert!(
         said.contains("what differs from your config files")
-            && said.contains("Paste the tables into your config file")
-            && said.contains("import-settings` refuses this file"),
+            && said.contains("PASTING INTO your config file")
+            && said.contains("an import refuses it"),
         "{said}"
     );
     assert!(said.contains("upstream ghost: stale_hidden"), "{said}");
-    assert!(said.contains("keep your own values"), "{said}");
+    // The list is new (no file has it): the command says to supply the value, not to keep one, and
+    // does not say that no credential is written.
+    assert!(
+        said.contains("[[list]] name = \"ads\" is new (your file has no such table) and was written without url: supply the value yourself."),
+        "{said}"
+    );
+    assert!(!said.contains("keep your own values"), "{said}");
+    assert!(!said.contains("A credential is never written"), "{said}");
+    for note in [
+        crate::settings_file::CREDENTIALS,
+        crate::settings_file::SAME,
+    ] {
+        assert!(said.contains(note), "{note}\n{said}");
+    }
     // The summary as JSON says so too.
     let json_said = run(
         &base,
@@ -2153,17 +2166,26 @@ fn api_014_ctl_export_settings_differing_summary_says_what_each_override_replace
         name: "cor\u{1b}p".into(),
         fields: vec!["url".into(), "headers".into()],
     }];
-    head.values_removed = vec![ValuesRemoved {
-        kind: "upstream".into(),
-        name: "cor\u{1b}p".into(),
-        fields: vec!["headers.Authorization".into()],
-    }];
+    head.values_removed = vec![
+        ValuesRemoved {
+            kind: "upstream".into(),
+            name: "cor\u{1b}p".into(),
+            fields: vec!["headers.Authorization".into()],
+        },
+        ValuesRemoved {
+            kind: "list".into(),
+            name: "new-list".into(),
+            fields: vec!["url".into()],
+        },
+    ];
     let _: &SettingsFile = &file;
     let v = settings::summary(std::path::Path::new("o.toml"), 10, &file);
     let text = settings::export_text(&v);
     assert_eq!(v["differing"], true);
     assert!(
-        text.contains("1 of the entries replace a table of your config file"),
+        text.contains(
+            "Replace a table of your config file; replace it, do not add a second one (1):"
+        ),
         "{text}"
     );
     assert!(
@@ -2174,5 +2196,12 @@ fn api_014_ctl_export_settings_differing_summary_says_what_each_override_replace
         text.contains("Keep YOUR values of headers.Authorization"),
         "{text}"
     );
+    // An entry the file does not have is told to be supplied, in words of its own.
+    assert!(
+        text.contains("New entries written without a value; supply it yourself (1):")
+            && text.contains("[[list]] name = \"new-list\" is new (your file has no such table) and was written without url: supply the value yourself."),
+        "{text}"
+    );
+    assert_eq!(text.matches("Keep YOUR values").count(), 1, "{text}");
     assert!(!text.contains('\u{1b}'), "{text:?}");
 }

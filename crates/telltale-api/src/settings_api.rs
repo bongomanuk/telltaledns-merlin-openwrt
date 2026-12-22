@@ -65,11 +65,9 @@ pub(crate) struct ExportQuery {
     /// `group`, `client`, `record`, `forward`, `rule`, `anomaly_mute`. Default: all but
     /// `anomaly_mute` (mutes are about particular devices and travel only when named).
     pub kinds: Option<String>,
-    /// `true` writes what DIFFERS from the config files instead (ADR-312): the entries the files do
-    /// not have and the entries that replace a file's, as tables to paste into a config file. The
-    /// answer's header says `differing = true`: a client that asks for this must check that it does,
-    /// because a server that does not know the parameter ignores it and answers with the plain
-    /// export. Default `false`.
+    /// `true` writes what DIFFERS from the config files instead (ADR-312), to paste into one. The
+    /// header says `differing = true`; a client must check it, as an older server ignores this
+    /// parameter and answers with the plain export. Default `false`.
     pub differing: Option<bool>,
 }
 
@@ -96,18 +94,13 @@ pub(crate) struct ExportQuery {
 /// operator role, and no restriction to a group); audited as `settings.export` (counts only).
 /// Changes nothing.
 ///
-/// With `differing=true` (ADR-312) it writes, instead, what the stored settings DIFFER in from the
-/// config files, for a person to paste into one (the node never writes a config file): the entries
-/// the files do not have and the entries that replace a file's, in the same tables, with the header
-/// saying `differing = true`, the entries that replace one in `overrides` (with the fields that
-/// differ), and, as comments, for each of them which table of the file it replaces and which values
-/// to keep from the file, because a credential is never written. Entries a file hides, and stored
-/// entries a file wins over, are named under `left_out` and not written. It is not a file to import
-/// (an import refuses it). It uses the comparison's classification and takes its one place (`503`
-/// with `Retry-After` while another comparison runs); it answers `409` where the comparison says
-/// `applied: false` and where a stored setting replaces an entry of an inherited cluster version.
-/// A server that does not know `differing` ignores it and answers with the plain export: a client
-/// must check for `differing = true` in the header.
+/// With `differing=true` (ADR-312) it writes what the stored settings DIFFER in from the config
+/// files, to paste into one (the node never writes it): the entries the files lack, and those that
+/// replace a file's (`overrides` in the header, each with a comment saying what to keep). It is not
+/// a file to import. It takes the comparison's one place (`503` with `Retry-After` while another
+/// runs) and answers `409` where the comparison says `applied: false` or a row differs from an
+/// inherited cluster version. A server that does not know it answers with the plain export: check
+/// for `differing = true`.
 #[utoipa::path(get, path = "/api/v1/settings/export", tag = "config",
     params(ExportQuery),
     responses(
@@ -115,8 +108,8 @@ pub(crate) struct ExportQuery {
             description = "The settings file, as an attachment."),
         (status = 400, body = Problem, description = "A kind that isn't in the settings file (`invalid_parameter`; the answer names the kinds there are, or says the kind is not in the file yet or never)."),
         (status = 403, body = Problem, description = "Not an operator, or an agent token that lacks `config:read` or is restricted to a group."),
-        (status = 409, body = Problem, description = "This node is a cluster replica: export on the primary, which the answer names (`conflict`). With `differing=true` also: the node does not apply its stored settings now (the answer says why), or a stored setting differs from the cluster version this node inherited rather than from a config file."),
-        (status = 503, body = Problem, description = "Exporting isn't available on this node (`unavailable`), or, with `differing=true`, another comparison or export of what differs is running on this node (with `Retry-After`)."),
+        (status = 409, body = Problem, description = "This node is a cluster replica: export on the primary, which the answer names (`conflict`). With `differing=true` also: the stored settings are not applied now, or differ from an inherited cluster version."),
+        (status = 503, body = Problem, description = "Exporting isn't available on this node (`unavailable`), or, with `differing=true`, another comparison is running (with `Retry-After`)."),
     ))]
 pub(crate) async fn settings_export(
     State((backend, auth)): State<Ctx>,

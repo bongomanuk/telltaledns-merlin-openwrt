@@ -361,6 +361,12 @@ pub(crate) fn ms(us: u64) -> f64 {
     (us as f64 / 10.0).round() / 100.0
 }
 
+/// When a settings file was made: RFC 3339 to the second, not to the millisecond.
+fn settings_file_stamp(now: u64) -> String {
+    let full = telltale_api::time::format_us(now.saturating_mul(1_000_000));
+    format!("{}Z", full.get(..19).unwrap_or(&full))
+}
+
 fn mapped(ip: IpAddr) -> [u8; 16] {
     match ip {
         IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
@@ -2207,11 +2213,7 @@ impl Backend for ApiBackend {
         let stored = crate::managed::entries(auth.state());
         let base = write_base(&self.src);
         let now = self.now_unix_seconds();
-        // RFC 3339 to the second: the file says when it was made, not to the millisecond.
-        let created = {
-            let full = telltale_api::time::format_us(now.saturating_mul(1_000_000));
-            format!("{}Z", full.get(..19).unwrap_or(&full))
-        };
+        let created = settings_file_stamp(now);
         let file = crate::settings_file::build(&crate::settings_file::Input {
             entries: &stored,
             base: &base.base,
@@ -2294,10 +2296,7 @@ impl Backend for ApiBackend {
             .hint("Ask only for kinds without such entries (`kinds`), or change them in the cluster's own configuration."));
         }
         let now = self.now_unix_seconds();
-        let created = {
-            let full = telltale_api::time::format_us(now.saturating_mul(1_000_000));
-            format!("{}Z", full.get(..19).unwrap_or(&full))
-        };
+        let created = settings_file_stamp(now);
         let classes = crate::settings_file::Classes::from_diff(&run.answer.entries);
         let file = crate::settings_file::build_in(
             &crate::settings_file::Input {
