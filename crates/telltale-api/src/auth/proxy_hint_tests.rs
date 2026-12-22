@@ -54,6 +54,12 @@ impl tracing::Subscriber for Lines {
 
 /// Runs `body` with the subscriber installed on this thread; returns its result and what was logged.
 fn said<T>(body: impl FnOnce() -> T) -> (T, Vec<(tracing::Level, String)>) {
+    // Two subscribers that want nothing, kept for good: with only one subscriber, `tracing` asks
+    // the thread that reaches a line first whether it is wanted and keeps the answer for every
+    // thread, so a test with no subscriber could hide the line from this one.
+    static TWO: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
+    let none = || tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    TWO.get_or_init(|| [none(), none()]);
     let lines = Lines::default();
     let out = tracing::subscriber::with_default(lines.clone(), body);
     let seen = lines.0.lock().map(|v| v.clone()).unwrap_or_default();

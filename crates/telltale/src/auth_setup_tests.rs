@@ -138,7 +138,7 @@ fn start_up_saying(c: &Config, needle: &str) -> (Vec<(tracing::Level, String)>, 
     use tracing_subscriber::layer::SubscriberExt as _;
     let seen = Seen::default();
     let sub = tracing_subscriber::registry().with(seen.clone());
-    let auth = tracing::subscriber::with_default(sub, || open(c).unwrap());
+    let auth = crate::test_log::with_default(sub, || open(c).unwrap());
     drop(auth);
     let all = seen.0.lock().unwrap().clone();
     let provider_failed = all.iter().any(|(_, l)| l.contains("OIDC sign-in disabled"));

@@ -508,7 +508,7 @@ async fn ups_011_a_forward_to_a_plugin_is_refused() {
 async fn ups_011_a_check_never_starts_a_plugin() {
     let n = Node::new(telltale_config::Config::default());
     let seen = Seen::default();
-    let _guard = tracing::subscriber::set_default(seen.subscriber());
+    let _guard = crate::test_log::set_default(seen.subscriber());
     for (who, creds) in [
         ("admin token", &n.admin),
         ("admin session", &n.admin_session),
@@ -662,8 +662,7 @@ async fn ups_011_stored_plugin_entries_are_left_out_of_the_merge() {
     let n = node_with_stored_plugins();
     let file = n.src.file_config.load_full();
     let seen = Seen::default();
-    let cfg =
-        tracing::subscriber::with_default(seen.subscriber(), || crate::managed::effective(&file));
+    let cfg = crate::test_log::with_default(seen.subscriber(), || crate::managed::effective(&file));
     let url = |name: &str| {
         cfg.upstream
             .iter()
@@ -725,8 +724,7 @@ async fn ups_011_stored_plugin_entries_are_left_out_of_the_merge() {
     );
     // Built again with nothing changed: no new warning.
     let again = Seen::default();
-    let _ =
-        tracing::subscriber::with_default(again.subscriber(), || crate::managed::effective(&file));
+    let _ = crate::test_log::with_default(again.subscriber(), || crate::managed::effective(&file));
     assert!(
         again.warnings().is_empty(),
         "logged once per change, not at every rebuild: {:?}",
@@ -808,8 +806,7 @@ async fn node_with_api_entries() -> Node {
 fn effective_of(n: &Node) -> (telltale_config::Config, Seen) {
     let file = n.src.file_config.load_full();
     let seen = Seen::default();
-    let cfg =
-        tracing::subscriber::with_default(seen.subscriber(), || crate::managed::effective(&file));
+    let cfg = crate::test_log::with_default(seen.subscriber(), || crate::managed::effective(&file));
     (cfg, seen)
 }
 

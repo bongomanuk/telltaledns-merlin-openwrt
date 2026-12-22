@@ -169,7 +169,7 @@ mod tests {
             }
         }
         let seen = Seen::default();
-        tracing::subscriber::with_default(tracing_subscriber::registry().with(seen.clone()), f);
+        crate::test_log::with_default(tracing_subscriber::registry().with(seen.clone()), f);
         seen.0.lock().map(|v| v.clone()).unwrap_or_default()
     }
 

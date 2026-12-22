@@ -147,7 +147,7 @@ fn obs_041_damaged_and_refused_sets_are_counted_and_logged_once_a_minute() {
     }
     let count_warnings = |f: &dyn Fn()| -> usize {
         let seen = Warnings::default();
-        tracing::subscriber::with_default(tracing_subscriber::registry().with(seen.clone()), f);
+        crate::test_log::with_default(tracing_subscriber::registry().with(seen.clone()), f);
         seen.0.lock().map_or(0, |n| *n)
     };
 
@@ -210,7 +210,7 @@ fn obs_041_invalid_peer_client_sets_are_counted_by_node_and_logged_once() {
     }
     let e = RollupErrors::new();
     let seen = Warnings::default();
-    tracing::subscriber::with_default(tracing_subscriber::registry().with(seen.clone()), || {
+    crate::test_log::with_default(tracing_subscriber::registry().with(seen.clone()), || {
         e.record_invalid_peer_sets("beta", 2);
         e.record_invalid_peer_sets("beta", 3);
         e.record_invalid_peer_sets("gamma", 1);

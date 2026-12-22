@@ -2390,7 +2390,7 @@ mod tests {
         use tracing_subscriber::layer::SubscriberExt as _;
         let seen = Seen::default();
         let sub = tracing_subscriber::registry().with(seen.clone());
-        let out = tracing::subscriber::with_default(sub, body);
+        let out = crate::test_log::with_default(sub, body);
         let lines = seen.0.lock().map(|v| v.clone()).unwrap_or_default();
         (out, lines)
     }
