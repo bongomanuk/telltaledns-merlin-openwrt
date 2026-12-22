@@ -7075,7 +7075,7 @@ REQ: DNS-002, DNS-003, DNS-004, FLT-004, UPS-001, CLU-001, NFR-005.
 
 REQ: OBS-005, OPS-005, CLU-004, NFR-001.
 
-## ADR-311 — The built-in recursor passes on the NSEC or NSEC3 proof of a wildcard-expanded positive answer (Proposed)
+## ADR-312 — The built-in recursor passes on the NSEC or NSEC3 proof of a wildcard-expanded positive answer (Proposed)
 
 **Context:** DNS-011, DNS-012, UPS-012, GitHub issue #247. With `recursive://` and `[dnssec] mode = "validate"`, a name that a signed wildcard serves (`nsfw.oisd.nl A`, answered from `*.oisd.nl`) fails with SERVFAIL and extended error 6, while the same name validates through a forwarder. The cause is in the recursor: for a positive answer it keeps the records of the CNAME chain and the final record set with their signatures, and nothing of the answer's authority section (`Outcome::Answer` has no authority field; `lookup` returns `authority: Vec::new()`). A record set made from a wildcard has a signature whose labels field is below the owner's label count; the validator (the validation library and our wildcard rule, ADR-188, ADR-195) then needs the NSEC or NSEC3 record in the authority section that shows the name itself does not exist (RFC 4035 section 5.3.4, RFC 5155 section 8.8), and refuses the answer as bogus without it. Failing closed there is right; the proof was thrown away before the validator saw it. The module comment of `telltale-recursor` said the opposite ("NSEC/NSEC3 proofs are passed through"), which was true for NODATA and NXDOMAIN answers only (spec gap; AGENTS.md rule 3). Forwarders pass the section through, and the offline DNSSEC tests (a forwarder-shaped fake) could not see the difference.
 

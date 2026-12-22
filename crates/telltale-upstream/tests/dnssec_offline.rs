@@ -1582,7 +1582,7 @@ async fn setup_zone(
     setup_zone_via(anchor, z, false).await
 }
 
-/// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — as [`setup_zone`], with the fake root behind the
+/// REQ: DNS-011, DNS-012, UPS-012 (ADR-312) — as [`setup_zone`], with the fake root behind the
 /// built-in recursor (`recursive://`) when `recursive`: the recursor's roots are the fake, asked
 /// for each name in full (no QNAME minimization: the fake answers every name itself, without
 /// referrals), so the validator sees what the recursor makes of the fake's answers.
@@ -6894,7 +6894,7 @@ async fn dns_011_offline_a_servfail_with_an_soa_starts_no_proof() {
     );
 }
 
-/// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — wildcard answers through the built-in recursor
+/// REQ: DNS-011, DNS-012, UPS-012 (ADR-312) — wildcard answers through the built-in recursor
 /// (`recursive://`) are secure, with AD, as through a forwarder: the recursor passes on the proof
 /// of a wildcard-expanded answer (the NSEC that shows the next closer name doesn't exist, or the
 /// zone's NSEC3 record covering it), which the validator above needs. Both kinds of zone
@@ -6939,7 +6939,7 @@ async fn dns_011_offline_recursive_upstream_wildcard_answers_are_secure() {
     assert_eq!(got, want, "through the recursor as through a forwarder");
 }
 
-/// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — what the recursor passes on is only ever checked by
+/// REQ: DNS-011, DNS-012, UPS-012 (ADR-312) — what the recursor passes on is only ever checked by
 /// the validator above, so a proof that isn't one stays bogus (EDE 6, over two questions, nothing
 /// counted secure or insecure) through the recursor too: a wildcard's answer without its NSEC or
 /// NSEC3 record, with another name's NSEC, or with an NSEC3 record that doesn't cover its next

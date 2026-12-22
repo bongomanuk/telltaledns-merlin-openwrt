@@ -31,7 +31,7 @@
 //! the DS set of a signed delegation asked for as a DS question, and the SOA, NSEC and NSEC3
 //! records of a NODATA or NXDOMAIN answer (in the answering zone's bailiwick), so the validator
 //! above (DNS-011) checks the chain from the root's trust anchor. A positive answer carries no
-//! authority records, with one exception (ADR-311): when it was made from a wildcard (its
+//! authority records, with one exception (ADR-312): when it was made from a wildcard (its
 //! signature has fewer labels than the name), the zone's NSEC or NSEC3 records that show the name
 //! itself doesn't exist, and their signatures, are passed through too, as the validator refuses
 //! such an answer without them. Nothing else of the authority section of a positive answer, nor
@@ -535,7 +535,7 @@ impl Recursor {
     ) -> Boxed<'a, Result<Resolved, Error>> {
         Box::pin(async move {
             let mut answer: Vec<Rr> = Vec::new();
-            // REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — wildcard proofs from each answer of a
+            // REQ: DNS-011, DNS-012, UPS-012 (ADR-312) — wildcard proofs from each answer of a
             // CNAME chain.
             let mut proof: Vec<Rr> = Vec::new();
             let mut current = name;
@@ -926,7 +926,7 @@ impl Recursor {
     }
 }
 
-/// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — adds the proof records of one answer to those of the
+/// REQ: DNS-011, DNS-012, UPS-012 (ADR-312) — adds the proof records of one answer to those of the
 /// lookup: each once, and no more than [`msg::MAX_PROOF`] (what is left out makes the validator
 /// refuse the answer).
 fn keep_proof(all: &mut Vec<Rr>, more: Vec<Rr>) {
@@ -983,7 +983,7 @@ mod tests {
         assert_eq!(suffix(&n, 9), n);
     }
 
-    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — the proof records of a CNAME chain's answers are
+    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-312) — the proof records of a CNAME chain's answers are
     /// kept once each, and no more than the cap.
     #[test]
     fn dns_012_proof_of_a_chain_is_deduplicated_and_capped() {

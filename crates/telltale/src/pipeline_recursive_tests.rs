@@ -322,7 +322,7 @@ fn wildcard_answer(query: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// REQ: DNS-011, DNS-012, UPS-012, DNS-006 (ADR-311, review nit N6) — a wildcard-expanded answer
+/// REQ: DNS-011, DNS-012, UPS-012, DNS-006 (ADR-312, review nit N6) — a wildcard-expanded answer
 /// that a DO client got through a `recursive://` member comes with the zone's proof (the NSEC3
 /// record and its signature, in the authority section), and the same question asked again is
 /// answered at once from the cache, with the same address and the same proof, without a second

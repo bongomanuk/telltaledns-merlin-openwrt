@@ -90,14 +90,14 @@ impl Rr {
 /// inception, key tag (RFC 4034 section 3.1); the signer's name follows.
 const RRSIG_FIXED: usize = 18;
 
-/// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — the most proof records kept from one server's answer.
+/// REQ: DNS-011, DNS-012, UPS-012 (ADR-312) — the most proof records kept from one server's answer.
 /// A wildcard's proof is one or two NSEC or NSEC3 records and their signatures; more is a server
 /// sending what it shouldn't, and what is left out makes the answer fail the validator's check
 /// (bogus), not pass it. Counted in records: a signature is one, so a rollover that signs each of
 /// three NSEC3 records twice (nine records) loses one signature.
 pub const MAX_PROOF_PER_ANSWER: usize = 8;
 
-/// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — the most proof records kept for one client question,
+/// REQ: DNS-011, DNS-012, UPS-012 (ADR-312) — the most proof records kept for one client question,
 /// over all the answers of a CNAME chain.
 pub const MAX_PROOF: usize = 32;
 
@@ -186,7 +186,7 @@ pub fn parse(msg: &[u8]) -> Option<Parsed> {
 pub enum Outcome {
     /// Records for the name (the CNAME chain from it and the final `RRset` with signatures);
     /// `next` is a CNAME target the response didn't answer, to resolve from scratch. `proof`
-    /// (REQ: DNS-011, DNS-012, UPS-012; ADR-311): when `records` hold a record set made from a
+    /// (REQ: DNS-011, DNS-012, UPS-012; ADR-312): when `records` hold a record set made from a
     /// wildcard and the query had DO set, the zone's NSEC or NSEC3 records that prove the name
     /// itself doesn't exist, and their signatures; otherwise empty.
     Answer {
@@ -282,7 +282,7 @@ fn negative(authority: &[Rr], zone: &NameBuf) -> Vec<Rr> {
         .collect()
 }
 
-/// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — the proof that goes with a wildcard-made answer.
+/// REQ: DNS-011, DNS-012, UPS-012 (ADR-312) — the proof that goes with a wildcard-made answer.
 ///
 /// A signature whose labels field is below its owner's label count (RFC 4035 section 5.3.2) says
 /// the record set was made from a wildcard; the validator then needs the NSEC or NSEC3 record in
@@ -360,7 +360,7 @@ fn wildcard_proof(authority: &[Rr], records: &[Rr], zone: &NameBuf) -> Vec<Rr> {
     }
     // When the cap cuts, a record is kept with a signature of its own or not at all: first each
     // set with its first signature, in the order of the section, then more signatures while
-    // there is room (ADR-311).
+    // there is room (ADR-312).
     let mut room = MAX_PROOF_PER_ANSWER;
     let mut kept: Vec<(usize, usize)> = Vec::new(); // (set, signatures kept)
     for (k, (_, records, _)) in sets.iter().enumerate() {
@@ -601,7 +601,7 @@ mod tests {
         proof_in(p, qname, &n("example.com"), dnssec_ok)
     }
 
-    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-311, RFC 4035 section 5.3.2) — a signature's labels
+    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-312, RFC 4035 section 5.3.2) — a signature's labels
     /// field is the owner's label count without a leading `*`: three labels (or a literal
     /// wildcard owner of three labels with a field of two) is not a wildcard's answer; two for
     /// three labels is.
@@ -623,7 +623,7 @@ mod tests {
         assert_eq!(proof(&deeper, "a.b.example.com", true).len(), 2);
     }
 
-    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — the proof is kept only in the answering server's
+    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-312) — the proof is kept only in the answering server's
     /// bailiwick, and only for a signer that is the owner's own zone (a name at or above it).
     #[test]
     fn dns_012_wildcard_proof_stays_in_bailiwick_and_with_the_owners_zone() {
@@ -647,7 +647,7 @@ mod tests {
         assert_eq!(proof_in(&other, "www.example.com", &root, true), none());
     }
 
-    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — a signature that is damaged (too short to hold a
+    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-312) — a signature that is damaged (too short to hold a
     /// signer, or a signer name that doesn't parse) is no reason to keep anything.
     #[test]
     fn dns_012_damaged_signature_keeps_no_proof() {
@@ -686,7 +686,7 @@ mod tests {
             .collect()
     }
 
-    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — when the cap of eight cuts a proof (three NSEC3
+    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-312) — when the cap of eight cuts a proof (three NSEC3
     /// records, each signed with two algorithms during a rollover: nine records), what is kept is
     /// each NSEC3 record with at least one of its own signatures, not whatever comes first in the
     /// section: here a server sends the signatures first and the records last, and the third record
@@ -715,7 +715,7 @@ mod tests {
         );
     }
 
-    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — the same cut, with the records first and then
+    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-312) — the same cut, with the records first and then
     /// their signatures (the usual order): eight records, all three NSEC3 records, each with a
     /// signature of its own (the last signature is the one that goes).
     #[test]
@@ -743,7 +743,7 @@ mod tests {
         );
     }
 
-    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — only the first four signers of the wildcard
+    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-312) — only the first four signers of the wildcard
     /// signatures of an answer are looked at: the proof signed by the fifth is not kept (a
     /// legitimate answer has one signer, or two while a zone's keys roll over).
     #[test]
@@ -775,7 +775,7 @@ mod tests {
         );
     }
 
-    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-311) — only the first 32 signatures of the authority
+    /// REQ: DNS-011, DNS-012, UPS-012 (ADR-312) — only the first 32 signatures of the authority
     /// section that could belong to a proof are read: an NSEC3 record whose signature comes after
     /// thirty-two others is unsigned as far as the recursor goes, and is left out; the same record
     /// with its signature at the front is kept.
