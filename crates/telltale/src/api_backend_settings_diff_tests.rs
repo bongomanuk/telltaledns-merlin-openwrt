@@ -998,7 +998,8 @@ async fn api_014_export_differing_round_trips_through_the_config_files() {
             .list
             .iter()
             .any(|l| l.name.as_str() == "file-list"
-                && l.url.as_ref().map(|u| u.as_str()) == Some("https://lists.example/other.txt"))
+                && l.url.as_ref().map(telltale_config::SafeString::as_str)
+                    == Some("https://lists.example/other.txt"))
     );
     // ... and the node, given those files, says `same` for each name that was written.
     n.write_file(&merged_text);

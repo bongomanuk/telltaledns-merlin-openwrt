@@ -335,7 +335,7 @@ fn api_014_differing_of_nothing_is_empty_and_plain_is_unchanged() {
     let none = Classes::default();
     let f = differing_of(&Entries::default(), &none);
     assert!(f.upstream.is_empty() && f.rule.is_empty());
-    assert!(f.telltale_settings.overrides.is_empty());
+    assert_eq!(f.telltale_settings.overrides.len(), 0);
     let plain = build(&input(&stored(), &Config::default(), &Kind::ALL));
     assert!(!plain.telltale_settings.differing);
     assert!(!render(&plain).unwrap().contains("differing"));
@@ -366,6 +366,6 @@ fn api_014_differing_over_the_cap_is_an_error() {
 #[test]
 fn api_014_differing_names_an_entry_the_comparison_does_not_know() {
     let f = differing_of(&stored(), &Classes::default());
-    assert!(f.upstream.is_empty());
+    assert_eq!(f.upstream.len(), 0);
     assert!(has_left(&f, "upstream", "quad", Reason::Invalid));
 }
