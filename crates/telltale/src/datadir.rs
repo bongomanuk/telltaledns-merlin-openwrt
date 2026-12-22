@@ -83,7 +83,17 @@ fn write_runs(path: &Path, r: &Runs) {
 /// Held for as long as the process runs.
 #[derive(Debug)]
 pub(crate) struct DataDirLock {
-    _file: File,
+    file: File,
+}
+
+/// REQ: CLU-008 — dropping it releases the lock at once. Closing the file alone isn't enough: the
+/// lock belongs to the open file, not to this descriptor, so a child process that another thread
+/// is starting holds it on until its `exec` closes its copy.
+impl Drop for DataDirLock {
+    fn drop(&mut self) {
+        // Nothing to do on an error: closing the file, next, releases it too.
+        let _ = self.file.unlock();
+    }
 }
 
 /// Why the lock wasn't taken.
@@ -136,7 +146,7 @@ pub(crate) fn lock(dir: &Path, wait: Duration) -> Result<DataDirLock, LockError>
         .set_len(0)
         .and_then(|()| file.seek(SeekFrom::Start(0)))
         .and_then(|_| file.write_all(me.as_bytes()));
-    Ok(DataDirLock { _file: file })
+    Ok(DataDirLock { file })
 }
 
 /// The pod or machine name.
@@ -206,6 +216,20 @@ mod tests {
     }
 
     use super::*;
+
+    /// REQ: CLU-008 — a dropped lock is free although a copy of its descriptor is still open, as
+    /// one is between another thread's fork and the child's `exec`. `try_clone` (`dup`) makes the
+    /// same kind of copy as the fork, and keeps it for as long as the test needs.
+    #[test]
+    fn clu_008_a_dropped_lock_is_free_while_a_copy_of_its_descriptor_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = lock(dir.path(), Duration::ZERO).expect("first lock");
+        let copy = first.file.try_clone().unwrap();
+        drop(first);
+        let again = lock(dir.path(), Duration::ZERO);
+        assert!(again.is_ok(), "{again:?}");
+        drop(copy);
+    }
 
     /// REQ: CLU-008 (T6.14) — a second holder is refused and told who has it; the lock comes
     /// back once the first lets go.
