@@ -1346,7 +1346,14 @@ class TestCiAndTheFullGateAgree(unittest.TestCase):
         self.assertEqual(sorted(jobs), sorted(CFG["ci_job"]), "[ci_job] names each job of ci.yml (the replay reads it)")
         for job, steps in CFG["ci_job"].items():
             for sid in steps:
-                self.assertIn(sid, CFG["step"], f"{job}: {sid}")
+                if sid != "ci-only":  # the job also runs scripts no step has
+                    self.assertIn(sid, CFG["step"], f"{job}: {sid}")
+        ci = read(".github", "workflows", "ci.yml")
+        for job in ("helm", "native", "migration"):  # each runs at least one [ci_only] script
+            body = re.split(r"(?m)^  (?=[a-z][a-z0-9-]*:\s*$)", ci[ci.index("\njobs:"):])
+            body = next(b for b in body if b.startswith(job + ":"))
+            self.assertTrue([s for s in CFG["ci_only"] if s in body], job)
+            self.assertIn("ci-only", CFG["ci_job"][job], job)
 
     def test_the_command_reader_notices_a_new_step(self):
         # the reader finds a command a workflow gains (a mutation of ci.yml's text)
@@ -1484,6 +1491,37 @@ class TestShadowRunReplay(unittest.TestCase):
         plan_ws = plan(["crates/telltale-support/src/x.rs"], security=True)
         self.assertEqual(g._failure_covered(plan_ws, "job:clippy", CFG)[0], True)
         self.assertEqual(g._failure_covered(plan_ws, "job:oidc", CFG)[0], False)
+
+    def test_a_job_that_runs_scripts_no_step_has_is_never_covered(self):
+        # REQ: DOC-006 — every step of the job held is still not the job: helm also runs deploy/helm/e2e.sh
+        everything = plan([], files_unknown=True)
+        everything.narrow_ids = [s.id for s in everything.ordered("R")]
+        for job in ("helm", "native", "migration"):
+            held = [s for s in CFG["ci_job"][job] if s != "ci-only"]
+            self.assertLessEqual(set(held), set(everything.narrow_ids), job)
+            ok, detail = g._failure_covered(everything, "job:" + job, CFG)
+            self.assertIs(ok, False, job)
+            self.assertIn("no step", detail)
+        self.assertIs(g._failure_covered(everything, "job:deny", CFG)[0], True, "a job whose steps are all of it is covered")
+
+    def test_a_record_with_a_base_is_planned_for_the_whole_range(self):
+        before = self.git("rev-parse", "HEAD").strip()
+        for path in ("crates/telltale-support/src/y.rs", "docs/y.md"):
+            full = os.path.join(self.tmp, path)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w") as f:
+                f.write("y\n")
+            self.git("add", "-A")
+            self.git("commit", "-q", "-m", path)
+        head = self.git("rev-parse", "HEAD").strip()
+        failed = ["clippy:telltale-support"]
+        r = self.replay([
+            {"sha": head, "failed": failed},                         # the last commit alone: a docs file
+            {"sha": head, "base": before, "failed": failed},         # the push: the crate is in it
+            {"sha": head, "base": "0" * 40, "failed": failed},       # a base nobody has is an error, not a pass
+            {"sha": head, "base": head, "failed": failed},           # an empty range claims nothing
+        ])
+        self.assertEqual([row["verdict"] for row in r["rows"]], ["miss", "covered", "error", "error"])
 
     def test_the_replay_output_says_job_tokens_are_strict(self):
         text = g.render_replay(self.replay([{"sha": self.shas["docs"], "failed": ["job:site"]}]))

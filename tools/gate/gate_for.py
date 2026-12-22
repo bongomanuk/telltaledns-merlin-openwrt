@@ -1015,6 +1015,8 @@ def _failure_covered(plan, failure, cfg):
         steps = list(jobs[job])
         if not steps:
             return False, f"CI job {job} has no step a round can run (CI-only)"
+        if "ci-only" in steps:  # the marker in [ci_job]: the job also runs scripts that are in no step
+            return False, f"CI job {job} also runs scripts no step has, so a job: token is never covered (use a step:, clippy: or test: token for precision)"
         absent = [s for s in steps if not (s in ids or (s in ("clippy-ws", "test-ws") and plan.whole_workspace))]
         return not absent, (f"the narrow plan holds every step of CI job {job}" if not absent else f"CI job {job} is covered only by all of its steps; the narrow plan lacks {', '.join(absent)} (use a step:, clippy: or test: token for precision)")
     return None, f"unknown failure token {failure!r} (use step:, clippy:, test: or job:)"
@@ -1022,7 +1024,8 @@ def _failure_covered(plan, failure, cfg):
 
 def replay(records, root, cfg, graph, rules=None):
     """The retrospective half of the shadow run: for each record (a commit and the checks that failed on it),
-    was every failure inside the NARROW plan of that commit's diff? Only narrow-mode commits make a claim;
+    was every failure inside the NARROW plan of that commit's diff? With a `base` in the record the diff is
+    `base...sha`, the whole push or branch; without one, the commit alone. Only narrow-mode commits make a claim;
     a commit whose plan is the full gate is listed and not counted. Flake and infra labels count only with
     the owner's signature (`"signed_by": "owner"`). Reads the local repository only: no network."""
     rows = []
@@ -1030,7 +1033,10 @@ def replay(records, root, cfg, graph, rules=None):
         sha = rec.get("sha", "")
         row = {"sha": sha[:10], "kind": rec.get("kind", "real"), "signed_by": rec.get("signed_by"), "source": rec.get("source", "ci")}
         try:
-            out = _git(root, "show", "-m", "--first-parent", "--no-renames", "--name-only", "--format=", sha)
+            if rec.get("base"):  # the whole push or branch, not only its last commit
+                out = _git(root, "diff", "--name-only", "--no-renames", f"{rec['base']}...{sha}")
+            else:
+                out = _git(root, "show", "-m", "--first-parent", "--no-renames", "--name-only", "--format=", sha)
         except GitError as e:
             for failure in rec.get("failed", []) or [""]:
                 rows.append({**row, "failure": failure, "verdict": "error", "detail": f"cannot read the commit: {e}", "mode": None})
@@ -1080,7 +1086,7 @@ def render_replay(res):
         lines.append(f"No miss in {res['narrow']} narrow-mode failure(s): the miss rate is below {miss_rate_bound(res['narrow']) * 100:.1f}% at 95% confidence (1 - 0.05^(1/n)).")
     elif res["misses"]:
         lines.append("There are misses: each becomes a rule, a reader or an escalation in tools/gate/map.toml, and the count starts again (ADR-314).")
-    lines.append("job: tokens are STRICT: a red CI job is covered only if the narrow plan holds every step of that job (map [ci_job]); test, ui, native, migration and oidc are therefore misses for a narrow plan (the cluster's e2e needs all of its steps; oidc is CI-only) unless the record names the step or crate (step:, clippy:, test:).")
+    lines.append("job: tokens are STRICT: a red CI job is covered only if the narrow plan holds every step of that job (map [ci_job]) and the job runs nothing else; test, ui, helm, native, migration and oidc are therefore misses for a narrow plan (the cluster's e2e needs all of its steps; oidc is CI-only) unless the record names the step or crate (step:, clippy:, test:).")
     lines.append("This is a floor, not proof: a bound over a few records is wide, the failures of a past run are the ones that happened to occur, and a post-push CI failure counts as a miss.")
     return "\n".join(lines) + "\n"
 

@@ -93,8 +93,9 @@ exempt = [".", "crates", "Cargo.toml", "Cargo.lock", "bench/lists"]
 [ci_job]
 # Which steps of this map each job of ci.yml runs (for `gate_for.py --replay`). STRICT: a red CI job is covered
 # only when the narrow plan of its commit holds EVERY step listed here (a red job does not say which crate or
-# spec failed). So a narrow plan never covers test, ui, native or migration: record step:/clippy:/test: tokens
-# for those. A job with no step is only CI: a failure there is always a miss.
+# spec failed). So a narrow plan never covers test, ui, helm, native or migration: record step:/clippy:/test:
+# tokens for those. A job with no step is only CI: a failure there is always a miss. "ci-only" is not a step:
+# it marks a job that also runs scripts no step has (see [ci_only]), so its job: token is always a miss too.
 # A test fails when ci.yml has a job this table does not name.
 fmt = ["fmt"]
 clippy = ["clippy-ws"]
@@ -104,15 +105,15 @@ bench-smoke = ["bench-smoke"]
 site = ["gate-map", "grafana", "unraid", "bump-test", "docs-index", "site-check", "site-selftest", "trace"]
 ui = ["ui-static", "ui-e2e"]
 oidc = []
-helm = ["helm-lint", "helm-render-tests", "helm-alerts", "slo-rules"]
+helm = ["helm-lint", "helm-render-tests", "helm-alerts", "slo-rules", "ci-only"]
 native = [
   "binary", "e2e-doh", "e2e-watchdog", "e2e-systemd-guided", "e2e-systemd-units", "e2e-cluster", "e2e-cluster-router-macs",
   "e2e-cluster-failover", "e2e-cluster-gitops-failover", "e2e-cluster-remove", "e2e-cluster-rotate", "e2e-cluster-rollout",
-  "e2e-cluster-git", "feature-wedge",
+  "e2e-cluster-git", "feature-wedge", "ci-only",
 ]
 migration = [
   "e2e-backup", "e2e-agent", "e2e-mcp", "e2e-sinks", "e2e-ctl", "e2e-email", "e2e-routers", "e2e-dhcp-push", "e2e-dnsmasq-file",
-  "e2e-routers-ui",
+  "e2e-routers-ui", "ci-only",
 ]
 
 # ---------------------------------------------------------------------------------------------------
