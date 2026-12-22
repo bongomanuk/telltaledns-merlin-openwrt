@@ -129,6 +129,22 @@ pub trait Backend: Send + Sync + 'static {
             "exporting settings isn't available on this node",
         ))
     }
+    /// REQ: API-014, OPS-005 (ADR-312; GitHub issue #201, step B) — what the settings stored on this
+    /// node differ in from the config files, as a settings file (`differing = true` in its header)
+    /// for a person to paste into a config file: entries the files do not have and entries that
+    /// replace theirs, credentials taken out. Refuses (`Conflict`) where the node does not apply its
+    /// stored settings and where a row differs from an inherited cluster version; a replica refuses
+    /// as the export does. Reads the config files, so it is called on a blocking thread, and the
+    /// route holds the comparison's one place meanwhile.
+    fn settings_export_differing(
+        &self,
+        kinds: &[String],
+    ) -> Result<model::SettingsExport, Problem> {
+        let _ = kinds;
+        Err(Problem::unavailable(
+            "exporting what differs from the config files isn't available on this node",
+        ))
+    }
     /// REQ: OPS-005, API-014 (ADR-287) — the settings stored on this node compared with the config
     /// files, for the kinds named (`kinds` empty: every kind); `admin` says whether the caller may
     /// see the sections only an administrator reads. Reads the stored rows and the files, changes

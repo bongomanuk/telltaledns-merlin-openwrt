@@ -780,3 +780,455 @@ async fn ops_005_a_row_that_cannot_be_decoded_is_left_out_and_said() {
     assert_eq!(entry(&d, "client", "tablet").state, "added");
     assert!(d.entries.iter().all(|e| e.name != "broken"));
 }
+
+// ---------------------------------------------------------------------------------------------
+// REQ: API-014, OPS-005 (ADR-312; GitHub issue #201, step B) — the export of what DIFFERS from the
+// config files: classified by the comparison's own rows, the files read as the comparison reads them,
+// refused where the comparison says the stored settings are not applied, and never a credential.
+// ---------------------------------------------------------------------------------------------
+
+/// What the config file of the node defines for the export-of-differences tests.
+const FILES: &str = r#"
+[[client]]
+name = "homeassistant"
+match = ["192.168.0.5"]
+
+[[list]]
+name = "file-list"
+url = "https://lists.example/file.txt"
+
+[[list]]
+name = "twin"
+url = "https://lists.example/twin.txt"
+
+[[upstream]]
+name = "file-gone"
+url = "udp://192.0.2.9:53"
+
+[[upstream]]
+name = "corp"
+url = "https://dns.example/dns-query?key=FILE-KEY"
+
+[[upstream]]
+name = "plain-up"
+url = "udp://192.0.2.10:53"
+"#;
+
+impl Node {
+    fn differing(
+        &self,
+        kinds: &[&str],
+    ) -> Result<telltale_api::model::SettingsExport, telltale_api::problem::Problem> {
+        let kinds: Vec<String> = kinds.iter().map(|k| (*k).to_owned()).collect();
+        self.api.settings_export_differing(&kinds)
+    }
+
+    /// What each state of the comparison has: one entry of each, as a person made them.
+    fn store_one_of_each(&self) {
+        // added: the files do not have it.
+        self.store("client", "tablet", &device("tablet", &["id:tablet"]));
+        self.store(
+            "list",
+            "new-list",
+            &json!({"name": "new-list", "url": "https://lists.example/new.txt"}),
+        );
+        // shadowed: a file defines the name, which wins.
+        self.store(
+            "client",
+            "homeassistant",
+            &device("homeassistant", &["192.168.0.99"]),
+        );
+        // override: a list the file defines, with another address.
+        self.store(
+            "list",
+            "file-list",
+            &json!({"name": "file-list", "url": "https://lists.example/other.txt"}),
+        );
+        // same: equal to the file's.
+        self.store(
+            "list",
+            "twin",
+            &json!({"name": "twin", "url": "https://lists.example/twin.txt"}),
+        );
+        // hidden: the node hides what the file defines; stale_hidden: nothing to hide.
+        self.store("upstream", "file-gone", &json!({"hidden": true}));
+        self.store("upstream", "ghost", &json!({"hidden": true}));
+    }
+}
+
+fn left_reason(f: &crate::settings_file::SettingsFile, kind: &str, name: &str) -> Option<String> {
+    f.telltale_settings
+        .left_out
+        .iter()
+        .find(|l| l.kind == kind && l.name == name)
+        .and_then(|l| serde_json::to_value(l.reason).ok())
+        .and_then(|v| v.as_str().map(str::to_owned))
+}
+
+/// REQ: API-014, OPS-005 (ADR-312) — each state of the comparison has its place in the file: `added`
+/// and `override` are written, an override is named with its fields, `same` is neither written nor
+/// named, `hidden`, `stale_hidden` and `shadowed` are named under their own reason and written
+/// nowhere. It is a read: nothing is stored and no reload starts.
+#[tokio::test]
+async fn api_014_export_differing_each_state_has_its_place() {
+    let n = Node::on_disk(FILES);
+    n.store_one_of_each();
+    let before = n.auth.state().config_version().unwrap();
+    let out = n.differing(&[]).unwrap();
+    assert!(out.differing);
+    assert_eq!(out.overrides, 1);
+    assert_eq!(n.auth.state().config_version().unwrap(), before);
+    let f = crate::settings_file::parse(&out.text).unwrap();
+    assert!(f.telltale_settings.differing);
+    let names = |v: Vec<&str>| v.into_iter().map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(
+        names(f.list.iter().map(|l| l.name.as_str()).collect()),
+        ["file-list", "new-list"],
+        "{}",
+        out.text
+    );
+    assert_eq!(
+        names(f.client.iter().map(|c| c.name.as_str()).collect()),
+        ["tablet"]
+    );
+    let o: Vec<_> = f
+        .telltale_settings
+        .overrides
+        .iter()
+        .map(|o| (o.kind.as_str(), o.name.as_str(), o.fields.clone()))
+        .collect();
+    assert_eq!(o, [("list", "file-list", vec!["url".to_owned()])]);
+    assert_eq!(
+        left_reason(&f, "client", "homeassistant").as_deref(),
+        Some("shadowed")
+    );
+    assert_eq!(
+        left_reason(&f, "upstream", "file-gone").as_deref(),
+        Some("hidden")
+    );
+    assert_eq!(
+        left_reason(&f, "upstream", "ghost").as_deref(),
+        Some("stale_hidden")
+    );
+    assert_eq!(left_reason(&f, "list", "twin"), None, "same is not named");
+    assert!(f.list.iter().all(|l| l.name.as_str() != "twin"));
+    assert_eq!(out.left_out["shadowed"], 1);
+    assert_eq!(out.left_out["hidden"], 1);
+    assert_eq!(out.left_out["stale_hidden"], 1);
+    // The plain export is the settings the files do not define, as before: no override in it.
+    let plain = n.api.settings_export(&[]).unwrap();
+    assert!(!plain.differing && plain.overrides == 0);
+    assert!(!plain.text.contains("differing"));
+}
+
+/// REQ: API-014, OPS-005 (ADR-312, review condition) — the files are read when the export is asked,
+/// as the comparison reads them: a list an operator has just added to the file by hand reads `same`
+/// and is no longer a difference, with no reload in between.
+#[tokio::test]
+async fn api_014_export_differing_reads_the_files_when_asked() {
+    let n = Node::on_disk(FILES);
+    n.store_one_of_each();
+    let out = n.differing(&["list"]).unwrap();
+    assert!(out.text.contains("new-list"));
+    n.write_file(&format!(
+        "{FILES}\n[[list]]\nname = \"new-list\"\nurl = \"https://lists.example/new.txt\"\n"
+    ));
+    let out = n.differing(&["list"]).unwrap();
+    assert!(!out.text.contains("new-list"), "{}", out.text);
+    assert!(out.text.contains("file-list"));
+}
+
+/// REQ: API-014, OPS-005 (ADR-312) — what is written is what the files get when pasted: replace the
+/// override's table, add the rest, and the node loads the result (`config check` passes) and compares
+/// it as `same` for every name that was written.
+#[tokio::test]
+async fn api_014_export_differing_round_trips_through_the_config_files() {
+    let n = Node::on_disk(FILES);
+    n.store_one_of_each();
+    n.store(
+        "schedule",
+        "bedtime",
+        &json!({"name": "bedtime", "action": "block_all",
+            "window": [{"days": ["daily"], "start": "21:00", "end": "07:00"}]}),
+    );
+    n.store(
+        "group",
+        "kids",
+        &json!({"name": "kids", "lists": ["new-list"], "schedules": ["bedtime"]}),
+    );
+    let out = n.differing(&[]).unwrap();
+    // The person's part: delete the header, then add the tables, replacing the override's.
+    let mut snippet: toml::Table = out.text.parse().unwrap();
+    snippet.remove("telltale_settings");
+    let mut merged: toml::Table = FILES.parse().unwrap();
+    for (key, tables) in &snippet {
+        let toml::Value::Array(add) = tables else {
+            panic!("{key}")
+        };
+        let mine = merged
+            .entry(key.clone())
+            .or_insert_with(|| toml::Value::Array(Vec::new()))
+            .as_array_mut()
+            .unwrap();
+        for t in add {
+            let name = t
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .unwrap_or_default();
+            match mine
+                .iter_mut()
+                .find(|m| m.get("name").and_then(toml::Value::as_str) == Some(name))
+            {
+                Some(slot) => *slot = t.clone(),
+                None => mine.push(t.clone()),
+            }
+        }
+    }
+    let merged_text = toml::to_string(&merged).unwrap();
+    // It loads (the loader checks it as `config check` does)...
+    let loaded = telltale_config::Loader::new()
+        .toml_str("merged.toml", &merged_text)
+        .env(Vec::<(String, String)>::new())
+        .load()
+        .map_err(|e| format!("{e:?}"))
+        .unwrap_or_else(|e| panic!("{e}\n{merged_text}"));
+    assert!(
+        loaded
+            .config
+            .list
+            .iter()
+            .any(|l| l.name.as_str() == "file-list"
+                && l.url.as_ref().map(|u| u.as_str()) == Some("https://lists.example/other.txt"))
+    );
+    // ... and the node, given those files, says `same` for each name that was written.
+    n.write_file(&merged_text);
+    let d = n.diff(&[], true);
+    for (kind, name) in [
+        ("list", "file-list"),
+        ("list", "new-list"),
+        ("client", "tablet"),
+        ("schedule", "bedtime"),
+        ("group", "kids"),
+    ] {
+        // A device whose name a file defines is `shadowed` (the file wins), not `same`: the name is
+        // defined there now, which is what pasting is for.
+        let want = if kind == "client" { "shadowed" } else { "same" };
+        assert_eq!(entry(&d, kind, name).state, want, "{kind} {name}");
+    }
+}
+
+/// REQ: API-014, OPS-005, API-002 (ADR-312, ADR-261) — no credential is in the file (user part, query
+/// value, header value, URL userinfo), the marker is not either, an override says which of the file's
+/// values to keep, in the header's comments and in `values_removed`.
+#[tokio::test]
+async fn api_014_export_differing_never_holds_a_credential() {
+    let n = Node::on_disk(FILES);
+    n.store(
+        "upstream",
+        "corp",
+        &json!({"name": "corp", "url": "https://u:SECRET-USER@dns.example/other-query?key=SECRET-KEY",
+            "headers": {"Authorization": "Bearer SECRET-HEADER"}}),
+    );
+    n.store(
+        "list",
+        "ads",
+        &json!({"name": "ads", "url": "https://u:SECRET-LIST@lists.example/ads.txt?token=SECRET-TOKEN"}),
+    );
+    n.store(
+        "forward",
+        "corp.example",
+        &json!({"servers": ["https://dns.corp.example/q?t=SECRET-FWD"]}),
+    );
+    let out = n.differing(&[]).unwrap();
+    assert!(!out.text.contains("SECRET"), "{}", out.text);
+    assert!(!out.text.contains("(hidden)"), "{}", out.text);
+    assert!(
+        !out.text.contains("FILE-KEY"),
+        "the file's own value is not copied either"
+    );
+    let f = crate::settings_file::parse(&out.text).unwrap();
+    let removed = &f.telltale_settings.values_removed;
+    assert!(
+        removed
+            .iter()
+            .any(|r| r.name == "corp" && r.fields.iter().any(|x| x == "headers.Authorization")),
+        "{removed:?}"
+    );
+    assert!(removed.iter().any(|r| r.name == "ads"));
+    assert!(removed.iter().any(|r| r.name == "corp.example"));
+    let said = crate::settings_file::override_sentences(&f);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].contains("[[upstream]] name = \"corp\" replaces your file's table"),
+        "{}",
+        said[0]
+    );
+    assert!(said[0].contains("Keep YOUR values of"), "{}", said[0]);
+    assert!(out.text.contains(&format!("# - {}", said[0])));
+    // A forward is written as the settings file writes it, and the file says what it is for a config file.
+    assert_eq!(f.forward.len(), 1);
+    assert!(out.text.contains("is not a table of telltale.toml"));
+}
+
+/// REQ: API-014, OPS-005 (ADR-312, ADR-287) — where the node does not apply its stored settings the
+/// export of what differs is refused with the reason and nothing is exported: a comparison of settings
+/// that do not run says nothing about what runs.
+#[tokio::test]
+async fn api_014_export_differing_is_refused_where_the_stored_settings_do_not_apply() {
+    use telltale_api::problem::Code;
+    // A refused merge.
+    let n = Node::standalone(config(OWN));
+    n.store(
+        "client",
+        "kids-tv",
+        &json!({"name": "kids-tv", "match": ["192.0.2.99"], "groups": ["no-such-group"]}),
+    );
+    let e = n.differing(&[]).unwrap_err();
+    assert_eq!(e.code, Code::Conflict, "{e:?}");
+    assert!(e.detail.contains("stored_refused"), "{}", e.detail);
+    // Files unread.
+    let n = Node::standalone(config(OWN));
+    n.store("client", "tablet", &device("tablet", &["id:tablet"]));
+    n.src
+        .files_unread
+        .store(true, std::sync::atomic::Ordering::Release);
+    let e = n.differing(&[]).unwrap_err();
+    assert_eq!(e.code, Code::Conflict);
+    assert!(e.detail.contains("files_unread"), "{}", e.detail);
+    // A Git source.
+    let n = Node::promoted(config(OWN), &config(INHERITED));
+    n.store("client", "tablet", &device("tablet", &["id:tablet"]));
+    let mut f = (*n.src.file_config.load_full()).clone();
+    f.cluster.git = Some(
+        serde_json::from_value(
+            json!({ "repo": "https://git.example.test/homelab", "path": "telltale/shared.toml" }),
+        )
+        .unwrap(),
+    );
+    n.src.store_files(f);
+    let e = n.differing(&[]).unwrap_err();
+    assert!(e.detail.contains("git_source"), "{}", e.detail);
+    // A pinned version.
+    let n = Node::promoted(config(OWN), &config(INHERITED));
+    n.store("client", "tablet", &device("tablet", &["id:tablet"]));
+    let cluster = telltale_cluster::node::dir_of(n.dir.path());
+    std::fs::copy(
+        cluster.join("applied.json"),
+        cluster.join(crate::rollout::PINNED),
+    )
+    .unwrap();
+    let e = n.differing(&[]).unwrap_err();
+    assert!(e.detail.contains("pinned"), "{}", e.detail);
+    // The same node, applying its settings, answers.
+    let n = Node::standalone(config(OWN));
+    n.store("client", "tablet", &device("tablet", &["id:tablet"]));
+    assert!(n.differing(&[]).unwrap().text.contains("tablet"));
+}
+
+/// REQ: API-014, OPS-005, CLU-003 (ADR-312, ADR-243) — on a primary promoted from a replica, an
+/// entry that replaces one of the INHERITED cluster version is refused (a snippet for it can't be
+/// pasted into a file) and its name is not in the answer; asking for kinds without such entries works.
+#[tokio::test]
+async fn api_014_export_differing_refuses_what_replaces_an_inherited_entry() {
+    use telltale_api::problem::Code;
+    let n = Node::promoted(config(OWN), &config(INHERITED));
+    n.store("client", "tablet", &device("tablet", &["id:tablet"]));
+    n.store(
+        "list",
+        "inherited-list",
+        &json!({"name": "inherited-list", "url": "https://lists.example/mine.txt"}),
+    );
+    let d = n.diff(&[], true);
+    assert_eq!(
+        entry(&d, "list", "inherited-list").against.as_deref(),
+        Some("inherited")
+    );
+    let e = n.differing(&[]).unwrap_err();
+    assert_eq!(e.code, Code::Conflict, "{e:?}");
+    assert!(e.detail.contains("inherited"), "{}", e.detail);
+    assert!(
+        !e.detail.contains("inherited-list"),
+        "a count, not a name: {}",
+        e.detail
+    );
+    // Kinds without such an entry are exported.
+    let out = n.differing(&["client"]).unwrap();
+    assert!(out.text.contains("tablet"));
+    assert!(!out.text.contains("inherited-list"));
+}
+
+/// REQ: API-014, OPS-005 (ADR-312) — a replica refuses and says where the primary is.
+#[tokio::test]
+async fn api_014_export_differing_on_a_replica_is_refused() {
+    use telltale_api::problem::Code;
+    let n = Node::promoted(config(OWN), &config(INHERITED));
+    n.store("client", "tablet", &device("tablet", &["id:tablet"]));
+    n.save_role(telltale_cluster::node::Role::Replica, 3);
+    reload(&n.src);
+    let e = n.differing(&[]).unwrap_err();
+    assert_eq!(e.code, Code::Conflict, "{e:?}");
+    assert!(e.detail.contains("replica") || e.hint.clone().unwrap_or_default().contains("primary"));
+}
+
+/// REQ: API-014, OPS-005 (ADR-312) — an unknown kind is refused before anything is read.
+#[tokio::test]
+async fn api_014_export_differing_refuses_kinds_the_file_does_not_have() {
+    use telltale_api::problem::Code;
+    let n = Node::standalone(config(OWN));
+    let e = n.differing(&["router"]).unwrap_err();
+    assert_eq!(e.code, Code::InvalidParameter, "{e:?}");
+}
+
+/// REQ: API-014, OPS-005, NFR-005 (ADR-312) — it takes no configuration lock and starts no reload: it
+/// answers while a configuration change holds the lock.
+#[tokio::test]
+async fn api_014_export_differing_does_not_wait_for_the_configuration_lock() {
+    let n = Node::standalone(config(OWN));
+    n.store("client", "tablet", &device("tablet", &["id:tablet"]));
+    let guard = n.src.config_writes.lock().await;
+    let api = ApiBackend {
+        src: Arc::clone(&n.src),
+    };
+    let done = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        tokio::task::spawn_blocking(move || api.settings_export_differing(&[])),
+    )
+    .await;
+    drop(guard);
+    let out = done
+        .expect("the export waited for the configuration lock")
+        .unwrap()
+        .unwrap();
+    assert!(out.text.contains("tablet"));
+}
+
+/// REQ: API-014, OPS-005 (ADR-312) — the file is complete however many entries differ: the comparison
+/// a reader sees stops at 500 rows (`truncated`), the file that is carried into a config file does not.
+#[tokio::test]
+async fn api_014_export_differing_is_not_cut_at_the_comparisons_row_limit() {
+    let n = Node::standalone(config(OWN));
+    for i in 0..620 {
+        let name = format!("l{i:04}");
+        n.auth
+            .state()
+            .put_managed(
+                "list",
+                &name,
+                &json!({"name": name, "url": format!("https://lists.example/{i}.txt")}).to_string(),
+                None,
+                None,
+                0,
+                "earlier",
+            )
+            .unwrap();
+    }
+    reload(&n.src);
+    assert!(
+        n.diff(&["list"], true).truncated,
+        "the comparison itself is cut"
+    );
+    let out = n.differing(&["list"]).unwrap();
+    let f = crate::settings_file::parse(&out.text).unwrap();
+    assert_eq!(f.list.len(), 620);
+    assert_eq!(out.exported["list"], 620);
+}

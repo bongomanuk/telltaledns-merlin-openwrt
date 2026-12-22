@@ -1807,6 +1807,15 @@ impl Backend for Federated {
     ) -> Result<telltale_api::model::SettingsExport, Problem> {
         self.local.settings_export(kinds)
     }
+
+    // REQ: API-014, OPS-005, CLU-003 (ADR-312) — what differs from the config files is of this node's
+    // own files and rows, like the comparison it is made from: not forwarded.
+    fn settings_export_differing(
+        &self,
+        kinds: &[String],
+    ) -> Result<telltale_api::model::SettingsExport, Problem> {
+        self.local.settings_export_differing(kinds)
+    }
     // REQ: API-014, CLU-003 (ADR-268) — an import changes the configuration, so it goes where a
     // change goes: this node when it is the primary (or standalone), and a replica refuses on its own
     // (naming the primary: it is not forwarded, the settings file is read here); a primary that holds

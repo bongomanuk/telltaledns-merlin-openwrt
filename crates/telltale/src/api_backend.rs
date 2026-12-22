@@ -2230,6 +2230,96 @@ impl Backend for ApiBackend {
             kinds: file.telltale_settings.kinds,
             exported: counts.exported,
             left_out: counts.left_out,
+            differing: false,
+            overrides: 0,
+        })
+    }
+
+    // REQ: API-014, OPS-005 (ADR-312; GitHub issue #201, step B) — what the stored settings differ in
+    // from the config files, as the settings file's tables for a person to paste into a config file.
+    // The classification is the comparison's own (`diff_run`: the files read as `settings_diff` reads
+    // them, every row listed), and the file is written from the stored entries that reading used, so
+    // the two cannot disagree. Refused, as the comparison says `applied: false`, where the node does
+    // not apply its stored settings, and where a row differs from the cluster version this node
+    // inherited rather than from a file. Changes nothing, takes no configuration lock; the route holds
+    // the comparison's one place while this runs.
+    fn settings_export_differing(
+        &self,
+        kinds: &[String],
+    ) -> Result<telltale_api::model::SettingsExport, Problem> {
+        let kinds = crate::settings_file::select(kinds).map_err(Problem::invalid)?;
+        if let Some(refusal) = self.replica_refusal(|at| {
+            format!(
+                "export what differs on the primary ({at}): what a replica shows is the primary's, and it does not apply settings stored here"
+            )
+        }) {
+            return Err(refusal);
+        }
+        let Some(auth) = self.src.auth.get() else {
+            return Err(Problem::unavailable(
+                "this node has no settings database to export from",
+            ));
+        };
+        let names: Vec<&'static str> = kinds.iter().map(|k| k.name()).collect();
+        let state = auth.state();
+        let mut run = self.diff_run(state, &names, false, usize::MAX);
+        if state.config_version().ok() != Some(run.answer.config_version) {
+            run = self.diff_run(state, &names, false, usize::MAX);
+        }
+        if let Some(reason) = run.answer.reason.as_deref() {
+            return Err(Problem::new(
+                telltale_api::problem::Code::Conflict,
+                format!(
+                    "this node does not apply its stored settings now ({reason}): {}, so a comparison with the config files says nothing about what runs",
+                    Self::not_applied_words(reason)
+                ),
+            )
+            .hint("Nothing is exported. `telltale ctl config-diff` says the same, and what to fix."));
+        }
+        let inherited = run
+            .answer
+            .entries
+            .iter()
+            .filter(|e| e.against.as_deref() == Some("inherited"))
+            .count();
+        if inherited > 0 {
+            return Err(Problem::new(
+                telltale_api::problem::Code::Conflict,
+                format!(
+                    "{inherited} stored setting{} of the kinds asked for replace{} an entry of the cluster version this node inherited, not of a config file, and a snippet for those can't be pasted into a file",
+                    if inherited == 1 { "" } else { "s" },
+                    if inherited == 1 { "s" } else { "" },
+                ),
+            )
+            .hint("Ask only for kinds without such entries (`kinds`), or change them in the cluster's own configuration."));
+        }
+        let now = self.now_unix_seconds();
+        let created = {
+            let full = telltale_api::time::format_us(now.saturating_mul(1_000_000));
+            format!("{}Z", full.get(..19).unwrap_or(&full))
+        };
+        let classes = crate::settings_file::Classes::from_diff(&run.answer.entries);
+        let file = crate::settings_file::build_in(
+            &crate::settings_file::Input {
+                entries: &run.stored,
+                base: &run.base,
+                kinds: &kinds,
+                now: i64::try_from(now).unwrap_or(i64::MAX),
+                created,
+                from: crate::build_info::VERSION.to_owned(),
+                inherited: run.answer.inherited,
+            },
+            crate::settings_file::Mode::Differing(&classes),
+        );
+        let text = crate::settings_file::render(&file).map_err(Problem::invalid)?;
+        let counts = file.counts();
+        Ok(telltale_api::model::SettingsExport {
+            text,
+            overrides: u32::try_from(file.telltale_settings.overrides.len()).unwrap_or(u32::MAX),
+            kinds: file.telltale_settings.kinds,
+            exported: counts.exported,
+            left_out: counts.left_out,
+            differing: true,
         })
     }
 
@@ -6060,6 +6150,16 @@ fn managed_base(src: &Sources) -> Arc<telltale_config::Config> {
         .unwrap_or_else(|| src.file_config.load_full())
 }
 
+/// REQ: OPS-005, API-014 (ADR-287, ADR-312) — one reading of the settings comparison: the answer,
+/// and what it was made from.
+struct DiffRun {
+    answer: telltale_api::model::SettingsDiff,
+    /// The stored entries it compared.
+    stored: crate::managed::Entries,
+    /// What it compared them with (the config files, or the files plus the inherited version).
+    base: Arc<telltale_config::Config>,
+}
+
 /// What a write is checked on ([`write_base`]).
 struct WriteBase {
     /// This node's config files, as the last reload read them.
@@ -9843,13 +9943,27 @@ impl ApiBackend {
     }
 
     /// REQ: OPS-005, API-014 (ADR-287) — one reading of the comparison ([`Backend::settings_diff`]).
-    #[allow(clippy::too_many_lines)] // the files, the role, the reasons, the comparison, the answer
     fn diff_once(
         &self,
         state: &telltale_store::state::State,
         kinds: &[&'static str],
         admin: bool,
     ) -> telltale_api::model::SettingsDiff {
+        self.diff_run(state, kinds, admin, crate::settings_diff::MAX_ROWS)
+            .answer
+    }
+
+    /// REQ: OPS-005, API-014 (ADR-287, ADR-312) — [`Self::diff_once`] listing at most `max_rows` rows,
+    /// and with the stored entries and the base it compared them with (what the export of what
+    /// differs writes its file from, so the file and the classification are of one reading).
+    #[allow(clippy::too_many_lines)] // the files, the role, the reasons, the comparison, the answer
+    fn diff_run(
+        &self,
+        state: &telltale_store::state::State,
+        kinds: &[&'static str],
+        admin: bool,
+        max_rows: usize,
+    ) -> DiffRun {
         use std::sync::atomic::Ordering;
         use telltale_api::model::{
             SettingsDiff, SettingsDiffEntry, SettingsDiffLeftOut, SettingsDiffNotCompared,
@@ -9914,21 +10028,24 @@ impl ApiBackend {
         // worth reading: they are why the node runs without them).
         let compared = matches!(reason, None | Some("stored_refused"));
         let diff = if compared {
-            crate::settings_diff::build(&crate::settings_diff::Input {
-                entries: &stored,
-                own: &own,
-                base: &base.base,
-                inherited: base.inherited,
-                admin,
-                kinds,
-                now: i64::try_from(self.now_unix_seconds()).unwrap_or(i64::MAX),
-                raw: &raw,
-            })
+            crate::settings_diff::build_with(
+                &crate::settings_diff::Input {
+                    entries: &stored,
+                    own: &own,
+                    base: &base.base,
+                    inherited: base.inherited,
+                    admin,
+                    kinds,
+                    now: i64::try_from(self.now_unix_seconds()).unwrap_or(i64::MAX),
+                    raw: &raw,
+                },
+                max_rows,
+            )
         } else {
             crate::settings_diff::Diff::default()
         };
         let as_of = src.files_as_of.load(Ordering::Acquire);
-        SettingsDiff {
+        let answer = SettingsDiff {
             node: src.config.load().node.name.to_string(),
             against: if base.inherited {
                 "file_and_inherited"
@@ -9979,6 +10096,28 @@ impl ApiBackend {
                 })
                 .collect(),
             truncated: diff.truncated,
+        };
+        DiffRun {
+            answer,
+            stored,
+            base: base.base,
+        }
+    }
+
+    /// REQ: API-014, OPS-005 (ADR-312) — why the stored settings are not in effect on this node (the
+    /// reason `applied: false` carries), in words for a refusal.
+    fn not_applied_words(reason: &str) -> &'static str {
+        match reason {
+            "store_unreadable" => "the settings database could not be read just now",
+            "files_unread" => {
+                "this node could not read its config files at start-up, so it can't tell what they define"
+            }
+            "git_source" => "this cluster's configuration comes from Git",
+            "pinned" => "this primary serves a pinned cluster version",
+            "stored_refused" => {
+                "the stored settings were refused when they were merged onto the config files"
+            }
+            _ => "the stored settings are not applied here",
         }
     }
 

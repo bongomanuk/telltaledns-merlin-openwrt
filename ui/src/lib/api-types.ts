@@ -3139,6 +3139,19 @@ export interface paths {
          *     primary. Needs the operator role (agents: `config:read` plus another scope that gives the
          *     operator role, and no restriction to a group); audited as `settings.export` (counts only).
          *     Changes nothing.
+         *
+         *     With `differing=true` (ADR-312) it writes, instead, what the stored settings DIFFER in from the
+         *     config files, for a person to paste into one (the node never writes a config file): the entries
+         *     the files do not have and the entries that replace a file's, in the same tables, with the header
+         *     saying `differing = true`, the entries that replace one in `overrides` (with the fields that
+         *     differ), and, as comments, for each of them which table of the file it replaces and which values
+         *     to keep from the file, because a credential is never written. Entries a file hides, and stored
+         *     entries a file wins over, are named under `left_out` and not written. It is not a file to import
+         *     (an import refuses it). It uses the comparison's classification and takes its one place (`503`
+         *     with `Retry-After` while another comparison runs); it answers `409` where the comparison says
+         *     `applied: false` and where a stored setting replaces an entry of an inherited cluster version.
+         *     A server that does not know `differing` ignores it and answers with the plain export: a client
+         *     must check for `differing = true` in the header.
          */
         get: operations["settings_export"];
         put?: never;
@@ -19573,6 +19586,14 @@ export interface operations {
                  *     `anomaly_mute` (mutes are about particular devices and travel only when named).
                  */
                 kinds?: string;
+                /**
+                 * @description `true` writes what DIFFERS from the config files instead (ADR-312): the entries the files do
+                 *     not have and the entries that replace a file's, as tables to paste into a config file. The
+                 *     answer's header says `differing = true`: a client that asks for this must check that it does,
+                 *     because a server that does not know the parameter ignores it and answers with the plain
+                 *     export. Default `false`.
+                 */
+                differing?: boolean;
             };
             header?: never;
             path?: never;
@@ -19607,7 +19628,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description This node is a cluster replica: export on the primary, which the answer names (`conflict`). */
+            /** @description This node is a cluster replica: export on the primary, which the answer names (`conflict`). With `differing=true` also: the node does not apply its stored settings now (the answer says why), or a stored setting differs from the cluster version this node inherited rather than from a config file. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -19616,7 +19637,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Exporting isn't available on this node (`unavailable`). */
+            /** @description Exporting isn't available on this node (`unavailable`), or, with `differing=true`, another comparison or export of what differs is running on this node (with `Retry-After`). */
             503: {
                 headers: {
                     [name: string]: unknown;
