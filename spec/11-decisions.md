@@ -7208,6 +7208,8 @@ REQ: DOC-006, NFR-001.
 **Decision:**
 - git is never asked about a tree that has no `.git` of its own, so a repository above a copied tree cannot answer for it. A plan from "the changed files" is then an error (exit 2, and a failing script).
 - `--files` plans as in a checkout. `--full` plans with the changed files **unknown**: the full gate plus every step a rule or a crate can require (the Python tests of the bench, the manual size proxy and the like), except the steps that take the changed files as arguments, which the named steps and the whole Playwright suite cover.
+- **`--full` with no diff runs the same plan**, in place of the error of exit 3: before a release, and after a push, nothing differs from `origin/main`, and that is no reason to check less. A narrow plan of an empty diff is still an error.
+- **A release has its own script** (`--release`, `make gate-release-script`, `docs/releasing.md`): every step, and `GATE_ALLOW_SKIP`, `GATE_ALLOW_NO_GIT` and `GATE_FOR_ACCEPT_OVERRIDE` are not read, so a runner that always sets one cannot turn a release green. It therefore has to run in a checkout with every program its steps name. Another full gate that accepts a gap ends with "not a release gate".
 - The emitted script finds the top of the tree by `tools/gate/map.toml` and fails outside one.
 - "The generator changes nothing" is checked by `tools/gate/unchanged.sh` (a copy before, a comparison after, the copy put back on a difference so a second run fails too); in a checkout `git diff --exit-code` runs as well.
 - Two checks do less without history: the map's tracked-file tests (in `gate-map` and `site-selftest`) and the i18n check's comparison with the previous commit. The script and `gate-fast.sh` report them as `SKIPPED_` and end non-zero unless `GATE_ALLOW_NO_GIT=1` (its own switch: `GATE_ALLOW_SKIP`, for a missing program, does not accept them). CI runs both, and `make gate-t0` in a checkout runs the first.
@@ -7217,6 +7219,6 @@ REQ: DOC-006, NFR-001.
 - *Walk the file system in place of `git ls-files`.* It needs the ignore rules re-implemented and fails on whatever a build leaves behind.
 - *Leave the two checks to their warnings.* A full gate that ends 0 without them looks complete and is not.
 
-**Consequences:** a runner that uses a tree without `.git` has to set `GATE_ALLOW_NO_GIT=1`, or it gets exit 3 with every other step green.
+**Consequences:** a runner that uses a tree without `.git` has to set `GATE_ALLOW_NO_GIT=1`, or it gets exit 3 with every other step green. For a release that variable does nothing: the gate before a release needs `.git` on the machine that runs it.
 
 REQ: DOC-006, NFR-001.

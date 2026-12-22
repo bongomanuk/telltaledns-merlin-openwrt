@@ -245,7 +245,9 @@ output (a gate script exits non-zero on any failure; it does not just print it).
    or `Cargo.lock`, to the source of a hot-path crate or of `telltale-proto`, to more than three
    crates, to `AGENTS.md`, the `Makefile`, `tools/gate/`, `.github/` or the release tooling, and for any
    path its map does not know: an unmapped path always means the full gate). A full plan holds every
-   step of the narrow plan for the same files too. `make gate-full-script` prints it as a script.
+   step of the narrow plan for the same files too. `make gate-full-script` prints it as a script, also
+   when nothing differs from `origin/main`. **Before a release use `make gate-release-script`**: every
+   step, and no variable accepts a skip.
 3. **CI** runs everything on every push and every pull request, and is never narrowed.
 
 What a narrowed round can miss: a behaviour across crates the map does not connect; a crate that
@@ -274,7 +276,8 @@ fails when this list and the map differ). The ids in backticks are the map's.
 `ui-static` compares the generated API types before and after the generator. Two checks do less without
 history, the map's tracked-file tests (`gate-map`, `site-selftest`) and the i18n comparison with the previous
 commit: the script reports them as `SKIPPED_` and ends non-zero unless `GATE_ALLOW_NO_GIT=1`. Say so in the
-report, and run `make gate-t0` in the checkout that sent the tree; CI runs both.
+report, and run `make gate-t0` in the checkout that sent the tree; CI runs both. That variable does not
+work on the release script, so **the gate before a release runs in a checkout** (`docs/releasing.md`).
 
 - `cargo fmt --all --check` (`fmt`), the lock file against the manifests (`lock-sync`: `cargo metadata
   --locked --offline`), and the checks that need no compile: this map's tests (`gate-map`), the Grafana

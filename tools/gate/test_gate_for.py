@@ -1534,7 +1534,7 @@ class TestShadowRunReplay(unittest.TestCase):
 
 def copied_tree(tmp):
     """The parts of the repository gate_for.py reads to plan, copied without .git: a build machine's view."""
-    wanted = ["tools/gate/gate_for.py", "tools/gate/gate-fast.sh", "tools/gate/map.toml", "tools/gate/unchanged.sh", "fuzz/Cargo.toml"]
+    wanted = ["tools/gate/gate_for.py", "tools/gate/gate-fast.sh", "tools/gate/map.toml", "tools/gate/unchanged.sh", "fuzz/Cargo.toml", "Makefile"]
     wanted += [f"crates/{c}/Cargo.toml" for c in sorted(GRAPH.names)]
     for rel in wanted:
         to = os.path.join(tmp, rel)
@@ -1625,6 +1625,7 @@ class TestASourceTreeWithoutGit(unittest.TestCase):
         self.assertIn("skip_nogit tracked_files", script)
         self.assertIn("skip_nogit i18n_previous", script)
         self.assertIn("the changed files are unknown", script)
+        self.assertIn("GATE_ALLOW_NO_GIT", script)
         text = self.cli("--full")
         self.assertIn("PLAN: FULL GATE (asked for", text.stdout)
         self.assertIn("no narrow plan for the shadow log", text.stdout)
@@ -1764,6 +1765,144 @@ class TestGeneratedFilesAreUnchanged(unittest.TestCase):
             for m in re.finditer(r"\bgit (?:diff|status|log|show|rev-parse|ls-files)\b", d["cmd"]):
                 self.assertRegex(d["cmd"][: m.start()], r"\[ ! -e \.\./\.git \] \|\| $", f"{sid}: {m.group(0)}")
         self.assertIn("unchanged.sh src/lib/api-types.ts -- npm run types", CFG["step"]["ui-static"]["cmd"])
+
+
+def stub_programs(tmp):
+    """A PATH on which every program a step needs exists and does nothing, `bash` included: run_step runs each
+    command as `bash -c`, so an emitted script runs to its end without building anything."""
+    stub = os.path.join(tmp, "stub-programs")
+    os.makedirs(stub)
+    for name in {"bash"} | {n for d in CFG["step"].values() for n in d.get("needs", [])}:
+        path = os.path.join(stub, name)
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\nexit 0\n")
+        os.chmod(path, 0o755)
+    return stub + os.pathsep + os.environ["PATH"]
+
+
+ACCEPT_ALL = {"GATE_ALLOW_SKIP": "1", "GATE_ALLOW_NO_GIT": "1", "GATE_FOR_ACCEPT_OVERRIDE": "1"}
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class TestTheGateBeforeARelease(unittest.TestCase):
+    """REQ: DOC-006 (ADR-316) — the full gate runs when nothing differs from the base, and a release accepts no skip."""
+
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.tmp = os.path.join(self._dir.name, "tree")
+        os.makedirs(self.tmp)
+        copied_tree(self.tmp)
+        self.path = stub_programs(self._dir.name)
+
+    def tearDown(self):
+        self._dir.cleanup()
+
+    def checkout_with_no_diff(self):
+        env = clean_env(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+        for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "x"], ["update-ref", "refs/remotes/origin/main", "HEAD"]):
+            subprocess.run(["git", *args], cwd=self.tmp, check=True, env=env, capture_output=True)
+
+    def cli(self, *args):
+        script = os.path.join(self.tmp, "tools", "gate", "gate_for.py")
+        return subprocess.run([sys.executable, "-I", script, *args], capture_output=True, text=True, cwd=self.tmp, env=clean_env())
+
+    def run_script(self, script, **env):
+        return subprocess.run([BASH], input=script, capture_output=True, text=True, cwd=self.tmp, env=clean_env(PATH=self.path, **env))
+
+    def assert_ran_everything(self, r, script):
+        full = plan([], files_unknown=True)
+        for sid in ids(full):
+            if not full.step_def(sid).get("manual"):
+                self.assertIn(f"RC_{re.sub(r'[^A-Za-z0-9_]', '_', sid)}=0", r.stdout, sid)
+
+    def test_no_diff_emits_and_runs_the_whole_gate(self):
+        self.checkout_with_no_diff()
+        for flag in ("--full", "--release"):
+            made = self.cli(flag, "--emit-script")
+            self.assertEqual(made.returncode, 0, (flag, made.stderr))
+            r = self.run_script(made.stdout)
+            self.assertEqual(r.returncode, 0, (flag, r.stdout + r.stderr))
+            self.assert_ran_everything(r, made.stdout)
+            self.assertIn("RC_bench_py_tests=0", r.stdout)
+            self.assertIn("RC_test_ws=0", r.stdout)
+        d = json.loads(self.cli("--full", "--json").stdout)
+        self.assertEqual((d["mode"], d["files_unknown"], d["release"], d["files"]), ("full", True, False, []))
+        text = self.cli("--full").stdout
+        self.assertIn("PLAN: FULL GATE", text)
+        self.assertIn("no file changed against origin/main", text)
+        self.assertEqual(self.cli("--full", "--allow-empty").returncode, 0)
+
+    def test_no_diff_is_still_an_error_for_a_narrow_plan(self):
+        self.checkout_with_no_diff()
+        for args in ([], ["--json"], ["--security"]):
+            r = self.cli(*args)
+            self.assertEqual(r.returncode, 3, (args, r.stdout))
+            self.assertIn("no changes", r.stderr)
+        r = self.cli("--emit-script")
+        self.assertEqual(r.returncode, 3)
+        self.assertEqual(self.run_script(r.stdout).returncode, 3)
+
+    @unittest.skipUnless(shutil.which("make"), "needs make")
+    def test_make_prints_a_script_and_nothing_before_it(self):
+        self.checkout_with_no_diff()
+        plain = {k: v for k, v in clean_env().items() if k not in ("MAKEFLAGS", "MAKELEVEL", "MFLAGS")}
+        nested = dict(plain, MAKEFLAGS="w", MAKELEVEL="1")  # make calling make: the caller turns the lines off
+        for env, flags in ((plain, []), (nested, ["-s", "--no-print-directory"])):
+            for target in ("gate-full-script", "gate-release-script"):
+                r = subprocess.run(["make", *flags, target], cwd=self.tmp, capture_output=True, text=True, env=env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertTrue(r.stdout.startswith("#!/usr/bin/env bash"), (target, r.stdout[:200]))
+        self.assertIn("release gate", r.stdout)
+
+    def test_the_release_script_without_git_is_never_green(self):
+        made = self.cli("--release", "--emit-script")
+        self.assertEqual(made.returncode, 0, made.stderr)
+        for env in ({}, ACCEPT_ALL):
+            r = self.run_script(made.stdout, **env)
+            self.assertEqual(r.returncode, 3, (env, r.stdout[-2000:]))
+            self.assertEqual(r.stdout.strip().splitlines()[-1], "GATE_FOR_OVERALL=3 (release gate)")
+            self.assertIn("SKIPPED_NO_GIT: tracked_files i18n_previous", r.stdout)
+            self.assertIn("GATE_ALLOW_NO_GIT has no effect here", r.stdout)
+            self.assertNotIn("ACCEPTED", r.stdout)
+        # the same tree, the full gate that is not a release's: accepted, and the last line says what it is not
+        r = self.run_script(self.cli("--full", "--emit-script").stdout, GATE_ALLOW_NO_GIT="1")
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:])
+        last = r.stdout.strip().splitlines()[-1]
+        self.assertIn("ACCEPTED NO GIT", last)
+        self.assertIn("not a release gate", last)
+
+    def test_the_release_script_accepts_no_skipped_step_and_no_override(self):
+        cfg = {"policy": {"rustflags": "-D warnings"}, "step": {
+            "one": {"tier": "T0", "cmd": "echo hi", "why": "x"},
+            "two": {"tier": "T0", "cmd": "echo no", "needs": ["no-such-program-xyz"], "why": "x"}}}
+        for skipped, narrowing in ((True, False), (False, True)):
+            p = g.Plan(cfg)
+            p.add("one", "R", "t")
+            if skipped:
+                p.add("two", "R", "t")
+            p.narrowing_override = narrowing
+            p.release = True
+            r = self.run_script(g.render_script(p), **ACCEPT_ALL)
+            self.assertEqual(r.returncode, 3, (skipped, narrowing, r.stdout))
+            self.assertNotIn("ACCEPTED", r.stdout)
+
+    def test_release_takes_no_file_list_and_needs_no_base(self):
+        for args in (["--files", "docs/x.md"], ["--base", "HEAD"], ["--committed"]):
+            r = self.cli("--release", *args)
+            self.assertEqual(r.returncode, 2, args)
+            self.assertIn("--release", r.stderr)
+            made = self.cli("--release", "--emit-script", *args)
+            self.assertEqual(self.run_script(made.stdout).returncode, 2, args)
+        # a checkout that never fetched origin/main still gets the whole gate
+        subprocess.run(["git", "init", "-q"], cwd=self.tmp, check=True, env=clean_env())
+        r = self.cli("--release", "--emit-script")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_the_documents_name_the_release_script_and_the_variable(self):
+        for parts in (("docs", "releasing.md"), ("bench", "README.md"), ("site", "dev-gates.html")):
+            text = read(*parts)
+            self.assertIn("gate-release-script", text, parts)
+            self.assertIn("GATE_ALLOW_NO_GIT", text, parts)
 
 
 if __name__ == "__main__":

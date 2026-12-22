@@ -11,6 +11,8 @@ or shared crate's source, spec/01, AGENTS.md, a workflow, the release tooling, t
 a path no rule matches: an unmapped path always means the full gate. The release and CI are never
 narrowed. A round of work (one branch) runs the REQUIRED steps of its plan and no more; the full gate
 runs on the integration tree before a push, before a release, and when the plan escalates (ADR-315).
+`--full` runs it whatever the diff is, an empty one included (every step a change could require is then
+in). `--release` is the full gate before a release: the same every step, and its script accepts no skip.
 
 A source tree without .git (what a build machine is sent): `--files` plans as in a checkout, `--full`
 plans with the changed files unknown (every step a change could require is in), and a plan from
@@ -24,6 +26,7 @@ Usage: python3 -I tools/gate/gate_for.py [options]
   --json             the plan as JSON            --emit-script   shell commands, one run_step each
   --with-advisory    also put the advisory steps in the script
   --full             the plan for the full gate   --security     one level up: the whole Rust set and deny
+  --release          the full gate before a release: every step, and no variable accepts a skip
   --hot-path MODE    src | any | off: override the map's `hot_path_escalates` (to see what a narrow plan would be)
   --list-fast [--tier T0]   the steps `make gate-fast` runs (id, needs, command), in order
   --get KEY          print a [policy] value (rustflags, base)
@@ -397,7 +400,8 @@ class Plan:
         self.notes = []
         self.narrow_ids = []
         self.overrides = []  # what the command line changed from a plain `make gate-for` (shown, never hidden)
-        self.files_unknown = False  # a full plan made with no list of changed files (no .git)
+        self.files_unknown = False  # a full plan made with no list of changed files to go by
+        self.release = False  # the gate before a release: its script accepts no skip
         self.narrowing_override = False  # an override that can turn a full plan into a narrow one
 
     def step_def(self, sid):
@@ -434,8 +438,8 @@ class Plan:
 
 
 def make_plan(files, cfg, graph, rules=None, hot_path=None, security=False, force_full=False, files_unknown=False):
-    """The plan for a change of `files` (see the module docstring). `files_unknown`: nobody can say what
-    changed, so the plan is the full gate plus every step some change could require."""
+    """The plan for a change of `files` (see the module docstring). `files_unknown`: there is no list of
+    changes to go by, so the plan is the full gate plus every step some change could require."""
     force_full = force_full or files_unknown
     policy = cfg["policy"]
     rules = rules or Rules(cfg)
@@ -662,7 +666,7 @@ def _add_every_requirable(plan, cfg):
     for crate in cfg.get("crate", {}).values():
         required |= set(crate.get("r", [])) | set(crate.get("src_r", []))
         advisory |= set(crate.get("a", []))
-    why = "the changed files are unknown: every step a change could require is in"
+    why = "there is no list of changes to go by: every step a change could require is in"
     for sid, d in cfg["step"].items():
         level = "R" if sid in required else "A" if sid in advisory else None
         if level is None or sid in plan.sel or _COVERED_BY.get(sid) in plan.sel:
@@ -728,8 +732,8 @@ def render_text(plan):
     lines = []
     info = plan.info
     head = f"gate-for: {len(plan.files)} changed file(s)"
-    if plan.files_unknown:
-        head = "gate-for: the changed files are unknown (no .git)"
+    if plan.files_unknown and not info:
+        head = "gate-for: every step, whatever changed" if plan.release else "gate-for: the changed files are unknown (no .git)"
     if info:
         head += f" ({info['base']} at {info['base_sha']} ... HEAD at {info['head_sha']}; {info['committed']} committed, {info['uncommitted']} more in the working tree)"
     lines.append(head)
@@ -743,7 +747,7 @@ def render_text(plan):
         for e in plan.escalations:
             lines.append(f"  - {e['rule']}: {e['reason']}" + (f" [{_fmt_files(e['files'])}]" if e["files"] else ""))
         if plan.files_unknown:
-            lines.append("  The changed files are unknown, so there is no narrow plan for the shadow log.")
+            lines.append("  There is no list of changes to go by, so there is no narrow plan for the shadow log.")
         else:
             lines.append("  Without the escalation the plan would have been (kept for the shadow log): " + ", ".join(plan.narrow_ids))
     else:
@@ -804,6 +808,7 @@ def to_json(plan):
         "version": 1,
         "mode": plan.mode,
         "files_unknown": plan.files_unknown,
+        "release": plan.release,
         "overrides": plan.overrides,
         "narrowing_override": plan.narrowing_override,
         "base": plan.info.get("base"),
@@ -911,25 +916,28 @@ def render_script(plan, with_advisory=False):
     out.append('echo "SKIPPED_NO_GIT:${nogit:- none}"')
     out.append('echo "MANUAL_STEPS:${manual:- none}"')
     out.append('note=""')
-    out.append(
-        'if [ -n "$skipped" ]; then if [ "${GATE_ALLOW_SKIP:-0}" != 1 ]; then '
-        'echo "A skipped required step is not a pass: run it where its program exists (or accept the skip with GATE_ALLOW_SKIP=1 and say so in the report)"; '
-        '[ "$overall" -eq 0 ] && overall=3; '
-        'else note="$note (ACCEPTED SKIP:$skipped)"; fi; fi'
-    )
-    out.append(
-        'if [ -n "$nogit" ]; then if [ "${GATE_ALLOW_NO_GIT:-0}" != 1 ]; then '
-        'echo "Without .git some checks did not run: run the script in a checkout (or accept that with GATE_ALLOW_NO_GIT=1 and say so in the report)"; '
-        '[ "$overall" -eq 0 ] && overall=3; '
-        'else note="$note (ACCEPTED NO GIT:$nogit)"; fi; fi'
-    )
+    # (what was left out, its list, the variable that accepts it, what the accepted line says, what to do)
+    gaps = [
+        ('[ -n "$skipped" ]', "GATE_ALLOW_SKIP", "ACCEPTED SKIP:$skipped",
+         "A skipped required step is not a pass: run it where its program exists"),
+        ('[ -n "$nogit" ]', "GATE_ALLOW_NO_GIT", "ACCEPTED NO GIT:$nogit",
+         "Without .git some checks did not run: run the script in a checkout"),
+    ]
     if plan.narrowing_override:
-        out.append(
-            'if [ "${GATE_FOR_ACCEPT_OVERRIDE:-0}" != 1 ]; then '
-            'echo "This plan was made with a narrowing override (see OVERRIDES): it is not a gate. GATE_FOR_ACCEPT_OVERRIDE=1 accepts it"; '
-            '[ "$overall" -eq 0 ] && overall=3; '
-            'else note="$note (ACCEPTED NARROWING OVERRIDE: not a gate)"; fi'
-        )
+        gaps.append(("true", "GATE_FOR_ACCEPT_OVERRIDE", "ACCEPTED NARROWING OVERRIDE: not a gate",
+                     "This plan was made with a narrowing override (see OVERRIDES): it is not a gate"))
+    for test, var, accepted, what in gaps:
+        fail = '[ "$overall" -eq 0 ] && overall=3; '
+        if plan.release:  # no variable is read: a runner that always sets one must not turn a release green
+            out.append(f'if {test}; then echo "{what}. A release gate accepts no skip ({var} has no effect here)"; {fail}fi')
+        else:
+            out.append(
+                f'if {test}; then if [ "${{{var}:-0}}" != 1 ]; then '
+                f'echo "{what} (or accept that with {var}=1 and say so in the report)"; {fail}'
+                f'else note="$note ({accepted}; not a release gate)"; fi; fi'
+            )
+    if plan.release:
+        out.append('note=" (release gate)"')
     out.append('echo "GATE_FOR_OVERALL=$overall$note"')
     out.append("exit $overall")
     return "\n".join(out) + "\n"
@@ -1126,6 +1134,7 @@ def _main(argv, fail):
     ap.add_argument("--emit-script", action="store_true")
     ap.add_argument("--with-advisory", action="store_true")
     ap.add_argument("--full", action="store_true")
+    ap.add_argument("--release", action="store_true", help="the full gate before a release: every step, and no variable accepts a skip")
     ap.add_argument("--security", action="store_true")
     ap.add_argument("--hot-path", choices=["src", "any", "off"])
     ap.add_argument("--allow-empty", action="store_true", help="plan for a diff with no changed file (otherwise an error: is the base right?)")
@@ -1156,30 +1165,39 @@ def _main(argv, fail):
         return 1 if res["misses"] or res["errors"] else 0
     info = {}
     base = args.base or cfg["policy"]["base"]
-    # Only the full gate can be planned without knowing what changed; it then holds everything (ADR-315).
-    files_unknown = not args.files and args.full and not is_checkout(ROOT)
+    # Only the full gate can be planned with no list of changes; it then holds everything (ADR-316).
+    unknown = None
     try:
-        if args.files:
+        if args.release:
+            if args.files or args.base or args.committed:
+                return fail("--release plans every step whatever changed: it takes no --files, --base or --committed")
+            args.full = True
+            files, unknown = [], "--release: every step, whatever changed, and no skip can be accepted"
+        elif args.files:
             files = normalise_paths(args.files)
-        elif files_unknown:
+        elif args.full and not is_checkout(ROOT):
             if args.base or args.committed:
                 return fail("--base and --committed ask git, and this tree has no .git")
-            files = []
+            files, unknown = [], "no .git: the changed files are unknown"
         else:
             files, info = changed_files(base, ROOT, args.committed)
     except (GitError, ValueError) as e:
         return fail(str(e))
-    if not files and not args.allow_empty and not files_unknown:
+    if not files and unknown is None:
         where = f"{info['base']} at {info['base_sha']} (HEAD at {info['head_sha']})" if info else base
-        return fail(
-            f"no changes against {where}: is the base right (git fetch origin)? A plan for nothing is not a pass; "
-            "--allow-empty prints the cheap checks anyway",
-            3,
-        )
-    plan = make_plan(files, cfg, graph, hot_path=args.hot_path, security=args.security, force_full=args.full, files_unknown=files_unknown)
+        if args.full:  # before a release, and after a push, there is no diff: that is no reason to check less
+            unknown = f"no file changed against {where}"
+        elif not args.allow_empty:
+            return fail(
+                f"no changes against {where}: is the base right (git fetch origin)? A plan for nothing is not a pass; "
+                "--full runs the whole gate whatever changed; --allow-empty prints the cheap checks anyway",
+                3,
+            )
+    plan = make_plan(files, cfg, graph, hot_path=args.hot_path, security=args.security, force_full=args.full, files_unknown=unknown is not None)
     plan.info = info
-    if files_unknown:
-        plan.overrides.append("no .git: the changed files are unknown, so the plan holds every step a change could require")
+    plan.release = args.release
+    if unknown is not None:
+        plan.overrides.append(f"{unknown}, so the plan holds every step a change could require")
     if args.files:
         plan.overrides.append("--files: the paths were given, not read from git")
     if args.hot_path and args.hot_path != cfg["policy"]["hot_path_escalates"]:

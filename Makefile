@@ -1,4 +1,4 @@
-.PHONY: check fmt clippy test deny build bench-smoke bench-full bench-transports bench-dnssec image image-all bench-proto udp-scaling fuzz gate-for gate-t0 gate-fast gate-full-script
+.PHONY: check fmt clippy test deny build bench-smoke bench-full bench-transports bench-dnssec image image-all bench-proto udp-scaling fuzz gate-for gate-t0 gate-fast gate-full-script gate-release-script
 
 check: fmt clippy test deny
 
@@ -12,6 +12,9 @@ check: fmt clippy test deny
 #                                      It COMPILES: run it on a build machine, not a laptop. Both fail safe (no python 3.11,
 #                                      no steps, a skipped step: non-zero; GATE_ALLOW_SKIP=1 accepts a skip for one run).
 #   make gate-full-script              prints the shell script of the full gate, for a build machine's runner
+#                                      (also with no diff). A tree without .git: GATE_ALLOW_NO_GIT=1 accepts
+#                                      the checks it cannot run, for a gate that is not a release's.
+#   make gate-release-script           the same for the gate before a release: no variable accepts a skip
 gate-for:
 	python3 -I tools/gate/gate_for.py $(ARGS)
 
@@ -21,8 +24,14 @@ gate-t0:
 gate-fast:
 	bash tools/gate/gate-fast.sh fast
 
+# What these two print is piped into bash or saved as a script, so `@` keeps the recipe line out of it. A
+# caller that is itself make adds "Entering directory" lines: it passes -s --no-print-directory (make 4.3
+# cannot turn them off from in here).
 gate-full-script:
-	python3 -I tools/gate/gate_for.py --full --emit-script
+	@python3 -I tools/gate/gate_for.py --full --emit-script
+
+gate-release-script:
+	@python3 -I tools/gate/gate_for.py --release --emit-script
 
 fmt:
 	cargo fmt --all --check
