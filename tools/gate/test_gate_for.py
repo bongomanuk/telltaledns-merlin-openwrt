@@ -1209,6 +1209,38 @@ def _readme_section(title):
     return text[start: start + len(title) + (m.start() if m else len(text))]
 
 
+def _rule_text_drafted():
+    """The rule text (AGENTS.md rule 10, bench/README.md, CONTRIBUTING.md, the gates page) is a draft in a separate
+    commit that the owner may drop (ADR-313): its tests apply only while the draft is there."""
+    return "make gate-for" in read("AGENTS.md")
+
+
+@unittest.skipUnless(_rule_text_drafted(), "the rule-text draft (ADR-313) is not in this tree")
+class TestTheWordsAgreeWithTheMap(unittest.TestCase):
+    def test_the_readmes_full_gate_names_every_full_step(self):
+        section = _readme_section("### The full gate")
+        missing = [sid for sid, d in CFG["step"].items() if d.get("full") and f"`{sid}`" not in section]
+        self.assertEqual(missing, [], "bench/README.md 'The full gate' lists the map's full set: name these steps")
+
+    def test_rule_10_says_the_full_gate_runs_as_well_until_the_adr_is_accepted(self):
+        rule = [ln for ln in read("AGENTS.md").splitlines() if ln.startswith("10. ")][0]
+        self.assertIn("until ADR-313 is Accepted", rule)
+        self.assertIn("the full gate as well", rule)
+
+    def test_the_readme_leads_with_the_caveat(self):
+        section = _readme_section("## Before you push: the checks")
+        head = section[: section.index("\n1. ")]
+        self.assertIn("full gate", head)
+        self.assertIn("until adr-313 is accepted", head.lower())
+        self.assertNotIn("never a release", read("bench", "README.md"))
+
+    def test_the_hot_cli_names_for_the_rule_text_exist(self):
+        # the commands the drafts tell a reader to run are the ones the Makefile has
+        mk = read("Makefile")
+        for target in ("gate-for", "gate-t0", "gate-fast", "gate-full-script"):
+            self.assertIn(f"\n{target}:", mk)
+
+
 class TestTheAdrDefinesTheShadowRun(unittest.TestCase):
     def test_the_adr_defines_the_shadow_run_strictly(self):
         adr = read("spec", "11-decisions.md")

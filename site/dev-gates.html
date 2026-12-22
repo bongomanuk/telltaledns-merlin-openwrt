@@ -75,23 +75,25 @@ npm run test:e2e                # the Playwright suite (needs a built binary)</c
 
 <section id="narrow">
   <h2>Narrow checks while you work</h2>
-  <p>The full set above takes 35 to 60 minutes on a build machine, and most rounds of work (a fix after a review, a docs commit) do not need all of it. <code>make gate-for</code> reads your diff against <code>origin/main</code> and your working tree and prints what it needs, from a map of paths to checks in <code>tools/gate/map.toml</code> (ADR-313, Proposed).</p>
-<pre><code>make gate-t0      # about 10 seconds, no compile: fmt, lock file, generated files, docs index, site, trace
-make gate-for     # the plan: required and advisory steps, the rule that chose each, and what was not run
-make gate-fast    # the cheap checks first, then the UI's i18n check, the source-scan guards, clippy last</code></pre>
+  <div class="callout warn"><p><b>Until ADR-313 is Accepted, a round of work runs the full gate as well as these narrow checks.</b> They are advice: CI runs everything on every push and every pull request, and the full gate runs on the integration tree before a batch is pushed and always before a release.</p></div>
+  <p>The full set above took 34 to 59 minutes on a build machine in the 2026-12-21 batch (measured), and most rounds of work (a fix after a review, a docs commit) do not need all of it. <code>make gate-for</code> reads your diff against <code>origin/main</code> and your working tree and prints what it needs, from a map of paths to checks in <code>tools/gate/map.toml</code> (ADR-313, Proposed). A path takes the steps of every rule that fits it, and a full plan holds every step of the narrow plan too.</p>
+<pre><code>make gate-t0      # about 10 seconds on a laptop with warm caches, no compile: fmt, lock file, generated files, docs index, site, trace, the map's tests
+make gate-for     # the plan: required and advisory steps, the rules that chose each, and what was not run
+make gate-fast    # the cheap checks, then clippy, the UI's i18n check, the source-scan guards: it compiles, so run it on a build machine</code></pre>
+  <p>All three fail safe: no Python 3.11 or newer, an empty step list, an empty diff, or a step skipped because its program is not installed is a non-zero exit, not a quiet pass.</p>
   <div class="table-wrap"><table class="std wrap">
     <thead><tr><th>Tier</th><th>What</th></tr></thead>
     <tbody>
       <tr><td>T0</td><td>Formatting, the lock file, the generated files, the docs index, the site, the requirement trace, and the map's own tests. Always, in seconds.</td></tr>
-      <tr><td>T1</td><td>Clippy and tests of the crates you changed and the crates that depend on them (read from the <code>Cargo.toml</code> files), the binary crate always, and the guard tests that read other crates' source (CLU-004, unsafe, storage, crypto providers).</td></tr>
-      <tr><td>T2</td><td>Area suites: the DNSSEC offline pass without the prefetch, the election simulator, the fuzz crate and feature builds, <code>cargo deny</code>.</td></tr>
+      <tr><td>T1</td><td>Clippy first, then tests, of the crates you changed and the crates that depend on them (read from the <code>Cargo.toml</code> files), the binary crate always, and the guard tests that read other crates' source (CLU-004, unsafe, storage, crypto providers).</td></tr>
+      <tr><td>T2</td><td>Area suites: the DNSSEC offline pass without the prefetch, the election simulator, the fuzz crate and feature builds (chosen by the crates the fuzz crate builds and by the binary crate's source, since no CI job builds them), <code>cargo deny</code>.</td></tr>
       <tr><td>T3</td><td>The web UI: install, types, lint, check, build, then the Playwright suite against the binary.</td></tr>
       <tr><td>T4</td><td>Deploy: the end-to-end scripts of the area, the Helm lint and render tests.</td></tr>
       <tr><td>T5</td><td>Performance, size and long runs: <code>make bench-smoke</code> for a hot-path change, the size proxy, the Python tests of the benchmark harness (nothing in CI runs them), a short fuzz run.</td></tr>
     </tbody>
   </table></div>
   <p><b>Hidden dependencies are in the map.</b> Some Rust tests read a file outside their crate: a docs page, the Alerts page, a preset, a unit file. The map lists each reader, and its test scans <code>crates/</code> and fails when a read is not listed, so a change to such a file selects the test that reads it.</p>
-  <p><b>Some changes are the full gate:</b> <code>Cargo.toml</code> or <code>Cargo.lock</code>, the source of a hot-path crate (the seven of <code>AGENTS.md</code> rule 4) or of <code>telltale-proto</code>, more than three crates, <code>spec/01</code>, <code>AGENTS.md</code>, <code>.github/</code>, the release tooling, and any path the map does not know. An unmapped path always means the full gate; the map's test fails for a tracked file no rule matches, so a new crate or directory has to be added to it.</p>
+  <p><b>Some changes are the full gate:</b> <code>Cargo.toml</code> or <code>Cargo.lock</code>, the source of a hot-path crate (the seven of <code>AGENTS.md</code> rule 4) or of <code>telltale-proto</code>, more than three crates, <code>AGENTS.md</code>, the <code>Makefile</code>, <code>tools/gate/</code>, <code>.github/</code>, the release tooling, and any path the map does not know. An unmapped path always means the full gate; the map's test fails for a tracked file no rule matches, so a new crate or directory has to be added to it.</p>
   <div class="callout warn"><p><b>What a narrow run can miss:</b> behaviour across crates the map does not connect, a crate that builds alone but not once the workspace unifies features, a test that fails only under load or on arm64, the real identity providers, kind and k3d, the image and its size, the live DNSSEC tree. <b>CI runs everything on every push and every pull request, and is never narrowed; the full gate runs on the integration tree before a batch is pushed and always before a release.</b> A narrow round exists to find a mistake in a minute instead of after a gate.</p></div>
 </section>
 
