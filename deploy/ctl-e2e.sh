@@ -79,7 +79,7 @@ ctl config-diff --kind rule --exit-zero >/dev/null || fail "config-diff --exit-z
 # refuses the very file the command wrote.
 ctl export-settings --differing --kind rule -o "$E/differing.toml" > "$E/differing.txt"
 grep -q "differing = true" "$E/differing.toml" && grep -q "block-safe-ctl-test" "$E/differing.toml" || fail "export-settings --differing: $(cat "$E/differing.toml")"
-grep -q "Paste the tables into your config file" "$E/differing.txt" || fail "export-settings --differing output: $(cat "$E/differing.txt")"
+grep -q "PASTING INTO your config file" "$E/differing.txt" || fail "export-settings --differing output: $(cat "$E/differing.txt")"
 rc=0
 ctl import-settings "$E/differing.toml" > "$E/differing-import.txt" 2>&1 || rc=$?
 [ "$rc" != 0 ] && grep -q "not a settings file to import" "$E/differing-import.txt" || fail "import-settings took a differing file ($rc): $(cat "$E/differing-import.txt")"
