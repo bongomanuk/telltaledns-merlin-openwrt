@@ -1,0 +1,790 @@
+#!/usr/bin/env python3
+"""REQ: DOC-006 (ADR-313, Proposed) — which checks a change needs: the selector behind `make gate-for`.
+
+Reads the files a branch changed (`git diff <base>...HEAD` plus the working tree, or the files given),
+matches each against the rules of `tools/gate/map.toml` and prints the tiers and tools a round of work
+needs: REQUIRED steps, ADVISORY ones, and why each was selected. The crates to lint and test are the
+changed ones plus their reverse dependencies (read from the Cargo.toml files), plus the Rust tests that
+read a changed file from outside their crate (the map's [[reader]] entries, checked against a scan of
+crates/). The plan is the FULL gate when something escalates (a manifest or the lock file, a hot-path
+or shared crate's source, spec/01, AGENTS.md, a workflow, the release tooling, too many crates) or when
+a path no rule matches: an unmapped path always means the full gate. The release and CI are never
+narrowed: this tool advises a round of work, it is not a gate.
+
+Usage: python3 -I tools/gate/gate_for.py [options]
+  --base REF         what to compare with (default: the map's `origin/main`); not fetched for you
+  --committed        ignore uncommitted and untracked files
+  --files F [F ...]  plan for these paths instead of asking git
+  --json             the plan as JSON            --emit-script   shell commands, one run_step each
+  --with-advisory    also put the advisory steps in the script
+  --full             the plan for the full gate   --security     one level up: the whole Rust set and deny
+  --hot-path MODE    src | any | off: override the map's `hot_path_escalates` (to see what a narrow plan would be)
+  --list-fast [--tier T0]   the steps `make gate-fast` runs (id, needs, command), in order
+  --get KEY          print a [policy] value (rustflags, base)
+"""
+import argparse
+import json
+import os
+import posixpath
+import re
+import shlex
+import subprocess
+import sys
+
+
+def python_problem(version=None):
+    """What to tell someone whose Python is older than 3.11, which added tomllib, or None."""
+    have = tuple((version or sys.version_info)[:2])
+    return None if have >= (3, 11) else "gate_for.py needs Python 3.11 or newer (this is Python {}.{}): try python3.11".format(*have)
+
+
+if __name__ == "__main__" and python_problem():
+    print(python_problem(), file=sys.stderr)
+    sys.exit(2)
+
+import tomllib  # noqa: E402  (after the check above, so an older Python gets a line, not a traceback)
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+MAP = os.path.join(HERE, "map.toml")
+TIERS = ["T0", "T1", "T2", "T3", "T4", "T5"]
+TEST_DIRS = {"tests", "testdata", "fixtures", "benches", "examples"}
+
+
+# --- the map ------------------------------------------------------------------------------------
+
+
+def load_map(path=MAP):
+    with open(path, "rb") as f:
+        return tomllib.load(f)
+
+
+def glob_re(glob):
+    """A path glob as a regular expression: `*` and `?` stay inside a segment, `**` crosses them,
+    and `**/` also matches nothing (so `a/**/b` matches `a/b`)."""
+    out, i = [], 0
+    while i < len(glob):
+        if glob.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif glob.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif glob[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif glob[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(glob[i]))
+            i += 1
+    return re.compile("^" + "".join(out) + "$")
+
+
+def glob_match(glob, path):
+    return glob_re(glob).match(path) is not None
+
+
+class Rules:
+    """The map's [[rule]] entries in order: the first whose globs fit a path is its rule."""
+
+    def __init__(self, cfg):
+        self.rules = [(r, [glob_re(g) for g in r["globs"]]) for r in cfg.get("rule", [])]
+
+    def classify(self, path):
+        for rule, res in self.rules:
+            if any(r.match(path) for r in res):
+                return rule
+        return None
+
+
+def crate_of(path):
+    """The crate a path under crates/ belongs to, or None."""
+    parts = path.split("/")
+    return parts[1] if len(parts) >= 3 and parts[0] == "crates" else None
+
+
+def is_test_only(path):
+    """True for a file only tests, benchmarks, examples or fixtures use, so it is not in the binary."""
+    parts = path.split("/")
+    if any(p in TEST_DIRS for p in parts[:-1]):
+        return True
+    stem = parts[-1].rsplit(".", 1)[0]
+    return stem == "tests" or stem.startswith("test_") or stem.endswith(("_tests", "_test"))
+
+
+def is_crate_src(path):
+    """A non-test file under crates/<c>/src, or a crate's build.rs: what the shipped binary is made of."""
+    parts = path.split("/")
+    if crate_of(path) is None or is_test_only(path):
+        return False
+    return parts[2] == "src" or (len(parts) == 3 and parts[2] == "build.rs")
+
+
+# --- the crate graph ----------------------------------------------------------------------------
+
+
+class Graph:
+    """Workspace crates and what each depends on (dependencies, dev- and build-dependencies)."""
+
+    def __init__(self, deps):
+        self.deps = {k: set(v) for k, v in deps.items()}
+        self.names = set(self.deps)
+
+    @classmethod
+    def from_repo(cls, root=ROOT):
+        manifests = {}
+        crates_dir = os.path.join(root, "crates")
+        for d in sorted(os.listdir(crates_dir)):
+            p = os.path.join(crates_dir, d, "Cargo.toml")
+            if os.path.isfile(p):
+                with open(p, "rb") as f:
+                    manifests[d] = tomllib.load(f)
+        names = {m["package"]["name"] for m in manifests.values()}
+        deps = {}
+        for m in manifests.values():
+            found = set()
+            tables = [m]
+            tables += [t for t in m.get("target", {}).values() if isinstance(t, dict)]
+            for t in tables:
+                for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
+                    for key, val in t.get(kind, {}).items():
+                        name = val.get("package", key) if isinstance(val, dict) else key
+                        if name in names:
+                            found.add(name)
+            deps[m["package"]["name"]] = found
+        return cls(deps)
+
+    def reverse_closure(self, crates):
+        """The crates, and every crate that depends on one of them, directly or not."""
+        out = {c for c in crates if c in self.names}
+        grew = True
+        while grew:
+            grew = False
+            for name, ds in self.deps.items():
+                if name not in out and ds & out:
+                    out.add(name)
+                    grew = True
+        return out
+
+
+# --- what reads what: the scan of crates/ ---------------------------------------------------------
+
+_INCLUDE = re.compile(r'include_(?:str|bytes)!\(\s*"([^"]+)"')
+_MANIFEST = "CARGO_MANIFEST_DIR"
+_LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
+_PATHISH = re.compile(r"^[A-Za-z0-9_./-]+$")
+_TOP = re.compile(
+    r'"((?:docs|presets|deploy|ui|spec|site|fuzz|bench|\.github)/[^"\s{}]*|Cargo\.(?:toml|lock)|AGENTS\.md|README\.md|CONTRIBUTING\.md)"'
+)
+
+
+def scan_reads(root=ROOT):
+    """Every read of a file outside its own crate that a Rust file under crates/ makes with
+    include_str!/include_bytes! or a CARGO_MANIFEST_DIR join: a list of dicts (file, crate, target).
+    A file that reads the whole repository or crates/ also gets one entry for each repository path
+    its string literals name."""
+    reads = []
+    for dp, dn, fn in os.walk(os.path.join(root, "crates")):
+        dn.sort()
+        for name in sorted(fn):
+            if not name.endswith(".rs"):
+                continue
+            p = os.path.relpath(os.path.join(dp, name), root).replace(os.sep, "/")
+            crate = crate_of(p)
+            cdir = "crates/" + crate
+            with open(os.path.join(root, p), encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            targets = []
+            for m in _INCLUDE.finditer(text):
+                lit = m.group(1)
+                if lit.startswith(("../", "./")):
+                    targets.append(posixpath.normpath(posixpath.join(posixpath.dirname(p), lit)))
+            for m in re.finditer(_MANIFEST, text):
+                start = m.end() + 1
+                end = text.find(";", start)
+                window = text[start : min(end if end != -1 else start + 400, start + 400)]
+                cur, moved = cdir, False
+                for lit in _LITERAL.finditer(window):
+                    piece = lit.group(1)
+                    if not _PATHISH.match(piece):
+                        break
+                    if piece.startswith("../") or piece == "..":
+                        moved = True
+                    elif not (moved or "/" in piece or "." in piece):
+                        continue
+                    cur = posixpath.normpath(posixpath.join(cur, piece))
+                targets.append(cur)
+            targets = [t for t in targets if t != cdir and not t.startswith(cdir + "/")]
+            if any(t in (".", "crates") for t in targets):
+                targets += [m.group(1) for m in _TOP.finditer(text)]
+            for t in sorted(set(targets)):
+                reads.append({"file": p, "crate": crate, "target": t})
+    return reads
+
+
+def reader_covers(entry, read):
+    """Does a [[reader]] test entry run the test that reads `read` (see scan_reads)? A crate-level
+    entry covers every test of the crate; a `test` covers that integration test; a `filter` must be a
+    part of the reading file's module path (how libtest matches it)."""
+    if entry["crate"] != read["crate"]:
+        return False
+    if "test" in entry:
+        return read["file"].startswith(f"crates/{read['crate']}/tests/{entry['test']}")
+    if "filter" in entry:
+        module = read["file"].rsplit(".", 1)[0]
+        return entry["filter"].replace("::", "/") in module
+    return True
+
+
+def unexplained_reads(cfg, reads, graph, rules=None):
+    """The reads of `reads` the map does not account for: no [[reader]] entry names the file for the
+    reading crate and file, the read is not exempt, and the file is not itself an escalation."""
+    rules = rules or Rules(cfg)
+    exempt = set(cfg.get("scan", {}).get("exempt", []))
+    problems = []
+    for read in reads:
+        t = read["target"]
+        owner = crate_of(t + "/x") if t.startswith("crates/") else None
+        if t in exempt or (t.startswith("crates/") and owner not in graph.names):
+            continue
+        rule = rules.classify(t)
+        if rule is not None and rule.get("escalate"):
+            continue
+        ok = False
+        for rd in cfg.get("reader", []):
+            if any(glob_match(g, t) or glob_match(g, t + "/x") for g in rd["globs"]):
+                if any(reader_covers(e, read) for e in rd["tests"]):
+                    ok = True
+                    break
+        if not ok:
+            problems.append(f"{read['file']} reads {t}: no [[reader]] entry for it covers this test")
+    return problems
+
+
+# --- the changed files ----------------------------------------------------------------------------
+
+
+class GitError(Exception):
+    pass
+
+
+def _git(root, *args):
+    r = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise GitError((r.stderr or r.stdout).strip() or f"git {' '.join(args)} failed")
+    return r.stdout
+
+
+def changed_files(base, root=ROOT, committed_only=False):
+    """(paths, info): the files changed since the merge base with `base` (committed), and, unless
+    `committed_only`, the ones changed or new in the working tree. Deleted files count; a rename is
+    its two paths."""
+    try:
+        _git(root, "rev-parse", "--verify", "--quiet", base + "^{commit}")
+    except GitError:
+        raise GitError(f"{base} is not a known commit: run `git fetch origin` (gate-for never fetches) or pass --base")
+    paths = set(_git(root, "diff", "--name-only", "--no-renames", f"{base}...HEAD").splitlines())
+    committed = len(paths)
+    if not committed_only:
+        out = _git(root, "status", "--porcelain=v1", "-z", "-uall")
+        parts = out.split("\0")
+        i = 0
+        while i < len(parts):
+            entry = parts[i]
+            i += 1
+            if len(entry) < 4:
+                continue
+            code, path = entry[:2], entry[3:]
+            paths.add(path)
+            if "R" in code or "C" in code:  # the original path follows
+                if i < len(parts) and parts[i]:
+                    paths.add(parts[i])
+                i += 1
+    info = {
+        "base": base,
+        "base_sha": _git(root, "rev-parse", "--short", base).strip(),
+        "head_sha": _git(root, "rev-parse", "--short", "HEAD").strip(),
+        "committed": committed,
+        "uncommitted": len(paths) - committed,
+    }
+    return sorted(paths), info
+
+
+# --- the plan -------------------------------------------------------------------------------------
+
+
+class Sel:
+    """Why a step is in the plan."""
+
+    def __init__(self, sid, level, reason, files=()):
+        self.id = sid
+        self.level = level
+        self.reasons = [reason]
+        self.files = set(files)
+
+    def add(self, level, reason, files=()):
+        if level == "R":
+            self.level = "R"
+        if reason not in self.reasons:
+            self.reasons.append(reason)
+        self.files |= set(files)
+
+
+class Plan:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.mode = "narrow"
+        self.files = []
+        self.info = {}
+        self.escalations = []
+        self.unmapped = []
+        self.direct = []
+        self.reverse = []
+        self.test_set = []
+        self.clippy_set = []
+        self.whole_workspace = False
+        self.hot_src = []
+        self.sel = {}
+        self.dynamic = {}  # id -> step definition made for a reader or the like
+        self.ci = []
+        self.notes = []
+        self.narrow_ids = []
+
+    def step_def(self, sid):
+        return self.dynamic.get(sid) or self.cfg["step"][sid]
+
+    def add(self, sid, level, reason, files=()):
+        if sid in self.sel:
+            self.sel[sid].add(level, reason, files)
+        else:
+            self.sel[sid] = Sel(sid, level, reason, files)
+
+    def order_key(self, sid):
+        d = self.step_def(sid)
+        names = list(self.cfg["step"])
+        idx = names.index(sid) if sid in names else len(names) + list(self.dynamic).index(sid)
+        return (TIERS.index(d["tier"]), idx)
+
+    def ordered(self, level=None):
+        ids = sorted(self.sel, key=self.order_key)
+        return [self.sel[i] for i in ids if level is None or self.sel[i].level == level]
+
+    def command(self, sel):
+        """The step's command with its tokens filled in."""
+        cmd = self.step_def(sel.id)["cmd"]
+        crates = "--workspace" if self.whole_workspace else " ".join(f"-p {c}" for c in self.test_set)
+        clippy = "--workspace" if self.whole_workspace else " ".join(f"-p {c}" for c in self.clippy_set)
+        files = sorted(sel.files)
+        uifiles = sorted(f[3:] if f.startswith("ui/") else f for f in files)
+        if sel.id == "clippy":
+            cmd = cmd.replace("{crates}", clippy)
+        cmd = cmd.replace("{crates}", crates)
+        cmd = cmd.replace("{files}", " ".join(shlex.quote(f) for f in files))
+        return cmd.replace("{ui_files}", " ".join(shlex.quote(f) for f in uifiles))
+
+
+def make_plan(files, cfg, graph, rules=None, hot_path=None, security=False, force_full=False):
+    """The plan for a change of `files` (see the module docstring)."""
+    policy = cfg["policy"]
+    rules = rules or Rules(cfg)
+    hot = set(policy["hot_path_crates"])
+    shared = set(policy["shared_crates"])
+    hot_mode = hot_path or policy["hot_path_escalates"]
+    plan = Plan(cfg)
+    plan.files = sorted(set(files))
+
+    direct, src_direct, rs_changed = set(), set(), set()
+    hot_any, src_files = [], []
+    reader_hits = []  # (reader, matching test entries, file)
+    for f in plan.files:
+        rule = rules.classify(f)
+        if rule is None:
+            plan.unmapped.append(f)
+            continue
+        if rule.get("escalate"):
+            plan.escalations.append({"rule": rule["id"], "reason": rule["escalate"], "files": [f]})
+        why = rule.get("why", "")
+        for sid in rule.get("r", []):
+            plan.add(sid, "R", f"rule {rule['id']}: {why or 'a file it covers changed'}", [f])
+        for sid in rule.get("a", []):
+            plan.add(sid, "A", f"rule {rule['id']}: {why or 'a file it covers changed'}", [f])
+        for c in rule.get("ci", []):
+            if c not in plan.ci:
+                plan.ci.append(c)
+        if rule.get("crate_from_path"):
+            c = crate_of(f)
+            if c not in graph.names or c not in cfg.get("crate", {}):
+                plan.unmapped.append(f)
+                continue
+            direct.add(c)
+            test_only = is_test_only(f)
+            if not test_only:
+                src_direct.add(c)
+            if f.endswith(".rs") or posixpath.basename(f) == "build.rs":
+                rs_changed.add(c)
+            if c in shared:
+                plan.escalations.append({"rule": "shared-crate", "reason": f"{c} is shared: everything depends on it", "files": [f]})
+            if c in hot:
+                hot_any.append(f)
+                if not test_only:
+                    plan.hot_src.append(f)
+            if is_crate_src(f):
+                src_files.append(f)
+            cc = cfg["crate"][c]
+            for sid in cc.get("r", []):
+                plan.add(sid, "R", f"crate {c} changed: {cc.get('why', '')}", [f])
+            for sid in cc.get("a", []):
+                plan.add(sid, "A", f"crate {c} changed: {cc.get('why', '')}", [f])
+            for ci in cc.get("ci", []):
+                if ci not in plan.ci:
+                    plan.ci.append(ci)
+        for rd in cfg.get("reader", []):
+            if any(glob_match(g, f) for g in rd["globs"]):
+                reader_hits.append((rd, f))
+
+    for sid in policy["always"]:
+        plan.add(sid, "R", "tier 0: every change gets the cheap checks")
+    for sid in policy["src_steps"] if src_files else []:
+        plan.add(sid, "R", "a non-test file under crates/*/src changed: " + ", ".join(sorted(src_files)[:3]) + (" ..." if len(src_files) > 3 else ""), src_files)
+
+    # Escalations that come from the crates.
+    if hot_mode == "src" and plan.hot_src:
+        plan.escalations.append({"rule": "hot-path", "reason": "source of a hot-path crate changed (AGENTS.md rule 4)", "files": sorted(plan.hot_src)})
+    elif hot_mode == "any" and hot_any:
+        plan.escalations.append({"rule": "hot-path", "reason": "a file of a hot-path crate changed (AGENTS.md rule 4)", "files": sorted(hot_any)})
+    if len(direct) > policy["max_changed_crates"]:
+        plan.escalations.append({"rule": "many-crates", "reason": f"{len(direct)} crates changed (more than {policy['max_changed_crates']})", "files": []})
+    if plan.unmapped:
+        plan.escalations.append({"rule": "unmapped", "reason": "a path no rule of tools/gate/map.toml matches: unmapped always means the full gate", "files": sorted(plan.unmapped)})
+    if plan.hot_src:
+        plan.add("bench-smoke", "R", "source of a hot-path crate changed: AGENTS.md rule 4 (make bench-smoke; a claim needs the same-binary comparison)", plan.hot_src)
+
+    # Crates to lint and test.
+    reverse_of = graph.reverse_closure(src_direct) - direct
+    test_set = set(direct) | graph.reverse_closure(src_direct)
+    if src_direct:
+        test_set |= set(policy["always_test_crates"])
+    clippy = set(rs_changed) | graph.reverse_closure(rs_changed)
+    if rs_changed:
+        clippy |= set(policy["always_test_crates"])
+    for rd, f in reader_hits:
+        for e in rd["tests"]:
+            whole = "filter" not in e and "test" not in e
+            if whole:
+                test_set.add(e["crate"])
+            if rd.get("embedded"):  # compiled into the crate: the crates that depend on it see the change
+                test_set |= graph.reverse_closure({e["crate"]}) - ({e["crate"]} if not whole else set())
+                test_set |= set(policy["always_test_crates"])
+    if security:
+        test_set, clippy = set(graph.names), set(graph.names)
+        plan.add("deny", "R", "security fix: one level up from the area's tiers (the whole Rust set and cargo deny)")
+        plan.notes.append("security fix: add a mutation proof (the new test fails with the fix removed) and have a reviewer read this plan")
+    plan.direct = sorted(direct)
+    plan.reverse = sorted(reverse_of)
+    plan.test_set = sorted(test_set)
+    plan.clippy_set = sorted(clippy)
+    plan.whole_workspace = bool(graph.names) and test_set == graph.names
+
+    if clippy:
+        plan.add("clippy-ws" if clippy == graph.names else "clippy", "R", "Rust source or tests changed in " + ", ".join(sorted(rs_changed)) + (": the crates that depend on them are linted too" if len(clippy) > len(rs_changed) else ""))
+    if test_set:
+        plan.add("test-ws" if plan.whole_workspace else "test", "R", "crates changed: " + ", ".join(sorted(direct)) if direct else "a file a Rust test reads changed")
+    # Reader tests: by name, when their crate is not tested whole already.
+    for rd, f in reader_hits:
+        for e in rd["tests"]:
+            if e["crate"] in test_set:  # the whole crate is tested already
+                continue
+            sid ="reader:" + e["crate"] + ":" + e.get("test", e.get("filter", "all"))
+            cmd = f"cargo test -p {e['crate']}"
+            cmd += f" --test {e['test']}" if "test" in e else ""
+            cmd += f" {e['filter']}" if "filter" in e else ""
+            plan.dynamic.setdefault(sid, {"tier": "T1", "cmd": cmd, "needs": ["cargo"], "why": "a Rust test reads this file"})
+            plan.add(sid, "R", f"{f} is read by a test of {e['crate']} (map [[reader]]; the crate graph does not show it)", [f])
+    # The source-scan guards run by name on any Rust change.
+    if rs_changed or any(f.startswith("crates/") and f.endswith(".rs") for f in plan.files):
+        for sid, d in cfg["step"].items():
+            if sid.startswith("guard-"):
+                owner = d.get("crate", "telltale")
+                if owner in test_set:
+                    plan.notes.append(f"{sid} runs inside the tests of {owner}")
+                else:
+                    plan.add(sid, "R", "any Rust change: this guard reads other crates' source and the crate graph does not show it")
+    if plan.whole_workspace:
+        for sid in [s for s in plan.sel if s.startswith("guard-")]:
+            del plan.sel[sid]
+
+    # Prerequisites.
+    changed = True
+    while changed:
+        changed = False
+        for sid, s in list(plan.sel.items()):
+            for req in plan.step_def(sid).get("requires", []):
+                if req not in plan.sel or (s.level == "R" and plan.sel[req].level != "R"):
+                    plan.add(req, s.level, f"needed by {sid}")
+                    changed = True
+
+    plan.narrow_ids = [s.id for s in plan.ordered("R")]
+    if plan.escalations or force_full:
+        plan.mode = "full"
+        why = "requested" if force_full and not plan.escalations else "escalation: " + "; ".join(sorted({e["rule"] for e in plan.escalations}))
+        narrow = plan.sel
+        plan.sel = {}
+        plan.dynamic = {}
+        for sid, d in cfg["step"].items():
+            full = d.get("full", False)
+            if full is True or (full == "hot" and (plan.hot_src or force_full)):
+                plan.add(sid, "R", f"the full gate ({why})")
+        changed = True
+        while changed:
+            changed = False
+            for sid, s in list(plan.sel.items()):
+                for req in plan.step_def(sid).get("requires", []):
+                    if req not in plan.sel:
+                        plan.add(req, "R", f"needed by {sid}")
+                        changed = True
+        plan.whole_workspace = True
+        plan.test_set = sorted(graph.names)
+        plan.clippy_set = sorted(graph.names)
+        for sid, s in narrow.items():
+            if sid not in plan.sel and s.level == "A":
+                plan.sel[sid] = s
+            elif sid not in plan.sel and sid in cfg["step"] and cfg["step"][sid].get("manual"):
+                plan.sel[sid] = s
+    return plan
+
+
+def not_run(plan):
+    """What a narrow plan leaves out: (label, why) lines, the report line AGENTS.md rule 1 asks for."""
+    out = []
+    if plan.mode == "narrow":
+        left = [sid for sid, d in plan.cfg["step"].items() if d.get("full") and sid not in plan.sel]
+        by = {}
+        for sid in left:
+            by.setdefault(plan.cfg["step"][sid]["tier"], []).append(sid)
+        for tier in TIERS:
+            if tier in by:
+                out.append((f"{tier}: " + ", ".join(by[tier]), "no rule selected them; `make gate-full-script` on the integration tree runs them, and CI runs them on every push"))
+    for c in plan.ci:
+        out.append((c, "left to CI or the nightly workflows"))
+    out.append(("anything a narrow run can miss", "behaviour across crates the map does not connect, feature unification between -p and --workspace builds, timing only under load, arm64, real IdPs, kind and k3d, the image: the full gate on the integration tree and CI catch them (ADR-313)"))
+    return out
+
+
+# --- output ---------------------------------------------------------------------------------------
+
+
+def _fmt_files(files, n=3):
+    files = sorted(files)
+    return ", ".join(files[:n]) + (f" and {len(files) - n} more" if len(files) > n else "")
+
+
+def render_text(plan):
+    cfg = plan.cfg
+    lines = []
+    info = plan.info
+    head = f"gate-for: {len(plan.files)} changed file(s)"
+    if info:
+        head += f" ({info['base']} at {info['base_sha']} ... HEAD at {info['head_sha']}; {info['committed']} committed, {info['uncommitted']} more in the working tree)"
+    lines.append(head)
+    lines.append("")
+    if plan.mode == "full":
+        lines.append("PLAN: FULL GATE (an escalation applies; this is `make gate-full-script`)")
+        for e in plan.escalations:
+            lines.append(f"  - {e['rule']}: {e['reason']}" + (f" [{_fmt_files(e['files'])}]" if e["files"] else ""))
+    else:
+        lines.append("PLAN: NARROW (no escalation: a round of work may run just these; the integration tree and the release run the full gate)")
+    if plan.direct or plan.test_set:
+        lines.append("")
+        lines.append("Rust crates: changed " + (", ".join(plan.direct) or "none"))
+        if plan.mode == "narrow":
+            lines.append("  reverse dependencies and the binary crate: " + (", ".join(sorted(set(plan.test_set) - set(plan.direct))) or "none"))
+            lines.append("  clippy: " + (", ".join(plan.clippy_set) or "none") + "; tests: " + ("the whole workspace" if plan.whole_workspace else ", ".join(plan.test_set)))
+    for title, level in (("REQUIRED", "R"), ("ADVISORY (run if time allows, report if skipped)", "A")):
+        sels = plan.ordered(level)
+        lines.append("")
+        lines.append(f"{title}:")
+        if not sels:
+            lines.append("  none")
+        for s in sels:
+            d = plan.step_def(s.id)
+            tag = " [manual]" if d.get("manual") else ""
+            lines.append(f"  {d['tier']}  {s.id}{tag}" + (f"   ({d['est']})" if d.get("est") else ""))
+            lines.append(f"      $ {plan.command(s)}")
+            if d.get("needs"):
+                lines.append("      needs: " + ", ".join(d["needs"]))
+            lines.append(f"      why: {d.get('why', '')}")
+            for r in s.reasons[:3]:
+                lines.append(f"      selected by: {r}" + (f" [{_fmt_files(s.files)}]" if s.files and r == s.reasons[0] and s.files else ""))
+    if plan.notes:
+        lines.append("")
+        lines.append("Notes:")
+        lines += [f"  - {n}" for n in plan.notes]
+    lines.append("")
+    lines.append("NOT RUN, AND WHY (put this in the report):")
+    for label, why in not_run(plan):
+        lines.append(f"  - {label}: {why}")
+    lines.append("")
+    lines.append("Times are the strategy's estimates, not measured by this tool.")
+    return "\n".join(lines) + "\n"
+
+
+def to_json(plan):
+    def step(s):
+        d = plan.step_def(s.id)
+        return {
+            "id": s.id,
+            "tier": d["tier"],
+            "level": s.level,
+            "cmd": plan.command(s),
+            "needs": d.get("needs", []),
+            "manual": bool(d.get("manual")),
+            "why": d.get("why", ""),
+            "selected_by": s.reasons,
+            "files": sorted(s.files),
+        }
+
+    return {
+        "version": 1,
+        "mode": plan.mode,
+        "base": plan.info.get("base"),
+        "base_sha": plan.info.get("base_sha"),
+        "head_sha": plan.info.get("head_sha"),
+        "files": plan.files,
+        "escalations": plan.escalations,
+        "unmapped": sorted(plan.unmapped),
+        "crates": {
+            "changed": plan.direct,
+            "reverse_and_binary": sorted(set(plan.test_set) - set(plan.direct)),
+            "clippy": plan.clippy_set,
+            "test": plan.test_set,
+            "whole_workspace": plan.whole_workspace,
+        },
+        "hot_path_source": sorted(plan.hot_src),
+        "required": [step(s) for s in plan.ordered("R")],
+        "advisory": [step(s) for s in plan.ordered("A")],
+        "narrow_required_ids": plan.narrow_ids,
+        "ci_only": plan.ci,
+        "notes": plan.notes,
+        "not_run": [{"what": a, "why": b} for a, b in not_run(plan)],
+    }
+
+
+_PRELUDE = """#!/usr/bin/env bash
+# Made by tools/gate/gate_for.py --emit-script: {what}.
+# Same protocol as the coordinator's gate scripts: one run_step per check, RC_<name>=<rc> lines, and a
+# final GATE_FOR_OVERALL. Steps whose program is missing are SKIPPED_<name> (and listed), never silent.
+set -u
+cd "$(git rev-parse --show-toplevel)" || exit 2
+export RUSTFLAGS="{rustflags}"
+overall=0
+skipped=""
+manual=""
+run_step() {{ local name=$1; shift; local t0=$SECONDS; echo "=== STEP: $name ==="; "$@"; local rc=$?; echo "RC_${{name}}=${{rc}} ($((SECONDS - t0)) s)"; [ "$rc" -ne 0 ] && overall=1; return $rc; }}
+skip_step() {{ echo "=== STEP: $1 ==="; echo "SKIPPED_${{1}}: $2"; skipped="$skipped $1"; }}
+manual_step() {{ echo "=== MANUAL: $1 ==="; echo "$2"; manual="$manual $1"; }}
+"""
+
+
+def render_script(plan, with_advisory=False):
+    cfg = plan.cfg
+    what = f"mode {plan.mode}, {len(plan.files)} changed file(s)"
+    out = [_PRELUDE.format(what=what, rustflags=cfg["policy"]["rustflags"])]
+    sels = plan.ordered("R") + (plan.ordered("A") if with_advisory else [])
+    for s in sels:
+        d = plan.step_def(s.id)
+        name = re.sub(r"[^A-Za-z0-9_]", "_", s.id)
+        cmd = plan.command(s)
+        if d.get("manual"):
+            out.append(f"manual_step {name} {shlex.quote(cmd.lstrip('# ').strip())}")
+            continue
+        run = f"run_step {name} bash -c {shlex.quote(cmd)}"
+        needs = [n for n in d.get("needs", [])]
+        if needs:
+            cond = " && ".join(f"command -v {shlex.quote(n)} >/dev/null 2>&1" for n in needs)
+            out.append(f"if {cond}; then {run}; else skip_step {name} {shlex.quote('needs ' + ', '.join(needs))}; fi")
+        else:
+            out.append(run)
+    if not with_advisory:
+        for s in plan.ordered("A"):
+            out.append(f"# advisory, not run: {s.id}: {plan.command(s)}")
+    out.append('echo "SKIPPED_STEPS:${skipped:- none}"')
+    out.append('echo "MANUAL_STEPS:${manual:- none}"')
+    out.append('echo "GATE_FOR_OVERALL=$overall"')
+    out.append("exit $overall")
+    return "\n".join(out) + "\n"
+
+
+def fast_steps(cfg, tier=None):
+    """(id, needs, command) of the steps `make gate-fast` runs, in order, prerequisites first."""
+    steps = cfg["step"]
+    chosen = sorted((sid for sid, d in steps.items() if "fast" in d), key=lambda s: steps[s]["fast"])
+    out, seen = [], set()
+
+    def visit(sid):
+        if sid in seen:
+            return
+        for req in steps[sid].get("requires", []):
+            visit(req)
+        seen.add(sid)
+        out.append(sid)
+
+    for sid in chosen:
+        if tier is None or steps[sid]["tier"] == tier:
+            visit(sid)
+    return [(sid, steps[sid].get("needs", []), steps[sid]["cmd"]) for sid in out]
+
+
+# --- command line ---------------------------------------------------------------------------------
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Which checks a change needs (tools/gate/map.toml).")
+    ap.add_argument("--base")
+    ap.add_argument("--committed", action="store_true")
+    ap.add_argument("--files", nargs="+")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--emit-script", action="store_true")
+    ap.add_argument("--with-advisory", action="store_true")
+    ap.add_argument("--full", action="store_true")
+    ap.add_argument("--security", action="store_true")
+    ap.add_argument("--hot-path", choices=["src", "any", "off"])
+    ap.add_argument("--list-fast", action="store_true")
+    ap.add_argument("--tier")
+    ap.add_argument("--get")
+    ap.add_argument("--explain", action="store_true", help="the default output, accepted for symmetry")
+    ap.add_argument("--map", default=MAP)
+    args = ap.parse_args(argv)
+    cfg = load_map(args.map)
+    if args.get:
+        print(cfg["policy"][args.get])
+        return 0
+    if args.list_fast:
+        for sid, needs, cmd in fast_steps(cfg, args.tier):
+            print(f"{sid}\t{','.join(needs) or '-'}\t{cmd}")  # "-": an empty field would not survive `read`
+        return 0
+    graph = Graph.from_repo()
+    info = {}
+    try:
+        if args.files:
+            files = args.files
+        else:
+            files, info = changed_files(args.base or cfg["policy"]["base"], ROOT, args.committed)
+    except GitError as e:
+        print(f"gate-for: {e}", file=sys.stderr)
+        return 2
+    plan = make_plan(files, cfg, graph, hot_path=args.hot_path, security=args.security, force_full=args.full)
+    plan.info = info
+    if args.json:
+        print(json.dumps(to_json(plan), indent=2))
+    elif args.emit_script:
+        sys.stdout.write(render_script(plan, args.with_advisory))
+    else:
+        sys.stdout.write(render_text(plan))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    sys.exit(main())
