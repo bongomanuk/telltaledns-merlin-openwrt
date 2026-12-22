@@ -177,7 +177,8 @@ jobs:
           else v="${base}-edge.${GITHUB_RUN_NUMBER}"; app=edge; fi
           helm package deploy/helm/telltale --version "$v" --app-version "$app" -d out
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
-          helm push "out/telltale-$v.tgz" "oci://ghcr.io/${{ github.repository_owner }}/charts"
+          # ghcr sometimes misses the manifest it just stored; the script pushes the same file again.
+          bash .github/scripts/helm-push.sh "out/telltale-$v.tgz" "oci://ghcr.io/${{ github.repository_owner }}/charts"
           echo "::notice title=chart published::oci://ghcr.io/${{ github.repository_owner }}/charts/telltale --version $v"
 
   # Signs SHA256SUMS with the release key (secret MINISIGN_SECRET_KEY; public half in
