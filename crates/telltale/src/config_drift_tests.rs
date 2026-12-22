@@ -979,7 +979,10 @@ async fn obs_005_config_drift_compares_again_after_max_age() {
     let now = Instant::now();
     // Well before the limit (30 s of margin for the time that passed since the answer was stored, on
     // a slow machine): the answer is kept, and nothing was handed to a thread.
-    let kept = drift.sample_at(&n.src, now + MAX_AGE - Duration::from_secs(30));
+    let kept = drift.sample_at(
+        &n.src,
+        now + MAX_AGE.saturating_sub(Duration::from_secs(30)),
+    );
     assert!(matches!(kept, Sample::Compared(_)));
     assert_eq!(drift.hooks.spawned.load(Acquire), spawned);
     // Past it: this scrape still serves the answer it has, and the next one is started.
