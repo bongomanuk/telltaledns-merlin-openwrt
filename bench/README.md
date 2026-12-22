@@ -219,12 +219,14 @@ pair proves nothing. A comparison counts when it follows this method (`AGENTS.md
 ## Before you push: the checks
 **Until ADR-313 is Accepted, a round of work runs the full gate as well as the narrow checks below: the
 narrow tiers are advice, and nothing here relaxes rule 10 of `AGENTS.md` until the shadow run (ADR-313,
-item 6) has held.** Run the checks on a quiet build machine, one heavy job at a time, and read the whole
+item 6) has held.** This section, `AGENTS.md` rule 10, CONTRIBUTING.md and `site/dev-gates.html` are a
+draft for the owner: the rule 10 wording is in commits 1443e2d2 and 751b3bf1; drop both together to
+leave rule 10 unchanged. Run the checks on a quiet build machine, one heavy job at a time, and read the whole
 output (a gate script exits non-zero on any failure; it does not just print it). There are three levels
 (ADR-313, Proposed; [CONTRIBUTING.md](../CONTRIBUTING.md#narrow-checks-while-you-work) and
 `site/dev-gates.html` say the same for contributors):
 
-1. **A round of work** (a commit, a fix after a review): `make gate-t0` (about 10 seconds on a laptop with
+1. **A round of work** (a commit, a fix after a review): `make gate-t0` (10 to 20 seconds on a laptop with
    warm caches, no compile: formatting, the lock file, the generated files, the docs index, the site, the
    requirement trace, this map's tests), then `make gate-for`, which reads your diff against
    `origin/main` and your working tree and prints the required steps, the advisory ones, and which rules
@@ -250,7 +252,8 @@ not list (`tools/gate/test_gate_for.py` scans for those); the real identity prov
 the image and its size, and the live DNSSEC tree. The full gate and CI catch those, which should
 cost one more round and not a release, provided the integration tree really runs the full gate.
 A shadow run, forward and in replay (`python3 -I tools/gate/gate_for.py --replay FILE`, ADR-313 item 6),
-is what turns "should" into evidence.
+is what turns "should" into evidence. In a replay a red CI job (`job:test`, `job:ui`, ...) is covered only if
+the narrow plan holds every step of that job, so a record should name the step or crate.
 
 ### The full gate
 The map's `full` steps (`tools/gate/map.toml`; `make gate-full-script` prints them in order, and a test

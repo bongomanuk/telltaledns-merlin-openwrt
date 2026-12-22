@@ -107,13 +107,14 @@ Accepted they come in addition to the full gate, not in place of it.** While you
 to run everything above after every commit. From the repository root:
 
 ```sh
-make gate-t0       # about 10 seconds on a laptop with warm caches, no compile: formatting, the lock file, generated files, docs index, site, trace, the map's tests
+make gate-t0       # 10 to 20 seconds on a laptop with warm caches, no compile: formatting, the lock file, generated files, docs index, site, trace, the map's tests
 make gate-for      # what your diff against origin/main needs, and why (ARGS="--json" or "--emit-script" for scripts)
 make gate-fast     # the cheap checks, then clippy, the UI's i18n check and the source-scan guards: it COMPILES, so run it on a build machine
 ```
 
-All three fail safe: no Python 3.11 or newer, an empty step list, an empty diff or a step skipped because
-its program is not installed is a non-zero exit, not a quiet pass.
+All three fail safe: no Python 3.11 or newer, an empty step list or a step skipped because its program is
+not installed is a non-zero exit, not a quiet pass, and `make gate-for` also fails on an empty diff. An
+accepted skip (`GATE_ALLOW_SKIP=1`) and a dry run say so on the last line.
 
 `make gate-for` reads the files you changed (committed since `origin/main`, plus your working tree),
 adds the crates that depend on the ones you touched, the Rust tests that read a file outside their
