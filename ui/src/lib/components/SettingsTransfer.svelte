@@ -301,7 +301,7 @@
       <input type="checkbox" bind:checked={differing} data-testid="export-differing" />
       <span>{t('Only what differs from the config files')}</span>
     </label>
-    <p class="muted small">{t('For pasting into your config file: it is not a file to import, and it has no credentials. This node never writes your config file.')}</p>
+    <p class="muted small">{t('For pasting into your config file: it is not a file to import. This node never writes your config file.')}</p>
     <div class="notice warn small" data-testid="export-privacy">
       <strong>{t('Treat the file like a backup.')}</strong>
       {t("It names your devices with their MAC addresses and client IDs, your local names, addresses and notes. It holds no user names, passwords or header values, but a token that is part of an address's path, or of a DNS stamp, is in it. Keep it private and delete it when it has been used.")}
@@ -332,24 +332,27 @@
           {/if}
           {#if info.differing}
             <p class="notice small" data-testid="export-differing-note">
-              {t('Delete the [telltale_settings] header of the file and paste its tables into your config file. A table listed below replaces the table of the same name there, so keep your own credential values: the file has none.')}
+              {t('Delete the [telltale_settings] header of the file and paste its tables into your config file. A table listed below replaces the table of the same name there: keep your own credential values of it. For a table not listed, supply them yourself. An entry that differs from your config file only in a credential is not listed (it reads as the same): change that one by hand. Review the file before you commit it to Git.')}
             </p>
             {#if info.overrides.length > 0}
               <h4>{t('Replaces a table of your config file ({n})', { n: num(info.overrides.length) })}</h4>
               <div class="table-wrap">
                 <table class="compact" data-testid="export-overrides">
-                  <thead><tr><th>{t('Kind')}</th><th>{t('Name')}</th><th>{t('Differs in')}</th></tr></thead>
+                  <thead><tr><th>{t('Kind')}</th><th>{t('Name')}</th><th>{t('Differs in')}</th><th>{t('Keep yours')}</th></tr></thead>
                   <tbody>
                     {#each info.overrides.slice(0, LIST_MAX) as o, i (i)}
+                      {@const kept = info.removed.find((r) => r.kind === o.kind && r.name === o.name)}
                       <tr>
                         <td>{kindName(o.kind)}</td>
                         <td class="name mono" translate="no">{shown(o.name)}</td>
                         <td class="name mono small" translate="no">{o.fields.map(shown).join(', ')}</td>
+                        <td class="name mono small" translate="no">{kept ? kept.fields.map(shown).join(', ') : ''}</td>
                       </tr>
                     {/each}
                   </tbody>
                 </table>
               </div>
+              {#if info.overrides.length > LIST_MAX}<p class="muted small">{t('{n} more are named in the header of the file.', { n: num(info.overrides.length - LIST_MAX) })}</p>{/if}
             {/if}
           {/if}
           {#if info.left.length > 0}
@@ -374,7 +377,9 @@
           {#if info.removed.length > 0}
             <h4>{t('Credentials taken out ({n})', { n: num(info.removed.length) })}</h4>
             <p class="muted small">
-              {t('These entries are in the file without the values named here (a login in an address, a query value, a header value). After importing, put them back in the entry, in the web UI or in the config file.')}
+              {info.differing
+                ? t("These entries are in the file without the values named here (a login in an address, a query value, a header value). Keep your config file's values for a table that replaces one of yours; supply them for a new one.")
+                : t('These entries are in the file without the values named here (a login in an address, a query value, a header value). After importing, put them back in the entry, in the web UI or in the config file.')}
             </p>
             <div class="table-wrap">
               <table class="compact" data-testid="export-values-removed">
