@@ -13,6 +13,7 @@ Usage: python3 -I tools/gate/test_gate_for.py   (or: python3 site/build.py --sel
 Set GATE_FOR_CARGO=1 to also compare the crate graph with `cargo metadata` (needs the pinned toolchain).
 """
 import contextlib
+import functools
 import io
 import json
 import os
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -54,6 +56,34 @@ def tracked():
     return sane_tracked([p for p in out.split("\0") if p and os.path.exists(os.path.join(ROOT, p))])
 
 
+def is_checkout(root=ROOT):
+    return os.path.exists(os.path.join(root, ".git"))
+
+
+NO_CHECKOUT = ("not a git checkout: there is no list of tracked files and no HEAD, so what needs them was NOT checked "
+               "here; run `python3 tools/gate/test_gate_for.py` in a checkout")
+
+
+def needs_checkout(test, root=ROOT):
+    """A source tree without .git (the copy a build machine is sent, a source archive) cannot run a test that asks
+    git about this repository. It is skipped there and says so; where CI is set or GATE_FOR_REQUIRE=1 it fails
+    instead: a skip must never look like a pass."""
+    if is_checkout(root):
+        return test
+
+    @functools.wraps(test)
+    def without(self):
+        if os.environ.get("CI") or os.environ.get("GATE_FOR_REQUIRE") == "1":
+            self.fail(NO_CHECKOUT)
+        self.skipTest(NO_CHECKOUT)
+
+    return without
+
+
+if not is_checkout():
+    print("WARNING: tools/gate tests: " + NO_CHECKOUT, file=sys.stderr)
+
+
 def plan(files, **kw):
     return g.make_plan(files, CFG, GRAPH, RULES, **kw)
 
@@ -64,6 +94,36 @@ def ids(p, level="R"):
 
 def cmds(p, level="R"):
     return {s.id: p.command(s) for s in p.ordered(level)}
+
+
+class TestOutsideACheckout(unittest.TestCase):
+    def outcome(self, root, env):
+        class One(unittest.TestCase):
+            def test_one(self):
+                pass
+
+        One.test_one = needs_checkout(One.test_one, root)
+        result = unittest.TestResult()
+        with mock.patch.dict(os.environ, env):
+            for name in ("CI", "GATE_FOR_REQUIRE"):
+                if name not in env:
+                    os.environ.pop(name, None)
+            One("test_one").run(result)
+        return result
+
+    def test_without_git_it_skips_and_in_ci_it_fails(self):
+        with tempfile.TemporaryDirectory() as tree:
+            skipped = self.outcome(tree, {})
+            self.assertEqual((len(skipped.skipped), len(skipped.failures)), (1, 0))
+            self.assertIn("NOT checked", skipped.skipped[0][1])
+            for env in ({"CI": "true"}, {"GATE_FOR_REQUIRE": "1"}):
+                failed = self.outcome(tree, env)
+                self.assertEqual((len(failed.skipped), len(failed.failures)), (0, 1), env)
+            # a worktree's .git is a file
+            with open(os.path.join(tree, ".git"), "w", encoding="utf-8") as f:
+                f.write("gitdir: elsewhere\n")
+            ran = self.outcome(tree, {"CI": "true"})
+            self.assertEqual((ran.testsRun, len(ran.skipped), len(ran.failures)), (1, 0, 0))
 
 
 class TestGlobs(unittest.TestCase):
@@ -108,6 +168,7 @@ class TestGlobs(unittest.TestCase):
 class TestTheMapIsHonest(unittest.TestCase):
     """Fail when the map stops describing the repository."""
 
+    @needs_checkout
     def test_every_tracked_file_is_matched_by_a_rule(self):
         unmapped = [p for p in tracked() if RULES.classify(p) is None]
         self.assertEqual(unmapped, [], "add a rule to tools/gate/map.toml for these paths (an unmapped path is the full gate)")
@@ -166,6 +227,7 @@ class TestTheMapIsHonest(unittest.TestCase):
             self.assertTrue(d.get("why"), f"{sid} says why it exists")
             self.assertTrue(d.get("cmd"), sid)
 
+    @needs_checkout
     def test_every_end_to_end_and_render_test_script_is_run_by_a_step_or_left_to_ci(self):
         commands = " ".join(d["cmd"] for d in CFG["step"].values())
         left = " ".join(CFG_CI_TEXT)
@@ -203,6 +265,7 @@ class TestTheMapIsHonest(unittest.TestCase):
             missing.append(p)
         self.assertEqual(missing, [], "a script CI runs that neither the full gate nor a ci note in the map names")
 
+    @needs_checkout
     def test_every_bench_python_test_is_in_a_step(self):
         commands = " ".join(d["cmd"] for d in CFG["step"].values())
         tests = [p for p in tracked() if re.match(r"^bench/test_[a-z_]+\.py$", p)]
@@ -235,6 +298,7 @@ class TestTheMapIsHonest(unittest.TestCase):
             self.assertEqual(sorted(r["target"] for r in reads), ["docs/new-file.md", "presets/other.toml"])
             self.assertEqual(len(g.unexplained_reads(CFG, reads, GRAPH, RULES)), 2)
 
+    @needs_checkout
     def test_removing_a_rule_makes_the_completeness_check_fail(self):
         mutated = dict(CFG)
         mutated["rule"] = [r for r in CFG["rule"] if r["id"] != "presets"]
@@ -833,6 +897,7 @@ class TestFailSafe(unittest.TestCase):
         if BASH:
             self.assertEqual(subprocess.run([BASH], input=r.stdout, capture_output=True, text=True).returncode, 2)
 
+    @needs_checkout
     def test_an_empty_diff_is_not_a_quiet_plan(self):
         r = run_cli("--base", "HEAD", "--committed")
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
@@ -862,6 +927,11 @@ class TestFailSafe(unittest.TestCase):
             self.assertEqual(rc, 2, bad)
             self.assertEqual(out, "")
 
+    @needs_checkout
+    def test_a_base_other_than_the_maps_is_an_override(self):
+        _, plain, _ = main_out("--base", "HEAD", "--committed", "--allow-empty")
+        self.assertIn("--base", plain)
+
     def test_an_override_is_shown_in_text_json_and_script(self):
         rc, out, _ = main_out("--hot-path", "off", "--files", "crates/telltale-net/src/udp.rs")
         self.assertIn("OVERRIDE", out)
@@ -873,8 +943,6 @@ class TestFailSafe(unittest.TestCase):
         rc, out, _ = main_out("--files", "docs/running/blocking.md", "--map", g.MAP)
         self.assertIn("--files", out)
         self.assertNotIn("--map", out, "the default map is no override")
-        _, plain, _ = main_out("--base", "HEAD", "--committed", "--allow-empty")
-        self.assertIn("--base", plain)  # a base other than the map's is an override too
         # a script made with a narrowing override is not green unless the runner accepts it
         rc, out, _ = main_out("--hot-path", "off", "--files", "crates/telltale-net/src/udp.rs", "--emit-script")
         self.assertIn("GATE_FOR_ACCEPT_OVERRIDE", out)
@@ -1028,6 +1096,7 @@ class TestFullIsASupersetOfNarrow(unittest.TestCase):
             self.assertIn(want, ids(p), want)
         self.assertEqual(narrow_steps_missing_from_full(files), [])
 
+    @needs_checkout
     def test_every_rule_alone_and_in_pairs(self):
         reps = rule_representatives()
         self.assertGreater(len(reps), 30)
@@ -1097,6 +1166,7 @@ class TestAllMatchingRulesAreUnioned(unittest.TestCase):
         self.assertEqual(RULES.match_all("weird/x.bin"), [])
         self.assertEqual(RULES.classify("ui/src/lib/i18n/T.svelte")["id"], "ui-i18n-code", "classify is the first rule")
 
+    @needs_checkout
     def test_a_plan_holds_the_steps_of_every_rule_that_matches_each_file(self):
         # For every tracked file the plan requires the union of its matching rules' required steps.
         checked = 0
@@ -1113,6 +1183,7 @@ class TestAllMatchingRulesAreUnioned(unittest.TestCase):
             checked += 1
         self.assertGreater(checked, 50)
 
+    @needs_checkout
     def test_the_overlaps_between_rules_are_the_expected_ones(self):
         # A new overlap must be looked at: does the later rule add what it should, or does it need `final`?
         seen = {}
