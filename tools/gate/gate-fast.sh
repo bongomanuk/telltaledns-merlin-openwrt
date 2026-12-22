@@ -74,15 +74,23 @@ while IFS=$'\t' read -r id needs cmd; do
     [ "${GATE_KEEP_GOING:-0}" = 1 ] || break
   fi
 done <<< "$steps"
-if [ "${GATE_DRY_RUN:-0}" != 1 ]; then
-  if [ -n "$skipped" ] && [ "${GATE_ALLOW_SKIP:-0}" != 1 ]; then
-    echo "A skipped step did not pass: run it where its program exists (a build machine), or accept the skip with GATE_ALLOW_SKIP=1 and say so in the report."
-    [ "$overall" -eq 0 ] && overall=3
+note=""
+if [ "${GATE_DRY_RUN:-0}" = 1 ]; then
+  echo "gate-$mode: DRY RUN: nothing was run, nothing was checked"
+  note=" (DRY RUN: nothing was checked)"
+else
+  if [ -n "$skipped" ]; then
+    if [ "${GATE_ALLOW_SKIP:-0}" != 1 ]; then
+      echo "A skipped step did not pass: run it where its program exists (a build machine), or accept the skip with GATE_ALLOW_SKIP=1 and say so in the report."
+      [ "$overall" -eq 0 ] && overall=3
+    else
+      note=" (ACCEPTED SKIP:$skipped: those steps did not run)"
+    fi
   fi
   if [ "$ran" -eq 0 ] && [ "$overall" -eq 0 ]; then
     echo "gate-$mode: no step ran: nothing was checked"
     overall=3
   fi
 fi
-echo "gate-$mode: $ran step(s) run in $((SECONDS - total_start)) s; skipped:${skipped:- none}; overall=$overall"
+echo "gate-$mode: $ran step(s) run in $((SECONDS - total_start)) s; skipped:${skipped:- none}; overall=$overall$note"
 exit $overall

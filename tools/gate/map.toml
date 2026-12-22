@@ -36,6 +36,8 @@ hot_path_crates = [
 # A change to a hot-path crate's non-test source makes the plan the full gate: "src" (default),
 # "any" (also tests and data) or "off" (narrow, with bench-smoke). Loosen only with shadow-run evidence.
 hot_path_escalates = "src"
+# (Files under tests/, testdata/, benches/ and examples/ of a hot-path crate are not "source": criterion benches and
+# examples are not the benchmark harness `make bench-smoke` runs, so they plan narrow without it.)
 # Crates everything depends on: any change is the full gate.
 shared_crates = ["telltale-proto"]
 # More changed crates than this is the full gate.
@@ -86,16 +88,18 @@ exempt = [".", "crates", "Cargo.toml", "Cargo.lock", "bench/lists"]
 "ct install --config ct.yaml --all" = "installs the chart on kind or k3d (ci_only)"
 
 [ci_job]
-# Which steps of this map each job of ci.yml runs (for `gate_for.py --replay`: a red CI job is covered when the
-# narrow plan of its commit holds a step of that job). A job with no step is only CI: a failure there is a miss.
+# Which steps of this map each job of ci.yml runs (for `gate_for.py --replay`). STRICT: a red CI job is covered
+# only when the narrow plan of its commit holds EVERY step listed here (a red job does not say which crate or
+# spec failed). So a narrow plan never covers test, ui, native or migration: record step:/clippy:/test: tokens
+# for those. A job with no step is only CI: a failure there is always a miss.
 # A test fails when ci.yml has a job this table does not name.
 fmt = ["fmt"]
-clippy = ["clippy", "clippy-ws"]
-test = ["test", "test-ws", "dnssec-noprefetch", "election-sim"]
+clippy = ["clippy-ws"]
+test = ["test-ws", "dnssec-noprefetch", "election-sim"]
 deny = ["deny"]
 bench-smoke = ["bench-smoke"]
 site = ["gate-map", "grafana", "unraid", "bump-test", "docs-index", "site-check", "site-selftest", "trace"]
-ui = ["ui-static", "ui-i18n", "ui-e2e", "ui-e2e-specs", "ui-e2e-i18n"]
+ui = ["ui-static", "ui-e2e"]
 oidc = []
 helm = ["helm-lint", "helm-render-tests", "helm-alerts", "slo-rules"]
 native = [
@@ -750,10 +754,10 @@ why = "seed files: read by Rust tests (see [[reader]]) and by the nightly fuzz"
 [[rule]]
 id = "ui-locales"
 globs = ["ui/src/locales/**", "ui/i18n-baseline.json", "ui/tests/i18n-fixtures/**"]
-r = ["ui-i18n"]
-a = ["ui-static", "ui-e2e-i18n"]
+r = ["ui-i18n", "ui-static"]
+a = ["ui-e2e-i18n"]
 final = true
-why = "translation files and the baseline (data: no code, so no end-to-end suite)"
+why = "translation files and the baseline (data: no code, so no end-to-end suite; ui-static because `npm run build` enforces the per-language bundle budget, 80 KiB each and 400 KiB together)"
 
 [[rule]]
 id = "ui-i18n-code"

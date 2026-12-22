@@ -723,6 +723,8 @@ def render_text(plan):
         lines.append(f"  - {label}: {why}")
     lines.append("")
     lines.append("Times are the strategy's estimates, not measured by this tool.")
+    if plan.overrides:
+        lines.append("PLAN MADE WITH OVERRIDES (" + "; ".join(plan.overrides) + ")" + (": a narrowing override, so this is not a gate" if plan.narrowing_override else ""))
     return "\n".join(lines) + "\n"
 
 
@@ -827,18 +829,21 @@ def render_script(plan, with_advisory=False):
     out.append('echo "SKIPPED_STEPS:${skipped:- none}"')
     out.append('echo "SKIPPED_ADVISORY:${skipped_adv:- none}"')
     out.append('echo "MANUAL_STEPS:${manual:- none}"')
+    out.append('note=""')
     out.append(
-        'if [ -n "$skipped" ] && [ "${GATE_ALLOW_SKIP:-0}" != 1 ]; then '
+        'if [ -n "$skipped" ]; then if [ "${GATE_ALLOW_SKIP:-0}" != 1 ]; then '
         'echo "A skipped required step is not a pass: run it where its program exists (or accept the skip with GATE_ALLOW_SKIP=1 and say so in the report)"; '
-        '[ "$overall" -eq 0 ] && overall=3; fi'
+        '[ "$overall" -eq 0 ] && overall=3; '
+        'else note="$note (ACCEPTED SKIP:$skipped)"; fi; fi'
     )
     if plan.narrowing_override:
         out.append(
             'if [ "${GATE_FOR_ACCEPT_OVERRIDE:-0}" != 1 ]; then '
             'echo "This plan was made with a narrowing override (see OVERRIDES): it is not a gate. GATE_FOR_ACCEPT_OVERRIDE=1 accepts it"; '
-            '[ "$overall" -eq 0 ] && overall=3; fi'
+            '[ "$overall" -eq 0 ] && overall=3; '
+            'else note="$note (ACCEPTED NARROWING OVERRIDE: not a gate)"; fi'
         )
-    out.append('echo "GATE_FOR_OVERALL=$overall"')
+    out.append('echo "GATE_FOR_OVERALL=$overall$note"')
     out.append("exit $overall")
     return "\n".join(out) + "\n"
 
@@ -908,9 +913,15 @@ def _failure_covered(plan, failure, cfg):
         jobs = cfg.get("ci_job", {})
         if job not in jobs:
             return None, f"CI job {job!r} is not in the map's [ci_job] table: add it"
-        steps = set(jobs[job])
-        ok = bool(steps & ids)
-        return ok, (f"the narrow plan holds a step of CI job {job}" if ok else f"the narrow plan holds no step of CI job {job}" + ("" if steps else " (CI-only: nothing a round can run)"))
+        # STRICT: a red job says nothing about which crate or spec failed, so it is covered only when the narrow
+        # plan holds EVERY step of the job (a whole-workspace step counts only in a whole-workspace plan). For a
+        # job like test, ui, native or migration that means a narrow plan never covers it: record a
+        # step:, clippy: or test: token instead. A job with no step is CI-only: always a miss.
+        steps = list(jobs[job])
+        if not steps:
+            return False, f"CI job {job} has no step a round can run (CI-only)"
+        absent = [s for s in steps if not (s in ids or (s in ("clippy-ws", "test-ws") and plan.whole_workspace))]
+        return not absent, (f"the narrow plan holds every step of CI job {job}" if not absent else f"CI job {job} is covered only by all of its steps; the narrow plan lacks {', '.join(absent)} (use a step:, clippy: or test: token for precision)")
     return None, f"unknown failure token {failure!r} (use step:, clippy:, test: or job:)"
 
 
@@ -974,6 +985,7 @@ def render_replay(res):
         lines.append(f"No miss in {res['narrow']} narrow-mode failure(s): the miss rate is below {miss_rate_bound(res['narrow']) * 100:.1f}% at 95% confidence (1 - 0.05^(1/n)).")
     elif res["misses"]:
         lines.append("There are misses: each becomes a rule, a reader or an escalation in tools/gate/map.toml, and the count starts again (ADR-313).")
+    lines.append("job: tokens are STRICT: a red CI job is covered only if the narrow plan holds every step of that job (map [ci_job]); test, ui, native, migration and oidc are therefore misses for a narrow plan (the cluster's e2e needs all of its steps; oidc is CI-only) unless the record names the step or crate (step:, clippy:, test:).")
     lines.append("This is a floor, not proof: a bound over a few records is wide, the failures of a past run are the ones that happened to occur, and a post-push CI failure counts as a miss.")
     return "\n".join(lines) + "\n"
 

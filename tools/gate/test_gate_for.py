@@ -274,6 +274,29 @@ CFG_CI_TEXT = list(CFG["ci_only"])
 class TestMapping(unittest.TestCase):
     """What a plan holds for each kind of change."""
 
+    def test_the_always_set_is_exactly_the_tier_zero_checks(self):
+        # Written out here: a check dropped from policy.always must fail a test, not be followed by the plan
+        # (a mutation that removed gate-map survived the tests that compared the plan with the map's own list).
+        expected = ["fmt", "gate-map", "grafana", "unraid", "bump-test", "docs-index", "site-check", "site-selftest", "trace"]
+        self.assertEqual(CFG["policy"]["always"], expected)
+        for files in (["docs/running/blocking.md"], ["crates/telltale-support/src/package.rs"], ["ui/src/pages/Health.svelte"], ["deploy/helm/telltale/values.yaml"]):
+            p = plan(files)
+            self.assertTrue(set(expected) <= set(ids(p)), files)
+
+    def test_a_fuzz_target_requires_the_fuzz_check(self):
+        p = plan(["fuzz/fuzz_targets/parse_query.rs"])
+        self.assertEqual(p.mode, "narrow")
+        self.assertIn("fuzz-check", ids(p))
+        self.assertIn("fuzz-targeted", ids(p, "A"))
+
+    def test_the_locale_budget_step_is_required_for_a_locale_file(self):
+        # `npm run build` (in ui-static) enforces 80 KiB per language and 400 KiB together (ui/scripts/postbuild.mjs).
+        p = plan(["ui/src/locales/fr-FR.json"])
+        self.assertIn("ui-static", ids(p))
+        self.assertIn("ui-i18n", ids(p))
+        self.assertNotIn("ui-e2e", ids(p))
+        self.assertIn("npm run build", p.step_def("ui-static")["cmd"])
+
     def test_docs_only_is_tier_zero(self):
         p = plan(["docs/running/blocking.md"])
         self.assertEqual(p.mode, "narrow")
@@ -857,6 +880,51 @@ class TestFailSafe(unittest.TestCase):
         self.assertIn("GATE_FOR_ACCEPT_OVERRIDE", out)
         self.assertIn("OVERRIDES", out)
 
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_an_accepted_skip_or_dry_run_ends_with_a_line_that_says_so(self):
+        self.link_tools("bash")
+        self.stub_python(steps="one\\t-\\techo hi\\ntwo\\tno-such-program-xyz\\techo no\\n")
+        accepted = self.gate_fast(GATE_ALLOW_SKIP="1")
+        self.assertEqual(accepted.returncode, 0, accepted.stdout)
+        last = accepted.stdout.strip().splitlines()[-1]
+        self.assertIn("ACCEPTED SKIP", last)
+        self.assertIn("two", last)
+        dry = self.gate_fast(GATE_DRY_RUN="1")
+        self.assertEqual(dry.returncode, 0)
+        self.assertIn("DRY RUN", dry.stdout.strip().splitlines()[-1])
+        self.assertIn("nothing was checked", dry.stdout)
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_an_accepted_skip_or_override_in_an_emitted_script_ends_with_a_line_that_says_so(self):
+        cfg = {
+            "policy": {"rustflags": "-D warnings"},
+            "step": {"one": {"tier": "T0", "cmd": "echo hi", "why": "x"},
+                     "two": {"tier": "T0", "cmd": "echo no", "needs": ["no-such-program-xyz"], "why": "x"}},
+        }
+        p = g.Plan(cfg)
+        p.add("one", "R", "t")
+        p.add("two", "R", "t")
+        p.overrides.append("--hot-path off")
+        p.narrowing_override = True
+        env = {k: v for k, v in os.environ.items() if k not in ("GATE_ALLOW_SKIP", "GATE_FOR_ACCEPT_OVERRIDE")}
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+            r = subprocess.run([BASH, "-c", g.render_script(p)], cwd=tmp, capture_output=True, text=True, env=dict(env, GATE_ALLOW_SKIP="1", GATE_FOR_ACCEPT_OVERRIDE="1"))
+            self.assertEqual(r.returncode, 0, r.stdout)
+            last = r.stdout.strip().splitlines()[-1]
+            self.assertTrue(last.startswith("GATE_FOR_OVERALL=0"), last)
+            self.assertIn("ACCEPTED SKIP", last)
+            self.assertIn("ACCEPTED NARROWING OVERRIDE", last)
+            plain = subprocess.run([BASH, "-c", g.render_script(p)], cwd=tmp, capture_output=True, text=True, env=env)
+            self.assertEqual(plain.returncode, 3)
+            self.assertNotIn("ACCEPTED", plain.stdout)
+
+    def test_the_text_plan_ends_with_a_line_when_it_was_made_with_overrides(self):
+        rc, out, _ = main_out("--files", "crates/telltale-net/src/udp.rs", "--hot-path", "off")
+        self.assertIn("PLAN MADE WITH OVERRIDES", out.strip().splitlines()[-1])
+        rc, out, _ = main_out("--files", "docs/running/blocking.md")
+        self.assertIn("PLAN MADE WITH OVERRIDES", out.strip().splitlines()[-1])
+
     def test_a_skipped_required_step_makes_the_script_exit_non_zero(self):
         if not BASH:
             self.skipTest("no bash")
@@ -869,13 +937,14 @@ class TestFailSafe(unittest.TestCase):
         for sid in ("one", "two"):
             p.add(sid, "R", "test")
         script = g.render_script(p)
+        clean = {k: v for k, v in os.environ.items() if k not in ("GATE_ALLOW_SKIP", "GATE_FOR_ACCEPT_OVERRIDE")}
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
-            r = subprocess.run([BASH, "-c", script], cwd=tmp, capture_output=True, text=True)
+            r = subprocess.run([BASH, "-c", script], cwd=tmp, capture_output=True, text=True, env=clean)
             self.assertNotEqual(r.returncode, 0, r.stdout)
             self.assertIn("GATE_FOR_OVERALL=3", r.stdout)
             self.assertIn("SKIPPED_STEPS: two", r.stdout)
-            ok = subprocess.run([BASH, "-c", script], cwd=tmp, capture_output=True, text=True, env=dict(os.environ, GATE_ALLOW_SKIP="1"))
+            ok = subprocess.run([BASH, "-c", script], cwd=tmp, capture_output=True, text=True, env=dict(clean, GATE_ALLOW_SKIP="1"))
             self.assertEqual(ok.returncode, 0, ok.stdout)
             self.assertIn("SKIPPED_STEPS: two", ok.stdout)
         # a skipped ADVISORY step does not fail the script
@@ -884,7 +953,7 @@ class TestFailSafe(unittest.TestCase):
         p.add("two", "A", "test")
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
-            r = subprocess.run([BASH, "-c", g.render_script(p, with_advisory=True)], cwd=tmp, capture_output=True, text=True)
+            r = subprocess.run([BASH, "-c", g.render_script(p, with_advisory=True)], cwd=tmp, capture_output=True, text=True, env=clean)
             self.assertEqual(r.returncode, 0, r.stdout)
 
     def test_the_map_tests_do_not_skip_quietly_without_tomllib(self):
@@ -1289,6 +1358,26 @@ class TestShadowRunReplay(unittest.TestCase):
         verdicts = [row["verdict"] for row in r["rows"]]
         self.assertEqual(verdicts, ["covered", "covered", "miss", "miss", "covered", "covered", "miss"])
         self.assertEqual((r["narrow"], r["misses"], r["covered"]), (7, 3, 4))
+
+    def test_a_job_token_is_covered_only_when_every_step_of_the_job_is_in_the_plan(self):
+        r = self.replay([
+            {"sha": self.shas["support"], "failed": ["job:test"]},      # test-ws is not in a crate-level plan
+            {"sha": self.shas["support"], "failed": ["job:clippy"]},    # clippy-ws neither
+            {"sha": self.shas["support"], "failed": ["job:ui"]},
+            {"sha": self.shas["support"], "failed": ["job:test (ubuntu-24.04-arm)"]},
+            {"sha": self.shas["support"], "failed": ["job:fmt"]},       # one step, in every plan
+            {"sha": self.shas["docs"], "failed": ["job:site"]},         # every step of the job is tier 0
+        ])
+        self.assertEqual([row["verdict"] for row in r["rows"]], ["miss", "miss", "miss", "miss", "covered", "covered"])
+        self.assertIn("test-ws", r["rows"][0]["detail"])
+        # a whole-workspace plan (a security fix) does hold the whole-workspace steps
+        plan_ws = plan(["crates/telltale-support/src/x.rs"], security=True)
+        self.assertEqual(g._failure_covered(plan_ws, "job:clippy", CFG)[0], True)
+        self.assertEqual(g._failure_covered(plan_ws, "job:oidc", CFG)[0], False)
+
+    def test_the_replay_output_says_job_tokens_are_strict(self):
+        text = g.render_replay(self.replay([{"sha": self.shas["docs"], "failed": ["job:site"]}]))
+        self.assertIn("STRICT", text)
 
     def test_a_record_whose_plan_is_the_full_gate_is_not_a_narrow_claim(self):
         r = self.replay([{"sha": self.shas["lock"], "failed": ["step:ui-e2e"]}])
