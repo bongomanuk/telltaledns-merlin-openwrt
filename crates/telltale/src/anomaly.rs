@@ -501,6 +501,82 @@ mod tests {
         assert_eq!(a.findings_with_rhythm().len(), 2);
     }
 
+    /// REQ: OBS-049 (ADR-318) — what a relearn's `client` covers on a node: a named device by all
+    /// its addresses and networks, a client-ID device by its own key, an address alone; a name that
+    /// is nothing is refused, and so is a client ID.
+    #[test]
+    fn obs_049_a_named_device_covers_every_address_it_is_known_by() {
+        use telltale_api::Backend as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = telltale_config::Loader::new()
+            .toml_str(
+                "t.toml",
+                r#"
+[[client]]
+name = "phone"
+match = ["id:fake-phone-1"]
+
+[[client]]
+name = "tv"
+match = ["10.0.0.20", "fd00::20"]
+
+[[client]]
+name = "office"
+match = ["10.0.5.0/24"]
+"#,
+            )
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        cfg.node.data_dir = telltale_config::SafeString::new(dir.path().to_str().unwrap()).unwrap();
+        let a = Anomalies::start(&cfg).unwrap();
+        let v4 = |d: u8, e: u8| {
+            std::net::Ipv4Addr::new(10, 0, d, e)
+                .to_ipv6_mapped()
+                .octets()
+        };
+        let v6 = "fd00::20".parse::<std::net::Ipv6Addr>().unwrap().octets();
+        for key in [
+            v4(0, 20),
+            v6,
+            v4(5, 9),
+            v4(5, 10),
+            v4(0, 99),
+            telltale_telemetry::client_id::key("phone"),
+        ] {
+            a.lock().observe(1_790_000_000, key, &wire("a.example"));
+        }
+        let mut s = crate::http::tests::sources_in(dir.path());
+        s.config = arc_swap::ArcSwap::from_pointee(cfg.clone());
+        s.anomalies = Some(Arc::clone(&a));
+        s.pipeline.reload(
+            Arc::new(telltale_upstream::Router::default()),
+            crate::pipeline::Policy::from_config(&cfg, telltale_policy::LocalData::default()),
+        );
+        let api = crate::api_backend::ApiBackend { src: Arc::new(s) };
+        let covered = |client: &str| {
+            let rows = api.anomaly_relearn(client, None, true).unwrap();
+            assert_eq!(rows.len(), 1);
+            let mut devices = rows[0].devices.clone();
+            devices.sort();
+            devices
+        };
+        assert_eq!(covered("TV"), ["10.0.0.20", "fd00::20"]);
+        assert_eq!(covered("office"), ["10.0.5.10", "10.0.5.9"]);
+        assert_eq!(covered("phone"), ["phone"]);
+        assert_eq!(covered("10.0.0.99"), ["10.0.0.99"]);
+        assert_eq!(
+            covered("10.0.0.20"),
+            ["10.0.0.20"],
+            "an address is that address"
+        );
+        assert_eq!(covered("10.0.0.77"), Vec::<String>::new(), "no state there");
+        for bad in ["nobody", "id:fake-phone-1", "10.0.5.0/24"] {
+            assert!(api.anomaly_relearn(bad, None, true).is_err(), "{bad}");
+        }
+    }
+
     /// A finding as the API lists it, of `kind`.
     fn listed(kind: &str) -> telltale_api::model::AnomalyFinding {
         telltale_api::model::AnomalyFinding {
