@@ -1076,14 +1076,14 @@ mod tests {
     #[test]
     fn obs_050_a_node_whose_log_begins_later_limits_what_is_compared() {
         let q = query();
-        let mut a = part([100; 5]);
-        a.nodes = vec![reach("home", 500, 1290), reach("gone", 1150, 1180)];
-        let mut b = part([30; 5]);
-        b.nodes = vec![reach("pi", 1200, 1290)];
+        let mut home = part([100; 5]);
+        home.nodes = vec![reach("home", 500, 1290), reach("gone", 1150, 1180)];
+        let mut late = part([30; 5]);
+        late.nodes = vec![reach("pi", 1200, 1290)];
         // The same node's log in a second place reaches further back.
-        let mut c = part([0; 5]);
-        c.nodes = vec![reach("pi", 1100, 1150)];
-        let m = merge(vec![a, b, c], 5);
+        let mut buffer = part([0; 5]);
+        buffer.nodes = vec![reach("pi", 1100, 1150)];
+        let m = merge(vec![home, late, buffer], 5);
         assert_eq!(m.nodes[2], reach("pi", 1100, 1290));
         let r = report(&q, &m, &[None; 5], 10, &|_| (None, false));
         let used: Vec<_> = r.stretches.iter().map(|s| s.used).collect();

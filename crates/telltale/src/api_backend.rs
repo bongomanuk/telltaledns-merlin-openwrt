@@ -3197,7 +3197,7 @@ impl Backend for ApiBackend {
             let node = lasting(&id).then(|| (id.clone(), site_of(&sites, &id)));
             crate::traffic::Source { dir, node }
         }));
-        let workloads = self.src.pipeline.workloads.load_full();
+        let workloads = Arc::clone(&self.src.pipeline.workloads.load());
         let holders = || crate::traffic::Holders::of(&workloads);
         crate::traffic::count_in_turn(&sources, q, holders, privacy)
     }
