@@ -238,18 +238,21 @@ fn relearn_result(
     );
     let some = hourly + domain + daily > 0;
     let mut warnings = Vec::new();
-    let failed: Vec<&str> = nodes
-        .iter()
-        .filter(|n| n.error.is_some())
-        .map(|n| n.node.as_deref().unwrap_or("this node"))
-        .collect();
-    if !failed.is_empty() {
+    if nodes.iter().any(|n| n.covers_network) {
         warnings.push(format!(
-            "Not done on {}: see each node's `error`. Relearn again once they can take it.",
-            failed.join(", ")
+            "`{client}` is defined by a network: every address the resolver gives it is included, \
+             not one device."
         ));
     }
-    if !some && failed.len() < nodes.len() {
+    // Each node that did less than asked, by name.
+    for n in &nodes {
+        let who = n.node.as_deref().unwrap_or("this node");
+        for said in [&n.error, &n.warning].into_iter().flatten() {
+            warnings.push(format!("{who}: {said}"));
+        }
+    }
+    let failed = nodes.iter().filter(|n| n.error.is_some()).count();
+    if !some && failed < nodes.len() {
         warnings.push(
             "No node that answered has volume baselines with samples for this device: nothing to \
              relearn there."
@@ -259,8 +262,10 @@ fn relearn_result(
     let impact = format!(
         "{} {hourly} hourly, {domain} per-domain and {daily} daily baselines of this device. It \
          has no `rate_spike` findings for about {} hours, no `domain_volume` findings for about {} \
-         hours and no `drift` findings for about {} days. Beaconing, chatty loop, failed-lookup \
-         burst, sweep and generated-name detection go on as before; findings already recorded stay.",
+         hours and no `drift` findings for about {} days. Something that runs only now and then, or \
+         a device that is idle on the first day, can be reported again. Beaconing, chatty loop, \
+         failed-lookup burst, sweep and generated-name detection go on as before; findings already \
+         recorded stay.",
         if dry_run { "Would reset" } else { "Reset" },
         quiet.rate_spike_hours,
         quiet.domain_volume_hours,
@@ -294,8 +299,11 @@ fn unfinished(e: &tokio::task::JoinError) -> Problem {
 /// about 72 hours, 24 hours and 3 days. Beaconing, chatty loop, failed-lookup bursts, sweeps and
 /// generated-looking names are not touched, and recorded findings stay. Acknowledging a finding
 /// does not do this. Only do it when you know why the traffic changed: whatever the device does
-/// now becomes its usual, also if it has been compromised. A node that can't be reached, or runs
-/// a version without this, is listed with an `error` and keeps its baselines. `?dryRun=true`
+/// now becomes its usual, also if it has been compromised. It is for a lasting, steady change:
+/// something that runs only now and then, such as a nightly job, is still reported (mute it), and
+/// a device that is idle on the first day is reported again (relearn while it is at work). A node
+/// that can't be reached, has no link from the node asked (ask the primary), or runs a version
+/// without this, is listed with an `error` and keeps its baselines. `?dryRun=true`
 /// says what each node would reset. Needs the operator role (agents:
 /// `config:write:anomalies`; the addresses are listed only to a token that may also read the
 /// devices); audit-logged as `anomaly.relearn`.
@@ -451,8 +459,18 @@ mod tests {
             "{}",
             out.impact
         );
-        assert_eq!(out.warnings.len(), 1);
-        assert!(out.warnings[0].contains("nas"), "{:?}", out.warnings);
+        assert_eq!(out.warnings, ["nas: not reachable"]);
+        // REQ: OBS-049 — a node's own caveat, and a name that means a network, are warnings.
+        let caveat = AnomalyRelearnNode {
+            node: Some("attic".into()),
+            warning: Some("not saved".into()),
+            covers_network: true,
+            ..AnomalyRelearnNode::default()
+        };
+        let told = relearn_result("lan", false, vec![node("pi", 24, None), caveat], 7).warnings;
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told[0].contains("defined by a network"), "{told:?}");
+        assert_eq!(told[1], "attic: not saved");
         let dry = relearn_result("tv", true, vec![node("pi", 24, None)], 7);
         assert!(!dry.applied && dry.impact.starts_with("Would reset"));
         let empty = relearn_result("tv", false, vec![node("pi", 0, None)], 7);

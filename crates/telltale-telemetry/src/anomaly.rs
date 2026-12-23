@@ -710,10 +710,11 @@ impl Client {
 
     /// REQ: OBS-049 (ADR-318) — forgets how many samples the volume baselines have, so that the
     /// next window replaces each ([`Ewm::update`] at `n == 0`) and none is judged until it has its
-    /// samples again. Means and deviations stay until then: a pair's mean also says whether it is
-    /// idle and may make room for another ([`Client::track`]), and dropping a pair would drop its
-    /// beacon history. The first and last time seen, the learned domains, the beacon and chatty
-    /// state, and every counter of the current window stay as they are.
+    /// samples again. The first and last time seen, the learned domains, the beacon and chatty
+    /// state, and every counter of the current window stay as they are. Means stay until the next
+    /// window replaces them, but a tracked pair that is quiet in that window then has a mean of 0:
+    /// it counts as idle and, once all [`TRACKED`] places are taken, may make room for another
+    /// domain ([`Client::track`]), its beacon history with it.
     fn relearn(&mut self) {
         for r in &mut self.rate {
             r.n = 0;

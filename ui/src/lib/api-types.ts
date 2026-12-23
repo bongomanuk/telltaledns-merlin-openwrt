@@ -276,8 +276,11 @@ export interface paths {
          *     about 72 hours, 24 hours and 3 days. Beaconing, chatty loop, failed-lookup bursts, sweeps and
          *     generated-looking names are not touched, and recorded findings stay. Acknowledging a finding
          *     does not do this. Only do it when you know why the traffic changed: whatever the device does
-         *     now becomes its usual, also if it has been compromised. A node that can't be reached, or runs
-         *     a version without this, is listed with an `error` and keeps its baselines. `?dryRun=true`
+         *     now becomes its usual, also if it has been compromised. It is for a lasting, steady change:
+         *     something that runs only now and then, such as a nightly job, is still reported (mute it), and
+         *     a device that is idle on the first day is reported again (relearn while it is at work). A node
+         *     that can't be reached, has no link from the node asked (ask the primary), or runs a version
+         *     without this, is listed with an `error` and keeps its baselines. `?dryRun=true`
          *     says what each node would reset. Needs the operator role (agents:
          *     `config:write:anomalies`; the addresses are listed only to a token that may also read the
          *     devices); audit-logged as `anomaly.relearn`.
@@ -4575,6 +4578,8 @@ export interface components {
         };
         /** @description REQ: OBS-049 — what one node reset (or, in a dry run, would reset). */
         AnomalyRelearnNode: {
+            /** @description The `client` given names a device defined by a network: every address the resolver gives it is included. */
+            coversNetwork?: boolean;
             /**
              * Format: int32
              * @description New-domains-per-day baselines that held samples (at most 1 per address).
@@ -4603,6 +4608,8 @@ export interface components {
              */
             hourlyBaselines?: number;
             node?: string | null;
+            /** @description What to know about what this node did: it may be less than asked, or not saved. */
+            warning?: string | null;
         };
         /**
          * @description REQ: OBS-049 — how long each volume detector stays quiet for the device after a relearn

@@ -102,7 +102,7 @@ const fn kind(k: AnomalyKind) -> Kind {
 }
 
 /// A network as the engine matches it: the v4-mapped form, the prefix over 128 bits.
-pub(crate) fn mapped(c: &Cidr) -> ([u8; 16], u8) {
+fn mapped(c: &Cidr) -> ([u8; 16], u8) {
     match c.addr {
         std::net::IpAddr::V4(a) => (a.to_ipv6_mapped().octets(), 96 + c.prefix),
         std::net::IpAddr::V6(a) => (a.octets(), c.prefix),
@@ -193,8 +193,9 @@ impl Anomalies {
     }
 
     /// REQ: OBS-049 (ADR-318) — resets the volume baselines of `keys` (see [`Engine::relearn`]),
-    /// or with `dry_run` only counts them; keys without state are left out. What was reset is
-    /// saved at once, so that a restart doesn't bring the old baselines back; `false` with it:
+    /// or with `dry_run` only counts them; keys without state are left out. The state is saved
+    /// at once, so that a restart doesn't bring the old baselines back, also when there was
+    /// nothing left to reset: relearning again is how a failed save is made up. `false` with it:
     /// the save failed.
     pub(crate) fn relearn(
         &self,
@@ -207,8 +208,7 @@ impl Anomalies {
                 .filter_map(|k| e.relearn(*k, !dry_run).map(|r| (*k, r)))
                 .collect()
         };
-        let changed = !dry_run && done.iter().any(|(_, r)| !r.is_empty());
-        let saved = !changed || self.save();
+        let saved = dry_run || done.is_empty() || self.save();
         (done, saved)
     }
 
@@ -501,17 +501,117 @@ mod tests {
         assert_eq!(a.findings_with_rhythm().len(), 2);
     }
 
-    /// REQ: OBS-049 (ADR-318) — what a relearn's `client` covers on a node: a named device by all
-    /// its addresses and networks, a client-ID device by its own key, an address alone; a name that
-    /// is nothing is refused, and so is a client ID.
-    #[test]
-    fn obs_049_a_named_device_covers_every_address_it_is_known_by() {
-        use telltale_api::Backend as _;
+    /// A node over `toml`, its state in a temporary directory, with the engine and its backend.
+    fn relearn_node(
+        toml: &str,
+    ) -> (
+        tempfile::TempDir,
+        Config,
+        Arc<Anomalies>,
+        crate::api_backend::ApiBackend,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = telltale_config::Loader::new()
-            .toml_str(
-                "t.toml",
-                r#"
+            .toml_str("t.toml", toml)
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        cfg.node.data_dir = telltale_config::SafeString::new(dir.path().to_str().unwrap()).unwrap();
+        let a = Anomalies::start(&cfg).unwrap();
+        let mut s = crate::http::tests::sources_in(dir.path());
+        s.config = arc_swap::ArcSwap::from_pointee(cfg.clone());
+        s.anomalies = Some(Arc::clone(&a));
+        s.pipeline.reload(
+            Arc::new(telltale_upstream::Router::default()),
+            crate::pipeline::Policy::from_config(&cfg, telltale_policy::LocalData::default()),
+        );
+        let api = crate::api_backend::ApiBackend { src: Arc::new(s) };
+        (dir, cfg, a, api)
+    }
+
+    fn v4(a: u8, b: u8) -> [u8; 16] {
+        std::net::Ipv4Addr::new(10, 0, a, b)
+            .to_ipv6_mapped()
+            .octets()
+    }
+
+    /// Three days of state for each of `keys`: every baseline has samples.
+    fn with_samples(a: &Anomalies, keys: &[[u8; 16]]) {
+        let mut e = a.lock();
+        for at in [1_790_000_000, 1_790_000_000 + 3 * 86_400] {
+            for key in keys {
+                e.observe(at, *key, &wire("a.example"));
+            }
+        }
+    }
+
+    /// REQ: OBS-049 (ADR-318) — a relearn that is applied: the addresses the MAC table gives the
+    /// device are reset and saved at once, another device's aren't; a node that knows no address
+    /// for the MAC says so; a save that fails is reported and relearning again makes it up.
+    #[test]
+    fn obs_049_a_relearn_is_applied_saved_and_retried() {
+        use telltale_api::Backend as _;
+        let (dir, cfg, a, api) = relearn_node(
+            r#"
+[[client]]
+name = "laptop"
+match = ["aa:bb:cc:00:00:07"]
+"#,
+        );
+        with_samples(&a, &[v4(0, 7), v4(0, 8)]);
+        assert!(a.save(), "the file holds the samples before the relearn");
+        let saved = |key: [u8; 16]| {
+            let again = Anomalies::start(&cfg).unwrap();
+            again.relearn(&[key], true).0[0].1
+        };
+        let one = |client: &str| api.anomaly_relearn(client, None, false).unwrap().remove(0);
+
+        // No address for the MAC: nothing is reset, and the node says so.
+        let row = one("laptop");
+        assert_eq!(row.device_count, 0);
+        assert!(row.warning.as_deref().is_some_and(|w| w.contains("MAC")), "{row:?}");
+        assert_eq!(saved(v4(0, 7)).hours, 24);
+
+        api.src.pipeline.neighbors.replace([(
+            "10.0.0.7".parse().unwrap(),
+            [0xaa, 0xbb, 0xcc, 0, 0, 7],
+        )]);
+        let row = one("laptop");
+        assert_eq!(row.devices, ["10.0.0.7"]);
+        assert_eq!(
+            (row.hourly_baselines, row.domain_baselines, row.daily_baselines),
+            (24, 1, 1)
+        );
+        assert_eq!(row.warning, None);
+        assert!(saved(v4(0, 7)).is_empty(), "applied and saved");
+        assert_eq!(saved(v4(0, 8)).hours, 24, "another device");
+
+        // The save fails: the temporary file's name is taken by a directory.
+        let tmp = dir.path().join("anomaly.json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let row = one("10.0.0.8");
+        assert_eq!(row.hourly_baselines, 24, "reset in memory");
+        assert!(
+            row.warning.as_deref().is_some_and(|w| w.contains("not saved")),
+            "{row:?}"
+        );
+        assert_eq!(saved(v4(0, 8)).hours, 24, "not on disk");
+        std::fs::remove_dir(&tmp).unwrap();
+        let row = one("10.0.0.8");
+        assert_eq!((row.hourly_baselines, row.warning), (0, None));
+        assert!(saved(v4(0, 8)).is_empty(), "saved by relearning again");
+    }
+
+    /// REQ: OBS-049 (ADR-318) — what a relearn's `client` covers on a node: a named device by what
+    /// the resolver gives it (an address a more specific device claims isn't the network's), a
+    /// client-ID device by its own key, an address alone; a name that is nothing is refused, and so
+    /// is a client ID.
+    #[test]
+    fn obs_049_a_named_device_covers_what_the_resolver_gives_it() {
+        use telltale_api::Backend as _;
+        let (_dir, _cfg, a, api) = relearn_node(
+            r#"
 [[client]]
 name = "phone"
 match = ["id:fake-phone-1"]
@@ -523,19 +623,12 @@ match = ["10.0.0.20", "fd00::20"]
 [[client]]
 name = "office"
 match = ["10.0.5.0/24"]
+
+[[client]]
+name = "printer"
+match = ["10.0.5.10"]
 "#,
-            )
-            .env(Vec::<(String, String)>::new())
-            .load()
-            .unwrap()
-            .config;
-        cfg.node.data_dir = telltale_config::SafeString::new(dir.path().to_str().unwrap()).unwrap();
-        let a = Anomalies::start(&cfg).unwrap();
-        let v4 = |d: u8, e: u8| {
-            std::net::Ipv4Addr::new(10, 0, d, e)
-                .to_ipv6_mapped()
-                .octets()
-        };
+        );
         let v6 = "fd00::20".parse::<std::net::Ipv6Addr>().unwrap().octets();
         for key in [
             v4(0, 20),
@@ -547,14 +640,11 @@ match = ["10.0.5.0/24"]
         ] {
             a.lock().observe(1_790_000_000, key, &wire("a.example"));
         }
-        let mut s = crate::http::tests::sources_in(dir.path());
-        s.config = arc_swap::ArcSwap::from_pointee(cfg.clone());
-        s.anomalies = Some(Arc::clone(&a));
-        s.pipeline.reload(
-            Arc::new(telltale_upstream::Router::default()),
-            crate::pipeline::Policy::from_config(&cfg, telltale_policy::LocalData::default()),
-        );
-        let api = crate::api_backend::ApiBackend { src: Arc::new(s) };
+        let network = |client: &str| {
+            api.anomaly_relearn(client, None, true).unwrap()[0].covers_network
+        };
+        assert!(network("office"));
+        assert!(!network("tv") && !network("phone") && !network("10.0.5.9"));
         let covered = |client: &str| {
             let rows = api.anomaly_relearn(client, None, true).unwrap();
             assert_eq!(rows.len(), 1);
@@ -563,7 +653,8 @@ match = ["10.0.5.0/24"]
             devices
         };
         assert_eq!(covered("TV"), ["10.0.0.20", "fd00::20"]);
-        assert_eq!(covered("office"), ["10.0.5.10", "10.0.5.9"]);
+        assert_eq!(covered("office"), ["10.0.5.9"], "the printer isn't the network's");
+        assert_eq!(covered("printer"), ["10.0.5.10"]);
         assert_eq!(covered("phone"), ["phone"]);
         assert_eq!(covered("10.0.0.99"), ["10.0.0.99"]);
         assert_eq!(

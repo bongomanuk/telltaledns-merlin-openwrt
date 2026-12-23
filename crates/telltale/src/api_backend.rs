@@ -1202,8 +1202,8 @@ impl ApiBackend {
             .collect()
     }
 
-    /// REQ: OBS-049 (ADR-318) — what `client` names for a relearn: a configured device (as a mute
-    /// names one, so all of it), a workload, or one address.
+    /// REQ: OBS-049 (ADR-318) — what `client` names for a relearn: a configured device (what the
+    /// resolver attributes to it), a workload, or one address.
     fn relearn_target(&self, client: &str) -> Result<RelearnTarget, Problem> {
         if crate::client_ids::is_id_value(client) {
             return Err(crate::client_ids::id_value_refused());
@@ -1214,23 +1214,18 @@ impl ApiBackend {
             .iter()
             .find(|c| c.name.as_str().eq_ignore_ascii_case(client));
         if let Some(c) = named {
-            // The device's addresses and networks, matched as a mute matches them.
-            let mut nets = telltale_telemetry::anomaly::MuteTable::default();
-            nets.add(
-                c.name.as_str(),
-                c.match_keys
-                    .iter()
-                    .filter(|k| !k.starts_with("id:"))
-                    .filter_map(|k| telltale_config::Cidr::parse(k).ok())
-                    .map(|c| crate::anomaly::mapped(&c)),
-                &[telltale_telemetry::anomaly::Kind::RateSpike],
-                None,
-            );
+            let network = c
+                .match_keys
+                .iter()
+                .filter(|k| !k.starts_with("id:"))
+                .filter_map(|k| telltale_config::Cidr::parse(k).ok())
+                .any(|n| n.prefix < if n.addr.is_ipv4() { 32 } else { 128 });
             return Ok(RelearnTarget::Device {
                 name: c.name.to_string(),
-                nets,
                 key: telltale_config::client_id_keyed(c)
                     .then(|| telltale_telemetry::client_id::key(&c.name)),
+                macs: device_macs(c).collect(),
+                network,
             });
         }
         if let Some(ip) = self
@@ -1257,38 +1252,53 @@ impl ApiBackend {
     fn relearn_covers(&self, target: &RelearnTarget, key: [u8; 16]) -> bool {
         match target {
             RelearnTarget::Address(a) => *a == key,
-            RelearnTarget::Device {
-                name,
-                nets,
-                key: own,
-            } => {
-                if *own == Some(key)
-                    || nets
-                        .matching(key, telltale_telemetry::anomaly::Kind::RateSpike, 0)
-                        .is_some()
-                {
+            RelearnTarget::Device { name, key: own, .. } => {
+                if *own == Some(key) {
                     return true;
                 }
-                // A device named by its MAC (or a workload) has no network to match: how the
-                // address is recognized now.
                 if telltale_telemetry::client_id::synthetic(&key).is_some() {
                     return false;
                 }
                 let v6 = std::net::Ipv6Addr::from(key);
                 let ip = v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4);
-                let state = self.src.pipeline.current();
-                let clients = &state.policy.clients;
-                let id = clients.identify(
-                    ip,
-                    None,
-                    None,
-                    &self.src.pipeline.neighbors,
-                    &self.src.pipeline.workloads,
-                );
-                id.source != telltale_policy::IdSource::Workload
-                    && clients.client(id).is_some_and(|c| *c.name == **name)
+                self.attributed_to(ip, name)
             }
         }
+    }
+
+    /// REQ: OBS-049, FLT-006 — whether the resolver gives the address `ip` to the configured device
+    /// `name` now: its own order (MAC, then address, then the narrowest network), so an address
+    /// that a more specific device claims isn't this one's.
+    fn attributed_to(&self, ip: IpAddr, name: &str) -> bool {
+        let state = self.src.pipeline.current();
+        let clients = &state.policy.clients;
+        let id = clients.identify(
+            ip,
+            None,
+            None,
+            &self.src.pipeline.neighbors,
+            &self.src.pipeline.workloads,
+        );
+        clients.client(id).is_some_and(|c| *c.name == *name)
+    }
+
+    /// REQ: OBS-049 — whether this node knows no address for one of the device's MACs, so that it
+    /// can't say which of its baselines are the device's.
+    fn relearn_mac_unseen(&self, target: &RelearnTarget) -> bool {
+        let RelearnTarget::Device { name, macs, .. } = target else {
+            return false;
+        };
+        if macs.is_empty() {
+            return false;
+        }
+        let seen = self.src.pipeline.neighbors.table().addresses_of_macs(macs);
+        macs.iter().any(|m| {
+            !seen
+                .get(m)
+                .into_iter()
+                .flatten()
+                .any(|ip| self.attributed_to(*ip, name))
+        })
     }
 
     /// REQ: API-010, OBS-001 (ADR-218) — the devices recognized by client ID in the device list in
@@ -3937,13 +3947,22 @@ impl Backend for ApiBackend {
             row.domain_baselines = row.domain_baselines.saturating_add(r.domains);
             row.daily_baselines = row.daily_baselines.saturating_add(r.daily);
         }
-        if !saved {
-            row.error = Some(
-                "reset, but the state couldn't be saved: a restart before the next hourly save \
-                 would bring the old baselines back (see the server log)"
-                    .to_owned(),
+        row.covers_network = matches!(target, RelearnTarget::Device { network: true, .. });
+        let mut warnings = Vec::new();
+        if self.relearn_mac_unseen(&target) {
+            warnings.push(
+                "it knows no address for the device's MAC address, so baselines it keeps for the \
+                 device may be unchanged: relearn again when it sees the device, or give the \
+                 address",
             );
         }
+        if !saved {
+            warnings.push(
+                "reset, but not saved to disk: a restart before the next save would bring the old \
+                 baselines back. See the server log; relearning again saves it",
+            );
+        }
+        row.warning = (!warnings.is_empty()).then(|| warnings.join("; "));
         Ok(vec![row])
     }
 
@@ -8515,12 +8534,13 @@ const MAX_RELEARN_DEVICES: usize = 32;
 enum RelearnTarget {
     /// One address (or a workload's key).
     Address([u8; 16]),
-    /// A configured device: its networks, its own key if it is recognized by client ID, and its
-    /// name, for the addresses that are recognized as it.
+    /// A configured device: its name, for the addresses the resolver gives it, its own key if it
+    /// is recognized by client ID, its MACs, and whether it is defined by a network.
     Device {
         name: String,
-        nets: telltale_telemetry::anomaly::MuteTable,
         key: Option<[u8; 16]>,
+        macs: Vec<[u8; 6]>,
+        network: bool,
     },
 }
 

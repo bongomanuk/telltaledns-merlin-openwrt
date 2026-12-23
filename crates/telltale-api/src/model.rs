@@ -2955,6 +2955,12 @@ pub struct AnomalyRelearnNode {
     /// Why this node did nothing, or may not have; absent when it did what was asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// What to know about what this node did: it may be less than asked, or not saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// The `client` given names a device defined by a network: every address the resolver gives it is included.
+    #[serde(default)]
+    pub covers_network: bool,
 }
 
 /// REQ: OBS-049 — how long each volume detector stays quiet for the device after a relearn

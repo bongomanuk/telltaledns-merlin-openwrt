@@ -1199,7 +1199,7 @@
           "stats"
         ],
         "summary": "Relearn a device's usual traffic.",
-        "description": "For a device whose traffic changed for good (a new backup job, a new app): an hour, a domain\nor a day that is reported is not learned, so a level that stays above the bar is reported\nagain and again. This resets the volume baselines of one device (`rate_spike`,\n`domain_volume`, `drift`) on every node, or on `node` only, so they are learned afresh from\nwhat the device does now. Until they have their samples those three can't be raised for it:\nabout 72 hours, 24 hours and 3 days. Beaconing, chatty loop, failed-lookup bursts, sweeps and\ngenerated-looking names are not touched, and recorded findings stay. Acknowledging a finding\ndoes not do this. Only do it when you know why the traffic changed: whatever the device does\nnow becomes its usual, also if it has been compromised. A node that can't be reached, or runs\na version without this, is listed with an `error` and keeps its baselines. `?dryRun=true`\nsays what each node would reset. Needs the operator role (agents:\n`config:write:anomalies`; the addresses are listed only to a token that may also read the\ndevices); audit-logged as `anomaly.relearn`.",
+        "description": "For a device whose traffic changed for good (a new backup job, a new app): an hour, a domain\nor a day that is reported is not learned, so a level that stays above the bar is reported\nagain and again. This resets the volume baselines of one device (`rate_spike`,\n`domain_volume`, `drift`) on every node, or on `node` only, so they are learned afresh from\nwhat the device does now. Until they have their samples those three can't be raised for it:\nabout 72 hours, 24 hours and 3 days. Beaconing, chatty loop, failed-lookup bursts, sweeps and\ngenerated-looking names are not touched, and recorded findings stay. Acknowledging a finding\ndoes not do this. Only do it when you know why the traffic changed: whatever the device does\nnow becomes its usual, also if it has been compromised. It is for a lasting, steady change:\nsomething that runs only now and then, such as a nightly job, is still reported (mute it), and\na device that is idle on the first day is reported again (relearn while it is at work). A node\nthat can't be reached, has no link from the node asked (ask the primary), or runs a version\nwithout this, is listed with an `error` and keeps its baselines. `?dryRun=true`\nsays what each node would reset. Needs the operator role (agents:\n`config:write:anomalies`; the addresses are listed only to a token that may also read the\ndevices); audit-logged as `anomaly.relearn`.",
         "operationId": "relearn",
         "parameters": [
           {
@@ -15294,6 +15294,10 @@
         "type": "object",
         "description": "REQ: OBS-049 — what one node reset (or, in a dry run, would reset).",
         "properties": {
+          "coversNetwork": {
+            "type": "boolean",
+            "description": "The `client` given names a device defined by a network: every address the resolver gives it is included."
+          },
           "dailyBaselines": {
             "type": "integer",
             "format": "int32",
@@ -15337,6 +15341,13 @@
               "string",
               "null"
             ]
+          },
+          "warning": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What to know about what this node did: it may be less than asked, or not saved."
           }
         }
       },

@@ -831,7 +831,7 @@ differing = true
             hourly_baselines: 24,
             domain_baselines: 3,
             daily_baselines: 1,
-            error: None,
+            ..crate::model::AnomalyRelearnNode::default()
         }])
     }
     fn promote(&self, _: PromoteRequest, _: String) -> Result<ClusterView, Problem> {

@@ -2664,7 +2664,9 @@ impl Backend for Federated {
         self.local.annotate_acks(items);
     }
     // REQ: OBS-049, CLU-002 (ADR-318) — each node keeps its own baselines: every node (or one),
-    // as a cache flush; one that didn't take it is listed with why.
+    // as a cache flush. Every node of the member list that wasn't reached is listed with why, not
+    // only those this node has heard from: a replica has no link to some of them.
+    #[allow(clippy::too_many_lines)] // what a peer's answer says, then one arm per scope
     fn anomaly_relearn(
         &self,
         client: &str,
@@ -2707,7 +2709,31 @@ impl Backend for Federated {
                 )],
             }
         };
-        match node.map(|n| self.resolve_node(n)).transpose()? {
+        // Every node keeps a link to the primary (`telltale_cluster::net::dial`), so that is where
+        // one without a link here is asked from.
+        let no_link = if self.cluster.is_primary() {
+            "not reachable: relearn again when it's back"
+        } else {
+            "no link from this node: relearn again on the primary, which lists any node it can't \
+             reach either"
+        };
+        let registry = self.cluster.identity.registry();
+        let named = node.map(|n| self.resolve_node(n)).transpose();
+        let named = match named {
+            Ok(n) => n,
+            // A member this node has never heard from is listed, not unknown.
+            Err(unknown) => {
+                let asked = node.unwrap_or_default();
+                let member = registry
+                    .iter()
+                    .find(|n| !n.witness && (n.node_id == asked || n.site == asked));
+                return match member {
+                    Some(_) => Ok(vec![failed(asked.to_owned(), no_link.to_owned())]),
+                    None => Err(unknown),
+                };
+            }
+        };
+        match named {
             Some(None) => Ok(label(
                 self.local.anomaly_relearn(client, None, dry_run)?,
                 &self.own_label(),
@@ -2733,19 +2759,34 @@ impl Backend for Federated {
                     && !calls.is_empty()
                 {
                     for (peer, answer) in self.start_calls(&rt, calls, DEADLINE).wait() {
-                        asked.insert(self.label_of(&peer));
                         out.extend(row(&peer, answer));
+                        asked.insert(peer);
                     }
                 }
-                // REQ: CLU-002 (ADR-056) — a witness answers no queries: it has no baselines.
+                // The members heard from, then those only the member list knows. REQ: CLU-002
+                // (ADR-056) — a witness answers no queries: it has no baselines.
+                let me = &self.cluster.identity.meta.node_id;
                 for m in self.cluster.serving_members() {
-                    let l = self.label_of(&m.node_id);
-                    if !asked.contains(&l) {
-                        out.push(failed(
-                            l,
-                            "not reachable: relearn again when it's back".to_owned(),
-                        ));
+                    if asked.insert(m.node_id.clone()) {
+                        out.push(failed(self.label_of(&m.node_id), no_link.to_owned()));
                     }
+                }
+                for n in &registry {
+                    if !n.witness && n.node_id != *me && asked.insert(n.node_id.clone()) {
+                        // Pods share a site: their ID tells them apart.
+                        let l = if n.ephemeral || n.site.is_empty() {
+                            &n.node_id
+                        } else {
+                            &n.site
+                        };
+                        out.push(failed(l.clone(), no_link.to_owned()));
+                    }
+                }
+                if !self.cluster.is_primary() && !self.cluster.identity.has_registry() {
+                    out.push(failed(
+                        "other nodes".to_owned(),
+                        "this node has no member list yet: relearn again on the primary".to_owned(),
+                    ));
                 }
                 Ok(out)
             }
@@ -7565,6 +7606,49 @@ mod bridge_tests {
             fed.anomaly_relearn("192.168.1.9", Some("nowhere"), false)
                 .is_err()
         );
+
+        // A member that has a link to neither node: a sibling replica or a pod, as a replica
+        // sees it, or a node that has been down since this one started.
+        let mut members = n.primary.identity.registry();
+        members.push(telltale_cluster::node::NodeRecord {
+            node_id: "0123456789abcdef".into(),
+            site: "nas".into(),
+            eligible: false,
+            advertise: vec![],
+            joined: 1,
+            witness: false,
+            ephemeral: false,
+        });
+        n.primary.identity.save_registry(&members).unwrap();
+        n.replica.identity.save_registry(&members).unwrap();
+        let away = "not reachable: relearn again when it's back";
+        assert_eq!(
+            rows("192.168.1.9", None).last().unwrap(),
+            &("nas".to_owned(), 0, Some(away.to_owned()))
+        );
+        // The replica has a link to the primary only: it names the node and says where to go.
+        let replica = Federated {
+            limiter: Box::leak(Box::new(bridge::Limiter::new(8))),
+            ..Federated::new(Arc::new(Local::default()), Arc::clone(&n.replica))
+        };
+        let seen: Vec<(String, u32, Option<String>)> = replica
+            .anomaly_relearn("192.168.1.9", None, true)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.node.unwrap(), r.hourly_baselines, r.error))
+            .collect();
+        assert_eq!(seen[..2], [("pi".to_owned(), 24, None), ("k8s".to_owned(), 24, None)]);
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert_eq!((seen[2].0.as_str(), seen[2].1), ("nas", 0));
+        assert!(
+            seen[2].2.as_deref().is_some_and(|e| e.contains("on the primary")),
+            "{seen:?}"
+        );
+        let named = replica
+            .anomaly_relearn("192.168.1.9", Some("nas"), false)
+            .unwrap();
+        assert_eq!(named.len(), 1);
+        assert!(named[0].error.is_some(), "listed, not unknown: {named:?}");
         assert_eq!(n.witness_asked(), 0, "the witness was asked");
     }
 
