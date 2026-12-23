@@ -14,7 +14,7 @@ use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use telltale_api::problem::{Code, Problem};
-use telltale_api::traffic::{TrafficKey, TrafficPart, TrafficQuery};
+use telltale_api::traffic::{NodeReach, TrafficKey, TrafficPart, TrafficQuery};
 use telltale_policy::WorkloadTable;
 use telltale_store::qlog::reader::Dictionary;
 use telltale_store::qlog::scan::{self, Cut, RowRef, ScanRange, Tally};
@@ -419,6 +419,7 @@ pub(crate) fn count(
         keys_capped: c.clients.capped || c.names.capped,
         clients_hidden: privacy >= 2,
         names_hidden: privacy >= 1,
+        nodes: Vec::new(),
         all: c.all,
         totals: c.totals,
     })
@@ -428,13 +429,13 @@ pub(crate) fn count(
 static SLOT: Mutex<()> = Mutex::new(());
 static WAITING: AtomicUsize = AtomicUsize::new(0);
 
+/// What a busy node says: a node that asked another tells it from a node that didn't answer.
+pub(crate) const BUSY: &str = "this node is already counting the query log for another view";
+
 fn busy() -> Problem {
-    Problem::new(
-        Code::Conflict,
-        "this node is already counting the query log for another view",
-    )
-    .hint("Retry in a few seconds: one such count runs at a time on a node.")
-    .retry_after(5)
+    Problem::new(Code::Conflict, BUSY)
+        .hint("Retry in a few seconds: one such count runs at a time on a node.")
+        .retry_after(5)
 }
 
 /// The slot if it is free now. (A count that panicked guards nothing but its turn.)
@@ -467,23 +468,69 @@ fn slot() -> Result<MutexGuard<'static, ()>, Problem> {
     turn
 }
 
+/// One log directory a count reads.
+#[derive(Debug, Clone)]
+pub(crate) struct Source {
+    pub(crate) dir: PathBuf,
+    /// The node whose rows these are, and what it is called; `None` for one that comes and goes
+    /// (a resolver pod): its short log limits no comparison.
+    pub(crate) node: Option<(String, String)>,
+}
+
+/// REQ: OBS-050 (ADR-320) — how far the log in each lasting node's directory reaches.
+pub(crate) fn reaches(sources: &[Source]) -> Vec<NodeReach> {
+    sources
+        .iter()
+        .filter_map(|s| {
+            let (node, label) = s.node.clone()?;
+            let (oldest_us, newest_us) = scan::span(&s.dir).ok().flatten()?;
+            Some(NodeReach {
+                node,
+                label,
+                oldest_us,
+                newest_us,
+            })
+        })
+        .collect()
+}
+
 /// [`count`] in the node's one slot, on a thread at background priority (it only uses CPU that
 /// DNS doesn't need). Blocks: call it off the runtime's workers.
 pub(crate) fn count_in_turn(
-    dirs: &[PathBuf],
+    sources: &[Source],
     q: &TrafficQuery,
-    holders: &Holders,
+    holders: impl FnOnce() -> Holders,
     privacy: u8,
 ) -> Result<TrafficPart, Problem> {
     let _turn = slot()?;
+    // Built in turn: requests that are waiting or refused copy no history.
+    let holders = holders();
+    let dirs: Vec<PathBuf> = sources.iter().map(|s| s.dir.clone()).collect();
     std::thread::scope(|s| {
         s.spawn(|| {
             telltale_net::background_thread();
-            count(dirs, q, holders, privacy, Bounds::default())
+            let mut part = count(&dirs, q, &holders, privacy, Bounds::default())?;
+            part.nodes = reaches(sources);
+            Ok(part)
         })
         .join()
         .unwrap_or_else(|_| Err(Problem::internal("the query-log count failed")))
     })
+}
+
+/// Tests that count, or hold the slot, take turns: the slot is the process's.
+#[cfg(test)]
+pub(crate) fn test_turn() -> MutexGuard<'static, ()> {
+    static TESTS: Mutex<()> = Mutex::new(());
+    TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The slot, held by a test.
+#[cfg(test)]
+pub(crate) fn hold_slot() -> Result<MutexGuard<'static, ()>, Problem> {
+    slot()
 }
 
 #[cfg(test)]

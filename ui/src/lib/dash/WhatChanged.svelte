@@ -11,6 +11,7 @@
   import { own, tk, tr } from '../i18n';
   import { href } from '../router.svelte';
   import { appLink } from '../routes';
+  import { logRead } from './logRead';
   import { parseName } from './names';
   const { t, m } = tr('whatChanged');
 
@@ -40,14 +41,21 @@
   let error = $state<unknown>(null);
   // The changes of the stretch itself: it may lie before the chart's own window. `null`: not read.
   let marks = $state<Marker[] | null>(null);
-  let loading = $state(true);
   let seq = 0;
+  // The panel takes the focus when it opens, and Close gives it back.
+  const opener = document.activeElement as HTMLElement | null;
+  const take = (el: HTMLElement) => el.focus({ preventScroll: true });
+  function close() {
+    onclose();
+    opener?.focus();
+  }
 
   const iso = (s: number) => new Date(s * 1000).toISOString();
 
   async function load(a: number, b: number, sc: string, c: string | undefined) {
     const mine = ++seq;
-    loading = true;
+    // Never the old numbers under the new heading.
+    report = null;
     error = null;
     marks = null;
     api
@@ -57,19 +65,19 @@
       })
       .catch(() => {});
     try {
-      const r = await api.changes({ from: iso(a), to: iso(b), scope: sc || undefined, client: c, limit: 25 });
-      if (mine !== seq) return;
-      report = r;
+      const r = await logRead(
+        () => mine === seq,
+        () => api.changes({ from: iso(a), to: iso(b), scope: sc || undefined, client: c, limit: 25 }),
+      );
+      if (mine === seq && r) report = r;
     } catch (e) {
-      if (mine !== seq) return;
-      error = e;
-      report = null;
+      if (mine === seq) error = e;
     }
-    loading = false;
   }
   $effect(() => {
     const args = [start, end, scope, client?.key] as const;
     untrack(() => void load(...args));
+    return () => void seq++;
   });
 
   const today = new Date().toDateString();
@@ -77,6 +85,8 @@
   const signed = (n: number) => (n > 0 ? `+${num(n)}` : num(n));
   const log = (params: Record<string, string>) => href('/queries', { ...params, from: iso(start), to: iso(end) });
 
+  // The node whose log begins last, when it limits the comparison.
+  const who = $derived(report?.limitedBy ? ` (${report.limitedBy})` : '');
   const used = $derived(report?.stretches.filter((s) => s.used).length ?? 0);
   const WHY = {
     before_log: m('the query log does not reach back that far'),
@@ -84,7 +94,7 @@
     no_data: m('nothing recorded'),
     partly_logged: m('the log holds only part of it'),
   };
-  const why = $derived([...new Set(report?.stretches.flatMap((s) => (s.skipped ? [s.skipped] : [])) ?? [])].map((c) => { const w = own(WHY, c); return w ? tk(w) : c; }).join(', '));
+  const why = $derived([...new Set(report?.stretches.flatMap((s) => (s.skipped ? [s.skipped] : [])) ?? [])].map((c) => { const w = own(WHY, c); return (w ? tk(w) : c) + (c === 'before_log' ? who : ''); }).join(', '));
 
   const STATUS = { blocked: m('blocked'), cached: m('cached'), refreshed: m('refreshed'), forwarded: m('forwarded'), local: m('local'), stale: m('stale') };
   const statusText = (s: string) => {
@@ -131,7 +141,7 @@
   const step = (a: number, b: number) => onrange(Math.floor(a / 60) * 60, Math.ceil(b / 60) * 60);
 </script>
 
-<section class="card wc" data-testid="what-changed" aria-label={t('What caused this?')} aria-busy={loading}>
+<section class="card wc" data-testid="what-changed" aria-label={t('What caused this?')} aria-busy={!report && !error} tabindex="-1" use:take>
   <div class="head">
     <h2>{t('What caused this?')}</h2>
     <span class="range" data-testid="what-changed-range">{when(start)} – {clock(end)}</span>
@@ -142,7 +152,7 @@
       <button type="button" disabled={length >= LONGEST} onclick={() => step(start - length / 2, Math.min(end + length / 2, start - length / 2 + LONGEST))}>{t('Wider')}</button>
       <button type="button" disabled={length <= 120} onclick={() => step(start + length / 4, end - length / 4)}>{t('Narrower')}</button>
     </div>
-    <button type="button" class="link" onclick={onclose}>{t('Close')}</button>
+    <button type="button" class="link" onclick={close}>{t('Close')}</button>
   </div>
   {#if to - start > LONGEST}
     <p class="small muted">{t('At most 6 hours are explained at once: this is the start of the stretch you chose.')}</p>
@@ -168,7 +178,6 @@
       {:else}
         {t('{n} queries. There is nothing earlier to compare with, so these are the busiest.', { n: num(report.total.count) })}
       {/if}
-      {#if loading}<span class="muted small">{t('Reading the query log…')}</span>{/if}
     </p>
     {#if used === 4}
       <p class="small muted">{t('Usual: the middle value of the 4 stretches of the same length just before.')}</p>
@@ -184,7 +193,7 @@
       <p class="notice warn small">{t('Without {nodes}: they didn’t answer, so their queries are not counted here.', { nodes: report.missingNodes.join(', ') })}</p>
     {/if}
     {#if report.coveredFromUnixSeconds != null && report.coveredFromUnixSeconds > start}
-      <p class="notice warn small">{t('The query log read here reaches back only to {time}.', { time: when(report.coveredFromUnixSeconds) })}</p>
+      <p class="notice warn small">{t('The query log read here reaches back only to {time}.', { time: when(report.coveredFromUnixSeconds) })}{who}</p>
     {/if}
     {#if report.loggedPercent != null && report.loggedPercent < 90}
       <p class="small muted">{t('The query log holds {n}% of the queries counted in this stretch. Excluded names and devices are counted but not logged, and the newest queries take some seconds to be written.', { n: num(Math.round(report.loggedPercent)) })}</p>

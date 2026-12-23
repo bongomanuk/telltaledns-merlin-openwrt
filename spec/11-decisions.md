@@ -7326,6 +7326,10 @@ REQ: DNS-011, DNS-012, NFR-001.
 - Each node counts what it holds and returns its largest clients and names; the entry node adds them. A key that no node ranks can be missed in an earlier stretch; only small ones.
 - A pod address is a workload only where the address history covers the row's time. Otherwise it stays an address, and the workload that holds it now is shown marked as current.
 - Bounds: one count at a time per node, 5,000,000 rows, 8 s, 8,192 clients, 65,536 names.
+- A node that is busy with another count makes the whole read a `409` (the dashboard asks again): an answer without it would look complete and be mostly empty when the busy node keeps the delivered logs. A node of a site is asked once, for its own log and what the site delivered to it.
+- Nodes' logs reach back differently. Among the nodes that logged in the chosen stretch, the one whose log begins last sets how far back anything is compared, and is named (`limitedBy`). A node's log is its own and what it delivered, wherever that is kept. Resolver pods are left out of this rule: they are replaced as a matter of course.
+- Clients are told apart by the address in the log, so a device recognized by client ID counts as its address (behind a router, the router). Naming it needs the device history per row; not in this version.
+- **What caused the peak?** takes the stretch around the chart's highest point, at most 6 hours.
 - The budget is **434 KiB**. Measured with ADR-321's view included, on one build VM: the core UI went from 426.7 KiB to 432.1 KiB gzipped (+5.4 KiB), and the stripped release binary compressed with `gzip -9` from 16,800,916 B to 16,894,811 B (+93,895 B, 0.09 MiB).
 
 **Alternatives considered:**
@@ -7344,7 +7348,7 @@ REQ: OBS-050, API-005, NFR-001.
 
 **Decision (the owner, 2026-12-22):** a **Clients** view beside Totals and Status, in the Simple and Advanced views: the 6 busiest clients and everyone else, for 15 minutes to 48 hours, loaded when shown. It reads the query log, including delivered logs, through `GET /api/v1/analytics/breakdown?by=client`, with the access and privacy rules of ADR-320. **Groups stays in the Advanced view.**
 
-**Choices made while building it:** the count of ADR-320 without names; refreshed at most once a minute, not at the dashboard's pace; a bucket the log does not hold is null; "Top lists for" does not narrow the view, and the caption says so; two more series colours (`--cat-5`, `--cat-6`), checked for colour-vision separation in both themes. The core UI budget is the 434 KiB of ADR-320, where the measured sizes (both together) are recorded; the image cap is ADR-322.
+**Choices made while building it:** the count of ADR-320 without names (clients by address, as there); a node whose log begins later than the others' is named in the caption; refreshed at most once a minute, not at the dashboard's pace; a bucket the log does not hold is null; "Top lists for" does not narrow the view, and the caption says so; two more series colours (`--cat-5`, `--cat-6`), checked for colour-vision separation in both themes. The core UI budget is the 434 KiB of ADR-320, where the measured sizes (both together) are recorded; the image cap is ADR-322.
 
 **Alternatives considered:** the hourly top lists (`rollups.db`: whole hours, and a replaced resolver pod's are lost); the 5-minute counts in memory (65 minutes only); a new rollup of clients per 5 minutes (new storage and shipping, and no past before the upgrade).
 

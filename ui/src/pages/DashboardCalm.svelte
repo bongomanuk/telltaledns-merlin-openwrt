@@ -86,23 +86,21 @@
   // REQ: OBS-050 (ADR-320) — the stretch of the chart being explained (none: no panel).
   let stretch = $state<{ from: number; to: number } | null>(null);
   const explain = (from: number, to: number) => (stretch = { from, to });
-  // The busiest stretch of the range, for the button: about a 48th of it, at least 5 minutes.
+  // A stretch chosen anew (on the chart, or the peak) starts the panel afresh; its own buttons move it.
+  let picks = $state(0);
+  const pick = (from: number, to: number) => {
+    picks++;
+    explain(from, to);
+  };
+  // The stretch around the chart's highest point: about a 48th of the range, 5 minutes to 6 hours.
   function explainPeak() {
-    const width = Math.max(300, Math.round(d.range.secs / 48 / 60) * 60);
-    const sums = new Map<number, number>();
-    for (const b of d.buckets) {
-      const at = Math.floor(b.startUnixSeconds / width) * width;
-      sums.set(at, (sums.get(at) ?? 0) + b.total);
-    }
-    let best = 0;
-    let at: number | null = null;
-    for (const [k, n] of sums) {
-      if (n > best) {
-        best = n;
-        at = k;
-      }
-    }
-    if (at != null) explain(at, at + width);
+    let peak: (typeof d.buckets)[number] | undefined;
+    for (const b of d.buckets) if (b.total > (peak?.total ?? 0)) peak = b;
+    if (!peak) return;
+    const step = d.stepSecs;
+    const width = Math.min(6 * 3600, Math.max(300, step, Math.round(d.range.secs / 48 / 60) * 60));
+    const from = peak.startUnixSeconds - Math.floor((width - step) / 120) * 60;
+    pick(from, from + width);
   }
 
   // The cache number, split the way the Advanced view splits it (DNS-007).
@@ -261,9 +259,9 @@
       {/each}
     </div>
     {#if shown === 'clients'}
-      <ClientsChart range={d.range} scope={d.scope} group={d.group} markers={changes.markers} onselect={explain} selected={stretch} />
+      <ClientsChart range={d.range} scope={d.scope} group={d.group} markers={changes.markers} onselect={pick} selected={stretch} />
     {:else}
-      <SmoothChart title={chart.title} times={d.times} series={chart.series} mode={chart.mode} height={260} axes="minimal" markers={changes.markers} onselect={explain} selected={stretch} />
+      <SmoothChart title={chart.title} times={d.times} series={chart.series} mode={chart.mode} height={260} axes="minimal" markers={changes.markers} onselect={pick} selected={stretch} />
     {/if}
     <p class="hint small muted">
       {t('Drag across the chart, or click a point, to see what caused it.')}
@@ -272,7 +270,9 @@
   </section>
 
   {#if stretch}
-    <WhatChanged from={stretch.from} to={stretch.to} scope={d.scope} onrange={explain} onclose={() => (stretch = null)} />
+    {#key picks}
+      <WhatChanged from={stretch.from} to={stretch.to} scope={d.scope} onrange={explain} onclose={() => (stretch = null)} />
+    {/key}
   {/if}
 
   {#if d.advanced}

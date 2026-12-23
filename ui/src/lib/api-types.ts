@@ -4933,6 +4933,11 @@ export interface components {
              * @description The log read reaches back to this time (absent: it holds nothing).
              */
             coveredFromUnixSeconds?: number | null;
+            /**
+             * @description The node whose log begins last, when others reach further back: before that time the
+             *     buckets lack its queries.
+             */
+            limitedBy?: string | null;
             /** @description Nodes whose logs are not in this answer. */
             missingNodes: string[];
             /** @description Everyone else, per bucket. */
@@ -5351,11 +5356,16 @@ export interface components {
             clientsHidden: boolean;
             /**
              * Format: int64
-             * @description The log read reaches back to this time.
+             * @description The log read reaches back to this time (in a cluster, for every node that logs now).
              */
             coveredFromUnixSeconds?: number | null;
             /** Format: int64 */
             fromUnixSeconds: number;
+            /**
+             * @description The node whose log begins last, when others reach further back: it sets
+             *     `coveredFromUnixSeconds`, and stretches before that are not compared.
+             */
+            limitedBy?: string | null;
             /**
              * Format: double
              * @description The logged queries of the stretch as a percentage of the queries counted (excluded names
@@ -12849,7 +12859,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description This node is already counting the query log (`conflict`); retry after Retry-After seconds. */
+            /** @description This node, or another node of the read, is already counting the query log (`conflict`); retry after Retry-After seconds. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -12925,7 +12935,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description This node is already counting the query log (`conflict`); retry after Retry-After seconds. */
+            /** @description This node, or another node of the read, is already counting the query log (`conflict`); retry after Retry-After seconds. */
             409: {
                 headers: {
                     [name: string]: unknown;

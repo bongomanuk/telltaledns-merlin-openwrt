@@ -97,3 +97,31 @@ test('obs_051 the route takes at most 48 hours, and only by client', async ({ pa
   const body = await ok.json();
   expect(body.times).toHaveLength(body.totals.length);
 });
+
+test('obs_051 coming back to the tab does not read again within a minute', async ({ page }) => {
+  await signIn(page);
+  let n = 0;
+  await answer(page, (r) => {
+    n++;
+    return r.fulfill({ json: { by: 'client', bucketSeconds: 600, times: [1_800_000_000], series: [], other: [null], totals: [null], truncated: false, missingNodes: [] } });
+  });
+  await view(page).click();
+  await expect(page.getByTestId('clients-chart')).toContainText('The query log holds nothing yet.');
+  for (let i = 0; i < 4; i++) await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.waitForTimeout(500);
+  expect(n).toBe(1);
+});
+
+test('obs_051 a very long workload name still has a legend link into the log, and a limiting node is named', async ({ page }) => {
+  await signIn(page);
+  const key = `${'n'.repeat(60)}/deploy/${'w'.repeat(60)}`;
+  const at = Math.floor(Date.now() / 1000) - 3600;
+  await answer(page, (r) =>
+    r.fulfill({
+      json: { by: 'client', bucketSeconds: 600, times: [at, at + 600], series: [{ key, name: key, nameCurrent: false, total: 5, values: [2, 3] }], other: [0, 0], totals: [2, 3], coveredFromUnixSeconds: at + 1200, limitedBy: 'pi', truncated: false, missingNodes: [] },
+    }),
+  );
+  await view(page).click();
+  await expect(chart(page).getByRole('link', { name: key, exact: true })).toHaveAttribute('href', /^#\/queries\?client=[^&]+$/);
+  await expect(page.getByTestId('clients-chart')).toContainText('(pi)');
+});

@@ -90,6 +90,8 @@ pub enum TrafficLogs {
     ShippedFrom(String),
     /// Only what the nodes of this site delivered here.
     ShippedSite(String),
+    /// Its own, and what the nodes of this site delivered here: one read for a node that is both.
+    OwnAndShippedSite(String),
 }
 
 /// A client's or a name's queries per bin.
@@ -102,6 +104,17 @@ pub struct TrafficKey {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder_now: Option<String>,
     pub counts: Vec<u64>,
+}
+
+/// How far one node's query log reaches (its own log and what it delivered, wherever that is kept).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeReach {
+    /// The node's ID.
+    pub node: String,
+    /// What it is called: its site, else its ID.
+    pub label: String,
+    pub oldest_us: u64,
+    pub newest_us: u64,
 }
 
 /// One node's (or the merged) counts.
@@ -129,6 +142,9 @@ pub struct TrafficPart {
     pub clients_hidden: bool,
     #[serde(default)]
     pub names_hidden: bool,
+    /// How far each lasting node's log reaches. Resolver pods, which come and go, are not listed.
+    #[serde(default)]
+    pub nodes: Vec<NodeReach>,
 }
 
 fn add(into: &mut Vec<u64>, from: &[u64]) {
@@ -151,7 +167,20 @@ pub fn merge(parts: Vec<TrafficPart>, bins: u32) -> TrafficPart {
     let mut statuses: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     let mut clients: HashMap<String, TrafficKey> = HashMap::new();
     let mut names: HashMap<String, TrafficKey> = HashMap::new();
+    let mut nodes: BTreeMap<String, NodeReach> = BTreeMap::new();
     for p in parts {
+        // One node's log can be in several places (its buffer, and what it delivered).
+        for n in p.nodes {
+            match nodes.get_mut(&n.node) {
+                Some(e) => {
+                    e.oldest_us = e.oldest_us.min(n.oldest_us);
+                    e.newest_us = e.newest_us.max(n.newest_us);
+                }
+                None => {
+                    nodes.insert(n.node.clone(), n);
+                }
+            }
+        }
         add(&mut out.all, &p.all);
         add(&mut out.totals, &p.totals);
         for (s, counts) in p.statuses {
@@ -178,6 +207,7 @@ pub fn merge(parts: Vec<TrafficPart>, bins: u32) -> TrafficPart {
         out.clients_hidden |= p.clients_hidden;
         out.names_hidden |= p.names_hidden;
     }
+    out.nodes = nodes.into_values().collect();
     out.statuses = statuses.into_iter().collect();
     out.clients = clients.into_values().collect();
     out.names = names.into_values().collect();
@@ -318,9 +348,13 @@ pub struct ChangesReport {
     /// and devices are counted and not logged).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logged_percent: Option<f64>,
-    /// The log read reaches back to this time.
+    /// The log read reaches back to this time (in a cluster, for every node that logs now).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub covered_from_unix_seconds: Option<u64>,
+    /// The node whose log begins last, when others reach further back: it sets
+    /// `coveredFromUnixSeconds`, and stretches before that are not compared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limited_by: Option<String>,
     /// The counts are partial (`truncatedReason`).
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -334,6 +368,22 @@ fn percent(part: u64, whole: u64) -> f64 {
     ((part as f64 / whole as f64) * 1000.0).round() / 10.0
 }
 
+/// REQ: OBS-050, OBS-051 (ADR-320) — the node whose log begins last among those that logged in the
+/// stretch explained (the last bin; the whole range for a chart), when another log reaches further
+/// back: before its beginning, the counts lack that node.
+fn limiting<'a>(q: &TrafficQuery, part: &'a TrafficPart) -> Option<&'a NodeReach> {
+    let from = if q.rise {
+        q.to_us().saturating_sub(q.bin_us)
+    } else {
+        q.from_us
+    };
+    part.nodes
+        .iter()
+        .filter(|n| n.newest_us >= from && n.oldest_us < q.to_us())
+        .max_by_key(|n| n.oldest_us)
+        .filter(|n| part.log_from_us.is_some_and(|f| n.oldest_us > f))
+}
+
 /// Which of the earlier bins count towards "usual", and why the others don't.
 fn stretches(q: &TrafficQuery, part: &TrafficPart, counted: &[Option<u64>]) -> Vec<EarlierStretch> {
     let last = q.bins.saturating_sub(1) as usize;
@@ -345,13 +395,17 @@ fn stretches(q: &TrafficQuery, part: &TrafficPart, counted: &[Option<u64>]) -> V
         .flatten()
         .filter(|&c| c > 0)
         .map(|c| (at(&part.all, last), c));
+    // Every node that logs now was logging from here on.
+    let every_from = part
+        .log_from_us
+        .map(|f| limiting(q, part).map_or(f, |n| n.oldest_us));
     (0..last)
         .map(|i| {
             let start = q.from_us + q.bin_us * i as u64;
             let (logged, counted) = (at(&part.all, i), counted.get(i).copied().flatten());
             let skipped = if start < part.complete_from_us {
                 Some("cut_short")
-            } else if part.log_from_us.is_none_or(|f| start < f) {
+            } else if every_from.is_none_or(|f| start < f) {
                 Some("before_log")
             } else if logged == 0 && counted.unwrap_or(0) == 0 {
                 // Never compare with empty time as if it were a quiet one.
@@ -505,7 +559,11 @@ pub fn report(
         .flatten()
         .filter(|&c| c > 0)
         .map(|c| percent(part.all.get(chosen).copied().unwrap_or(0), c).min(100.0));
-    let reach = part.log_from_us.map(|f| f.max(part.complete_from_us));
+    let limit_node = limiting(q, part);
+    let reach = part
+        .log_from_us
+        .map(|f| f.max(part.complete_from_us))
+        .map(|f| f.max(limit_node.map_or(0, |n| n.oldest_us)));
     let truncated_reason = match (&part.stopped, part.keys_capped) {
         (Some(s), _) => Some(s.clone()),
         (None, true) => Some("more distinct clients or names than one count tracks".to_owned()),
@@ -524,6 +582,7 @@ pub fn report(
         names_hidden: part.names_hidden,
         logged_percent,
         covered_from_unix_seconds: reach.map(|us| us / 1_000_000),
+        limited_by: limit_node.map(|n| n.label.clone()),
         truncated: truncated_reason.is_some(),
         truncated_reason,
         missing_nodes: Vec::new(),
@@ -601,7 +660,7 @@ fn client_key(b: &dyn Backend, client: &str) -> Result<String, Problem> {
 /// Example: `GET /api/v1/analytics/changes?from=-2h&to=-30m`.
 #[utoipa::path(get, path = "/api/v1/analytics/changes", tag = "queries", params(ChangesParams),
     responses((status = 200, body = ChangesReport, description = "The comparison."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
-        (status = 409, body = Problem, description = "This node is already counting the query log (`conflict`); retry after Retry-After seconds."),
+        (status = 409, body = Problem, description = "This node, or another node of the read, is already counting the query log (`conflict`); retry after Retry-After seconds."),
         (status = 422, body = Problem, description = "`privacy_level`: `client` was given and the query log's privacy level (2 and above) hides clients; `client_id_device_unsupported` or `client_id_given`: `client` names a device recognized by client ID."),
         (status = 503, body = Problem, description = "The query log is off.")))]
 pub(crate) async fn analytics_changes(
@@ -706,6 +765,10 @@ pub struct BreakdownReport {
     /// The log read reaches back to this time (absent: it holds nothing).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub covered_from_unix_seconds: Option<u64>,
+    /// The node whose log begins last, when others reach further back: before that time the
+    /// buckets lack its queries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limited_by: Option<String>,
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub truncated_reason: Option<String>,
@@ -788,7 +851,11 @@ pub fn breakdown(
         at(&part.totals, i)
             .saturating_sub(ranked.iter().map(|(_, k)| at(&k.counts, i)).sum::<u64>())
     });
-    let reach = part.log_from_us.map(|f| f.max(part.complete_from_us));
+    let limit_node = limiting(q, part);
+    let reach = part
+        .log_from_us
+        .map(|f| f.max(part.complete_from_us))
+        .map(|f| f.max(limit_node.map_or(0, |n| n.oldest_us)));
     let truncated_reason = match (&part.stopped, part.keys_capped) {
         (Some(s), _) => Some(s.clone()),
         (None, true) => Some("more distinct clients than one count tracks".to_owned()),
@@ -802,6 +869,7 @@ pub fn breakdown(
         series,
         other,
         covered_from_unix_seconds: reach.map(|us| us / 1_000_000),
+        limited_by: limit_node.map(|n| n.label.clone()),
         truncated: truncated_reason.is_some(),
         truncated_reason,
         missing_nodes: Vec::new(),
@@ -818,7 +886,7 @@ pub fn breakdown(
 /// Example: `GET /api/v1/analytics/breakdown?by=client&from=-6h`.
 #[utoipa::path(get, path = "/api/v1/analytics/breakdown", tag = "queries", params(BreakdownParams),
     responses((status = 200, body = BreakdownReport, description = "The series."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
-        (status = 409, body = Problem, description = "This node is already counting the query log (`conflict`); retry after Retry-After seconds."),
+        (status = 409, body = Problem, description = "This node, or another node of the read, is already counting the query log (`conflict`); retry after Retry-After seconds."),
         (status = 422, body = Problem, description = "`privacy_level`: the query log's privacy level (2 and above) hides clients."),
         (status = 503, body = Problem, description = "The query log is off.")))]
 pub(crate) async fn analytics_breakdown(
@@ -992,6 +1060,45 @@ mod tests {
         assert_eq!(r.clients[0].client, "192.168.1.3");
         assert_eq!((r.clients[0].added, r.clients[0].new), (None, false));
         assert_eq!(r.clients[1].client, "192.168.1.2");
+    }
+
+    fn reach(node: &str, oldest: u64, newest: u64) -> NodeReach {
+        NodeReach {
+            node: node.to_owned(),
+            label: node.to_owned(),
+            oldest_us: oldest * M,
+            newest_us: newest * M,
+        }
+    }
+
+    // REQ: OBS-050, OBS-051 — a node that logs now but whose log begins late is not compared with
+    // stretches it has nothing from, and is named; one that stopped before them limits nothing.
+    #[test]
+    fn obs_050_a_node_whose_log_begins_later_limits_what_is_compared() {
+        let q = query();
+        let mut a = part([100; 5]);
+        a.nodes = vec![reach("home", 500, 1290), reach("gone", 1150, 1180)];
+        let mut b = part([30; 5]);
+        b.nodes = vec![reach("pi", 1200, 1290)];
+        // The same node's log in a second place reaches further back.
+        let mut c = part([0; 5]);
+        c.nodes = vec![reach("pi", 1100, 1150)];
+        let m = merge(vec![a, b, c], 5);
+        assert_eq!(m.nodes[2], reach("pi", 1100, 1290));
+        let r = report(&q, &m, &[None; 5], 10, &|_| (None, false));
+        let used: Vec<_> = r.stretches.iter().map(|s| s.used).collect();
+        assert_eq!(used, [false, false, true, true]);
+        assert_eq!(r.limited_by.as_deref(), Some("pi"));
+        assert_eq!(r.covered_from_unix_seconds, Some(1100));
+        let chart = breakdown(&q, &m, 6, &|_| (None, false));
+        assert_eq!(chart.limited_by.as_deref(), Some("pi"));
+        assert_eq!(chart.covered_from_unix_seconds, Some(1100));
+        // One node alone: its log's beginning is the log's.
+        let mut one = part([1; 5]);
+        one.log_from_us = Some(1100 * M);
+        one.nodes = vec![reach("home", 1100, 1290)];
+        let r = report(&q, &one, &[None; 5], 10, &|_| (None, false));
+        assert_eq!(r.limited_by, None);
     }
 
     #[test]

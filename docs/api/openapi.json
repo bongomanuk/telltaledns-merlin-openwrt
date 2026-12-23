@@ -1417,7 +1417,7 @@
             }
           },
           "409": {
-            "description": "This node is already counting the query log (`conflict`); retry after Retry-After seconds.",
+            "description": "This node, or another node of the read, is already counting the query log (`conflict`); retry after Retry-After seconds.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1527,7 +1527,7 @@
             }
           },
           "409": {
-            "description": "This node is already counting the query log (`conflict`); retry after Retry-After seconds.",
+            "description": "This node, or another node of the read, is already counting the query log (`conflict`); retry after Retry-After seconds.",
             "content": {
               "application/json": {
                 "schema": {
@@ -16152,6 +16152,13 @@
             "description": "The log read reaches back to this time (absent: it holds nothing).",
             "minimum": 0
           },
+          "limitedBy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The node whose log begins last, when others reach further back: before that time the\nbuckets lack its queries."
+          },
           "missingNodes": {
             "type": "array",
             "items": {
@@ -17172,13 +17179,20 @@
               "null"
             ],
             "format": "int64",
-            "description": "The log read reaches back to this time.",
+            "description": "The log read reaches back to this time (in a cluster, for every node that logs now).",
             "minimum": 0
           },
           "fromUnixSeconds": {
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "limitedBy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The node whose log begins last, when others reach further back: it sets\n`coveredFromUnixSeconds`, and stretches before that are not compared."
           },
           "loggedPercent": {
             "type": [

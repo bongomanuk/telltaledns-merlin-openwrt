@@ -7,7 +7,7 @@
 
 use std::cmp::Reverse;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::format::{BlockHeader, Col};
@@ -81,6 +81,22 @@ fn oldest(all: &[(SegmentId, PathBuf)]) -> Option<u64> {
         .filter_map(|s| s.blocks.iter().map(|(_, h)| h.min_ts).min())
         .min()
         .or_else(|| Some(hour.saturating_mul(HOUR_US)))
+}
+
+/// The times of the oldest and the newest query one directory holds; `None`: it holds none.
+pub fn span(dir: &Path) -> io::Result<Option<(u64, u64)>> {
+    let all = list_segments(dir)?;
+    let Some(oldest) = oldest(&all) else {
+        return Ok(None);
+    };
+    let hour = all.iter().map(|(id, _)| id.hour).max();
+    let newest = all
+        .iter()
+        .filter(|(id, _)| Some(id.hour) == hour)
+        .filter_map(|(_, path)| Segment::open(path).ok())
+        .filter_map(|s| s.blocks.iter().map(|(_, h)| h.max_ts).max())
+        .max();
+    Ok(Some((oldest, newest.unwrap_or(oldest).max(oldest))))
 }
 
 /// Reads every row of `dirs` in `r`, newest first (by hour, then by part), into `tally`.

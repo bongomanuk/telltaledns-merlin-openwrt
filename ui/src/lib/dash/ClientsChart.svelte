@@ -9,7 +9,9 @@
   import { tr } from '../i18n';
   import { poll } from '../poll';
   import { href } from '../router.svelte';
+  import { appLink } from '../routes';
   import type { Range } from './data.svelte';
+  import { logRead } from './logRead';
   import SmoothChart from './SmoothChart.svelte';
   import type { RawSeries } from './smooth';
   const { t } = tr('clientsChart');
@@ -44,10 +46,17 @@
     error = null;
     if (tooLong) return;
     const mine = ++seq;
-    return poll(async () => {
+    let at = 0;
+    const stop = poll(async () => {
+      // Coming back to the tab does not read again within the minute.
+      if (Date.now() - at < 60_000) return;
+      at = Date.now();
       try {
-        const r = await api.breakdown({ by: 'client', from, scope: sc || undefined, top: 6 });
-        if (mine !== seq) return;
+        const r = await logRead(
+          () => mine === seq,
+          () => api.breakdown({ by: 'client', from, scope: sc || undefined, top: 6 }),
+        );
+        if (mine !== seq || !r) return;
         report = r;
         error = null;
       } catch (e) {
@@ -55,6 +64,10 @@
         error = e;
       }
     }, 60_000);
+    return () => {
+      seq++;
+      stop();
+    };
   });
 
   const series = $derived.by((): RawSeries[] => {
@@ -64,13 +77,15 @@
     const to = new Date((r.times[r.times.length - 1] + r.bucketSeconds) * 1000).toISOString();
     const out: RawSeries[] = r.series.map((s, i) => {
       const name = s.name ?? s.key;
+      const link = href('/queries', { client: s.key, from, to });
       return {
         key: s.key,
         label: s.nameCurrent ? t('{name} (name as of now)', { name }) : name,
         named: true,
         color: `--cat-${i + 1}`,
         values: s.values.map((v) => v ?? null),
-        href: href('/queries', { client: s.key, from, to }),
+        // A very long workload name leaves no room for the times in a link.
+        href: appLink(link) ? link : href('/queries', { client: s.key }),
       };
     });
     if (r.other.some((v) => (v ?? 0) > 0)) out.push({ key: '~other', label: t('Other clients'), color: '--s-other', values: r.other.map((v) => v ?? null) });
@@ -104,7 +119,7 @@
     {/if}
     <p class="small muted caption">
       {t('From the query log: the 6 busiest clients and the rest, read again once a minute. Names are the ones each address has now.')}
-      {#if late && report.coveredFromUnixSeconds != null}{t('The log reaches back to {time}.', { time: day(report.coveredFromUnixSeconds) })}{/if}
+      {#if late && report.coveredFromUnixSeconds != null}{t('The log reaches back to {time}.', { time: day(report.coveredFromUnixSeconds) })}{#if report.limitedBy} ({report.limitedBy}){/if}{/if}
       {#if group}{t('The “Top lists for” group does not narrow this view.')}{/if}
     </p>
   {/if}

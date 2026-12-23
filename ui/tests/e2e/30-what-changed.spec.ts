@@ -208,3 +208,85 @@ test('obs_050 the route explains at most six hours and takes only a client’s k
   expect(ok.status()).toBe(200);
   expect((await ok.json()).stretches).toHaveLength(4);
 });
+
+const route = '**/api/v1/analytics/changes?*';
+const problem409 = (r: Route) =>
+  r.fulfill({ status: 409, contentType: 'application/problem+json', json: { title: 'Conflict', status: 409, code: 'conflict', detail: 'this node is already counting the query log for another view' } });
+
+test('obs_050 presses made during a read send only the last one, and old numbers are not kept', async ({ page }) => {
+  await signIn(page);
+  const asked: string[] = [];
+  let release = () => {};
+  await page.route(route, async (r) => {
+    asked.push(r.request().url());
+    if (asked.length === 2) await new Promise<void>((done) => (release = done));
+    await r.fulfill({ json: report({ total: { count: asked.length * 1000, usual: 10 } }) });
+  });
+  await page.getByTestId('explain-peak').click();
+  const total = panel(page).getByTestId('what-changed-total');
+  await expect(total).toContainText('1,000 queries');
+  const earlier = panel(page).getByRole('button', { name: 'Earlier', exact: true });
+  await earlier.click();
+  await expect(total).toHaveCount(0);
+  await earlier.click();
+  await earlier.click();
+  await earlier.click();
+  await expect.poll(() => asked.length).toBe(2);
+  release();
+  await expect(total).toContainText('3,000 queries');
+  expect(asked).toHaveLength(3);
+});
+
+test('obs_050 a busy node is asked again', async ({ page }) => {
+  await signIn(page);
+  let n = 0;
+  await page.route(route, (r) => (++n === 1 ? problem409(r) : r.fulfill({ json: report() })));
+  await page.getByTestId('explain-peak').click();
+  await expect(panel(page).getByTestId('what-changed-total')).toContainText('42,100 queries', { timeout: 15_000 });
+  expect(n).toBe(2);
+});
+
+test('obs_050 the node whose log limits the comparison is named', async ({ page }) => {
+  await signIn(page);
+  await answer(page, (r) => r.fulfill({ json: report({ limitedBy: 'pi', missingNodes: [] }) }));
+  await page.getByTestId('explain-peak').click();
+  await expect(panel(page)).toContainText('does not reach back that far (pi).');
+});
+
+test('obs_050 the peak button explains a stretch of at most six hours around the highest point', async ({ page }) => {
+  await signIn(page);
+  const peak = Math.floor(Date.now() / 3_600_000) * 3600 - 10 * 86_400 + 13 * 3600;
+  await page.route('**/api/v1/stats/timeseries?*', async (r) => {
+    const res = await r.fetch();
+    const body = await res.json();
+    const bucket = (at: number, total: number) => ({ startUnixSeconds: at, total, byStatus: {}, upstreamQueries: 0, upstreamFailures: 0 });
+    // Busy for a day before the spike, so the busiest wide window would not be the spike's.
+    const items = [...Array.from({ length: 12 }, (_, i) => bucket(peak - 86_400 + i * 3600, 900)), bucket(peak, 1000)];
+    await r.fulfill({ response: res, json: { ...body, items } });
+  });
+  const asked: URL[] = [];
+  await page.route(route, (r) => {
+    asked.push(new URL(r.request().url()));
+    return r.fulfill({ json: report() });
+  });
+  await page.getByRole('button', { name: '30 d', exact: true }).click();
+  await expect(async () => {
+    await page.getByTestId('explain-peak').click();
+    const q = asked.at(-1)?.searchParams;
+    const from = Date.parse(q?.get('from') ?? '') / 1000;
+    const to = Date.parse(q?.get('to') ?? '') / 1000;
+    expect(to - from).toBeLessThanOrEqual(6 * 3600);
+    expect(from).toBeLessThanOrEqual(peak);
+    expect(to).toBeGreaterThanOrEqual(peak + 3600);
+  }).toPass({ timeout: 20_000 });
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+});
+
+test('obs_050 the panel takes the focus and Close gives it back', async ({ page }) => {
+  await signIn(page);
+  await page.getByTestId('explain-peak').focus();
+  await page.keyboard.press('Enter');
+  await expect(panel(page)).toBeFocused();
+  await panel(page).getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(page.getByTestId('explain-peak')).toBeFocused();
+});

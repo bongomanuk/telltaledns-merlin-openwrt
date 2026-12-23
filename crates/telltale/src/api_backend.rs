@@ -3152,6 +3152,25 @@ impl Backend for ApiBackend {
         q.check().map_err(Problem::invalid)?;
         let cfg = self.src.config.load();
         let privacy = cfg.telemetry.qlog.privacy_level;
+        let data_dir = cfg.node.data_dir.to_string();
+        drop(cfg);
+        let shipped = match logs {
+            TrafficLogs::All => Logs::All,
+            TrafficLogs::Own => Logs::Own,
+            TrafficLogs::ShippedFrom(node) => Logs::ShippedFrom(node),
+            TrafficLogs::ShippedSite(site) | TrafficLogs::OwnAndShippedSite(site) => {
+                Logs::ShippedSite(site)
+            }
+        };
+        let own = !matches!(
+            logs,
+            TrafficLogs::ShippedFrom(_) | TrafficLogs::ShippedSite(_)
+        );
+        let (shipped, sites) = self.shipped_dirs_for(&data_dir, shipped);
+        // Nothing was delivered that this read is about: nothing to read, and nothing missing.
+        if !own && shipped.is_empty() {
+            return Ok(telltale_api::traffic::TrafficPart::default());
+        }
         if self.src.qlog.is_none() || privacy >= 3 {
             return Err(
                 Problem::unavailable("the query log is off on this node").hint(
@@ -3159,26 +3178,28 @@ impl Backend for ApiBackend {
                 ),
             );
         }
-        let data_dir = cfg.node.data_dir.to_string();
-        let shipped = match logs {
-            TrafficLogs::All => Logs::All,
-            TrafficLogs::Own => Logs::Own,
-            TrafficLogs::ShippedFrom(node) => Logs::ShippedFrom(node),
-            TrafficLogs::ShippedSite(site) => Logs::ShippedSite(site),
-        };
-        let mut dirs = Vec::new();
-        if matches!(logs, TrafficLogs::All | TrafficLogs::Own) {
-            dirs.push(Path::new(&data_dir).join("qlog"));
+        // REQ: OBS-050 (ADR-320) — whose rows each directory holds: a resolver pod's comes and
+        // goes, so it limits no comparison.
+        let cluster = self.src.cluster.as_ref();
+        let registry = cluster.map(|c| c.identity.registry()).unwrap_or_default();
+        let lasting = |id: &str| registry.iter().any(|n| n.node_id == id && !n.ephemeral);
+        let mut sources = Vec::new();
+        if own {
+            let node = match cluster {
+                None => Some((String::new(), String::new())),
+                Some(c) if c.is_ephemeral() => None,
+                Some(c) => Some((c.identity.meta.node_id.clone(), self.own_site())),
+            };
+            let dir = Path::new(&data_dir).join("qlog");
+            sources.push(crate::traffic::Source { dir, node });
         }
-        dirs.extend(
-            self.shipped_dirs_for(&data_dir, shipped)
-                .0
-                .into_iter()
-                .map(|(_, d)| d),
-        );
-        drop(cfg);
-        let holders = crate::traffic::Holders::of(&self.src.pipeline.workloads.load());
-        crate::traffic::count_in_turn(&dirs, q, &holders, privacy)
+        sources.extend(shipped.into_iter().map(|(id, dir)| {
+            let node = lasting(&id).then(|| (id.clone(), site_of(&sites, &id)));
+            crate::traffic::Source { dir, node }
+        }));
+        let workloads = self.src.pipeline.workloads.load_full();
+        let holders = || crate::traffic::Holders::of(&workloads);
+        crate::traffic::count_in_turn(&sources, q, holders, privacy)
     }
 
     // REQ: CLU-007, OBS-028 (ADR-303) — only what the nodes of `site` delivered here.

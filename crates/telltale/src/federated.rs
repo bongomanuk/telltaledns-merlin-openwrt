@@ -33,6 +33,15 @@ const DEADLINE: Duration = Duration::from_secs(2);
 /// REQ: OBS-050 (ADR-320) — how long a query-log count waits for peers: each reads for at most
 /// [`crate::traffic::DEADLINE`], after the count before it.
 const COUNT_DEADLINE: Duration = Duration::from_secs(14);
+
+/// What [`Federated::gather_within`] got.
+struct Gathered {
+    ok: Vec<(String, Vec<u8>)>,
+    /// The nodes that didn't answer, by their labels.
+    missing: Vec<String>,
+    /// A peer that answered that it is counting for another view.
+    busy: Option<String>,
+}
 #[path = "federated_bridge.rs"]
 mod bridge;
 // REQ: CLU-004 (ADR-174) — the bridge for a backend's own async read (the drill-report alert).
@@ -1460,16 +1469,15 @@ impl Federated {
     /// nodes didn't answer: those not connected, and those the runtime didn't get an answer from
     /// in time.
     fn gather(&self, reads: Vec<(String, Read)>) -> Vec<(String, Vec<u8>)> {
-        self.gather_within(reads, DEADLINE)
+        let gathered = self.gather_within(reads, DEADLINE);
+        self.record_missing(gathered.missing);
+        gathered.ok
     }
 
     /// [`Federated::gather`] with another deadline (a count over the query logs takes longer than a
-    /// read from memory).
-    fn gather_within(
-        &self,
-        reads: Vec<(String, Read)>,
-        deadline: Duration,
-    ) -> Vec<(String, Vec<u8>)> {
+    /// read from memory). Records nothing: the caller gets this read's own list, which another
+    /// request's gather can't replace.
+    fn gather_within(&self, reads: Vec<(String, Read)>, deadline: Duration) -> Gathered {
         let mut missing = self.unconnected();
         let calls: Vec<(String, Vec<u8>)> = reads
             .into_iter()
@@ -1486,18 +1494,21 @@ impl Federated {
         // A peer is labelled once, however many of its calls failed (a refused range of time is
         // hundreds of calls to each peer, and a label reads the member list).
         let mut failed = std::collections::BTreeSet::new();
+        let mut busy = None;
         for (peer, r) in answers {
             match r {
                 Ok(body) => ok.push((peer, body)),
                 Err(e) => {
                     tracing::debug!(peer, error = %e, "federated read failed");
+                    if busy.is_none() && e.contains(crate::traffic::BUSY) {
+                        busy = Some(peer.clone());
+                    }
                     failed.insert(peer);
                 }
             }
         }
         missing.extend(failed.iter().map(|peer| self.label_of(peer)));
-        self.record_missing(missing);
-        ok
+        Gathered { ok, missing, busy }
     }
 
     /// REQ: OBS-050, CLU-002, CLU-007 (ADR-320) — who counts what for `scope`: each peer to ask and
@@ -1530,21 +1541,21 @@ impl Federated {
                 let registry = self.cluster.identity.registry();
                 let keeps = |id: &str| !registry.iter().any(|n| n.node_id == id && n.ephemeral);
                 let mut peers = Vec::new();
+                // One read per node: two would wait for each other's turn at the node.
+                let logs = |in_site: bool, keeps: bool| match (in_site, keeps) {
+                    (true, true) => Some(TrafficLogs::OwnAndShippedSite(site.clone())),
+                    (true, false) => Some(TrafficLogs::Own),
+                    (false, true) => Some(TrafficLogs::ShippedSite(site.clone())),
+                    (false, false) => None,
+                };
                 for p in serving() {
-                    if only.peers.contains(&p) {
-                        peers.push((p.clone(), TrafficLogs::Own));
-                    }
-                    if keeps(&p) {
-                        peers.push((p, TrafficLogs::ShippedSite(site.clone())));
+                    if let Some(l) = logs(only.peers.contains(&p), keeps(&p)) {
+                        peers.push((p, l));
                     }
                 }
-                let mut mine = Vec::new();
-                if only.me {
-                    mine.push(TrafficLogs::Own);
-                }
-                if !self.cluster.is_ephemeral() {
-                    mine.push(TrafficLogs::ShippedSite(site));
-                }
+                let mine = logs(only.me, !self.cluster.is_ephemeral())
+                    .into_iter()
+                    .collect();
                 (peers, mine)
             }
             // One node's rows, wherever they are kept (as `node_log`, ADR-219).
@@ -3432,15 +3443,30 @@ impl Backend for Federated {
             let answers = self.gather_within(reads, COUNT_DEADLINE);
             (answers, own.join())
         });
+        // A busy node is neither silent nor gone: the whole read is asked again, rather than
+        // answered without that node's logs.
+        if let Some(peer) = &answers.busy {
+            let who = self.label_of(peer);
+            return Err(Problem::new(
+                telltale_api::problem::Code::Conflict,
+                format!("node `{who}` is already counting the query log for another view"),
+            )
+            .hint("Retry in a few seconds: one such count runs at a time on a node.")
+            .retry_after(5));
+        }
         let mut parts: Vec<telltale_api::traffic::TrafficPart> = answers
+            .ok
             .iter()
             .filter_map(|(_, body)| serde_json::from_slice(body).ok())
             .collect();
-        let mut missing = self.missing_nodes();
+        let mut missing = answers.missing;
         let own = own.map_err(|_| Problem::internal("the query-log count failed"))?;
         for part in own {
             match part {
                 Ok(p) => parts.push(p),
+                // Busy here: without this node's logs (and what was delivered to it) the rest
+                // is not the answer.
+                Err(e) if e.code == telltale_api::problem::Code::Conflict => return Err(e),
                 // Only this node can say why its own log is unavailable; peers' counts help.
                 Err(e) if parts.is_empty() => return Err(e),
                 Err(_) => missing.push(self.own_label()),

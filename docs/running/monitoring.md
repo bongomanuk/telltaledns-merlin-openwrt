@@ -37,7 +37,8 @@ button on every row, so no mouse is needed. A panel opens under the chart:
 - the answers by status, now and usually (many forwarded or SERVFAIL answers from one client is often a retry
   loop, not new demand), and the [change markers](#change-markers) in the stretch.
 
-**Earlier**, **Later**, **Wider** and **Narrower** move and resize the stretch (1 minute to 6 hours).
+**Earlier**, **Later**, **Wider** and **Narrower** move and resize the stretch (1 minute to 6 hours). Dragging
+needs a mouse: on a touch screen, tap a point and use **Wider**.
 
 It is read from the [query log](#query-log), by each node from its own log and the logs delivered to it, when you
 open it and not before. The panel says when it can't tell you something:
@@ -48,13 +49,18 @@ open it and not before. The panel says when it can't tell you something:
   holds the address today;
 - nodes that did not answer are named (a node that keeps its log to itself and is down, or runs an older
   version);
+- when one node's log begins later than the others' (a new node, or a log that was cleared), stretches before
+  its beginning are left out of "usual" and the node is named; resolver pods, which come and go, do not count
+  here;
 - excluded names and devices are counted by the dashboard but not logged;
+- clients are counted by the address each query came from. A device recognized by client ID shows as that
+  address (behind a router, as the router), though the query log page names the same rows by the device;
 - at privacy level 1 there are no names, at level 2 no clients; at level 3, or with the query log off, the panel
   says the log is off.
 
 Agents and scripts: `GET /api/v1/analytics/changes?from=-2h&to=-1h` (add `client=` for one client's names), or the
 MCP tool `traffic_changes`; both need `querylog:read`. One such read runs on a node at a time (`409` while
-another does), reads at most 5 million logged queries or 8 seconds, and says when it stopped early.
+this node, or another node of the read, is busy with one; the dashboard asks again by itself), reads at most 5 million logged queries or 8 seconds, and says when it stopped early.
 
 ### The chart by client
 
@@ -63,7 +69,9 @@ the range and everyone else, for ranges of 15 minutes to 48 hours. A client's na
 queries in the query log, and a stretch of this view is explained like any other ([What caused
 this?](#what-caused-this)). It is counted from the [query log](#query-log) when you choose it, and again at most
 once a minute, so it shows logged queries: excluded names and devices are not in it. Names are the ones each
-address has now; **(name as of now)** marks a pod address whose workload at the time is not known. Where it
+address has now; **(name as of now)** marks a pod address whose workload at the time is not known, and a device
+recognized by client ID shows as the address its queries came from. When one node's log begins later than the
+others', the caption says from when every node is in it, and names that node. Where it
 can't be drawn it says why: a range over 48 hours, privacy level 2 and above (the log keeps no clients), the
 query log off, or a log that holds nothing yet. **Top lists for** does not narrow it.
 

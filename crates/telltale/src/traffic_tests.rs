@@ -269,6 +269,7 @@ fn obs_050_a_node_returns_the_largest_and_the_most_risen() {
 
 #[test]
 fn obs_050_one_count_at_a_time_and_few_may_wait_for_it() {
+    let _tests = test_turn();
     let turn = slot().unwrap();
     // Two wait (and give up after the wait); a third is refused at once.
     let waiting: Vec<_> = (0..2)
@@ -285,4 +286,34 @@ fn obs_050_one_count_at_a_time_and_few_may_wait_for_it() {
     }
     drop(turn);
     assert!(slot().is_ok());
+}
+
+// REQ: OBS-050 — each lasting node's directory says how far its log reaches; a resolver pod's and
+// an empty one say nothing.
+#[test]
+fn obs_050_a_lasting_nodes_log_says_how_far_it_reaches() {
+    let (dir, empty) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    write(
+        dir.path(),
+        &[
+            (0, 1, "a.example", Status::Cached),
+            (2, 1, "a.example", Status::Cached),
+        ],
+    );
+    let source = |d: &Path, node: Option<&str>| Source {
+        dir: d.to_owned(),
+        node: node.map(|n| (n.to_owned(), format!("{n}-site"))),
+    };
+    let got = reaches(&[
+        source(dir.path(), Some("n1")),
+        source(dir.path(), None),
+        source(empty.path(), Some("n2")),
+    ]);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(
+        (got[0].node.as_str(), got[0].label.as_str()),
+        ("n1", "n1-site")
+    );
+    assert_eq!(got[0].oldest_us, base());
+    assert!(got[0].newest_us >= base() + 2 * M);
 }
