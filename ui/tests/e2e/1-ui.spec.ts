@@ -803,6 +803,7 @@ test('obs_049 relearn a device from a finding', async () => {
   });
   try {
     await page.goto('/#/anomalies');
+    await page.reload(); // already on the page after the test before: read the list again
     await page.getByTestId('relearn').click();
     const form = page.getByTestId('relearn-form');
     await expect(form).toContainText('1,098');
