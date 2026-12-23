@@ -3169,7 +3169,12 @@ impl Backend for ApiBackend {
         let (shipped, sites) = self.shipped_dirs_for(&data_dir, shipped);
         // Nothing was delivered that this read is about: nothing to read, and nothing missing.
         if !own && shipped.is_empty() {
-            return Ok(telltale_api::traffic::TrafficPart::default());
+            let none = vec![0; q.bins as usize];
+            return Ok(telltale_api::traffic::TrafficPart {
+                all: none.clone(),
+                totals: none,
+                ..telltale_api::traffic::TrafficPart::default()
+            });
         }
         if self.src.qlog.is_none() || privacy >= 3 {
             return Err(

@@ -864,7 +864,7 @@ fn obs_050_nothing_delivered_is_an_empty_count_even_with_the_log_off() {
     let dir = tempfile::tempdir().unwrap();
     let b = device_backend_in(dir.path(), true, 3, true, None);
     let got = b.traffic_own(&day_count(), &TrafficLogs::ShippedSite("r".into()));
-    assert!(got.unwrap().totals.is_empty());
+    assert_eq!(got.unwrap().totals, [0]);
     assert!(b.traffic_own(&day_count(), &TrafficLogs::Own).is_err());
 }
 
