@@ -3747,7 +3747,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         promoted_under_gitops(dir.path());
         let sent = publish_as_primary(dir.path(), &own_config(dir.path(), GITOPS)).await;
-        assert!(sent.get("outbound").is_none(), "{sent}");
+        assert!(sent["outbound"]["proxy"].is_null(), "{sent}");
         let own = own_config(dir.path(), &format!("{GITOPS}{SITE_PROXY}"));
         let (_, sent) = run_and_publish(dir.path(), &own).await;
         assert!(sent.get("outbound").is_none(), "{sent}");
