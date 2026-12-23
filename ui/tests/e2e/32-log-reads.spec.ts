@@ -20,8 +20,10 @@ test('obs_050 a read that was replaced while it waited is not made', async () =>
       },
     );
   };
-  const all = [ask(1), ask(2), ask(3)];
+  const first = ask(1);
   await expect.poll(() => made).toEqual([1]);
+  // While the first is being read, two more presses.
+  const all = [first, ask(2), ask(3)];
   release();
   expect(await Promise.all(all)).toEqual([1, undefined, 3]);
   expect(made).toEqual([1, 3]);
