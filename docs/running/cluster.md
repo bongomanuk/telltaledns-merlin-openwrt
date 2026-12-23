@@ -249,6 +249,28 @@ what was added in its UI or API. Each node keeps its own `[node]`, `[[listen]]`,
   client group's `upstreams`, or `upstream_check.reference` can't name a node-only group. If a
   node's own node-only upstream or group has the same name as a shared one, the node's own is
   used.
+- **An outbound proxy for one node only:** `[outbound]` (the proxy for the update check, blocklist
+  downloads and sinks with `use_proxy`) is shared, so the primary's applies to every node, and a
+  node's own is replaced. `node_only = true` under `[outbound]` keeps a node's own, for nodes at
+  sites with different proxies (ADR-317):
+  ```toml
+  [outbound]
+  proxy = "http://proxy.site-b.example:3128"   # leave out to connect directly
+  node_only = true
+  ```
+  - Such a node keeps what its file says, whatever the primary sends and also after it is
+    promoted. A proxy saved in the web UI doesn't replace it, and saving one on a primary whose
+    file has the key is refused.
+  - **Set it on every node that needs a proxy of its own.** When the primary's file has it (or the
+    node promoted to primary does), its `[outbound]` isn't shared, and a node without its own
+    gets no proxy.
+  - The key is for node files. In a Git source it has no effect other than leaving that
+    `[outbound]` out of what the cluster shares.
+  - **Mixed versions:** upgrade a node before you add the key to its file, and take it out before
+    you roll that node back: an older version refuses a file with a key it doesn't know, and
+    doesn't start with it. The key is never sent to other nodes, so the other nodes' versions don't
+    matter: a newer replica with the key keeps its own under an older primary, and an older
+    replica under a primary with the key gets no proxy, as when the primary sets none.
 - **Leftovers in a replica's file:** if its file still sets shared sections (upstreams, lists,
   records, groups…), the primary's replace them. The node logs a warning naming them (once, and
   again after each change of role), and the Cluster page's **node_settings** check fails until

@@ -59,7 +59,8 @@ pub(crate) const ROUTER: &str = "router";
 /// restricting this node's wildcard `[[listen]]` entries to the named interfaces.
 pub(crate) const LISTEN_INTERFACES: &str = "listen_interfaces";
 /// REQ: OPS-004, FLT-004 (ADR-240) — `[outbound]` proxy: one entry, `default`, replacing
-/// `[outbound]`. Shared across a cluster.
+/// `[outbound]`. Shared across a cluster, and left unused by a node whose own `[outbound]` says
+/// `node_only = true` (ADR-317).
 pub(crate) const OUTBOUND_PROXY: &str = "outbound_proxy";
 /// REQ: API-002, DNS-011 — `[dnssec]` (preserves `trust_anchors_file` from config file).
 pub(crate) const DNSSEC: &str = "dnssec";
@@ -1001,8 +1002,12 @@ pub(crate) fn apply_one_of(cfg: &mut Config, e: &Entries) {
     if let Some(x) = &e.listen_interfaces {
         apply_listen_interfaces(cfg, x);
     }
-    if let Some(x) = &e.outbound_proxy {
-        cfg.outbound = x.clone();
+    // REQ: CLU-006 (ADR-317) — a node-only `[outbound]` is this node's own: a proxy saved in the
+    // UI or through the API (on this node or replicated to it) doesn't replace it.
+    if let Some(x) = &e.outbound_proxy
+        && !cfg.outbound.node_only
+    {
+        cfg.outbound.proxy.clone_from(&x.proxy);
     }
     if let Some(x) = &e.dnssec {
         let trust_anchors_file = cfg.dnssec.trust_anchors_file.clone();

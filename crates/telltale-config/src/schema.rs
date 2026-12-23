@@ -2595,6 +2595,15 @@ pub struct OutboundConfig {
     /// `CONNECT` on the target port).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy: Option<SafeString>,
+    /// REQ: CLU-006, CLU-010 (ADR-317) — keep this `[outbound]` section on this node, like
+    /// `node_only` on a record or an upstream: a cluster primary doesn't share it, a replica
+    /// keeps its own in place of the primary's, and a proxy saved in the web UI or through the
+    /// API doesn't replace it. With no `proxy` this node connects directly. Set it on every node
+    /// that needs a proxy of its own: when the primary sets it, a node without its own
+    /// `[outbound]` gets no proxy. Don't write it until this node runs a version that has it:
+    /// an older one refuses its file.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub node_only: bool,
 }
 
 /// `[agents]` (REQ: AGT-009, ADR-064).

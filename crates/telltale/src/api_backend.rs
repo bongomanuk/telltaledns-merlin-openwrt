@@ -2125,11 +2125,12 @@ impl Backend for ApiBackend {
                         summary: if ignored.is_empty() {
                             "This node's file holds only node-local settings".into()
                         } else {
-                            format!("Ignored in this node's file (the primary's apply): {}", ignored.join(", "))
+                            format!(
+                                "Ignored in this node's file (the primary's apply): {}",
+                                ignored.join(", ")
+                            )
                         },
-                        fix: (!ignored.is_empty()).then(|| {
-                            "Remove them from this node's file, or mark records that should stay on this node with node_only = true.".to_owned()
-                        }),
+                        fix: (!ignored.is_empty()).then(|| node_settings_fix(&ignored)),
                     });
                     v.healthy = v.checks.iter().all(|c| c.ok);
                 }
@@ -5001,7 +5002,8 @@ impl Backend for ApiBackend {
             out.push(telltale_api::model::ConfigEntry {
                 kind: "outbound_proxy".to_owned(),
                 name: "default".to_owned(),
-                source: if e.outbound_proxy.is_some() {
+                // REQ: CLU-006 (ADR-317) — a saved proxy isn't used over a node-only file section.
+                source: if e.outbound_proxy.is_some() && !cfg.outbound.node_only {
                     "override"
                 } else {
                     "file"
@@ -7830,6 +7832,24 @@ struct SingletonChange {
     merged: telltale_config::Config,
 }
 
+/// REQ: CLU-006 (ADR-317; GitHub issue #249) — what to do about the shared sections a replica's
+/// own file sets: `node_only` is offered only for the ones that have it.
+fn node_settings_fix(ignored: &[String]) -> String {
+    let can: Vec<&str> = ignored
+        .iter()
+        .map(String::as_str)
+        .filter(|s| telltale_config::shared::supports_node_only(s))
+        .collect();
+    if can.is_empty() {
+        "Remove them from this node's file.".to_owned()
+    } else {
+        format!(
+            "Remove them from this node's file, or mark what should stay on this node with node_only = true (possible for: {}).",
+            can.join(", ")
+        )
+    }
+}
+
 /// REQ: OPS-004, FLT-004 (ADR-240) — `[outbound]` as JSON with any `user:password@` credentials
 /// stripped so secrets never leave the node via API responses, diffs, audit logs, or the UI.
 fn redacted_outbound_json(o: &telltale_config::OutboundConfig) -> serde_json::Value {
@@ -8032,6 +8052,14 @@ fn singleton_store(
         entries.listen_interfaces = Some(x);
         text
     } else if kind == ManagedKind::OutboundProxy {
+        // REQ: CLU-006, CLU-010 (ADR-317) — a saved proxy is the cluster's, so it can't be
+        // node-only: that is a key of a node's own file.
+        if v.get("node_only").and_then(serde_json::Value::as_bool) == Some(true) {
+            return Err(Problem::new(
+                Code::InvalidConfig,
+                "`node_only` can only be set in the configuration file",
+            ));
+        }
         let mut normalized = v.clone();
         if let Some(o) = normalized.as_object_mut() {
             drop_empty_str(o, "proxy");
@@ -8233,6 +8261,16 @@ fn singleton_change_with(
     let before_cfg =
         crate::managed::merge_with(file, entries, override_base).unwrap_or_else(|_| file.clone());
     let before = singleton_section(kind, &before_cfg);
+    // REQ: CLU-006 (ADR-317) — a proxy saved here would change nothing on this node, and a primary
+    // with a node-only `[outbound]` publishes none: refuse it rather than store it unused.
+    // `DELETE` still removes an entry saved before the file said so.
+    if kind == ManagedKind::OutboundProxy && body.is_some() && file.outbound.node_only {
+        return Err(Problem::new(
+            Code::InvalidConfig,
+            "`[outbound]` in the configuration file has node_only = true (this node's file, or in a cluster the primary's), so a proxy saved here would not be used",
+        )
+        .hint("Edit `[outbound]` in that file, or remove `node_only` from it first."));
+    }
     let stored = if let Some(v) = body {
         Some(singleton_store(kind, entries, v)?)
     } else {
@@ -11567,6 +11605,83 @@ mod ratelimit_tests {
             Some("http://file.example:3128")
         );
         assert!(entries.outbound_proxy.is_none());
+    }
+
+    /// REQ: CLU-006, OPS-004, API-002 (ADR-317; GitHub issue #249) — a file's node-only
+    /// `[outbound]` wins over a proxy saved before the file said so (also on an inherited cluster
+    /// version), a new one is refused, so is `node_only` in a request, and `DELETE` still removes
+    /// the saved entry.
+    #[test]
+    fn clu_006_outbound_node_only_file_is_not_replaced_by_a_saved_proxy() {
+        let mut entries = crate::managed::Entries::default();
+        singleton_change(
+            ManagedKind::OutboundProxy,
+            &file(""),
+            &mut entries,
+            Some(&serde_json::json!({ "proxy": "http://saved.example:3128" })),
+        )
+        .unwrap();
+
+        for own in [
+            "[outbound]\nproxy = \"http://own.example:3128\"\nnode_only = true\n",
+            "[outbound]\nnode_only = true\n",
+        ] {
+            let f = file(own);
+            for override_base in [false, true] {
+                let merged = crate::managed::merge_with(&f, &entries, override_base).unwrap();
+                assert_eq!(merged.outbound, f.outbound, "{own}");
+            }
+            let err = singleton_change(
+                ManagedKind::OutboundProxy,
+                &f,
+                &mut entries,
+                Some(&serde_json::json!({ "proxy": "http://new.example:3128" })),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, Code::InvalidConfig);
+            assert!(err.detail.contains("node_only"), "{}", err.detail);
+        }
+        assert_eq!(
+            entries
+                .outbound_proxy
+                .as_ref()
+                .and_then(|o| o.proxy.as_deref()),
+            Some("http://saved.example:3128"),
+            "a refused write stores nothing"
+        );
+
+        let err = singleton_change(
+            ManagedKind::OutboundProxy,
+            &file(""),
+            &mut entries,
+            Some(&serde_json::json!({ "proxy": "http://x.example:3128", "node_only": true })),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, Code::InvalidConfig);
+        assert!(err.detail.contains("node_only"), "{}", err.detail);
+
+        let f = file("[outbound]\nproxy = \"http://own.example:3128\"\nnode_only = true\n");
+        let back = singleton_change(ManagedKind::OutboundProxy, &f, &mut entries, None).unwrap();
+        assert_eq!(back.merged.outbound, f.outbound);
+        assert!(entries.outbound_proxy.is_none());
+    }
+
+    /// REQ: CLU-006 (ADR-317; GitHub issue #249) — the Cluster page's `node_settings` hint offers
+    /// `node_only` only for the sections that have it.
+    #[test]
+    fn clu_006_node_settings_hint_offers_node_only_only_where_it_exists() {
+        let fix = |s: &[&str]| {
+            super::node_settings_fix(&s.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            fix(&["dnssec", "list"]),
+            "Remove them from this node's file."
+        );
+        let some = fix(&["list", "outbound", "record"]);
+        assert!(
+            some.ends_with("(possible for: outbound, record)."),
+            "{some}"
+        );
     }
 
     /// REQ: DNS-014 (review 01 q1) — a write replaces the files' `[ratelimit]` as a whole (fields

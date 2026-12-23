@@ -5022,7 +5022,7 @@ REQ: OPS-002, OPS-003, CLU-009.
 - A node behind an egress proxy can check for updates and refresh URL blocklists without a mirror, while signatures and list sanity checks stay in force.
 - `[outbound] proxy` appears in the configuration schema and reference, the support package's classification, the running guide, and **Settings → System → Outbound proxy** (`PUT`/`DELETE /api/v1/outbound-proxy/default`, admin-only, shared across a cluster; credentials are redacted on read, in diffs, in audit logs, and in `KeepInGit` TOML).
 - Installing a native update behind a proxy is unchanged by this ADR and remains a documented limitation.
-- In a cluster, `[outbound]` is a shared section: the primary's proxy applies to every node. Sites with different egress can point `index_url` / list URLs at reachable mirrors instead.
+- In a cluster, `[outbound]` is a shared section: the primary's proxy applies to every node. Sites with different egress can point `index_url` / list URLs at reachable mirrors instead. *Amended by ADR-317: a node can keep its own with `[outbound] node_only = true`.*
 
 **Verification:** `telltale-filter`: `ops_004_proxy_url_parses_and_redacts`, `ops_004_http_connect_proxy_tunnels`, `ops_004_http_connect_rejects_non_http_and_socks5_bad_auth_version`, `ops_004_socks5_proxy_tunnels_by_name`, `ops_004_client_fetches_and_follows_redirects_through_the_proxy`, `ops_004_link_local_target_is_refused_through_a_proxy`; `telltale-config`: `ops_004_outbound_proxy_is_validated`, `doc_002_committed_schema_matches_the_code`; `telltale-api`: `ops_004_outbound_proxy_url_and_diff_redaction`, `ops_004_agent_scope_for_outbound_proxy`, `api_001_committed_openapi`; `telltale`: `ops_004_bad_proxy_is_reported`, `ops_004_index_and_signature_are_read_through_the_proxy`, `ops_004_url_lists_are_downloaded_through_the_proxy`, `ops_004_fetcher_proxy_updates_on_reload`, `ops_004_check_list_uses_the_outbound_proxy`, `ops_004_outbound_proxy_managed_override_redacts_credentials_and_git_toml`; `telltale-support`: `ops_011_every_string_field_of_the_schema_has_a_class`.
 
@@ -7223,3 +7223,34 @@ REQ: DOC-006, NFR-001.
 **Consequences:** a runner that uses a tree without `.git` has to set `GATE_ALLOW_NO_GIT=1`, or it gets exit 3 with every other step green. For a release that variable does nothing: the gate before a release needs `.git` on the machine that runs it.
 
 REQ: DOC-006, NFR-001.
+
+## ADR-317 — A node can keep its own outbound proxy: `[outbound] node_only = true`; it amends ADR-240 (Accepted)
+
+**Context (GitHub issue #249).** ADR-240 made `[outbound]` a shared section: the primary's proxy applies to every node, and a replica's own is replaced, or reset when the primary sets none. Nodes at sites with different egress can't be configured. The answer ADR-240 gave (point the URLs at mirrors) doesn't cover a node whose only way out is its site's proxy. `record`, `upstream`, `upstream_group`, `route` and `[[telemetry.sink]]` entries already have `node_only` (ADR-052, ADR-292); `[outbound]` had none, and the Cluster page's `node_settings` hint suggested `node_only` for every ignored section.
+
+**Decision** (the owner approved the key and its meaning on 2026-12-22):
+1. **`[outbound] node_only`** (default `false`) keeps the section on its node, with the meaning `node_only` has elsewhere (CLU-006): it is neither shared nor replaced. With no `proxy` the node connects directly. A primary with the key publishes no `[outbound]`, so a node without its own gets no proxy; the same is true of a node promoted to primary. Each node that needs a proxy of its own sets the key.
+2. **The key is never sent.** `shared_part` leaves the whole section out when it is set, and does not write `false`, so no shared configuration ever holds a key an older node would refuse (CLU-010). `with_shared` puts the local section back over whatever the primary sent.
+3. **A saved proxy doesn't replace it.** A proxy saved in the web UI or through the API (on this node before the file said so, or inherited by a promoted primary) is not applied where the file's `[outbound]` is node-only. A new `PUT` there is refused (`422`), because it would change nothing on that node and, on a primary, nothing anywhere. `DELETE` still removes a saved one. `node_only` is refused in a request body: it is a key of a node's file. The entry reads source `file`, and Settings shows it without Edit, with the reason.
+4. **The `node_settings` hint** names `node_only` only for the ignored sections that have it.
+
+**Mixed versions.**
+- An older node reading its own file with the key refuses the file (unknown field), and does not start with it. Upgrade a node before adding the key, and remove it before rolling that node back.
+- A newer replica with the key under an older primary keeps its own section: the older primary's proxy doesn't replace it.
+- An older replica under a newer primary with the key receives no `[outbound]` and reads the default (no proxy), as when a primary sets none. It does not refuse the version.
+- Nothing stored in `state.db` or in a published version carries the key.
+- In a Git source, the key only leaves that `[outbound]` out of the shared part, and an older primary refuses a commit that has it. Node files are the place for it.
+
+**Alternatives considered:**
+- *A node-local key such as `[node] outbound_proxy`.* A second key for one thing, and not what the other shared settings do.
+- *Keep a node's `[outbound]` whenever its file has one.* Changes what existing clusters do on upgrade, and can't say "this node connects directly".
+- *On a node-only primary, still publish a proxy saved in the UI for the other nodes.* The published settings would differ from what the primary runs; refusing the write is the simpler rule and can be relaxed later.
+
+**Consequences:**
+- A proxy with credentials that is node-only stays on its node instead of crossing the cluster channel.
+- Adding the key on a primary whose proxy the other nodes were using takes it away from those without their own. `telltale config diff` reads a saved proxy on a node-only node as `same`, since it changes nothing there.
+- `telltale self-update`, the update service and OIDC still use no proxy (unchanged).
+
+**Verification:** `telltale-config`: `clu_006_outbound_node_only_replica_keeps_its_own`, `clu_006_outbound_node_only_primary_shares_none`, `clu_010_outbound_node_only_is_never_sent`, `clu_006_supports_node_only_names_the_sections_that_have_the_key`, `ops_004_outbound_node_only_loads`; `telltale`: `clu_006_outbound_node_only_file_is_not_replaced_by_a_saved_proxy`, `clu_006_promoted_primary_keeps_its_node_only_proxy`, `clu_006_node_settings_hint_offers_node_only_only_where_it_exists`; Playwright: `clu_006 a node-only outbound proxy says so and has no Edit`.
+
+REQ: CLU-006, CLU-010, OPS-004, FLT-004, API-002, API-005.

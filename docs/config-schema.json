@@ -3035,6 +3035,10 @@
       "description": "`[outbound]` (REQ: OPS-004, FLT-004, ADR-240) — the connections this node makes to fetch\nthings: its channel's release index and URL blocklists. DNS upstreams have their own proxy\nsetting (`[[upstream]] proxy`).",
       "type": "object",
       "properties": {
+        "node_only": {
+          "description": "REQ: CLU-006, CLU-010 (ADR-317) — keep this `[outbound]` section on this node, like\n`node_only` on a record or an upstream: a cluster primary doesn't share it, a replica\nkeeps its own in place of the primary's, and a proxy saved in the web UI or through the\nAPI doesn't replace it. With no `proxy` this node connects directly. Set it on every node\nthat needs a proxy of its own: when the primary sets it, a node without its own\n`[outbound]` gets no proxy. Don't write it until this node runs a version that has it:\nan older one refuses its file.",
+          "type": "boolean"
+        },
         "proxy": {
           "description": "Send outbound HTTP fetches through this proxy:\n`http://[user:password@]host:port` (HTTP CONNECT) or\n`socks5://[user:password@]host:port` (SOCKS5; `socks5h` is an alias). The host is an IP\naddress or a DNS name; the port is required. Credentials are sent verbatim (not\npercent-decoded) and are never logged, shown in the UI, or included in a support package.\nOmitted: a direct connection. Covers the update check (and Check now) and URL list\ndownloads, redirects included, and updates on reload without a restart. `http://` proxies\ntunnel via `CONNECT`, so `https://` list URLs are recommended (or the proxy must permit\n`CONNECT` on the target port).",
           "type": [

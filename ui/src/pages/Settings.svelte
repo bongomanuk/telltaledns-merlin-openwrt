@@ -190,6 +190,11 @@
     }
     return t('Update checks and URL blocklist downloads tunnel through this proxy across the cluster, with no restart.');
   };
+  // REQ: CLU-006 (ADR-317) — a node whose file says `node_only = true` shows its own setting; nothing here would change it.
+  const outboundProxyReadOnly = (e: { definition?: unknown }) =>
+    (e.definition as { node_only?: boolean } | null | undefined)?.node_only
+      ? t('Set in the configuration file of this node (node_only = true): it is not shared, and cannot be changed here.')
+      : null;
   // REQ: API-002 (ADR-284) — Wave 2 cluster-shared settings editors.
   const dnssecFields: Field[] = [
     { key: 'mode', label: t('Mode'), type: 'select', options: ['off', 'validate', 'permissive'], initial: 'off',
@@ -1220,6 +1225,7 @@
           noun={t('outbound proxy')}
           fields={outboundProxyFields}
           note={outboundProxyNote}
+          entryReadOnly={outboundProxyReadOnly}
           summary={(d) => (d.proxy ? String(d.proxy) : t('Direct (no proxy)'))}
         >
           {#snippet caption()}

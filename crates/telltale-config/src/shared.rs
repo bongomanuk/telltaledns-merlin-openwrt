@@ -95,6 +95,14 @@ pub const NODE_LOCAL: &[&str] = &[
 /// its node. FLT-017: the chart's route to `CoreDNS`, which only pods in that cluster can reach.
 const NODE_ONLY_LISTS: &[&str] = &["record", "upstream", "upstream_group", "route"];
 
+/// REQ: CLU-006 (ADR-317) — whether a shared section has a `node_only` key: on the entries of
+/// [`NODE_ONLY_LISTS`], or on `[outbound]` itself. (`[[telemetry.sink]]` has one too, and is
+/// reported on its own: [`dropped_local_sinks`].)
+#[must_use]
+pub fn supports_node_only(section: &str) -> bool {
+    section == "outbound" || NODE_ONLY_LISTS.contains(&section)
+}
+
 fn node_only(v: &Value) -> bool {
     v.get("node_only") == Some(&Value::Bool(true))
 }
@@ -106,6 +114,11 @@ pub fn shared_part(cfg: &Config) -> Value {
     if let Value::Object(m) = &mut v {
         for k in NODE_LOCAL {
             m.remove(*k);
+        }
+        // REQ: CLU-006, CLU-010 (ADR-317) — a node-only `[outbound]` stays on its node, so the
+        // key itself is never sent: an older node would refuse it.
+        if cfg.outbound.node_only {
+            m.remove("outbound");
         }
         // Node-only entries stay on their node (CLU-006).
         for k in NODE_ONLY_LISTS {
@@ -343,12 +356,17 @@ pub fn with_shared(local: &Config, shared: &Value) -> Result<Config, Vec<ConfigE
             merged.insert(k.into(), Value::Array(mine));
         }
     }
-    let cfg: Config = serde_json::from_value(Value::Object(merged)).map_err(|e| {
+    let mut cfg: Config = serde_json::from_value(Value::Object(merged)).map_err(|e| {
         vec![ConfigError::new(
             "cluster",
             format!("shared configuration: {e}"),
         )]
     })?;
+    // REQ: CLU-006, CLU-010 (ADR-317) — this node's node-only `[outbound]` survives the merge,
+    // whatever the primary sent (an older primary always sends its own when it sets a proxy).
+    if local.outbound.node_only {
+        cfg.outbound = local.outbound.clone();
+    }
     validate_config(&cfg)?;
     Ok(cfg)
 }
@@ -1072,6 +1090,104 @@ to = ["hook", "push", "chat"]
             serde_json::to_string(&shared_part(&replica)).unwrap(),
             BEFORE
         );
+    }
+
+    fn outbound(proxy: Option<&str>, node_only: bool) -> Config {
+        let mut t = String::from("[outbound]\n");
+        if let Some(p) = proxy {
+            t.push_str(&format!("proxy = \"{p}\"\n"));
+        }
+        if node_only {
+            t.push_str("node_only = true\n");
+        }
+        load(&t)
+    }
+
+    // REQ: CLU-006, OPS-004, FLT-004 (ADR-317; GitHub issue #249) — a replica whose `[outbound]`
+    // says `node_only = true` keeps it, with a proxy or without one (a direct connection), whether
+    // the primary sets a proxy or not; without the key the primary's applies, as before.
+    #[test]
+    fn clu_006_outbound_node_only_replica_keeps_its_own() {
+        let proxy = |c: &Config| c.outbound.proxy.as_ref().map(|p| p.to_string());
+        for primary in [
+            outbound(Some("http://primary.example:3128"), false),
+            load(""),
+        ] {
+            let shared = shared_part(&primary);
+            let own = outbound(Some("http://site-b.example:3128"), true);
+            let merged = with_shared(&own, &shared).unwrap();
+            assert_eq!(
+                proxy(&merged).as_deref(),
+                Some("http://site-b.example:3128")
+            );
+            assert!(merged.outbound.node_only);
+            let direct = with_shared(&outbound(None, true), &shared).unwrap();
+            assert_eq!(proxy(&direct), None, "node_only without a proxy is direct");
+            assert!(
+                !ignored_on_replica(&own).contains(&"outbound".to_owned()),
+                "a node-only section isn't reported as ignored"
+            );
+            // Without the key: the primary's, and the node says its own is ignored.
+            let own = outbound(Some("http://site-b.example:3128"), false);
+            let merged = with_shared(&own, &shared).unwrap();
+            assert_eq!(proxy(&merged), proxy(&primary));
+            assert_eq!(ignored_on_replica(&own), ["outbound"]);
+        }
+    }
+
+    // REQ: CLU-006, OPS-004 (ADR-317) — a primary's node-only `[outbound]` isn't shared: a node
+    // without its own gets no proxy, one with its own `node_only` section keeps it. The same holds
+    // for a node promoted to primary that has the key: what it publishes has no `[outbound]`.
+    #[test]
+    fn clu_006_outbound_node_only_primary_shares_none() {
+        let primary = outbound(Some("http://site-a.example:3128"), true);
+        let shared = shared_part(&primary);
+        assert!(shared.get("outbound").is_none(), "{shared}");
+        let plain = with_shared(&load("[node]\nname = \"pi\"\n"), &shared).unwrap();
+        assert_eq!(plain.outbound, crate::OutboundConfig::default());
+        let own = outbound(Some("http://site-b.example:3128"), true);
+        let merged = with_shared(&own, &shared).unwrap();
+        assert_eq!(merged.outbound, own.outbound);
+        // Promoted: it publishes the rest, not its own proxy.
+        assert!(shared_part(&merged).get("outbound").is_none());
+    }
+
+    // REQ: CLU-010, CLU-006 (ADR-317) — mixed versions. A node of the earlier release refuses an
+    // `[outbound]` key it doesn't know, so no shared part ever holds `node_only` (written `false`,
+    // the bytes are those of a file without it). What an earlier primary sends (its proxy, with no
+    // such key) doesn't replace a node-only section of a newer replica.
+    #[test]
+    fn clu_010_outbound_node_only_is_never_sent() {
+        let proxy = "http://proxy.example:3128";
+        let without = shared_part(&outbound(Some(proxy), false));
+        assert_eq!(without["outbound"], serde_json::json!({ "proxy": proxy }));
+        let written = load(&format!(
+            "[outbound]\nproxy = \"{proxy}\"\nnode_only = false\n"
+        ));
+        assert_eq!(
+            serde_json::to_vec(&shared_part(&written)).unwrap(),
+            serde_json::to_vec(&without).unwrap()
+        );
+        for cfg in [outbound(Some(proxy), true), outbound(None, true), written] {
+            assert!(!shared_part(&cfg).to_string().contains("node_only"));
+        }
+        let from_older = serde_json::json!({ "outbound": { "proxy": "http://old.example:3128" } });
+        let own = outbound(Some(proxy), true);
+        assert_eq!(
+            with_shared(&own, &from_older).unwrap().outbound,
+            own.outbound
+        );
+    }
+
+    // REQ: CLU-006 (ADR-317) — which shared sections a replica can be told to mark `node_only`.
+    #[test]
+    fn clu_006_supports_node_only_names_the_sections_that_have_the_key() {
+        for yes in ["record", "upstream", "upstream_group", "route", "outbound"] {
+            assert!(supports_node_only(yes), "{yes}");
+        }
+        for no in ["list", "group", "dnssec", "clients", "cluster", "alerts"] {
+            assert!(!supports_node_only(no), "{no}");
+        }
     }
 
     #[test]
