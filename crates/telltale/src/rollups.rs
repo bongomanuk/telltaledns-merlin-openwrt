@@ -792,7 +792,7 @@ mod tests {
             }
         }
         let seen = Warnings::default();
-        tracing::subscriber::with_default(tracing_subscriber::registry().with(seen.clone()), f);
+        crate::test_log::with_default(tracing_subscriber::registry().with(seen.clone()), f);
         seen.0.lock().map_or(0, |n| *n)
     }
 

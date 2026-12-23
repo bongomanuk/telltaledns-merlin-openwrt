@@ -216,22 +216,118 @@ pair proves nothing. A comparison counts when it follows this method (`AGENTS.md
    pins the cross toolchain (`cargo zigbuild --release --tests -p <crate> --target
    aarch64-unknown-linux-musl` makes a static test binary for a Pi).
 
-## Before you push: the gate
-Run it on a quiet build machine, one heavy job at a time, and read the whole output (a gate script
-exits non-zero on any failure; it does not just print it).
+## Before you push: the checks
+**A round of work (one branch) does not run the full gate: it runs the required steps of its narrow plan
+(`make gate-for`). The full gate runs on the integration tree before anything is pushed to `main` (a
+single branch included), always before a
+release, and whenever a plan escalates; CI is never narrowed** (ADR-315, which amends ADR-314;
+`AGENTS.md` rule 10). The risk taken: a failure the narrow plan did not select is found at integration or
+in CI, and costs a fix and a second full gate.
 
-- `cargo fmt --all --check` and `cargo check --workspace --locked`.
-- Regenerate the generated files (`docs/config-schema.json`, `docs/api/openapi.json`,
-  `docs/api/mcp-tools.json`, `ui/src/lib/api-types.ts`, and `docs/v1-requirements.md` with
-  `python3 spec/trace.py`) and require no diff.
-- `cargo test --workspace` with **no `--skip`**. A test that fails under load is a finding: rerun
-  it alone five times and say so; don't skip it.
-- **Every extra step in `.github/workflows/ci.yml`**, not only the workspace tests: for example the
-  second DNSSEC offline pass with `TELLTALE_TEST_DNSSEC_PREFETCH=0`, the fuzz crate check with
-  `--locked`, the `deploy/` end-to-end scripts, the UI checks and the whole Playwright suite.
-- `cargo deny check` right before the push. It fails on a yanked crate or a new advisory, which
-  can appear without any change of ours.
-- `cargo clippy --workspace --all-targets -- -D warnings`, last.
+Run the checks on a quiet build machine, one heavy job at a time, and read the whole
+output (a gate script exits non-zero on any failure; it does not just print it). There are three levels
+(ADR-314; [CONTRIBUTING.md](../CONTRIBUTING.md#narrow-checks-while-you-work) and
+`site/dev-gates.html` say the same for contributors):
+
+1. **A round of work** (one branch: its commits and the fixes after a review): `make gate-t0` (10 to 20 seconds on a laptop with
+   warm caches, no compile: formatting, the lock file, the generated files, the docs index, the site, the
+   requirement trace, this map's tests), then `make gate-for`, which reads your diff against
+   `origin/main` and your working tree and prints the required steps, the advisory ones, and which rules
+   selected each (`ARGS="--json"` and `ARGS="--emit-script"` give the machine forms). Run every required
+   step; none is skipped, and a step that is `[manual]` (the size proxy, a performance comparison) is done
+   by the runner or listed under "not run, and why". Put the plan's "not run, and why" block in your
+   report. `make gate-fast` runs the cheap steps, then clippy for the workspace, then the UI's i18n check
+   and the guards, so a lint or a stale generated file costs a minute and not a gate; **`gate-fast`
+   compiles: run it on a build machine, not a laptop**. Both fail safe: no python3 3.11 or newer, an
+   empty step list, or a step skipped because its program is missing is a non-zero exit. A security fix goes
+   one level above its area: `make gate-for ARGS=--security`.
+2. **The full gate**, below: on the integration tree before anything is pushed to `main`; **always before
+   a release**; and whenever `gate-for` prints `PLAN: FULL GATE` (it does for a change to `Cargo.toml`
+   or `Cargo.lock`, to the source of a hot-path crate or of `telltale-proto`, to more than three
+   crates, to `AGENTS.md`, the `Makefile`, `tools/gate/`, `.github/` or the release tooling, and for any
+   path its map does not know: an unmapped path always means the full gate). A full plan holds every
+   step of the narrow plan for the same files too. `make gate-full-script` prints it as a script, also
+   when nothing differs from `origin/main`. **Before a release use `make gate-release-script`**: every
+   step a script can run (do the manual ones too), and no variable accepts a skip.
+3. **CI** runs everything on every push and every pull request, and is never narrowed.
+
+What a narrowed round can miss: a behaviour across crates the map does not connect; a crate that
+builds and tests alone but not once the workspace unifies features (`-p` and `--workspace` builds
+differ); a test that fails only under load or on arm64; a Rust test that reads a file the map does
+not list (`tools/gate/test_gate_for.py` scans for those); the real identity providers, kind and k3d,
+the image and its size, and the live DNSSEC tree. The full gate and CI are there to find those: a miss
+found there costs a fix and a second full gate, and this holds only while the integration tree really
+runs the full gate.
+
+**The shadow run is measured there** (ADR-315). Each branch keeps the `ARGS="--json"` plan of its final
+head. Every failure of the integration gate, and of CI after the push, is traced to the branch that
+introduced it; it is a miss if that step or crate was not in that branch's narrow plan. The record format
+is ADR-314's (item 6), a flake or infra label still needs the owner's signature, and a miss becomes a rule,
+a reader or an escalation before the next round. The replay of past red runs stays
+(`python3 -I tools/gate/gate_for.py --replay FILE`): a red CI job (`job:test`, `job:ui`, ...) is covered only
+if the narrow plan holds every step of that job, so a record should name the step or crate. ADR-314's
+numbers measure how far the map can be trusted; they are not a condition for running narrow.
+
+### The full gate
+The map's `full` steps (`tools/gate/map.toml`; `make gate-full-script` prints them in order, and a test
+fails when this list and the map differ). The ids in backticks are the map's.
+
+**On a tree without `.git`** (what a build machine is sent) `make gate-full-script` and `--files` plans work
+(ADR-316). The changed files are unknown there, so the full plan holds every step a change could require.
+`ui-static` compares the generated API types before and after the generator. Two checks do less without
+the history, the map's tracked-file tests (`gate-map`, `site-selftest`) and the i18n comparison with the previous
+commit (which a depth-1 clone does not have either): the script reports them as `SKIPPED_` and ends non-zero unless `GATE_ALLOW_NO_GIT=1`. Say so in the
+report, and run `make gate-t0` in the checkout that sent the tree; CI runs both. That variable does not
+work on the release script, so **the gate before a release runs in a checkout** (`docs/releasing.md`).
+
+- `cargo fmt --all --check` (`fmt`), the lock file against the manifests (`lock-sync`: `cargo metadata
+  --locked --offline`), and the checks that need no compile: this map's tests (`gate-map`), the Grafana
+  dashboard (`grafana`), the Unraid template (`unraid`), the release bump script (`bump-test`), the docs
+  index (`docs-index`), the site (`site-check`) and its tests (`site-selftest`), the standalone SLO rules
+  (`slo-rules`, needs helm) and the requirement trace (`trace`), which regenerates
+  `docs/v1-requirements.md` and fails on a difference. The other generated files (`docs/config-schema.json`,
+  `docs/api/openapi.json`, `docs/api/mcp-tools.json`, `ui/src/lib/api-types.ts`) are checked by the Rust
+  drift tests of `test-ws` and by `ui-static`.
+- `cargo clippy --workspace --all-targets -- -D warnings` (`clippy-ws`), with `RUSTFLAGS=-D warnings` as
+  CI sets it. Run it first, right after the cheap checks (a lint costs a minute there and fifteen after
+  the tests), and again, last, if the tree changed since: what counts is that it is clean on the final
+  code. Then the four source-scan guards by name (`guard-clu004`, `guard-unsafe`, `guard-storage`,
+  `guard-crypto`).
+- `cargo test --workspace` with **no `--skip`** (`test-ws`). A test that fails under load is a finding:
+  rerun it alone five times and say so; don't skip it.
+- **Every extra step in `.github/workflows/ci.yml`**, not only the workspace tests (a test compares the
+  commands of `ci.yml` with the map): the second DNSSEC offline pass with `TELLTALE_TEST_DNSSEC_PREFETCH=0`
+  (`dnssec-noprefetch`), the election simulator (`election-sim`), and the builds CI or the nightly make:
+  the fuzz crate with `--locked` (`fuzz-check`), `wedge-test` (`feature-wedge`) and `dhat-heap`
+  (`feature-dhat`). CI's native job builds `wedge-test`; no CI job builds `dhat-heap` or the fuzz crate
+  (the nightly fuzz builds the fuzz crate), which is why a narrow round selects them by crate.
+- The web UI (`ui-static`: types, OpenAPI lint, svelte-check, help topics, i18n, the bundle budgets),
+  the binary the scripts run (`binary`) and the whole Playwright suite (`ui-e2e`).
+- The chart (`helm-lint`, `helm-render-tests`, `helm-alerts`) and the `deploy/` end-to-end scripts
+  against the binary: `e2e-ctl`, `e2e-agent`, `e2e-mcp`, `e2e-backup`, `e2e-sinks`, `e2e-email`,
+  `e2e-routers`, `e2e-routers-ui`, `e2e-dhcp-push`, `e2e-dnsmasq-file`, `e2e-doh`, the cluster scripts
+  (`e2e-cluster`, `e2e-cluster-router-macs`, `e2e-cluster-failover`, `e2e-cluster-gitops-failover`,
+  `e2e-cluster-remove`, `e2e-cluster-rotate`, `e2e-cluster-rollout`, `e2e-cluster-git`),
+  `e2e-watchdog`, `e2e-systemd-guided` and `e2e-systemd-units`. The scripts that need Docker, the
+  internet, sudo or a cluster are named in the map's `[ci_only]` table and left to CI.
+- `cargo deny check` right before the push (`deny`). It fails on a yanked crate or a new advisory,
+  which can appear without any change of ours.
+- `make bench-smoke` for a hot-path change (`bench-smoke`), and the Python tests of this harness,
+  which nothing in CI runs (below), when `bench/` changed (`bench-py-tests`).
+
+### Python tests of the harness
+Nothing in CI runs these three; `make gate-for` requires them when a file under `bench/` changes:
+
+```sh
+python3 bench/test_soak.py -v         # the soak poller, sampler and summary (standard library; no live node)
+python3 bench/test_multi.py -v        # how a multi-source run is judged, how the sets are read back, the report
+python3 bench/test_multisource.py -v  # the sender (Linux; about half a minute)
+```
+
+Two things the specification promises that no workflow does today (ADR-314 records them as gaps, and
+does not change the workflows): `spec/09` §4 lists a full benchmark among the nightly runs and `nightly.yml`
+has none, and `spec/09` §2's 5% gate on every pull request is a check by hand on a quiet machine
+("Comparing a change with its base" above), since `bench-smoke` in CI fails only on loss or errors.
 
 ## Soak (OBS-040, OBS-045)
 `bench/soak/` exercises a node like an open Service health page over a 7-day soak (ADR-225) while

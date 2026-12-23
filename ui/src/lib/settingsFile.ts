@@ -23,6 +23,9 @@ export type Info = {
   inherited: boolean;
   left: LeftOut[];
   removed: Removed[];
+  /** ADR-313: the file lists what differs from the config files (`differing = true`), and which entries replace a file's own. */
+  differing: boolean;
+  overrides: Removed[];
   /** Entries per kind (a local name once, whatever its number of records). */
   counts: Record<string, number>;
 };
@@ -85,10 +88,10 @@ const text = (v: string) => quoted(v)?.[0] ?? '';
 
 /** The header of a settings file and the number of entries of each kind, or `null` when it is not what the export writes. */
 export function readExport(file: string): Info | null {
-  const info: Info = { format: 0, kinds: [], inherited: false, left: [], removed: [], counts: {} };
+  const info: Info = { format: 0, kinds: [], inherited: false, left: [], removed: [], differing: false, overrides: [], counts: {} };
   const known: readonly string[] = KINDS;
   const records = new Set<string>();
-  let at: 'none' | 'header' | 'left' | 'removed' | 'body' | 'other' = 'none';
+  let at: 'none' | 'header' | 'left' | 'removed' | 'over' | 'body' | 'other' = 'none';
   let kind = '';
   let multiline = '';
   for (const raw of file.split('\n')) {
@@ -108,6 +111,9 @@ export function readExport(file: string): Info | null {
       } else if (name === 'telltale_settings.values_removed') {
         info.removed.push({ kind: '', name: '', fields: [] });
         at = 'removed';
+      } else if (name === 'telltale_settings.overrides') {
+        info.overrides.push({ kind: '', name: '', fields: [] });
+        at = 'over';
       } else if (array && known.includes(name)) {
         kind = name;
         at = 'body';
@@ -128,6 +134,12 @@ export function readExport(file: string): Info | null {
       if (key === 'format') info.format = Number(value) || 0;
       else if (key === 'kinds') info.kinds = strings(value) ?? [];
       else if (key === 'inherited_left_out') info.inherited = value.startsWith('true');
+      else if (key === 'differing') info.differing = value.startsWith('true');
+    } else if (at === 'over') {
+      const o = info.overrides[info.overrides.length - 1];
+      if (key === 'kind') o.kind = text(value);
+      else if (key === 'name') o.name = text(value);
+      else if (key === 'fields') o.fields = strings(value) ?? [];
     } else if (at === 'left') {
       const l = info.left[info.left.length - 1];
       if (key === 'kind') l.kind = text(value);

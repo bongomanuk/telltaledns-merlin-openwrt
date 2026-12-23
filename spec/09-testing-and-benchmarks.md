@@ -38,6 +38,8 @@ It runs the corpora and produces `bench/compare/report.md` (tables + charts): th
 ## 4. CI pipeline
 fmt → clippy (`-D warnings`, pedantic subset) → test (linux x86_64 + aarch64 via QEMU for unit tests) → cargo-deny → build images (multi-arch) → integration + helm on kind → bench gate → SBOM + sign (release only). Nightly: fuzz (30 min per target), full bench, cluster chaos suite, comparative bench (weekly).
 
+**Gaps today (ADR-314):** `nightly.yml` has the online preset and list checks, the live DNSSEC names, coverage and the reproducible build, and no full bench; the "bench gate" is `bench-smoke`, which fails in CI only on loss or errors (the 5% check of §2 is made by hand on a quiet machine, `bench/README.md`); the Python tests under `bench/` are run by no workflow. The checks a round of work needs are chosen by `make gate-for` (`tools/gate/map.toml`); CI is the full set on every push and is never narrowed.
+
 ## 5. Test coverage (T9.23)
 Coverage is measured to find untested code, not as a score:
 - **Nightly:** `cargo llvm-cov` over the workspace tests (the nightly workflow's `coverage` job). The per-file summary goes on the run's summary page, and the HTML report is published on the project site at `/coverage/` (newest run; a placeholder until the first).

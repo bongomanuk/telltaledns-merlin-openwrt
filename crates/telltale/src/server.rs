@@ -2027,6 +2027,7 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
                 .map_or(0, |d| d.as_secs())
         }),
         stored_refused: ArcSwapOption::empty(),
+        drift: Arc::default(),
         config_files: files.clone(),
         update: Arc::new(std::sync::Mutex::new(crate::updates::initial(
             cfg.updates.check,
@@ -3691,13 +3692,55 @@ mod tests {
             .into_owned()
     }
 
-    /// A TCP port free on 127.0.0.1 a moment ago (the OS's pick for a socket closed again), for
-    /// a listener that must keep its address across a reload.
+    /// A port for a listener that must keep its address across a reload. It is free in between,
+    /// while other tests run, so it is taken from below the range the system hands ports out of
+    /// (to a `:0` bind or an outgoing connection): no other test can get it by chance.
     fn ops_009_free_port() -> SocketAddr {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        /// How many ports below the range are used, and the start of the range where the
+        /// system doesn't say (Linux's default).
+        const SPAN: u32 = 10_000;
+        const DEFAULT_LOW: u32 = 32_768;
+        let low = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+            .ok()
+            .and_then(|r| r.split_whitespace().next()?.parse().ok())
+            .filter(|low| *low > SPAN + 1024)
+            .unwrap_or(DEFAULT_LOW);
+        // Two test processes at once start in different places.
+        let start = std::process::id().wrapping_mul(61);
+        for _ in 0..SPAN {
+            let n = start.wrapping_add(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+            let port = u16::try_from(low - SPAN + n % SPAN).unwrap();
+            if ops_009_port_is_free(port) {
+                return SocketAddr::from(([127, 0, 0, 1], port));
+            }
+        }
+        panic!("no free port below {low}");
+    }
+
+    /// Whether nothing holds `port`, for TCP or UDP, on any address. The sockets that look are
+    /// bound and never listen, with the options the listeners use, so a copy of one in a child
+    /// that another test is starting is in no listener's way.
+    fn ops_009_port_is_free(port: u16) -> bool {
+        let at = SocketAddr::from(([0, 0, 0, 0], port));
+        [socket2::Type::STREAM, socket2::Type::DGRAM]
+            .into_iter()
+            .all(|kind| {
+                let sock = socket2::Socket::new(socket2::Domain::IPV4, kind, None).unwrap();
+                let shared = if kind == socket2::Type::STREAM {
+                    sock.set_reuse_address(true)
+                } else {
+                    #[cfg(unix)]
+                    {
+                        sock.set_reuse_port(true)
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        Ok(())
+                    }
+                };
+                shared.is_ok() && sock.bind(&at.into()).is_ok()
+            })
     }
 
     async fn ops_009_close(ls: &mut Listeners) {

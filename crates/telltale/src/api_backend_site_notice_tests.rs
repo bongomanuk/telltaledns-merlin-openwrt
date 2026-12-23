@@ -29,7 +29,7 @@ fn two_sites(a: &str, b: &str) -> String {
 /// What `f` logged: level and message.
 fn logged(f: impl FnOnce()) -> Vec<(tracing::Level, String)> {
     let seen = super::local_access_tests::Seen::default();
-    tracing::subscriber::with_default(seen.subscriber(), f);
+    crate::test_log::with_default(seen.subscriber(), f);
     seen.0.lock().unwrap().clone()
 }
 

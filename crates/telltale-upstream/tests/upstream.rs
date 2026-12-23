@@ -1517,6 +1517,12 @@ impl tracing::Subscriber for Lines {
 /// Runs `f` on a runtime of its own with `lines` collecting the log, and returns what it wrote
 /// at the end.
 fn logged<F: std::future::Future<Output = ()>>(f: F) -> Vec<String> {
+    // Two subscribers that want nothing, kept for good: with only one subscriber, `tracing` asks
+    // the thread that reaches a line first whether it is wanted and keeps the answer for every
+    // thread, so a test with no subscriber could hide the line from this one.
+    static TWO: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
+    let none = || tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    TWO.get_or_init(|| [none(), none()]);
     let lines = Lines::default();
     tracing::subscriber::with_default(lines.clone(), || {
         tokio::runtime::Builder::new_current_thread()

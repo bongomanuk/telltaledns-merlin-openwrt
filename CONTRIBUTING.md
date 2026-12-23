@@ -58,8 +58,9 @@ holds at each level.
 
 ### The checks
 
-CI runs on every pull request ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Run the
-quick checks yourself first; [How we work: the gates](https://paimonsoror.github.io/telltaledns/dev-gates.html) explains every job.
+CI runs on every pull request ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Run the checks
+your branch needs first ([Narrow checks while you work](#narrow-checks-while-you-work));
+[How we work: the gates](https://paimonsoror.github.io/telltaledns/dev-gates.html) explains every job. The main ones:
 
 ```sh
 # Rust, from the repository root (make check runs all four)
@@ -85,8 +86,8 @@ The project turns on clippy's pedantic lints, and CI fails on any warning. A few
 - **Performance comes first.** Don't add allocation, locking, or I/O to the query path
   ([`spec/02-architecture.md` §3](spec/02-architecture.md#3-threading-and-io-model)) without a
   benchmark that shows it stays within budget. If you change `telltale-proto`, `telltale-net`,
-  `telltale-cache`, `telltale-filter`, `telltale-policy`, or `telltale-telemetry`, run
-  `make bench-smoke` (it needs `dnsperf` and Python 3.10 or later) on `main` and on your branch, on
+  `telltale-cache`, `telltale-filter`, `telltale-policy`, `telltale-telemetry`, or
+  `telltale-upstream`, run `make bench-smoke` (it needs `dnsperf` and Python 3.10 or later) on `main` and on your branch, on
   the same machine. Each run writes a file under `bench/results/`; compare the two with
   `python3 bench/bench.py compare base.json new.json` and put the result in the pull request. CI
   runs the benchmark too, but hosted runners are too noisy to judge speed. See
@@ -98,6 +99,40 @@ The project turns on clippy's pedantic lints, and CI fails on any warning. A few
   configuration schema, and the requirements trace. Change the source and regenerate;
   [the gates page](https://paimonsoror.github.io/telltaledns/dev-gates.html#generated) lists the
   commands.
+
+### Narrow checks while you work
+
+**For your branch, run what `make gate-for` requires; you do not need the full gate. Your pull request
+is always checked in full by CI, and the maintainer runs the full gate on the integration tree before any
+change is pushed to `main` and always before a release** (ADR-315). From the repository root:
+
+```sh
+make gate-t0       # 10 to 20 seconds on a laptop with warm caches, no compile: formatting, the lock file, generated files, docs index, site, trace, the map's tests
+make gate-for      # what your diff against origin/main needs, and why (ARGS="--json" or "--emit-script" for scripts)
+make gate-fast     # the cheap checks, then clippy, the UI's i18n check and the source-scan guards: it COMPILES, so run it on a build machine
+```
+
+All three fail safe: no Python 3.11 or newer, an empty step list or a step skipped because its program is
+not installed is a non-zero exit, not a quiet pass, and `make gate-for` also fails on an empty diff. An
+accepted skip (`GATE_ALLOW_SKIP=1`) and a dry run say so on the last line.
+
+`make gate-for` reads the files you changed (committed since `origin/main`, plus your working tree),
+adds the crates that depend on the ones you touched, the Rust tests that read a file outside their
+crate (a docs page, a preset), and the end-to-end scripts for the area, and prints the required steps,
+the advisory ones and the rule that chose each. The map is `tools/gate/map.toml`; `python3 -I
+tools/gate/test_gate_for.py` (also part of `python3 site/build.py --selftest`) fails when it stops
+describing the repository, so a new crate or directory must be added to it.
+
+Some changes are always the full set: `Cargo.toml` or `Cargo.lock`, the source of a hot-path crate
+or of `telltale-proto`, more than three crates, `AGENTS.md`, the `Makefile`, `tools/gate/`, `.github/`,
+the release tooling, and any path the map does not know (`gate-for` says `PLAN: FULL GATE` and why, and a
+full plan holds every step of the narrow one too).
+A narrow run can miss what the map does not connect: behaviour across crates, a feature that builds
+alone but not in the whole workspace, a test that fails only under load or on arm64, the real identity
+providers, kind and k3d, the image and its size. CI or the integration gate finds it then, at the price of
+a fix and a second full gate. The narrow checks stand in for the full gate in your branch only, never at
+integration, in CI or before a release. A security fix goes one level above its area
+(`make gate-for ARGS=--security`).
 
 ### Write it yourself
 

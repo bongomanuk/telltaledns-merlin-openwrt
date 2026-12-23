@@ -11,17 +11,17 @@ use super::*;
 use crate::managed::{Forward, RecordValue};
 
 /// A typed entry from JSON, as the API stored it.
-fn t<T: DeserializeOwned>(v: serde_json::Value) -> T {
+pub(super) fn t<T: DeserializeOwned>(v: serde_json::Value) -> T {
     serde_json::from_value(v).unwrap()
 }
 
 /// A moment well inside the fixture's dates: after `2020`, before `2099`.
-const NOW: i64 = 1_800_000_000;
+pub(super) const NOW: i64 = 1_800_000_000;
 const EXPIRED: &str = "2020-01-01T00:00:00Z";
 const FUTURE: &str = "2099-01-01T00:00:00Z";
 
 /// What the config files define on the node the fixture is read on.
-fn base() -> Config {
+pub(super) fn base() -> Config {
     let mut c = Config::default();
     c.upstream
         .push(t(json!({"name": "file-up", "url": "udp://1.1.1.1"})));
@@ -51,7 +51,7 @@ fn base() -> Config {
     c
 }
 
-fn set<T>(name: &str, v: serde_json::Value) -> (String, Ovr<T>)
+pub(super) fn set<T>(name: &str, v: serde_json::Value) -> (String, Ovr<T>)
 where
     T: DeserializeOwned,
 {
@@ -69,7 +69,7 @@ fn records(name: &str, rows: &[(&str, &str, Option<u32>)]) -> (String, Ovr<Vec<R
 /// Everything the UI of a node might have stored, each case the export must handle once. The
 /// credentials are the strings that start with `SECRET`.
 #[allow(clippy::too_many_lines)] // one entry for each case, in the order of the file
-fn stored() -> Entries {
+pub(super) fn stored() -> Entries {
     let mut e = Entries::default();
     // Entered out of name order on purpose.
     e.upstreams.push(set(
@@ -196,7 +196,7 @@ fn stored() -> Entries {
     e
 }
 
-fn input<'a>(entries: &'a Entries, base: &'a Config, kinds: &'a [Kind]) -> Input<'a> {
+pub(super) fn input<'a>(entries: &'a Entries, base: &'a Config, kinds: &'a [Kind]) -> Input<'a> {
     Input {
         entries,
         base,

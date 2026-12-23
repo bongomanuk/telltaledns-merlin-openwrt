@@ -17,6 +17,7 @@ mod cache_sizing;
 mod checks;
 mod client_ids;
 mod cluster;
+mod config_drift;
 mod ctl;
 mod datadir;
 mod devices;

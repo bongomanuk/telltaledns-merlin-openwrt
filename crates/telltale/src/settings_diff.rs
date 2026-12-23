@@ -703,8 +703,16 @@ fn stored_rows(e: &Entries) -> Vec<Stored> {
 }
 
 /// What a stored row of the kinds that carry a definition is compared with.
-#[allow(clippy::too_many_lines)] // one pass over every kind of row, in the order the answer lists them
+#[allow(dead_code)] // the tests and other readers of the comparison; the backend lists every row (`build_with`)
 pub(crate) fn build(i: &Input<'_>) -> Diff {
+    build_with(i, MAX_ROWS)
+}
+
+/// [`build`] listing at most `max_rows` rows (the counts are complete either way). The settings
+/// export of what differs (ADR-313) asks for every row: a row left out of the list would be an
+/// entry left out of a file that is meant to be complete.
+#[allow(clippy::too_many_lines)] // one pass over every kind of row, in the order the answer lists them
+pub(crate) fn build_with(i: &Input<'_>, max_rows: usize) -> Diff {
     let stored = stored_rows(i.entries);
     let listed = |kind: &str| {
         i.kinds.contains(&kind) && (i.admin || !ADMIN_ONLY_ENTRY_KINDS.contains(&kind))
@@ -774,10 +782,10 @@ pub(crate) fn build(i: &Input<'_>) -> Diff {
             .or_default() += 1;
     }
     // Differences first when the list is cut, then the equal rows; the order of kinds is kept.
-    if all.len() > MAX_ROWS {
+    if all.len() > max_rows {
         out.truncated = true;
         let mut keep = vec![false; all.len()];
-        let mut room = MAX_ROWS;
+        let mut room = max_rows;
         for equal in [false, true] {
             for (n, r) in all.iter().enumerate() {
                 if room > 0

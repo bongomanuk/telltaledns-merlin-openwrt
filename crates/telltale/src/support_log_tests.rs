@@ -11,7 +11,7 @@ use tracing_subscriber::layer::SubscriberExt as _;
 fn with_log<R>(log: &Arc<SupportLog>, f: impl FnOnce() -> R) -> R {
     let sub = tracing_subscriber::registry()
         .with(SupportLayer(Arc::clone(log)).with_filter(filter(LevelFilter::OFF)));
-    tracing::subscriber::with_default(sub, f)
+    crate::test_log::with_default(sub, f)
 }
 
 #[test]

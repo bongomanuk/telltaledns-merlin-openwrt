@@ -2655,3 +2655,28 @@ async fn api_014_the_cost_of_reference_notes_grows_with_the_file() {
     assert_eq!(e.warnings.len(), 8_000);
     about_in_proportion("a group's references beside many lists", small, large);
 }
+
+/// REQ: API-014, OPS-005 (ADR-313) — a file of what differs from the config files is for pasting
+/// into one, not for importing: the node refuses it whole, whether it is a preview or an apply, and
+/// stores nothing.
+#[tokio::test]
+async fn api_014_import_refuses_a_file_of_what_differs() {
+    let n = Node::standalone(OWN);
+    let differing = file("differing = true\n\n[[group]]\nname = \"g\"\n");
+    for apply in [false, true] {
+        let e = n.import(&differing, &[], apply, Some(0)).await.unwrap_err();
+        assert_eq!(e.code, Code::InvalidParameter, "{e:?}");
+        assert!(
+            e.detail.contains("differing") && e.detail.contains("not a settings file to import"),
+            "{}",
+            e.detail
+        );
+    }
+    assert_eq!(n.rows(), Vec::new());
+    // The same file without the mark is imported.
+    let out = n
+        .import(&file("[[group]]\nname = \"g\"\n"), &[], false, None)
+        .await
+        .unwrap();
+    assert_eq!(out.summary["add"], 1);
+}

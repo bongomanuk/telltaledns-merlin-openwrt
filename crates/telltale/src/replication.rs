@@ -2873,7 +2873,7 @@ mod tests {
         applied(4_205);
         let seen = Logged::default();
         let sub = tracing_subscriber::registry().with(seen.clone());
-        tracing::subscriber::with_default(sub, || {
+        crate::test_log::with_default(sub, || {
             // Two reloads on that version, then one on the next.
             let c = effective(&file);
             assert!(c.record.is_empty(), "the cluster's version is in effect");

@@ -77,6 +77,7 @@ Main metrics:
 | `telltale_doh_forwarded_refused_total{reason}` | `doh` listeners with `plain_http`, `trusted_proxies`, or `x_forwarded_for` ([Behind a reverse proxy](encrypted-dns-and-upstreams.md#behind-a-reverse-proxy)): connections from an address `trusted_proxies` doesn't list, closed at accept (`reason` = `unlisted_peer`), and PROXY headers or `X-Forwarded-For` headers that name no usable client, refused (`no_client_address`); the log line names the same `reason` and the `kind`; the dashboard's "DoH refusals behind proxies" panel |
 | `telltale_resident_memory_bytes`, `telltale_uptime_seconds`, `telltale_build_info` | process |
 | `telltale_config_seq`, `telltale_annotations_total{kind}`, `telltale_annotation_write_failures_total` | the configuration sequence this node applied; [change markers](#change-markers) written, and those that couldn't be |
+| `telltale_config_file_differences{kind,state}`, `telltale_config_file_compared` | how many of the settings saved from the web UI or API differ from your config files, by `kind` (`client`, `list`, `upstream`, ...) and `state` (`added`, `override`, `hidden`, `stale_hidden`, `shadowed`; `same` is not a difference), and whether the node compared at all (see [Saved settings that differ from the files](#saved-settings-that-differ-from-the-files)) |
 | `telltale_rollup_errors_total{op}` | errors of the history store (`rollups.db`) since start: `open` (it couldn't be opened, so only the last 48 hours in memory are kept), `write` (a minute flush failed, or a slot's set of distinct clients couldn't be stored or purged), `read` (a read for a chart or the API failed, or an hour or API read couldn't read the distinct-clients table). Three failed flushes in a row, a failed read in the last 5 minutes, or a store that couldn't be opened make the health reason `history_unavailable` ([Health](web-ui-api-and-agents.md#health)); a distinct-clients set that couldn't be stored, read, or purged is counted and logged at most once a minute, but never fails the flush and doesn't make history unavailable: the minutes, hours and days are kept. DNS doesn't depend on it |
 | `telltale_client_set_errors_total{kind}` | distinct-clients set errors since start, by `kind`: `damaged` (reads of damaged rows skipped as unreadable when reading `client_set`) or `refused` (closed-slot sets rejected by the store on write); each also logs a warning at most once a minute and never affects DNS |
 | `telltale_peer_client_set_invalid_total{node}` | distinct-clients sets received from cluster peers in overview parts that failed validation since start, by peer `node`; treated as lower bounds, logged once per peer, and never affects DNS |
@@ -110,6 +111,38 @@ groups:
           summary: "{{ $labels.instance }}: a backup upstream answered for group {{ $labels.group }} in the last 15 minutes"
 ```
 The first rule fires for a node that stays on its backups; the second also for a member that keeps being benched and closed again. The gauge is also 1 while the backups are benched too (nothing in the group answers), so the first rule fires then as well; the alert kinds `group_on_backup` and `upstream_group_down` ([Groups on their backups](#groups-on-their-backups)) tell the two apart.
+
+### Saved settings that differ from the files
+A node takes its settings from your config files and from what you saved in the web UI or through the API. `telltale ctl config-diff` (and `GET /api/v1/settings/diff`) compares the two when you ask; two gauges let Prometheus watch it:
+
+| Metric | Meaning |
+|---|---|
+| `telltale_config_file_differences{kind,state}` | the number of saved settings of that `kind` in that `state` against the files. Only series that are not zero exist, so when `telltale_config_file_compared` is 1, no series means no difference (without that, no series can also mean the node has none of the two gauges, see "Where it exists"). `added`: the files have no entry of that name (normal on a node you run from the web UI). `override`: it replaces a file's entry and differs from it. `hidden`: it hides a file's entry (deliberate). `stale_hidden`: it hides an entry the files no longer have. `shadowed`: the files' entry wins, so the saved one has no effect (remove it). A setting equal to the file's is not counted. |
+| `telltale_config_file_compared` | 1 when the node compared. 0 when it applies none of its saved settings (so no count would say what runs): the files could not be read at start-up, the saved settings were refused at the last reload (Health says `stored_settings_not_applied`), the node is a primary that serves a pinned cluster version, or its configuration comes from Git; also 0 if the comparison itself failed (the settings database could not be read, or it holds a saved row this node cannot decode, which `telltale ctl config-diff` lists as `undecodable`; the log has one line per failed comparison, naming no entry, and says it again at debug level when the reason has not changed). While it is 0 no counts are shown at all: one saved row this node cannot decode hides the counts of all the others too, until you remove or fix it. |
+
+- **Files the node holds.** The gauges compare with the files as the node last loaded them, at start-up or on a reload. A file you edited and have not reloaded is not in them; `telltale ctl config-diff` reads the files again and says `reloadPending`. After you reload (`kill -HUP` or a restart), the gauge follows within about two scrapes. A reload that fails (the node keeps running its previous configuration) leaves the previous answer in place; the comparison is made again after five minutes at the latest, and then counts the rows saved by then, which the node may not be running yet.
+- **A scrape reads no file and no database.** The comparison is made on a background thread, never while Prometheus waits. It starts at the first scrape after the node reloaded (or after five minutes, whatever happened), that scrape still serves the previous answer, and the next one serves the new one; nothing is served until the first comparison has ended (the first scrape after start-up starts it). Only one comparison runs at a time. It has nothing to do with answering DNS.
+- **Where it exists.** On a standalone node and on a cluster's primary, including one promoted from a replica (it compares with the files plus the cluster version it builds on; for the moments between the promotion and the reload that follows, it compares with the files alone). A replica, an emergency primary (the node elected while no Git-managed node can be primary, which publishes no new configuration) and a witness have no series at all, not a 0: they use the primary's settings. During a failover no instance has the series for a while, and it moves to the new primary: alert on conditions that exist (`telltale_config_file_compared == 0`, `telltale_config_file_differences{...} > 0`) with a `for:` longer than a failover, not on `absent()` of the series.
+- **Other places the series appear.** The OTLP metrics export and the support package's metrics text carry the same two gauges, because they use the same metrics page (counts only, as above).
+- **What it shows.** Counts and kind names, never a name or a value. The kinds only an administrator reads (`access`, `agents`, `updates`, `probe`, `drill`, `clients_settings`, `telemetry_sink`) are not counted, because the plain metrics listener has no sign-in; `config-diff` lists them for an administrator.
+- **No default alert.** The chart's alerts (the ones behind `prometheusRule.enabled`) include none for this: `added` is how a node run from the web UI normally looks, and `hidden` is deliberate. A later, separately switched-off chart option may add one `info` alert for `override` and `shadowed`; it is not there yet. If you keep your settings in files and want to hear about a saved setting that replaces one or has no effect:
+```yaml
+groups:
+  - name: telltale-config-files
+    rules:
+      - alert: TelltaleDNSSavedSettingsDifferFromFiles
+        expr: sum by (instance) (telltale_config_file_differences{state=~"override|shadowed"}) > 0
+        for: 15m
+        labels: {severity: info}
+        annotations:
+          summary: "{{ $labels.instance }}: saved settings replace or are ignored by your config files (run telltale ctl config-diff)"
+      - alert: TelltaleDNSSavedSettingsNotApplied
+        expr: telltale_config_file_compared == 0
+        for: 15m
+        labels: {severity: info}
+        annotations:
+          summary: "{{ $labels.instance }}: this node applies none of its saved settings, so it cannot compare them with the files"
+```
 
 ### Service health page
 **Monitor → Health** answers "is the service working, and if not, what and since when?" on one page, in about ten seconds. It reads the [Service health overview](web-ui-api-and-agents.md#service-health-overview) of the node you are signed in to (the whole cluster, with every node's part), puts no health model of its own on top of it, and links to the page that is for looking into each part. `#/health?range=1h`, `6h` (the default), `24h` or `7d` sets the range.

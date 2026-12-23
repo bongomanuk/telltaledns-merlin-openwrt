@@ -560,6 +560,43 @@ format = 1
             kinds,
             exported: BTreeMap::from([("client".to_owned(), 2), ("record".to_owned(), 1)]),
             left_out: BTreeMap::from([("file".to_owned(), 1)]),
+            differing: false,
+            overrides: 0,
+        })
+    }
+    /// REQ: API-014, OPS-005 (ADR-313) — what the route passes on for `differing=true`: the kinds, as
+    /// one line the tests read back (a different one from the plain export's, so a test can tell which
+    /// the route called), and a canned answer whose header says `differing = true`.
+    fn settings_export_differing(
+        &self,
+        kinds: &[String],
+    ) -> Result<crate::model::SettingsExport, Problem> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(format!("settings_export_differing {}", kinds.join("|")));
+        if kinds.iter().any(|k| k == "bad") {
+            return Err(Problem::invalid("`bad` isn't a kind of setting"));
+        }
+        if kinds.iter().any(|k| k == "replica") {
+            return Err(Problem::new(
+                crate::problem::Code::Conflict,
+                "this node is a cluster replica",
+            )
+            .hint("export what differs on the primary"));
+        }
+        Ok(crate::model::SettingsExport {
+            text: "# fake differing file
+[telltale_settings]
+format = 1
+differing = true
+"
+            .into(),
+            kinds: vec!["list".to_owned()],
+            exported: BTreeMap::from([("list".to_owned(), 2)]),
+            left_out: BTreeMap::from([("shadowed".to_owned(), 1)]),
+            differing: true,
+            overrides: 1,
         })
     }
     /// REQ: OPS-005, API-014 — what the comparison route passes on (the kinds and whether the caller
@@ -7706,6 +7743,132 @@ async fn api_014_export_is_audited_with_counts_and_passes_kinds_and_refusals_thr
     let many = vec!["client"; 40].join(",");
     let (s, _, _) = text_get(&app, &format!("{url}?kinds={many}"), &app.bearer).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+/// REQ: API-014, OPS-005 (ADR-313) — `differing=true` asks for the export of what differs from the
+/// config files: it reaches the backend as its own call (never the plain export), keeps the roles and
+/// the group restriction of the export, is named in the attachment's file name and in the audit entry
+/// (counts, never the file), and what the backend refuses is the answer.
+#[tokio::test]
+async fn api_014_export_differing_is_its_own_call_with_the_exports_gates() {
+    let (app, fake) = app();
+    let url = "/api/v1/settings/export?differing=true";
+    let viewer = user_bearer(&app, "vic", auth::Role::Viewer, "read");
+    let (s, _, body) = text_get(&app, url, &viewer).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    let analytics = agent_token(&app, "a-analytics", &["analytics:read"]).await;
+    let (s, _, _) = text_get(&app, url, &analytics).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(
+        fake.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|l| !l.starts_with("settings_export")),
+        "a refused request never reaches the backend"
+    );
+    let operator = user_bearer(&app, "olga", auth::Role::Operator, "write");
+    let (s, h, body) = text_get(&app, &format!("{url}&kinds=list,%20rule"), &operator).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(body.contains("differing = true"), "{body}");
+    assert_eq!(
+        fake.seen.lock().unwrap().last().map(String::as_str),
+        Some("settings_export_differing list|rule")
+    );
+    let disposition = h
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        disposition.starts_with("attachment; filename=\"telltale-settings-differing-2026-"),
+        "{disposition}"
+    );
+    assert_eq!(
+        h.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    // `differing=false` is the plain export.
+    let (s, _, body) = text_get(&app, "/api/v1/settings/export?differing=false", &app.bearer).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(
+        fake.seen.lock().unwrap().last().map(String::as_str),
+        Some("settings_export ")
+    );
+    // The audit entry says what it was, in counts.
+    let rows = app
+        .auth
+        .state()
+        .audit_page(None, 10, Some("settings.export"), None)
+        .unwrap();
+    let row = rows
+        .iter()
+        .find(|r| r.detail.contains("\"differing\":true"))
+        .unwrap_or_else(|| panic!("{rows:?}"));
+    let detail: serde_json::Value = serde_json::from_str(&row.detail).unwrap();
+    assert_eq!(detail["overrides"], 1, "{detail}");
+    assert_eq!(detail["leftOut"]["shadowed"], 1, "{detail}");
+    assert!(rows.iter().all(|r| !r.detail.contains("fake differing")));
+    // What the backend refuses is the answer, and is not audited as an export.
+    let before = rows.len();
+    let (s, _, body) = text_get(&app, &format!("{url}&kinds=bad"), &app.bearer).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    let (s, _, body) = text_get(&app, &format!("{url}&kinds=replica"), &app.bearer).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    let after = app
+        .auth
+        .state()
+        .audit_page(None, 10, Some("settings.export"), None)
+        .unwrap();
+    assert_eq!(after.len(), before);
+    // A group-restricted token is refused here as it is for the plain export.
+    let body = serde_json::json!({"name": "kids-helper", "kind": "agent", "group": "kids",
+        "scopes": ["config:read", "config:write:clients"]});
+    let (s, _, v) = send(&app, app.signed_in("POST", "/api/v1/tokens", body)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let restricted = v["token"].as_str().unwrap().to_owned();
+    let calls = fake.seen.lock().unwrap().len();
+    let (s, _, v) = text_get(&app, url, &restricted).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(fake.seen.lock().unwrap().len(), calls);
+}
+
+/// REQ: API-014, OPS-005, NFR-005 (ADR-313) — the export of what differs takes the comparison's one
+/// place on the node (it reads the files and every stored row): while another holds it the answer is
+/// `503` with `Retry-After` and the backend is not called; the plain export does not wait for it; the
+/// place is given back afterwards.
+#[tokio::test]
+async fn api_014_export_differing_runs_one_at_a_time_with_the_comparison() {
+    let (app, fake) = app();
+    let url = "/api/v1/settings/export?differing=true";
+    let held = app
+        .auth
+        .write_gate()
+        .take_diff_slot()
+        .expect("the place is free");
+    let (s, headers, body) = text_get(&app, url, &app.bearer).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(headers.contains_key("retry-after"), "{headers:?}");
+    assert!(
+        fake.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|l| !l.starts_with("settings_export_differing")),
+        "not passed on"
+    );
+    // The plain export is not held back by it.
+    let (s, _, body) = text_get(&app, "/api/v1/settings/export", &app.bearer).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    drop(held);
+    let (s, _, body) = text_get(&app, url, &app.bearer).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while app.auth.write_gate().take_diff_slot().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the place is given back");
 }
 
 /// A POST of `text` as `bearer` to the import route (`query` is the part after `?`).

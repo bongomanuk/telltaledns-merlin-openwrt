@@ -4913,6 +4913,11 @@ pub struct SettingsExport {
     /// Entries left out, per reason (`file`, `path`, `expired`, `node_only`, `plugin`, `hidden`,
     /// `invalid`).
     pub left_out: BTreeMap<String, u32>,
+    /// REQ: API-014, OPS-005 (ADR-313) — whether this is the export of what differs from the config
+    /// files (the audit entry says so).
+    pub differing: bool,
+    /// For that export: how many of its entries replace an entry of a config file.
+    pub overrides: u32,
 }
 
 /// REQ: OPS-005, API-014 (ADR-287) — one stored setting compared with the config files, by kind and

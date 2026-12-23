@@ -107,6 +107,9 @@ Moved to [Installing and operating](running/install-and-operate.md#exporting-set
 ### Comparing the saved settings with the config files
 Moved to [Installing and operating](running/install-and-operate.md#comparing-the-saved-settings-with-the-config-files).
 
+### Carrying what differs into the config files
+Moved to [Installing and operating](running/install-and-operate.md#carrying-what-differs-into-the-config-files).
+
 ### Importing settings
 Moved to [Installing and operating](running/install-and-operate.md#importing-settings).
 <!-- stubs:end Backups and moving to a new machine -->
@@ -400,6 +403,9 @@ Moved to [Changing things safely](running/safe-changes.md#pinning-the-cluster-to
 <!-- stubs:begin Monitoring -->
 ## Monitoring
 Moved to [Monitoring and alerts](running/monitoring.md#monitoring).
+
+### Saved settings that differ from the files
+Moved to [Monitoring and alerts](running/monitoring.md#saved-settings-that-differ-from-the-files).
 
 ### Service health page
 Moved to [Monitoring and alerts](running/monitoring.md#service-health-page).

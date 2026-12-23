@@ -34,6 +34,17 @@ does, what to check, and what to do when a step fails. Decision record: ADR-097.
    for people upgrading (highlights, anything to do when upgrading, known issues). GitHub
    appends its generated changelog below it. Commit and push; wait for CI to pass on that
    commit.
+
+   Then run the full gate on that commit (`AGENTS.md` rule 10):
+   `make gate-release-script > /tmp/gate.sh && bash /tmp/gate.sh` (saved first, because a pipe hides
+   a failed `make`). The script runs every step a script can run, whether or not anything differs
+   from `origin/main`; the steps marked manual (the size proxy first) are printed for a person and
+   do not change the exit status, so do them too. It **accepts no skipped step**:
+   `GATE_ALLOW_SKIP`, `GATE_ALLOW_NO_GIT` and `GATE_FOR_ACCEPT_OVERRIDE` have no effect on it. (A
+   check that a test script leaves out by itself, inside a step, is not seen.) It needs every program
+   a step names, and a git checkout with history (not a depth-1 clone): in a copy without `.git` it
+   always ends non-zero. (For any other full gate, such as the integration tree's,
+   `GATE_ALLOW_NO_GIT=1` accepts the checks a copy without `.git` cannot run.)
 2. **Run the workflow:** GitHub → Actions → **release** → Run workflow, version `X.Y.Z`
    (`next` is optional; the default is `X.Y+1.0`).
 3. **Watch two runs:**
@@ -79,7 +90,9 @@ the same multi-arch image (amd64, arm64, arm/v7); chart `X.Y.Z` has appVersion `
 - **Preflight fails:** nothing was published. Fix what it names (often: CI hasn't finished,
   or the notes file is missing) and run the workflow again.
 - **The tag's image run fails** (a flaky test, a registry hiccup): re-run the failed jobs on
-  that run. Nothing is re-tagged.
+  that run. Nothing is re-tagged. The chart push already tries again by itself when ghcr.io
+  has not yet served the manifest it just stored (`failed to perform "Tag" ... not found`;
+  `.github/scripts/helm-push.sh`).
 - **The tag needs a code fix:** never move or reuse a published tag. Fix on `main`, set the
   version to the patch release (`deploy/release/bump.sh X.Y.Z+1`, commit, push, wait for CI),
   write `notes/vX.Y.Z+1.md`, and release `X.Y.Z+1`. The workflow moves `main` on again.

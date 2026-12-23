@@ -1346,7 +1346,7 @@ async fn shared_router_on(
     }
     n.src.config.store(Arc::new(cfg));
     let seen = super::local_access_tests::Seen::default();
-    let _log = tracing::subscriber::set_default(seen.subscriber());
+    let _log = crate::test_log::set_default(seen.subscriber());
     let (stop, task) = poll(&n);
     wait_until("the router with its key in the folder polled", 20, || {
         fake.sites().iter().any(|s| s == "mounted")
@@ -1949,7 +1949,7 @@ async fn api_002_a_stale_override_with_a_mounted_key_is_left_out_of_the_shared_c
     // The node that applies the stored entries says why, once.
     let seen = super::local_access_tests::Seen::default();
     {
-        let _log = tracing::subscriber::set_default(seen.subscriber());
+        let _log = crate::test_log::set_default(seen.subscriber());
         let _ = crate::managed::effective(&file);
         let _ = crate::managed::effective(&file);
     }

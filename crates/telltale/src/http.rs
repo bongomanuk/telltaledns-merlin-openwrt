@@ -85,6 +85,9 @@ pub(crate) struct Sources {
     /// `stored_settings_not_applied`). Set and cleared by the load and the reload of the running node
     /// only ([`Sources::set_running_checked`]): a read of the pin's diff never touches it.
     pub(crate) stored_refused: ArcSwapOption<crate::managed::Refused>,
+    /// REQ: OBS-005, OPS-005 (ADR-311) — the cached comparison of the saved settings with the files, for
+    /// the gauge `telltale_config_file_differences`.
+    pub(crate) drift: Arc<crate::config_drift::Drift>,
     /// The config files' paths, for backups (ADR-063).
     pub(crate) config_files: Vec<std::path::PathBuf>,
     /// Update status from the signed release index (ADR-046).
@@ -905,6 +908,8 @@ pub(crate) fn render(src: &Sources) -> String {
     render_upstreams(&mut w, &state.router);
     render_upstream_quality(&mut w, &src.pipeline.quality, &state.router);
     render_exported(&mut w, src);
+    // REQ: OBS-005, OPS-005 (ADR-311) — saved settings that differ from the config files.
+    crate::config_drift::render(&mut w, src);
     if let Some(l) = src.lists.load_full() {
         render_lists(&mut w, &l.fetcher, &src.config.load());
         render_filter(&mut w, &l);

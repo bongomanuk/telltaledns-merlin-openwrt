@@ -902,6 +902,9 @@ pub(crate) struct Kube {
     /// Pull rounds started: the tests count them, to check the cadence through `run`.
     #[cfg(test)]
     pulls: AtomicU64,
+    /// A test's own registry of names, instead of the process's (see [`Kube::names_registry`]).
+    #[cfg(test)]
+    registry: std::sync::OnceLock<&'static telltale_policy::ClusterNames>,
     /// REQ: DNS-023 — what the Gateway API reader counts (empty while it is off).
     pub(crate) gateway: Mutex<gateway::Stats>,
     /// REQ: DNS-023 — the names of the zones in use, in their wire form (`None` until the first
@@ -921,6 +924,24 @@ impl Kube {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// REQ: DNS-023 — the registry this node's names go into: the process's own. A table
+    /// replaces every name the registry holds, so a test, which shares its process with other
+    /// tests' nodes, gives its node one of its own.
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "a test's node holds a registry of its own"
+        )
+    )]
+    fn names_registry(&self) -> &'static telltale_policy::ClusterNames {
+        #[cfg(test)]
+        if let Some(own) = self.registry.get() {
+            return own;
+        }
+        telltale_policy::cluster_names()
     }
 
     fn update(&self, f: impl FnOnce(&mut State)) {
@@ -2004,7 +2025,7 @@ fn apply_saved_names(cfg: &telltale_config::Config, kube: &Kube, saved: Option<&
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone_from(&w.names);
-        telltale_policy::cluster_names().set(tables, true);
+        kube.names_registry().set(tables, true);
         return true;
     }
     false
@@ -2037,7 +2058,7 @@ fn receive(src: &crate::http::Sources, body: &[u8]) -> Result<Vec<u8>, String> {
     if let Some(tables) = tables {
         // The wire form first, then the zones, then the table's time (as the watcher does).
         *kube.names.lock().unwrap_or_else(PoisonError::into_inner) = names;
-        telltale_policy::cluster_names().set(tables, true);
+        kube.names_registry().set(tables, true);
     }
     kube.table_s.store(built_s, Ordering::Relaxed);
     kube.sync_ok.fetch_add(1, Ordering::Relaxed);
@@ -2349,7 +2370,7 @@ pub(crate) async fn run(
                     // answer from their own records (and are not ready).
                     *kube.gateway.lock().unwrap_or_else(PoisonError::into_inner) =
                         gateway::Stats::default();
-                    telltale_policy::cluster_names().clear();
+                    kube.names_registry().clear();
                 }
                 Role::Peer => {
                     info!(

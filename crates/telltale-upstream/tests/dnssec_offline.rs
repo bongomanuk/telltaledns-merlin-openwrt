@@ -365,6 +365,9 @@ mod tampering {
     pub(super) const EXISTING_NAME_FIRST: usize = 23;
     /// `x.k3.z3.s.t. A` is answered with the target's address before the wildcard CNAME.
     pub(super) const TARGET_FIRST: usize = 24;
+    /// `a.z3.s.t. A`, a name `*.z3.s.t.` serves, is answered with the wildcard's address and
+    /// signature and no NSEC3 record.
+    pub(super) const STRIPPED_NSEC3_PROOF: usize = 25;
 }
 
 /// `name`'s NSEC3 hash with `t.`'s parameters.
@@ -1320,7 +1323,9 @@ fn hashed_answer(z: &Tld, m: &mut Message, qn: &Name, qt: RecordType) {
             }));
         }
         let next_closer = qn.trim_to(usize::from(apex.num_labels()) + 1);
-        add_once(m, z.hashed_covering(&next_closer));
+        if tamper != tampering::STRIPPED_NSEC3_PROOF {
+            add_once(m, z.hashed_covering(&next_closer));
+        }
         return;
     }
     m.add_authorities(z.hashed[&(apex, RecordType::SOA)].clone());
@@ -1574,6 +1579,24 @@ async fn setup_zone(
     Arc<Stats>,
     tempfile::TempDir,
 ) {
+    setup_zone_via(anchor, z, false).await
+}
+
+/// REQ: DNS-011, DNS-012, UPS-012 (ADR-312) — as [`setup_zone`], with the fake root behind the
+/// built-in recursor (`recursive://`) when `recursive`: the recursor's roots are the fake, asked
+/// for each name in full (no QNAME minimization: the fake answers every name itself, without
+/// referrals), so the validator sees what the recursor makes of the fake's answers.
+async fn setup_zone_via(
+    anchor: bool,
+    z: Arc<Zone>,
+    recursive: bool,
+) -> (
+    Validator,
+    Arc<Group>,
+    Arc<AtomicUsize>,
+    Arc<Stats>,
+    tempfile::TempDir,
+) {
     let asked = Arc::new(AtomicUsize::new(0));
     let addr = serve(Arc::clone(&z), Arc::clone(&asked)).await;
     let dir = tempfile::tempdir().unwrap();
@@ -1588,15 +1611,25 @@ async fn setup_zone(
     if anchor {
         v = v.with_anchors_file(Some(anchors.to_str().unwrap()));
     }
-    let ep = Endpoint::parse(&format!("udp://{addr}")).unwrap();
-    let up = Upstream::build(
-        1,
-        "root",
-        ep,
-        &UpstreamOptions::default(),
-        &TlsOptions::default(),
-    )
-    .unwrap();
+    let (ep, opts) = if recursive {
+        let opts = UpstreamOptions {
+            recursive: telltale_recursor::Settings {
+                qname_minimization: false,
+                roots: vec![addr.ip()],
+                port: addr.port(),
+                prime: false,
+                ..telltale_recursor::Settings::default()
+            },
+            ..UpstreamOptions::default()
+        };
+        (Endpoint::parse("recursive://").unwrap(), opts)
+    } else {
+        (
+            Endpoint::parse(&format!("udp://{addr}")).unwrap(),
+            UpstreamOptions::default(),
+        )
+    };
+    let up = Upstream::build(1, "root", ep, &opts, &TlsOptions::default()).unwrap();
     let group = Arc::new(Group::new(
         "default",
         vec![Arc::new(up)],
@@ -6859,4 +6892,108 @@ async fn dns_011_offline_a_servfail_with_an_soa_starts_no_proof() {
         (Verdict::Insecure, true, true),
         "validated, {questions} questions: nothing remembered"
     );
+}
+
+/// REQ: DNS-011, DNS-012, UPS-012 (ADR-312) — wildcard answers through the built-in recursor
+/// (`recursive://`) are secure, with AD, as through a forwarder: the recursor passes on the proof
+/// of a wildcard-expanded answer (the NSEC that shows the next closer name doesn't exist, or the
+/// zone's NSEC3 record covering it), which the validator above needs. Both kinds of zone
+/// (`any.w.s.t.`, `a.z3.s.t.`), two labels below the wildcard's parent, a wildcard's CNAME, and a
+/// CNAME to a wildcard's address (`wild.s.t.`).
+#[tokio::test]
+async fn dns_011_offline_recursive_upstream_wildcard_answers_are_secure() {
+    let budget = Duration::from_secs(5);
+    let names = [
+        "any.w.s.t",
+        "a.b.w.s.t",
+        "a.b.c.s.t",
+        "wild.s.t",
+        "a.z3.s.t",
+        "a.b.z3.s.t",
+    ];
+    let (mut got, mut want, mut forwarded) = (Vec::new(), Vec::new(), Vec::new());
+    for recursive in [false, true] {
+        let (v, g, _, stats, _dir) = setup_zone_via(true, Arc::new(zone()), recursive).await;
+        warm_tld(&v, &g).await;
+        for name in names {
+            let r = v
+                .resolve(&g, question(name, rtype::A), budget, true, false)
+                .await
+                .unwrap();
+            let one = (name, r.verdict, served(&r.bytes));
+            if recursive {
+                got.push(one);
+            } else {
+                forwarded.push(one);
+            }
+        }
+        if recursive {
+            assert_eq!(stats.bogus.load(Ordering::Relaxed), 0);
+        }
+    }
+    for (name, verdict, served) in &forwarded {
+        assert_eq!(*verdict, Verdict::Secure, "{name} A through a forwarder");
+        assert!(served.as_ref().is_some_and(|s| s.1 && !s.2.is_empty()));
+        want.push((*name, Verdict::Secure, served.clone()));
+    }
+    assert_eq!(got, want, "through the recursor as through a forwarder");
+}
+
+/// REQ: DNS-011, DNS-012, UPS-012 (ADR-312) — what the recursor passes on is only ever checked by
+/// the validator above, so a proof that isn't one stays bogus (EDE 6, over two questions, nothing
+/// counted secure or insecure) through the recursor too: a wildcard's answer without its NSEC or
+/// NSEC3 record, with another name's NSEC, or with an NSEC3 record that doesn't cover its next
+/// closer name; a forged address under the genuine proof; and the NSEC3 records of other zones (an
+/// unsigned zone's, and `t.`'s signed one), which the recursor leaves out.
+#[tokio::test]
+async fn dns_011_offline_recursive_upstream_wildcard_answers_without_a_proof_stay_bogus() {
+    let budget = Duration::from_secs(5);
+    let z = Arc::new(zone());
+    for (tamper, name, what) in [
+        (tampering::NO_WILDCARD_PROOF, "any.w.s.t", "no NSEC"),
+        (
+            tampering::OTHER_WILDCARD_PROOF,
+            "any.w.s.t",
+            "another name's NSEC",
+        ),
+        (tampering::FORGE_WILDCARD, "any.w.s.t", "a forged address"),
+        (
+            tampering::STRIPPED_NSEC3_PROOF,
+            "a.z3.s.t",
+            "no NSEC3 record",
+        ),
+        (
+            tampering::EXISTING_NAME_FIRST,
+            "x.h.z3.s.t",
+            "an NSEC3 record that doesn't cover the next closer name",
+        ),
+        (
+            tampering::UNSIGNED_ZONE_NSEC3_PROOF,
+            "own.w.s.t",
+            "an unsigned zone's NSEC3 record",
+        ),
+        (
+            tampering::OTHER_ZONE_NSEC3_PROOF,
+            "own.w.s.t",
+            "another zone's signed NSEC3 record",
+        ),
+    ] {
+        let (v, g, _, stats, _dir) = setup_zone_via(true, Arc::clone(&z), true).await;
+        warm_tld(&v, &g).await;
+        let secure = stats.secure.load(Ordering::Relaxed);
+        z.tld.tamper.store(tamper, Ordering::Relaxed);
+        for round in 1..=2 {
+            let r = v
+                .resolve(&g, question(name, rtype::A), budget, true, false)
+                .await;
+            assert_eq!(
+                r.map(|r| (r.verdict, r.ede)).ok(),
+                Some((Verdict::Bogus, telltale_proto::ede::DNSSEC_BOGUS)),
+                "{name} A, {what} (question {round})"
+            );
+        }
+        assert_eq!(stats.secure.load(Ordering::Relaxed), secure, "{what}");
+        assert_eq!(stats.insecure.load(Ordering::Relaxed), 0, "{what}");
+        z.tld.tamper.store(tampering::NONE, Ordering::Relaxed);
+    }
 }

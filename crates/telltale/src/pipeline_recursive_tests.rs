@@ -105,10 +105,17 @@ async fn pipeline() -> (Arc<Pipeline>, Arc<AtomicUsize>) {
         Some(out[..len].to_vec())
     })
     .await;
+    (pipeline_over(port, true), lame_hits)
+}
+
+/// A pipeline over one `recursive://` member in the default group whose root is 127.0.0.2 at
+/// `port`, with QNAME minimization as given.
+fn pipeline_over(port: u16, qname_minimization: bool) -> Arc<Pipeline> {
     let mut opts = UpstreamOptions::default();
     opts.recursive.roots = vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))];
     opts.recursive.port = port;
     opts.recursive.prime = false;
+    opts.recursive.qname_minimization = qname_minimization;
     // At least 250 ms: the recursor clamps a server's timeout between that and this.
     opts.recursive.server_timeout = Duration::from_millis(300);
     let member = Arc::new(
@@ -136,7 +143,7 @@ async fn pipeline() -> (Arc<Pipeline>, Arc<AtomicUsize>) {
         .load()
         .unwrap()
         .config;
-    let p = Pipeline::new(
+    Pipeline::new(
         Settings::default(),
         Arc::new(Cache::new(CachePolicy::default())),
         Arc::new(router),
@@ -144,8 +151,7 @@ async fn pipeline() -> (Arc<Pipeline>, Arc<AtomicUsize>) {
             clients: Arc::new(ClientTable::from_config(&cfg)),
             ..Policy::open()
         },
-    );
-    (p, lame_hits)
+    )
 }
 
 fn meta() -> RequestMeta {
@@ -264,4 +270,91 @@ async fn ups_006_a_lame_name_with_nothing_cached_is_servfail_with_ede_22_and_not
         "the name was looked up again"
     );
     assert_eq!(statuses(&p), vec![Status::ServFail, Status::ServFail]);
+}
+
+/// An A query for `name` with EDNS and DO.
+fn query_do(name: &str) -> Vec<u8> {
+    let mut buf = [0u8; 512];
+    let n = NameBuf::from_presentation(name).unwrap();
+    let mut edns = EdnsOut::new(1232);
+    edns.dnssec_ok = true;
+    let len = build_query(&mut buf, 7, &n, rtype::A, 1, true, Some(edns)).unwrap();
+    buf[..len].to_vec()
+}
+
+/// The NSEC3 owner of the proof the fake zone sends (a direct child of its signer, `example`).
+const PROOF_OWNER: &str = "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom.example";
+
+/// A root (and the only server) that answers every A question authoritatively as a signed
+/// wildcard would: `10.0.0.1` with a signature whose labels field (1) is below the owner's label
+/// count (2), and in the authority section an NSEC3 record and its signature (made up: the
+/// recursor reads none of the signature, the validator above would).
+fn wildcard_answer(query: &[u8]) -> Option<Vec<u8>> {
+    let mut name = NameBuf::default();
+    let end = telltale_proto::read_name_uncompressed(query, HEADER_LEN, &mut name).ok()?;
+    let mut out = query.get(..2)?.to_vec();
+    out.extend(0x8400u16.to_be_bytes()); // QR, AA, NOERROR
+    out.extend([0, 1, 0, 2, 0, 2, 0, 0]); // one question, two answers, two authority records
+    out.extend(query.get(HEADER_LEN..end + 4)?);
+    let mut rr = |owner: &[u8], t: u16, rdata: &[u8]| {
+        out.extend(owner);
+        out.extend(t.to_be_bytes());
+        out.extend(1u16.to_be_bytes());
+        out.extend(300u32.to_be_bytes());
+        out.extend(u16::try_from(rdata.len()).unwrap().to_be_bytes());
+        out.extend(rdata);
+    };
+    let sig = |covered: u16, labels: u8| {
+        let mut d = covered.to_be_bytes().to_vec();
+        d.extend([15, labels]); // algorithm, labels
+        d.extend(300u32.to_be_bytes());
+        d.extend(0xffff_ffffu32.to_be_bytes());
+        d.extend(0u32.to_be_bytes());
+        d.extend(1u16.to_be_bytes());
+        d.extend(wire("example"));
+        d.extend([0xab; 8]);
+        d
+    };
+    rr(name.as_wire(), rtype::A, &[10, 0, 0, 1]);
+    rr(name.as_wire(), rtype::RRSIG, &sig(rtype::A, 1));
+    rr(&wire(PROOF_OWNER), rtype::NSEC3, &[1, 0, 0, 0, 0, 1, 0xaa]);
+    rr(&wire(PROOF_OWNER), rtype::RRSIG, &sig(rtype::NSEC3, 2));
+    Some(out)
+}
+
+/// REQ: DNS-011, DNS-012, UPS-012, DNS-006 (ADR-312, review nit N6) — a wildcard-expanded answer
+/// that a DO client got through a `recursive://` member comes with the zone's proof (the NSEC3
+/// record and its signature, in the authority section), and the same question asked again is
+/// answered at once from the cache, with the same address and the same proof, without a second
+/// question to the zone's server: the proof the validator needs on a miss is not lost on a hit.
+/// (What this does not show: that the validator calls it secure. The offline signed zone of
+/// `telltale-upstream` is not reachable from the pipeline's tests and the pipeline here has
+/// `[dnssec] mode = "off"`; the verdict, and AD in the cached copy, are not asserted.)
+#[tokio::test]
+async fn dns_012_a_cached_wildcard_answer_keeps_its_proof() {
+    let (root, hits) = server(2, 0, wildcard_answer).await;
+    let p = pipeline_over(root.port(), false);
+    let req = query_do("www.example");
+
+    let (first, ready) = ask(&p, &req).await;
+    assert!(!ready, "a miss: the zone's server is asked");
+    let asked = hits.load(Ordering::Relaxed);
+    assert!(asked >= 1, "the zone's server was asked");
+    let has_proof = |m: &[u8]| {
+        let h = telltale_proto::Header::parse(m).unwrap();
+        (h.ancount, h.nscount, contains(m, &wire(PROOF_OWNER)))
+    };
+    assert!(contains(&first, &[10, 0, 0, 1]), "the address");
+    assert_eq!(has_proof(&first), (2, 2, true), "the proof came with it");
+
+    let (second, ready) = ask(&p, &req).await;
+    assert!(ready, "answered from the cache");
+    assert_eq!(
+        hits.load(Ordering::Relaxed),
+        asked,
+        "the zone's server was not asked again"
+    );
+    assert!(contains(&second, &[10, 0, 0, 1]), "the same address");
+    assert_eq!(has_proof(&second), (2, 2, true), "and the same proof");
+    assert_eq!(statuses(&p), vec![Status::Forwarded, Status::Cached]);
 }

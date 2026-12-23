@@ -581,7 +581,7 @@ match = ["fd00:0:0:5::/64", "id:fake-lab-1"]
         std::fs::write(path(tmp.path()), "{not json").unwrap();
         let seen = Warnings::default();
         let flag = AtomicBool::new(false);
-        let loads: Vec<bool> = tracing::subscriber::with_default(
+        let loads: Vec<bool> = crate::test_log::with_default(
             tracing_subscriber::registry().with(seen.clone()),
             || {
                 (0..3)

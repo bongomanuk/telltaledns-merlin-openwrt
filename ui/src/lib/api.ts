@@ -284,8 +284,9 @@ export const api = {
   supportMap: async (id: string) => (await callFile('GET', `/system/support-package/${encodeURIComponent(id)}/map`, undefined)).blob(),
   // REQ: API-014 (ADR-268, T47.3) — the settings file: export the kinds (the TOML as text and the name it is saved under),
   // and read one back: a preview (the dry run, the default), or with `version` (the preview's configVersion) the import.
-  settingsExport: async (kinds: string[]) => {
-    const res = await callFile('GET', `/settings/export${qs({ kinds: kinds.join(',') })}`, undefined);
+  // `differing` (ADR-313): what differs from the config files, for pasting into one; the caller checks the header says so.
+  settingsExport: async (kinds: string[], differing = false) => {
+    const res = await callFile('GET', `/settings/export${qs({ kinds: kinds.join(','), differing: differing || undefined })}`, undefined);
     const name = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') ?? '')?.[1] ?? 'telltale-settings.toml';
     return { text: await res.text(), name };
   },
