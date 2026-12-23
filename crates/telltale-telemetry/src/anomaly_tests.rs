@@ -2075,3 +2075,221 @@ fn obs_047_replay_is_deterministic_with_the_settings() {
     assert_ne!(a.findings(), run(true).findings());
     assert!(a.findings().iter().all(|f| f.kind == Kind::DomainVolume));
 }
+
+// ---- REQ: OBS-049 (ADR-318) — relearn (GitHub issue #251) ----
+
+const RL_DEV: u8 = 77;
+
+/// One hour of `n` queries from the device, evenly spread, over `names` domains used in turn.
+fn rl_hour(e: &mut Engine, hour: u64, n: u64, names: u64) {
+    for i in 0..n {
+        let ts = DAY0 + hour * 3600 + i * 3599 / n;
+        let name = format!("site{}.example", i % names);
+        e.observe(ts, ip(RL_DEV), &wire(&name));
+    }
+}
+
+/// Hours `from..to` at `n` queries over 40 domains: no domain reaches the domain-volume bar.
+fn rl_hours(e: &mut Engine, from: u64, to: u64, n: u64) {
+    for h in from..to {
+        rl_hour(e, h, n, 40);
+    }
+}
+
+/// Closes the hours before `hour` with one query in it.
+fn rl_close(e: &mut Engine, hour: u64) {
+    e.observe(DAY0 + hour * 3600, ip(RL_DEV), &wire("site0.example"));
+}
+
+/// The windows (hours since `DAY0`) of the findings of `kind`, from `from` on.
+fn rl_windows(e: &Engine, kind: Kind, from: u64) -> Vec<u64> {
+    e.findings()
+        .iter()
+        .filter(|f| f.kind == kind)
+        .map(|f| (f.window_start_s - DAY0) / 3600)
+        .filter(|h| *h >= from)
+        .collect()
+}
+
+/// A device with a week and a day at 40 queries an hour, then `level` for good, up to `until`.
+fn rl_stepped_up(level: u64, until: u64) -> Engine {
+    let mut e = Engine::new(Settings::default());
+    rl_hours(&mut e, 0, 8 * 24, 40);
+    rl_hours(&mut e, 8 * 24, until, level);
+    e
+}
+
+/// REQ: OBS-049 — the reported case: after a permanent step up every hour is reported for as long
+/// as it lasts, since a reported hour is not learned; a relearn ends it, and the new level is what
+/// the device is compared with afterwards.
+#[test]
+fn obs_049_a_permanent_step_is_reported_until_relearned() {
+    let change = 8 * 24;
+    let mut e = rl_stepped_up(1100, change + 10 * 24);
+    rl_close(&mut e, change + 10 * 24);
+    let stuck = rl_windows(&e, Kind::RateSpike, change);
+    assert_eq!(stuck.len(), 240, "every hour of ten days: nothing adapts");
+
+    let done = e.relearn(ip(RL_DEV), true).unwrap();
+    assert_eq!((done.hours, done.daily), (24, 1));
+    assert!(done.domains > 0);
+    let at = change + 10 * 24;
+    rl_hours(&mut e, at, at + 5 * 24, 1100);
+    rl_close(&mut e, at + 5 * 24);
+    assert_eq!(rl_windows(&e, Kind::RateSpike, at), Vec::<u64>::new());
+
+    // A rise above the new level is reported, against the new usual.
+    rl_hour(&mut e, at + 5 * 24, 4000, 40);
+    rl_close(&mut e, at + 5 * 24 + 1);
+    assert_eq!(rl_windows(&e, Kind::RateSpike, at), [at + 5 * 24]);
+    let f = e
+        .findings()
+        .iter()
+        .rfind(|f| f.kind == Kind::RateSpike)
+        .unwrap();
+    assert!((1050.0..1150.0).contains(&f.baseline), "{f:?}");
+}
+
+/// REQ: OBS-049 — the quiet time of `rate_spike`: each hour of the day is judged again after three
+/// samples, so for [`RELEARN_RATE_QUIET_HOURS`] hours nothing is reported, and then it is.
+#[test]
+fn obs_049_a_rate_spike_can_be_raised_again_after_three_days() {
+    assert_eq!(RELEARN_RATE_QUIET_HOURS, 72);
+    let at = 12 * 24;
+    let mut e = rl_stepped_up(40, at);
+    rl_close(&mut e, at);
+    e.relearn(ip(RL_DEV), true).unwrap();
+    rl_hours(&mut e, at, at + 71, 40);
+    let mut early = e.clone();
+    rl_hour(&mut early, at + 71, 4000, 40);
+    rl_close(&mut early, at + 72);
+    assert_eq!(rl_windows(&early, Kind::RateSpike, at), Vec::<u64>::new());
+    rl_hour(&mut e, at + 71, 40, 40);
+    rl_hour(&mut e, at + 72, 4000, 40);
+    rl_close(&mut e, at + 73);
+    assert_eq!(rl_windows(&e, Kind::RateSpike, at), [at + 72]);
+}
+
+/// REQ: OBS-049 — the quiet time of `domain_volume`: a pair is judged again after
+/// [`RELEARN_DOMAIN_QUIET_HOURS`] closed hours.
+#[test]
+fn obs_049_a_domain_volume_finding_can_be_raised_again_after_a_day() {
+    assert_eq!(RELEARN_DOMAIN_QUIET_HOURS, 24);
+    let mut e = Engine::new(Settings::default());
+    for h in 0..9 * 24 {
+        rl_hour(&mut e, h, 20, 1);
+    }
+    let change = 9 * 24;
+    for h in change..change + 48 {
+        rl_hour(&mut e, h, 1000, 1);
+    }
+    let at = change + 48;
+    rl_close(&mut e, at);
+    assert_eq!(rl_windows(&e, Kind::DomainVolume, change).len(), 48);
+    e.relearn(ip(RL_DEV), true).unwrap();
+    for h in at..at + 23 {
+        rl_hour(&mut e, h, 1000, 1);
+    }
+    let mut early = e.clone();
+    rl_hour(&mut early, at + 23, 5000, 1);
+    rl_close(&mut early, at + 24);
+    assert_eq!(
+        rl_windows(&early, Kind::DomainVolume, at),
+        Vec::<u64>::new()
+    );
+    rl_hour(&mut e, at + 23, 1000, 1);
+    rl_hour(&mut e, at + 24, 5000, 1);
+    rl_close(&mut e, at + 25);
+    assert_eq!(rl_windows(&e, Kind::DomainVolume, at), [at + 24]);
+}
+
+/// REQ: OBS-049 — the quiet time of `drift`: three day closes, the relearn's own day included.
+#[test]
+fn obs_049_drift_can_be_raised_again_on_the_fourth_day() {
+    assert_eq!(RELEARN_DRIFT_QUIET_DAYS, 3);
+    // Each day `n` domains never seen before.
+    let day = |e: &mut Engine, d: u64, n: u64| {
+        for i in 0..n {
+            e.observe(
+                DAY0 + d * 86_400 + 60 + i,
+                ip(RL_DEV),
+                &wire(&format!("d{d}x{i}.example")),
+            );
+        }
+    };
+    let mut e = Engine::new(Settings::default());
+    for d in 0..10 {
+        day(&mut e, d, 2);
+    }
+    for d in 10..13 {
+        day(&mut e, d, 40);
+    }
+    let drifted = |e: &Engine, from: u64| rl_windows(e, Kind::Drift, from * 24);
+    day(&mut e, 13, 1);
+    assert_eq!(
+        drifted(&e, 10),
+        [240, 264, 288],
+        "latched: churn that lasts"
+    );
+    // Relearned on day 13: days 13, 14 and 15 are samples, day 16 is judged.
+    e.relearn(ip(RL_DEV), true).unwrap();
+    day(&mut e, 13, 40);
+    day(&mut e, 14, 40);
+    let mut early = e.clone();
+    day(&mut early, 15, 200);
+    day(&mut early, 16, 1);
+    assert_eq!(drifted(&early, 13), Vec::<u64>::new());
+    day(&mut e, 15, 40);
+    day(&mut e, 16, 200);
+    day(&mut e, 17, 1);
+    assert_eq!(drifted(&e, 13), [16 * 24]);
+}
+
+/// REQ: OBS-049 — a relearn changes the sample counts of the volume baselines and nothing else:
+/// not the learned domains, the beacon and chatty state, the current window, or another device.
+/// Asking without applying changes nothing at all.
+#[test]
+fn obs_049_relearn_changes_only_the_sample_counts() {
+    let mut e = run(true);
+    let key = ip(CAMERA);
+    assert!(e.clients[&key].tracked.iter().any(|t| t.reported_beacon));
+    let before = e.clone();
+    let would = e.relearn(key, false).unwrap();
+    assert_eq!(e, before, "asking changes nothing");
+    assert_eq!(e.relearn(key, true).unwrap(), would);
+    assert!(!would.is_empty());
+
+    let mut restored = e.clone();
+    let was = &before.clients[&key];
+    let c = restored.clients.get_mut(&key).unwrap();
+    assert!(c.rate.iter().all(|r| r.n == 0) && c.daily_new.n == 0);
+    assert!(c.tracked.iter().all(|t| t.volume.n == 0));
+    for (r, b) in c.rate.iter_mut().zip(&was.rate) {
+        r.n = b.n;
+    }
+    for (t, b) in c.tracked.iter_mut().zip(&was.tracked) {
+        t.volume.n = b.volume.n;
+    }
+    c.daily_new.n = was.daily_new.n;
+    assert_eq!(restored, before, "everything else is as it was");
+
+    assert_eq!(
+        e.relearn(key, true),
+        Some(Relearned::default()),
+        "again: nothing left"
+    );
+    assert_eq!(e.relearn(ip(250), true), None, "an unknown device");
+    assert!(e.keys().any(|k| k == key));
+}
+
+/// REQ: OBS-049 — no new state: what is saved after a relearn loads back as it was, and the
+/// reset counts survive a restart.
+#[test]
+fn obs_049_a_relearn_survives_a_restart() {
+    let mut e = run(false);
+    e.relearn(ip(TV), true).unwrap();
+    let json = serde_json::to_string(&e).unwrap();
+    let back: Engine = serde_json::from_str(&json).unwrap();
+    assert!(back.clients[&ip(TV)].rate.iter().all(|r| r.n == 0));
+    assert!(back.clients[&ip(PHONE)].rate.iter().any(|r| r.n > 0));
+}
