@@ -7,6 +7,7 @@
   // muted findings hide here unless "Show muted" is on, and the mutes are listed below.
   // REQ: OBS-038 (ADR-186) — a sweep of local addresses is its own kind: a mute made for one when
   // it still counted as a burst of failed lookups is pointed out on the sweep.
+  // REQ: OBS-049 — relearning: for traffic that changed for good (acknowledging doesn't do it).
   import { api, type S } from '../lib/api';
   import { href } from '../lib/router.svelte';
   import { can } from '../lib/session.svelte';
@@ -17,6 +18,7 @@
   import HelpButton from '../lib/components/HelpButton.svelte';
   import RhythmStrip from '../lib/components/RhythmStrip.svelte';
   import MuteForm from '../lib/components/MuteForm.svelte';
+  import RelearnForm from '../lib/components/RelearnForm.svelte';
   import KeepInGit from '../lib/components/KeepInGit.svelte';
   import { own, tr } from '../lib/i18n';
   import T from '../lib/i18n/T.svelte';
@@ -38,6 +40,11 @@
   let muteFor = $state<string | null>(null);
   let addingMute = $state(false);
   let editingMute = $state<S['ConfigEntry'] | null>(null);
+  // REQ: OBS-049 — the finding whose relearn form is open, and what the last relearn did.
+  let relearnFor = $state<string | null>(null);
+  let relearned = $state<S['AnomalyRelearnResult'] | null>(null);
+  // The kinds that compare with what the device usually does, which is what a relearn resets.
+  const volume = new Set(['rate_spike', 'domain_volume', 'drift']);
   // What the last mute did: kept on the page, because the finding it muted leaves the list.
   let muted = $state<S['ConfigChange'] | null>(null);
   let removedKeepInGit = $state<string | null>(null);
@@ -104,7 +111,13 @@
   function openFindingMute(id: string) {
     addingMute = false;
     editingMute = null;
+    relearnFor = null;
     muteFor = muteFor === id ? null : id;
+  }
+
+  function openRelearn(id: string) {
+    muteFor = null;
+    relearnFor = relearnFor === id ? null : id;
   }
 
   function openAddMute() {
@@ -194,6 +207,13 @@
   </div>
   <ErrorNote {error} />
   <ErrorNote error={actionError} />
+  {#if relearned}
+    <div class="notice ok small" data-testid="relearn-done">
+      {t('Relearning {name}. Findings already listed stay.', { name: relearned.client })}
+      <button class="link small" onclick={() => (relearned = null)}>{t('Dismiss')}</button>
+    </div>
+    {#each relearned.warnings ?? [] as w, i (i)}<div class="notice warn small" translate="no">{w}</div>{/each}
+  {/if}
   {#if muted}
     <div class="notice ok small" data-testid="mute-saved">
       {t('Muted. {impact}', { impact: muted.impact ?? '' })}
@@ -297,6 +317,9 @@
         <a class="small" href={href('/clients', { device: f.client, view: 'timeline' })} data-testid="see-the-day">{t('See the day')}</a>
         {#if f.nodes && f.nodes.length > 0}<span class="muted small">{t('Found by {nodes}', { nodes: f.nodes.join(', ') })}</span>{/if}
         <span class="spacer"></span>
+        {#if writable && volume.has(f.kind)}
+          <button class="link small" disabled={busy} onclick={() => openRelearn(f.id)} aria-expanded={relearnFor === f.id} data-testid="relearn">{t('Relearn this device…')}</button>
+        {/if}
         {#if canEditMutes}
           {#if f.mutedBy}
             <button class="link small" disabled={busy} onclick={() => removeMute(f.mutedBy ?? '')} data-testid="remove-mute-here">{t('Remove mute')}</button>
@@ -312,6 +335,16 @@
           {/if}
         {/if}
       </div>
+      {#if relearnFor === f.id && writable}
+        <RelearnForm
+          finding={f}
+          oncancel={() => (relearnFor = null)}
+          onsaved={(r) => {
+            relearned = r;
+            relearnFor = null;
+          }}
+        />
+      {/if}
       {#if muteFor === f.id && canEditMutes}
         <MuteForm
           finding={f}

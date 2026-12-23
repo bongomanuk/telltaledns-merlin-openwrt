@@ -257,6 +257,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/analytics/anomalies/relearn": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Relearn a device's usual traffic.
+         * @description For a device whose traffic changed for good (a new backup job, a new app): an hour, a domain
+         *     or a day that is reported is not learned, so a level that stays above the bar is reported
+         *     again and again. This resets the volume baselines of one device (`rate_spike`,
+         *     `domain_volume`, `drift`) on every node, or on `node` only, so they are learned afresh from
+         *     what the device does now. Until they have their samples those three can't be raised for it:
+         *     about 72 hours, 24 hours and 3 days. Beaconing, chatty loop, failed-lookup bursts, sweeps and
+         *     generated-looking names are not touched, and recorded findings stay. Acknowledging a finding
+         *     does not do this. Only do it when you know why the traffic changed: whatever the device does
+         *     now becomes its usual, also if it has been compromised. A node that can't be reached, or runs
+         *     a version without this, is listed with an `error` and keeps its baselines. `?dryRun=true`
+         *     says what each node would reset. Needs the operator role (agents:
+         *     `config:write:anomalies`; the addresses are listed only to a token that may also read the
+         *     devices); audit-logged as `anomaly.relearn`.
+         */
+        post: operations["relearn"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/analytics/anomalies/unacknowledge": {
         parameters: {
             query?: never;
@@ -4540,6 +4572,91 @@ export interface components {
             windowSeconds: number;
             /** @description The window examined (RFC 3339 start, and length in seconds). */
             windowStart: string;
+        };
+        /** @description REQ: OBS-049 — what one node reset (or, in a dry run, would reset). */
+        AnomalyRelearnNode: {
+            /**
+             * Format: int32
+             * @description New-domains-per-day baselines that held samples (at most 1 per address).
+             */
+            dailyBaselines?: number;
+            /**
+             * Format: int32
+             * @description How many of its addresses have baselines on this node.
+             */
+            deviceCount?: number;
+            /**
+             * @description The device's addresses (a device recognized by client ID: its name) with baselines on
+             *     this node: the first 32.
+             */
+            devices?: string[];
+            /**
+             * Format: int32
+             * @description Per-domain volume baselines that held samples (at most 16 per address).
+             */
+            domainBaselines?: number;
+            /** @description Why this node did nothing, or may not have; absent when it did what was asked. */
+            error?: string | null;
+            /**
+             * Format: int32
+             * @description Hour-of-day query rate baselines that held samples (at most 24 per address).
+             */
+            hourlyBaselines?: number;
+            node?: string | null;
+        };
+        /**
+         * @description REQ: OBS-049 — how long each volume detector stays quiet for the device after a relearn
+         *     (longer while the device is still in its learning period).
+         */
+        AnomalyRelearnQuiet: {
+            /**
+             * Format: int32
+             * @description `domain_volume`: hours until a tracked domain is judged again.
+             */
+            domainVolumeHours: number;
+            /**
+             * Format: int32
+             * @description `drift`: days (UTC, today included) that are not judged.
+             */
+            driftDays: number;
+            /**
+             * Format: int32
+             * @description `rate_spike`: hours until an hour of the day is judged again.
+             */
+            rateSpikeHours: number;
+        };
+        /** @description REQ: OBS-049 (ADR-318) — `POST /analytics/anomalies/relearn`. */
+        AnomalyRelearnRequest: {
+            /**
+             * @description The device: an address (a finding's `client`), the name of a configured device (every
+             *     address it is known by, as for a mute), or a Kubernetes workload.
+             * @example 192.168.1.20
+             */
+            client: string;
+            /** @description One node only (its site, pod, or ID); absent: every node. */
+            node?: string | null;
+            /**
+             * @description Why, for the audit log: one line, up to 200 characters.
+             * @example new backup job since Monday
+             */
+            note?: string | null;
+        };
+        /** @description REQ: OBS-049 — the result of a relearn, or its preview. */
+        AnomalyRelearnResult: {
+            /** @description Some node reset something (always `false` for a dry run). */
+            applied: boolean;
+            client: string;
+            /**
+             * Format: int64
+             * @description The configuration version (for `If-Match`); a relearn doesn't change it.
+             */
+            configVersion: number;
+            dryRun: boolean;
+            /** @description What it does, in a sentence. */
+            impact: string;
+            nodes: components["schemas"]["AnomalyRelearnNode"][];
+            quiet: components["schemas"]["AnomalyRelearnQuiet"];
+            warnings?: string[];
         };
         /**
          * @description REQ: DNS-006, FLT-013 (ADR-246, GitHub issue #152) — one decoded DNS resource record from a
@@ -12370,6 +12487,69 @@ export interface operations {
             };
             /** @description A replica that can't reach the primary. */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    relearn: {
+        parameters: {
+            query?: {
+                /** @description Say what would be reset on each node, and reset nothing. */
+                dryRun?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AnomalyRelearnRequest"];
+            };
+        };
+        responses: {
+            /** @description What each node reset, or would. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AnomalyRelearnResult"];
+                };
+            };
+            /** @description No device, an unknown node, or a long note. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Neither an address, a configured device, nor a workload. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `If-Match`: the configuration changed. */
+            412: {
                 headers: {
                     [name: string]: unknown;
                 };

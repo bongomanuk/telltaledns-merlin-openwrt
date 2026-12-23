@@ -281,6 +281,9 @@ export const api = {
   acknowledgeAnomalies: (ids: string[], note?: string) =>
     post<S['AnomalyAckResult']>('/analytics/anomalies/acknowledge', { ids, ...(note ? { note } : {}) }),
   unacknowledgeAnomalies: (ids: string[]) => post<S['AnomalyAckResult']>('/analytics/anomalies/unacknowledge', { ids }),
+  // REQ: OBS-049 (ADR-318) — a device's usual traffic is learned again, on every node.
+  relearnDevice: (client: string, dryRun: boolean) =>
+    post<S['AnomalyRelearnResult']>(`/analytics/anomalies/relearn${dryRun ? '?dryRun=true' : ''}`, { client }),
   // REQ: OBS-015 — healthy, degraded, or severe, and why.
   health: () => get<S['Health']>('/system/health'),
   // REQ: OBS-040, OBS-045 (ADR-225) — the Service health overview: the request is the range and nothing else (the browser then

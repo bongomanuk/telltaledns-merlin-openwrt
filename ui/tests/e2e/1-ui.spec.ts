@@ -763,6 +763,68 @@ test('obs_038 mute a kind of finding for a device', async () => {
   await page.unroute('**/api/v1/anomaly-mutes/*');
 });
 
+// REQ: OBS-049 (ADR-318) — "Relearn this device…" on a volume finding previews through a dry run,
+// says for how long each detector is then quiet, and relearns on the second click. A name the
+// server doesn't know as a device leaves the finding's address.
+test('obs_049 relearn a device from a finding', async () => {
+  const finding = {
+    id: '6a2c0e00a1b2c3d6',
+    kind: 'rate_spike',
+    client: '192.168.1.40',
+    clientName: 'backup-box',
+    windowStart: '2026-10-08T10:00:00.000Z',
+    windowSeconds: 3600,
+    observed: 1098,
+    baseline: 2,
+    spread: 10,
+    threshold: 62,
+    detail: '1098 queries in an hour; usually 2 ± 10 at this hour',
+    nodes: [],
+  };
+  const sent: { client: string; dry: boolean }[] = [];
+  await page.route('**/api/v1/analytics/anomalies?*', (route) => route.fulfill({ json: { items: [finding] } }));
+  await page.route('**/api/v1/analytics/anomalies/relearn*', (route) => {
+    const { client } = route.request().postDataJSON() as { client: string };
+    const dry = new URL(route.request().url()).searchParams.get('dryRun') === 'true';
+    sent.push({ client, dry });
+    if (client === 'backup-box') return route.fulfill({ status: 404, contentType: 'application/problem+json', json: { detail: 'no such device', code: 'not_found' } });
+    return route.fulfill({
+      json: {
+        client,
+        dryRun: dry,
+        applied: !dry,
+        impact: '',
+        nodes: [{ devices: [client], deviceCount: 1, hourlyBaselines: 24, domainBaselines: 2, dailyBaselines: 1 }],
+        quiet: { rateSpikeHours: 72, domainVolumeHours: 24, driftDays: 3 },
+        warnings: [],
+        configVersion: 1,
+      },
+    });
+  });
+  try {
+    await page.goto('/#/anomalies');
+    await page.getByTestId('relearn').click();
+    const form = page.getByTestId('relearn-form');
+    await expect(form).toContainText('1,098');
+    await expect(form).toContainText('about 3 days');
+    await expect(form).toContainText('about 24 hours');
+    await expect(page.getByTestId('relearn-preview')).toContainText('192.168.1.40');
+    await page.getByTestId('relearn-save').click();
+    await expect(page.getByTestId('relearn-done')).toContainText('192.168.1.40');
+    await expect(form).toHaveCount(0);
+    expect(sent).toEqual([
+      { client: 'backup-box', dry: true },
+      { client: '192.168.1.40', dry: true },
+      { client: '192.168.1.40', dry: false },
+    ]);
+  } finally {
+    // The 404 is this test's own.
+    problems.splice(0, problems.length, ...problems.filter((m) => !/status of 404/.test(m)));
+    await page.unroute('**/api/v1/analytics/anomalies?*');
+    await page.unroute('**/api/v1/analytics/anomalies/relearn*');
+  }
+});
+
 // REQ: OBS-038 (ADR-186) — a sweep of local addresses is its own kind: its card says what it is; a
 // mute of bursts of failed lookups made for it before 0.9 (which no longer covers it) is pointed
 // out; "Mute for this device…" ticks the sweep and the real server takes the kind; and the old
