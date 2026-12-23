@@ -1291,7 +1291,7 @@ impl ApiBackend {
         if macs.is_empty() {
             return false;
         }
-        let seen = self.src.pipeline.neighbors.table().addresses_of_macs(macs);
+        let seen = mac_addresses(&self.src, macs);
         macs.iter().any(|m| {
             !seen
                 .get(m)
@@ -6054,6 +6054,14 @@ struct DeviceLookup<'s> {
     by_mac: Option<MacLookup>,
 }
 
+/// Each wanted MAC's addresses, in one pass of the MAC table: the only place that asks it (FLT-006).
+fn mac_addresses(
+    src: &Sources,
+    wanted: &[[u8; 6]],
+) -> std::collections::HashMap<[u8; 6], Vec<IpAddr>> {
+    src.pipeline.neighbors.table().addresses_of_macs(wanted)
+}
+
 /// The policy in force and each wanted MAC's addresses, as of one request.
 struct MacLookup {
     state: Arc<crate::pipeline::Dynamic>,
@@ -6085,7 +6093,7 @@ impl<'s> DeviceLookup<'s> {
             MAC_TABLE_PASSES.with(|n| n.set(n.get() + 1));
             MacLookup {
                 state: src.pipeline.current(),
-                addresses: src.pipeline.neighbors.table().addresses_of_macs(&wanted),
+                addresses: mac_addresses(src, &wanted),
             }
         });
         Self {

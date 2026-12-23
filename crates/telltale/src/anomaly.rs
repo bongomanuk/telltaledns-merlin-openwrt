@@ -570,17 +570,24 @@ match = ["aa:bb:cc:00:00:07"]
         // No address for the MAC: nothing is reset, and the node says so.
         let row = one("laptop");
         assert_eq!(row.device_count, 0);
-        assert!(row.warning.as_deref().is_some_and(|w| w.contains("MAC")), "{row:?}");
+        assert!(
+            row.warning.as_deref().is_some_and(|w| w.contains("MAC")),
+            "{row:?}"
+        );
         assert_eq!(saved(v4(0, 7)).hours, 24);
 
-        api.src.pipeline.neighbors.replace([(
-            "10.0.0.7".parse().unwrap(),
-            [0xaa, 0xbb, 0xcc, 0, 0, 7],
-        )]);
+        api.src
+            .pipeline
+            .neighbors
+            .replace([("10.0.0.7".parse().unwrap(), [0xaa, 0xbb, 0xcc, 0, 0, 7])]);
         let row = one("laptop");
         assert_eq!(row.devices, ["10.0.0.7"]);
         assert_eq!(
-            (row.hourly_baselines, row.domain_baselines, row.daily_baselines),
+            (
+                row.hourly_baselines,
+                row.domain_baselines,
+                row.daily_baselines
+            ),
             (24, 1, 1)
         );
         assert_eq!(row.warning, None);
@@ -593,7 +600,9 @@ match = ["aa:bb:cc:00:00:07"]
         let row = one("10.0.0.8");
         assert_eq!(row.hourly_baselines, 24, "reset in memory");
         assert!(
-            row.warning.as_deref().is_some_and(|w| w.contains("not saved")),
+            row.warning
+                .as_deref()
+                .is_some_and(|w| w.contains("not saved")),
             "{row:?}"
         );
         assert_eq!(saved(v4(0, 8)).hours, 24, "not on disk");
@@ -640,9 +649,8 @@ match = ["10.0.5.10"]
         ] {
             a.lock().observe(1_790_000_000, key, &wire("a.example"));
         }
-        let network = |client: &str| {
-            api.anomaly_relearn(client, None, true).unwrap()[0].covers_network
-        };
+        let network =
+            |client: &str| api.anomaly_relearn(client, None, true).unwrap()[0].covers_network;
         assert!(network("office"));
         assert!(!network("tv") && !network("phone") && !network("10.0.5.9"));
         let covered = |client: &str| {
@@ -653,7 +661,11 @@ match = ["10.0.5.10"]
             devices
         };
         assert_eq!(covered("TV"), ["10.0.0.20", "fd00::20"]);
-        assert_eq!(covered("office"), ["10.0.5.9"], "the printer isn't the network's");
+        assert_eq!(
+            covered("office"),
+            ["10.0.5.9"],
+            "the printer isn't the network's"
+        );
         assert_eq!(covered("printer"), ["10.0.5.10"]);
         assert_eq!(covered("phone"), ["phone"]);
         assert_eq!(covered("10.0.0.99"), ["10.0.0.99"]);

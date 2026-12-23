@@ -7637,11 +7637,17 @@ mod bridge_tests {
             .into_iter()
             .map(|r| (r.node.unwrap(), r.hourly_baselines, r.error))
             .collect();
-        assert_eq!(seen[..2], [("pi".to_owned(), 24, None), ("k8s".to_owned(), 24, None)]);
+        assert_eq!(
+            seen[..2],
+            [("pi".to_owned(), 24, None), ("k8s".to_owned(), 24, None)]
+        );
         assert_eq!(seen.len(), 3, "{seen:?}");
         assert_eq!((seen[2].0.as_str(), seen[2].1), ("nas", 0));
         assert!(
-            seen[2].2.as_deref().is_some_and(|e| e.contains("on the primary")),
+            seen[2]
+                .2
+                .as_deref()
+                .is_some_and(|e| e.contains("on the primary")),
             "{seen:?}"
         );
         let named = replica
