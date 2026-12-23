@@ -766,3 +766,61 @@ fn obs_003_a_site_read_by_device_still_asks_the_keepers_and_says_shipped_rows_we
     assert_eq!(delivered.len(), 3, "{:?}", page.items);
     assert!(delivered.iter().all(|r| r.node.as_deref() == Some("pi")));
 }
+
+// REQ: OBS-050, CLU-002, CLU-007 (ADR-320) — a count reads the logs its scope names: its own and
+// every delivered one, its own only, one node's delivered log, or a site's.
+#[test]
+fn obs_050_a_count_reads_the_logs_its_scope_names() {
+    use telltale_api::traffic::TrafficQuery;
+    let dir = tempfile::tempdir().unwrap();
+    let (cluster, ids) = registry_of(dir.path(), &["r", "r", "x"]);
+    let at = |i: usize| dir.path().join("qlog-nodes").join(&ids[i]);
+    write_log(&dir.path().join("qlog"), "own", 1, 0);
+    write_log(&at(0), "ra", 2, 10);
+    write_log(&at(1), "rb", 4, 20);
+    write_log(&at(2), "xx", 8, 40);
+    let b = keeper_backend(dir.path(), Arc::clone(&cluster));
+    let q = TrafficQuery {
+        // The day `write_log` writes into starts a day before the time after its rows.
+        from_us: log_start_us_after_rows() - 86_400_000_000,
+        bin_us: 3_600_000_000,
+        bins: 1,
+        names: true,
+        client: None,
+        rise: false,
+        top: 100,
+    };
+    let total = |logs: &TrafficLogs| b.traffic_own(&q, logs).unwrap().totals[0];
+    assert_eq!(total(&TrafficLogs::All), 15);
+    assert_eq!(total(&TrafficLogs::Own), 1);
+    assert_eq!(total(&TrafficLogs::ShippedFrom(ids[1].clone())), 4);
+    assert_eq!(total(&TrafficLogs::ShippedSite("r".into())), 6);
+    assert_eq!(total(&TrafficLogs::ShippedSite("nowhere".into())), 0);
+    // The cluster read over the same node, with no other node heard from: its own logs and the
+    // delivered ones, and `node:local` its own rows alone.
+    let fed = Federated::new(Arc::new(b), cluster);
+    let (part, _) = fed.traffic_window(None, &q).unwrap();
+    assert_eq!(part.totals, [15]);
+    let (part, _) = fed.traffic_window(Some("node:local"), &q).unwrap();
+    assert_eq!(part.totals, [1]);
+    assert!(fed.traffic_window(Some("node:nobody"), &q).is_err());
+}
+
+// REQ: CLU-009 (ADR-252, ADR-320) — a resolver pod may not ask a node for a count.
+#[test]
+fn clu_009_a_resolver_pod_may_not_send_the_count_read() {
+    let read = Read::Traffic {
+        q: Box::new(telltale_api::traffic::TrafficQuery {
+            from_us: 0,
+            bin_us: 60_000_000,
+            bins: 1,
+            names: false,
+            client: None,
+            rise: false,
+            top: 1,
+        }),
+        logs: TrafficLogs::All,
+    };
+    assert!(!pod_may_read(&read));
+    assert!(!changes_state(&read));
+}

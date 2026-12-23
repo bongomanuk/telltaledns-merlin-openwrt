@@ -173,6 +173,7 @@
           <tr><th scope="row"><code>list_anomaly_mutes</code></th><td>the kinds of finding muted for devices or groups, until when, and why</td></tr>
           <tr><th scope="row"><code>new_domains</code></th><td>first-seen domains per device</td></tr>
           <tr><th scope="row"><code>vqlog</code></th><td>any count, top list, percentile, or time series (below)</td></tr>
+          <tr><th scope="row"><code>traffic_changes</code></th><td>what caused a jump: the clients and names that added the most queries in a stretch, against the four stretches before it. Needs <code>querylog:read</code></td></tr>
           <tr><th scope="row"><code>cluster_status</code></th><td>members, roles, sync, versions, health</td></tr>
           <tr><th scope="row"><code>rollout_status</code></th><td>the change baking on the canary nodes, the guard's readings, the pin, and the versions kept</td></tr>
           <tr><th scope="row"><code>get_config</code></th><td>a configuration section, without secrets; for groups, lists, and upstreams also where each entry comes from (<code>file</code>, <code>added</code>, <code>override</code>, <code>hidden</code>)</td></tr>

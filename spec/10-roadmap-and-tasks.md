@@ -1400,6 +1400,13 @@ From GitHub issue #249. `[outbound]` is shared, so nodes at sites with different
 - [ ] **T71.1 `[outbound] node_only = true` and `keep_cluster_proxy` (CLU-005, CLU-006, CLU-010, OBS-015, OPS-004, FLT-004, API-002, API-005, DOC-006, ADR-317).** *AC:* (1) a node whose file has `node_only` keeps its `[outbound]` (with or without a proxy) over the primary's, a saved proxy's and after promotion, and lists its own on a replica; (2) a primary with it that never held a cluster proxy publishes no `[outbound]`, and no shared configuration ever holds either key; any other publishes the cluster's as last held, under every config authority, across a restart, demotion and failback, unless `keep_cluster_proxy = false`, which gives a log line and the Health reason `cluster_proxy_not_shared` and is an error without `node_only`; (3) a write of a saved proxy on a node-only primary is refused, as are both keys in a request body; `DELETE` still works; Settings shows the reason and no Edit; (4) the `node_settings` hint offers `node_only` only where it exists; (5) the docs and site say the proxy is shared, how to keep a node's own, what failover does, and the upgrade and rollback order.
   - *Not done:* a proxy for OIDC and `self-update` (issue #250). The box is ticked after CI.
 
+## M72 — Seeing what caused a jump on the dashboard (OBS-050, ADR-320)
+Started 2026-12-22 from the owner's request: a jump on the chart, and a way to see exactly what caused it. Approved by him the same day: both reads come from the query log, need `querylog:read`, and the core UI budget may rise to about 434 KiB; the image cap stays.
+
+- [ ] **T72.1 "What caused this?" (OBS-050, OBS-003, CLU-002, CLU-007, AGT-001..005, API-005, API-012, DOC-006, ADR-320).** A counting scan of the query log; `GET /api/v1/analytics/changes`; the count over the cluster; MCP `traffic_changes`; drag, click, table and button on the dashboard chart and the panel; docs and site. *AC:* (1) Clients and names are ranked by queries added over the median of the four stretches before; a stretch with no data is never counted as zero. (2) Privacy levels, the log off, partial reads and missing nodes are said, not shown as empty. (3) Bounded rows, time and keys; nothing on the query path. (4) Keyboard and touch reach a stretch.
+  - *Not done:* a second baseline ("same time yesterday"); differences by status or group without a query log; detecting spikes by itself; export. A scan time on a Raspberry Pi is not measured.
+  - *Size:* the two views needed the image cap raised to 16.75 MiB (ADR-322).
+
 ## M73 — Relearning a device's usual traffic (OBS-049, ADR-318)
 Started 2026-12-22 from GitHub issue #251: a device whose query rate rose for good was reported every hour, for as long as it lasted.
 

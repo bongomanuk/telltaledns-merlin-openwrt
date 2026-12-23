@@ -3141,6 +3141,46 @@ impl Backend for ApiBackend {
         self.search_logs(q, from_us, to_us, limit, Logs::ShippedFrom(node))
     }
 
+    // REQ: OBS-050 (ADR-320) — a count over this node's query log and, as asked, the logs
+    // delivered to it.
+    fn traffic_own(
+        &self,
+        q: &telltale_api::traffic::TrafficQuery,
+        logs: &telltale_api::traffic::TrafficLogs,
+    ) -> Result<telltale_api::traffic::TrafficPart, Problem> {
+        use telltale_api::traffic::TrafficLogs;
+        q.check().map_err(Problem::invalid)?;
+        let cfg = self.src.config.load();
+        let privacy = cfg.telemetry.qlog.privacy_level;
+        if self.src.qlog.is_none() || privacy >= 3 {
+            return Err(
+                Problem::unavailable("the query log is off on this node").hint(
+                    "Enable it with [telemetry.qlog] enabled = true (and privacy_level below 3).",
+                ),
+            );
+        }
+        let data_dir = cfg.node.data_dir.to_string();
+        let shipped = match logs {
+            TrafficLogs::All => Logs::All,
+            TrafficLogs::Own => Logs::Own,
+            TrafficLogs::ShippedFrom(node) => Logs::ShippedFrom(node),
+            TrafficLogs::ShippedSite(site) => Logs::ShippedSite(site),
+        };
+        let mut dirs = Vec::new();
+        if matches!(logs, TrafficLogs::All | TrafficLogs::Own) {
+            dirs.push(Path::new(&data_dir).join("qlog"));
+        }
+        dirs.extend(
+            self.shipped_dirs_for(&data_dir, shipped)
+                .0
+                .into_iter()
+                .map(|(_, d)| d),
+        );
+        drop(cfg);
+        let holders = crate::traffic::Holders::of(&self.src.pipeline.workloads.load());
+        crate::traffic::count_in_turn(&dirs, q, &holders, privacy)
+    }
+
     // REQ: CLU-007, OBS-028 (ADR-303) — only what the nodes of `site` delivered here.
     fn shipped_site_queries(
         &self,

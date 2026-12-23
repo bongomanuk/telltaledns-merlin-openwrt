@@ -1328,6 +1328,116 @@
         }
       }
     },
+    "/api/v1/analytics/changes": {
+      "get": {
+        "tags": [
+          "queries"
+        ],
+        "summary": "What caused this? (the traffic of a stretch against the stretches before it).",
+        "description": "From the query log: the clients and names that added the most queries in `[from, to)` compared\nwith the median of the four stretches of the same length just before, and the answers by status.\nWith `client`, the names and answers are that client's. A stretch the log does not hold (or holds\nonly in part) is left out of \"usual\" and says why; with none left, the lists are the busiest\nclients and names and have no `usual`. Read from each answering node's own query log and the logs\ndelivered to it; a node that keeps its log to itself and does not answer is in `missingNodes`.\nExcluded names and devices are not logged. At privacy level 1 there are no names; at 2 no clients\neither; at 3, or with the query log off, this is a 503. One such read runs on a node at a time.\nExample: `GET /api/v1/analytics/changes?from=-2h&to=-30m`.",
+        "operationId": "analytics_changes",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Start of the stretch to explain: RFC 3339, Unix seconds, or relative (`-1h`). Default: one\nhour before `to`. Rounded down to a whole minute.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "End of the stretch (default: now). Rounded up to a whole minute. The stretch is 1 minute to\n6 hours.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "client",
+            "in": "query",
+            "description": "Only this client's queries, so that the names are its names: a `clients[].client` value\n(an address, or `namespace/kind/name`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "description": "Which nodes: `cluster` (default), `node:<name or ID>`, `node:local`, or `site:<name>`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Most clients and most names returned (1 to 100, default 10).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The comparison.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangesReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request: problem+json says which parameter and how to fix it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "This node is already counting the query log (`conflict`); retry after Retry-After seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`privacy_level`: `client` was given and the query log's privacy level (2 and above) hides clients; `client_id_device_unsupported` or `client_id_given`: `client` names a device recognized by client ID.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The query log is off.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/analytics/new-domains": {
       "get": {
         "tags": [
@@ -16670,6 +16780,213 @@
           }
         }
       },
+      "ChangedClient": {
+        "type": "object",
+        "description": "A client that rose (or, with nothing to compare with, one of the busiest).",
+        "required": [
+          "client",
+          "nameCurrent",
+          "count",
+          "new"
+        ],
+        "properties": {
+          "added": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`count - usual`.",
+            "minimum": 0
+          },
+          "client": {
+            "type": "string",
+            "description": "The client's address, or its workload (`namespace/kind/name`): what `client=` here and on\n`GET /api/v1/queries` take."
+          },
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nameCurrent": {
+            "type": "boolean",
+            "description": "`name` is who holds the address **now**; another device may have held it then."
+          },
+          "new": {
+            "type": "boolean",
+            "description": "It asked nothing in any earlier stretch used."
+          },
+          "sharePercent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "`added` as a share of the whole rise (percent, at most 100)."
+          },
+          "usual": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ChangedName": {
+        "type": "object",
+        "description": "A name that rose (or one of the most asked).",
+        "required": [
+          "name",
+          "count",
+          "new"
+        ],
+        "properties": {
+          "added": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "new": {
+            "type": "boolean"
+          },
+          "usual": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ChangesReport": {
+        "type": "object",
+        "description": "REQ: OBS-050 — what made a stretch what it was.",
+        "required": [
+          "fromUnixSeconds",
+          "toUnixSeconds",
+          "total",
+          "statuses",
+          "clients",
+          "names",
+          "stretches",
+          "clientsHidden",
+          "namesHidden",
+          "truncated",
+          "missingNodes"
+        ],
+        "properties": {
+          "client": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The client asked for."
+          },
+          "clients": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChangedClient"
+            },
+            "description": "Ranked by added queries; by count when nothing can be compared. Empty with `client`, and\nwhen `clientsHidden`."
+          },
+          "clientsHidden": {
+            "type": "boolean",
+            "description": "Privacy level 2 and above: the log keeps no clients."
+          },
+          "coveredFromUnixSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The log read reaches back to this time.",
+            "minimum": 0
+          },
+          "fromUnixSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "loggedPercent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The logged queries of the stretch as a percentage of the queries counted (excluded names\nand devices are counted and not logged)."
+          },
+          "missingNodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Nodes whose logs are not in this answer."
+          },
+          "names": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChangedName"
+            },
+            "description": "The same for names. Empty when `namesHidden`."
+          },
+          "namesHidden": {
+            "type": "boolean",
+            "description": "Privacy level 1 and above: names are stored as hashes."
+          },
+          "statuses": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StatusChange"
+            }
+          },
+          "stretches": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EarlierStretch"
+            },
+            "description": "The four stretches before, oldest first."
+          },
+          "toUnixSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total": {
+            "$ref": "#/components/schemas/Compared",
+            "description": "Logged queries (of `client`, when given)."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "The counts are partial (`truncatedReason`)."
+          },
+          "truncatedReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "CheckResult": {
         "type": "object",
         "description": "REQ: API-002 (T9.12) — a pre-save check of a draft upstream or list.",
@@ -18085,6 +18402,29 @@
         ],
         "description": "One parameter of a [`Coded`] sentence: a whole number, a number, or a text."
       },
+      "Compared": {
+        "type": "object",
+        "description": "A count in the stretch and what is usual.",
+        "required": [
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "usual": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The median of the earlier stretches used; absent when there is nothing to compare with.",
+            "minimum": 0
+          }
+        }
+      },
       "ConfigChange": {
         "type": "object",
         "description": "What a change to local names or forwarded domains did (or would do, with `dryRun`).",
@@ -19341,6 +19681,38 @@
           }
         ],
         "description": "REQ: CLU-014 — who a drill stops answering: `\"all\"`, `{ \"clients\": [...] }` (addresses,\ndevice names, or Kubernetes workloads), or `{ \"group\": \"iot\" }`."
+      },
+      "EarlierStretch": {
+        "type": "object",
+        "description": "One of the four stretches before the chosen one.",
+        "required": [
+          "fromUnixSeconds",
+          "toUnixSeconds",
+          "used"
+        ],
+        "properties": {
+          "fromUnixSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "skipped": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why not: `before_log` (the log does not reach back that far), `cut_short` (the read stopped\nfirst), `no_data` (nothing was logged or counted), `partly_logged` (the log holds a much\nsmaller part of it than of the chosen stretch)."
+          },
+          "toUnixSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "used": {
+            "type": "boolean",
+            "description": "Part of \"usual\"."
+          }
+        }
       },
       "EdeCount": {
         "type": "object",
@@ -28825,6 +29197,33 @@
             "type": "integer",
             "format": "int32",
             "description": "Days each error budget covers (`[slo] window_days`).",
+            "minimum": 0
+          }
+        }
+      },
+      "StatusChange": {
+        "type": "object",
+        "description": "Queries of one status.",
+        "required": [
+          "status",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "status": {
+            "type": "string",
+            "description": "`blocked`, `cached`, `forwarded`, ..."
+          },
+          "usual": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
             "minimum": 0
           }
         }

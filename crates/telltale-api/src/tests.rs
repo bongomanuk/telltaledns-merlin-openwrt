@@ -2598,8 +2598,9 @@ async fn api_001_openapi_is_served_and_documents_every_route() {
     // drill, clients_settings, filter_settings, kubernetes_settings); 148 with OPS-005's
     // /settings/diff (ADR-287); 151 with OBS-010's /telemetry/sinks/{name},
     // /telemetry/sinks/{name}/test, and /system/sinks (T59.3, ADR-292); 152 with OBS-047's
-    // /anomaly-settings/default (ADR-305); 153 with OBS-049's /analytics/anomalies/relearn.
-    assert_eq!(paths.len(), 153);
+    // /anomaly-settings/default (ADR-305); 153 with OBS-049's /analytics/anomalies/relearn;
+    // 154 with OBS-050's /analytics/changes (ADR-320).
+    assert_eq!(paths.len(), 154);
     for (path, ops) in paths {
         for (method, op) in ops.as_object().unwrap() {
             // AGT-001: every operation has a summary and a description for agents.

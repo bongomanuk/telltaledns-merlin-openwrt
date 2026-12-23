@@ -14,6 +14,7 @@
   import SmoothChart from '../lib/dash/SmoothChart.svelte';
   import Stat from '../lib/dash/Stat.svelte';
   import TopList from '../lib/dash/TopList.svelte';
+  import WhatChanged from '../lib/dash/WhatChanged.svelte';
   import BreakerBadge from '../lib/components/BreakerBadge.svelte';
   import HelpButton from '../lib/components/HelpButton.svelte';
   import LatencyHeatmap from '../lib/components/LatencyHeatmap.svelte';
@@ -80,6 +81,28 @@
           ? { title: chartTitle.upstream, series: d.upstreamSeries, mode: 'area' as const }
           : { title: chartTitle.totals, series: [d.totalSeries, d.blockedSeries], mode: 'area' as const },
   );
+
+  // REQ: OBS-050 (ADR-320) — the stretch of the chart being explained (none: no panel).
+  let stretch = $state<{ from: number; to: number } | null>(null);
+  const explain = (from: number, to: number) => (stretch = { from, to });
+  // The busiest stretch of the range, for the button: about a 48th of it, at least 5 minutes.
+  function explainPeak() {
+    const width = Math.max(300, Math.round(d.range.secs / 48 / 60) * 60);
+    const sums = new Map<number, number>();
+    for (const b of d.buckets) {
+      const at = Math.floor(b.startUnixSeconds / width) * width;
+      sums.set(at, (sums.get(at) ?? 0) + b.total);
+    }
+    let best = 0;
+    let at: number | null = null;
+    for (const [k, n] of sums) {
+      if (n > best) {
+        best = n;
+        at = k;
+      }
+    }
+    if (at != null) explain(at, at + width);
+  }
 
   // The cache number, split the way the Advanced view splits it (DNS-007).
   const cacheSub = $derived(
@@ -236,8 +259,16 @@
         <button aria-pressed={shown === v} onclick={() => (view = v)}>{viewName[v]}</button>
       {/each}
     </div>
-    <SmoothChart title={chart.title} times={d.times} series={chart.series} mode={chart.mode} height={260} axes="minimal" markers={changes.markers} />
+    <SmoothChart title={chart.title} times={d.times} series={chart.series} mode={chart.mode} height={260} axes="minimal" markers={changes.markers} onselect={explain} selected={stretch} />
+    <p class="hint small muted">
+      {t('Drag across the chart, or click a point, to see what caused it.')}
+      <button type="button" class="link" data-testid="explain-peak" onclick={explainPeak}>{t('What caused the peak?')}</button>
+    </p>
   </section>
+
+  {#if stretch}
+    <WhatChanged from={stretch.from} to={stretch.to} scope={d.scope} onrange={explain} onclose={() => (stretch = null)} />
+  {/if}
 
   {#if d.advanced}
     <div class="pair">
@@ -359,6 +390,9 @@
   }
   .views button {
     flex: none;
+  }
+  .hint {
+    margin: 2px 0 6px;
   }
 
   /* Plain sections: a heading over a hairline, no card. */

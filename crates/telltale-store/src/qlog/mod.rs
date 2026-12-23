@@ -9,6 +9,7 @@ pub mod failing;
 pub mod format;
 pub mod reader;
 pub mod retention;
+pub mod scan;
 pub mod search;
 pub mod writer;
 
@@ -162,6 +163,8 @@ fn list(dir: &Path, follow_links: bool) -> io::Result<Vec<(SegmentId, PathBuf)>>
 
 #[cfg(test)]
 mod client_spans_tests;
+#[cfg(test)]
+mod scan_tests;
 #[cfg(test)]
 mod sweep_tests;
 #[cfg(test)]

@@ -22,6 +22,7 @@ use telltale_api::model::{
     TopItem, TopKind, UpstreamInfo,
 };
 use telltale_api::problem::Problem;
+use telltale_api::traffic::TrafficLogs;
 use telltale_api::{Backend, BoxFuture, ClientWrite, ManagedWrite, Shared};
 use telltale_cluster::net::{Cluster, RpcHandler};
 
@@ -29,6 +30,9 @@ use telltale_cluster::net::{Cluster, RpcHandler};
 const KIND: &str = "api.read";
 /// How long a read waits for peers (CLU-002: a dead node costs at most this).
 const DEADLINE: Duration = Duration::from_secs(2);
+/// REQ: OBS-050 (ADR-320) — how long a query-log count waits for peers: each reads for at most
+/// [`crate::traffic::DEADLINE`], after the count before it.
+const COUNT_DEADLINE: Duration = Duration::from_secs(14);
 #[path = "federated_bridge.rs"]
 mod bridge;
 // REQ: CLU-004 (ADR-174) — the bridge for a backend's own async read (the drill-report alert).
@@ -271,6 +275,12 @@ enum Read {
     /// so a replica can show sibling replicas it does not link to directly (manual failover,
     /// ephemeral pods).
     ClusterNodes,
+    /// REQ: OBS-050, CLU-002 (ADR-320) — the peer's count of its query logs: its own, or what a
+    /// node or a site delivered to it (older peers don't know it: they are listed as missing).
+    Traffic {
+        q: Box<telltale_api::traffic::TrafficQuery>,
+        logs: telltale_api::traffic::TrafficLogs,
+    },
 }
 
 /// The reads that change the answering node: operational actions a user asked for on the
@@ -521,6 +531,8 @@ fn answer(b: &dyn Backend, r: Read) -> Result<Vec<u8>, String> {
             let v = b.cluster();
             serde_json::to_vec(&(v.newest_config_seq, v.nodes))
         }
+        // REQ: CLU-004 (ADR-320) — the bounds of a peer's count are checked where it is made.
+        Read::Traffic { q, logs } => serde_json::to_vec(&b.traffic_own(&q, &logs).map_err(text)?),
     }
     .map_err(|e| e.to_string())
 }
@@ -1448,6 +1460,16 @@ impl Federated {
     /// nodes didn't answer: those not connected, and those the runtime didn't get an answer from
     /// in time.
     fn gather(&self, reads: Vec<(String, Read)>) -> Vec<(String, Vec<u8>)> {
+        self.gather_within(reads, DEADLINE)
+    }
+
+    /// [`Federated::gather`] with another deadline (a count over the query logs takes longer than a
+    /// read from memory).
+    fn gather_within(
+        &self,
+        reads: Vec<(String, Read)>,
+        deadline: Duration,
+    ) -> Vec<(String, Vec<u8>)> {
         let mut missing = self.unconnected();
         let calls: Vec<(String, Vec<u8>)> = reads
             .into_iter()
@@ -1457,7 +1479,7 @@ impl Federated {
         // works from any caller: a blocking-pool thread, a worker (the wait then costs its
         // deadline: nothing else runs on it), or a current-thread runtime.
         let answers = match tokio::runtime::Handle::try_current() {
-            Ok(rt) if !calls.is_empty() => self.start_calls(&rt, calls, DEADLINE).wait(),
+            Ok(rt) if !calls.is_empty() => self.start_calls(&rt, calls, deadline).wait(),
             _ => Vec::new(),
         };
         let mut ok = Vec::new();
@@ -1476,6 +1498,85 @@ impl Federated {
         missing.extend(failed.iter().map(|peer| self.label_of(peer)));
         self.record_missing(missing);
         ok
+    }
+
+    /// REQ: OBS-050, CLU-002, CLU-007 (ADR-320) — who counts what for `scope`: each peer to ask and
+    /// the logs it reads, and the logs this node reads itself. Every row is in one place (a
+    /// sender's buffer until it is delivered), so the parts are added up.
+    #[allow(clippy::type_complexity)] // two short lists
+    fn count_plan(
+        &self,
+        scope: Option<&str>,
+    ) -> Result<(Vec<(String, TrafficLogs)>, Vec<TrafficLogs>), Problem> {
+        let me = self.cluster.identity.meta.node_id.clone();
+        let serving = || self.cluster.serving_peers();
+        Ok(match scope {
+            None | Some("" | "cluster") => (
+                self.peers()
+                    .into_iter()
+                    .map(|p| (p, TrafficLogs::All))
+                    .collect(),
+                if self.with_me() {
+                    vec![TrafficLogs::All]
+                } else {
+                    Vec::new()
+                },
+            ),
+            // The nodes of a site answer their own rows, and the nodes that keep delivered logs
+            // what the site delivered (as `held_pages`, ADR-303).
+            Some(s) if s.starts_with("site:") => {
+                let only = self.narrow(s)?;
+                let site = s.trim_start_matches("site:").to_owned();
+                let registry = self.cluster.identity.registry();
+                let keeps = |id: &str| !registry.iter().any(|n| n.node_id == id && n.ephemeral);
+                let mut peers = Vec::new();
+                for p in serving() {
+                    if only.peers.contains(&p) {
+                        peers.push((p.clone(), TrafficLogs::Own));
+                    }
+                    if keeps(&p) {
+                        peers.push((p, TrafficLogs::ShippedSite(site.clone())));
+                    }
+                }
+                let mut mine = Vec::new();
+                if only.me {
+                    mine.push(TrafficLogs::Own);
+                }
+                if !self.cluster.is_ephemeral() {
+                    mine.push(TrafficLogs::ShippedSite(site));
+                }
+                (peers, mine)
+            }
+            // One node's rows, wherever they are kept (as `node_log`, ADR-219).
+            Some(s) => {
+                let node = if s == "node:local" {
+                    me.clone()
+                } else {
+                    let only = self.narrow(s)?;
+                    match only.peers.into_iter().next() {
+                        Some(peer) if !only.me => peer,
+                        _ => me.clone(),
+                    }
+                };
+                let logs = |of: &str| {
+                    if of == node {
+                        TrafficLogs::Own
+                    } else {
+                        TrafficLogs::ShippedFrom(node.clone())
+                    }
+                };
+                (
+                    serving()
+                        .into_iter()
+                        .map(|p| {
+                            let l = logs(&p);
+                            (p, l)
+                        })
+                        .collect(),
+                    vec![logs(&me)],
+                )
+            }
+        })
     }
 
     /// The in-scope members that aren't connected, by site (or ID). A witness has nothing to
@@ -3293,6 +3394,61 @@ impl Backend for Federated {
     }
     fn forwards(&self) -> Vec<ForwardInfo> {
         self.local.forwards()
+    }
+    fn traffic_own(
+        &self,
+        q: &telltale_api::traffic::TrafficQuery,
+        logs: &TrafficLogs,
+    ) -> Result<telltale_api::traffic::TrafficPart, Problem> {
+        self.local.traffic_own(q, logs)
+    }
+    // REQ: OBS-050, CLU-002, CLU-004 (ADR-320) — every node in scope counts its logs at once;
+    // one that doesn't answer in time is listed, and the answer is from the others.
+    fn traffic_window(
+        &self,
+        scope: Option<&str>,
+        q: &telltale_api::traffic::TrafficQuery,
+    ) -> Result<(telltale_api::traffic::TrafficPart, Vec<String>), Problem> {
+        let (peers, mine) = self.count_plan(scope)?;
+        let reads = peers
+            .into_iter()
+            .map(|(p, logs)| {
+                (
+                    p,
+                    Read::Traffic {
+                        q: Box::new(q.clone()),
+                        logs,
+                    },
+                )
+            })
+            .collect();
+        // This node counts while the peers do.
+        let (answers, own) = std::thread::scope(|s| {
+            let own = s.spawn(|| {
+                mine.iter()
+                    .map(|logs| self.local.traffic_own(q, logs))
+                    .collect::<Vec<_>>()
+            });
+            let answers = self.gather_within(reads, COUNT_DEADLINE);
+            (answers, own.join())
+        });
+        let mut parts: Vec<telltale_api::traffic::TrafficPart> = answers
+            .iter()
+            .filter_map(|(_, body)| serde_json::from_slice(body).ok())
+            .collect();
+        let mut missing = self.missing_nodes();
+        let own = own.map_err(|_| Problem::internal("the query-log count failed"))?;
+        for part in own {
+            match part {
+                Ok(p) => parts.push(p),
+                // Only this node can say why its own log is unavailable; peers' counts help.
+                Err(e) if parts.is_empty() => return Err(e),
+                Err(_) => missing.push(self.own_label()),
+            }
+        }
+        missing.sort();
+        missing.dedup();
+        Ok((telltale_api::traffic::merge(parts, q.bins), missing))
     }
     // REQ: OBS-018 (ADR-109) — every node's counts, merged by list.
     fn shadow_lists(&self) -> Vec<telltale_api::model::ShadowListStats> {

@@ -184,6 +184,19 @@ impl Segment {
         Ok(d)
     }
 
+    /// REQ: OBS-050 (ADR-320) — the client addresses by ID alone, without the name sections (one
+    /// read per block): for a count that needs no names.
+    pub fn client_dictionary(&mut self) -> io::Result<Dictionary> {
+        let mut d = Dictionary::default();
+        for i in 0..self.blocks.len() {
+            let range = self.blocks[i].1.section_range(1);
+            let bytes = self.read_body_range(i, range)?;
+            let h = &self.blocks[i].1;
+            add_clients(&mut d, h, verified(h, 1, &bytes)?)?;
+        }
+        Ok(d)
+    }
+
     /// Adds block `i`'s dictionary delta to `d`.
     fn add_block_dictionary(&mut self, i: usize, d: &mut Dictionary) -> io::Result<()> {
         let (r0, r1) = {
@@ -339,6 +352,11 @@ pub fn add_dictionary(
     clients: &[u8],
 ) -> io::Result<()> {
     d.add_names(names, h.new_names)?;
+    add_clients(d, h, clients)
+}
+
+/// Adds a block's client delta to `d`.
+fn add_clients(d: &mut Dictionary, h: &BlockHeader, clients: &[u8]) -> io::Result<()> {
     let raw = format::inflate(clients, MAX_SECTION).ok_or_else(|| invalid("client dictionary"))?;
     let mut r = Reader::new(&raw);
     for _ in 0..h.new_clients {

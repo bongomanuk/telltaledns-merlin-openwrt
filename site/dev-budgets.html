@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Size and performance budgets — TelltaleDNS</title>
-<meta name="description" content="The limits a change to TelltaleDNS must stay within: the 16.50 MiB image, the 430 KiB web UI, and the DNS path's speed. What we cut, what we measured and refused, and how to measure without fooling yourself.">
+<meta name="description" content="The limits a change to TelltaleDNS must stay within: the 16.50 MiB image, the 434 KiB web UI, and the DNS path's speed. What we cut, what we measured and refused, and how to measure without fooling yourself.">
 <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
 <link rel="stylesheet" href="assets/site.css">
 </head>
@@ -22,7 +22,7 @@
     <li><a href="#image">The image: 16.50 MiB</a></li>
     <li><a href="#cut">What we cut</a></li>
     <li><a href="#refused">What we measured and refused</a></li>
-    <li><a href="#ui">The web UI: 430 KiB</a></li>
+    <li><a href="#ui">The web UI: 434 KiB</a></li>
     <li><a href="#speed">The DNS path's speed</a></li>
     <li><a href="#more">When you need more</a></li>
   </ul>
@@ -92,9 +92,9 @@
 </section>
 
 <section id="ui">
-  <h2>The web UI: 430 KiB</h2>
+  <h2>The web UI: 434 KiB</h2>
   <ul>
-    <li><b>The budget</b> is 430 KiB gzipped for the core UI with English (raised from 400 KiB in ADR-283 and from 425 KiB in ADR-309): everything in <code>ui/dist</code> outside <code>assets/locales/</code>, lazy chunks included. Each further language is one file in <code>assets/locales/</code> and may take 80 KiB gzipped, and all of them together 400 KiB (ADR-189). <code>npm run build</code> prints the figures and fails over any of them (<code>ui/scripts/postbuild.mjs</code>). The core UI is about 426 KiB gzipped now, and ships three language packs (French, Russian, and Simplified Chinese).</li>
+    <li><b>The budget</b> is 434 KiB gzipped for the core UI with English (raised from 400 KiB in ADR-283, from 425 KiB in ADR-309, and from 430 KiB in ADR-320): everything in <code>ui/dist</code> outside <code>assets/locales/</code>, lazy chunks included. Each further language is one file in <code>assets/locales/</code> and may take 80 KiB gzipped, and all of them together 400 KiB (ADR-189). <code>npm run build</code> prints the figures and fails over any of them (<code>ui/scripts/postbuild.mjs</code>). The core UI is about 426 KiB gzipped now, and ships three language packs (French, Russian, and Simplified Chinese).</li>
     <li><b>The template for translators</b> (<code>assets/locales/template-&lt;hash&gt;.json</code>, every English text of the build with its notes, ADR-190) has a line and a budget of its own, 64 KiB gzipped, outside both totals: about 41 KiB now. The build also fails if the entry chunk does not hold the template's file name.</li>
     <li><b>Big data goes in a lazy chunk</b> that loads when something needs it (the icon glyphs are one), so a page that never shows it never pays for it.</li>
     <li><b>The UI is embedded in the binary</b> as gzip only, so every KiB of UI is close to a KiB in the image.</li>

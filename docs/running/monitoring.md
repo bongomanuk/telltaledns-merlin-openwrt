@@ -23,6 +23,39 @@ Back to [running.md](../running.md).
   rollups.
 - Prometheus counters restart from zero, as Prometheus expects.
 
+### What caused this?
+
+On the dashboard, **drag across the chart** to choose a stretch, or **click** (or tap) a point to choose its
+interval. **What caused the peak?** under the chart chooses the busiest one, and the chart's **Table** view has a
+button on every row, so no mouse is needed. A panel opens under the chart:
+
+- how many queries the stretch had, and how many are usual: the middle value (median) of the 4 stretches of the
+  same length just before it;
+- **Clients that rose** and **Names that rose**, ranked by the queries they added, not by how many they ask in
+  total. A link opens them in the query log for the same stretch. A client's name narrows the panel to that
+  client, so the names listed are *its* names;
+- the answers by status, now and usually (many forwarded or SERVFAIL answers from one client is often a retry
+  loop, not new demand), and the [change markers](#change-markers) in the stretch.
+
+**Earlier**, **Later**, **Wider** and **Narrower** move and resize the stretch (1 minute to 6 hours).
+
+It is read from the [query log](#query-log), by each node from its own log and the logs delivered to it, when you
+open it and not before. The panel says when it can't tell you something:
+
+- an earlier stretch the log does not reach, or holds only in part, or that had no query at all, is left out of
+  "usual" (with none left, the lists are simply the busiest);
+- **name as of now** marks a pod address whose workload at the time is not known: the name is the workload that
+  holds the address today;
+- nodes that did not answer are named (a node that keeps its log to itself and is down, or runs an older
+  version);
+- excluded names and devices are counted by the dashboard but not logged;
+- at privacy level 1 there are no names, at level 2 no clients; at level 3, or with the query log off, the panel
+  says the log is off.
+
+Agents and scripts: `GET /api/v1/analytics/changes?from=-2h&to=-1h` (add `client=` for one client's names), or the
+MCP tool `traffic_changes`; both need `querylog:read`. One such read runs on a node at a time (`409` while
+another does), reads at most 5 million logged queries or 8 seconds, and says when it stopped early.
+
 **Top clients' colours.** Each device's bar in the dashboard's **Top clients** is split the way
 the status chart is: red for blocked, green for answered from the cache (stale and refreshed
 answers included), blue for forwarded to an upstream, and grey for the rest (local records,

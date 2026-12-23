@@ -253,6 +253,8 @@ export const api = {
   // REQ: OBS-029 — queries per slot (network, a device, or a name).
   heatmap: (q: { from?: string; grain?: string; kind?: string; key?: string; measure?: string; scope?: string }) =>
     get<S['Heatmap']>('/stats/heatmap', q),
+  // REQ: OBS-050 — what made up a stretch of the chart, from the query log.
+  changes: (q: { from: string; to: string; client?: string; scope?: string; limit?: number }) => get<S['ChangesReport']>('/analytics/changes', q),
   // REQ: OBS-032 — where queries went (the network, or one device from the query log).
   flow: (q: { from?: string; client?: string; scope?: string }) => get<S['QueryFlow']>('/stats/flow', q),
   compare: (q: { from?: string; to?: string; step?: string }) => get<S['NodeCompare']>('/cluster/compare', q),

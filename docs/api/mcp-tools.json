@@ -988,6 +988,44 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
+    "description": "Read-only. What caused a jump in traffic: for a stretch of 1 minute to 6 hours, the clients and names that added the most queries compared with the median of the four equal stretches just before, the answers by status (now and usual: tells a retry storm from real demand), and which earlier stretches could be used. Call it once, then again with client set to the client that rose most to get its names. usual and added are absent when there is nothing to compare with (the lists are then simply the busiest). Read the notes: nameCurrent (a name that is who holds the address now), truncated, coveredFromUnixSeconds, loggedPercent, missingNodes. For the changes made in the same window (configuration, restarts, list refreshes), use list_annotations. Needs querylog:read; at privacy level 1 there are no names, at 2 no clients (client is refused), at 3 or with the query log off it is unavailable.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "client": {
+          "description": "Only this client's queries: a clients[].client value (an address, or namespace/kind/name).",
+          "type": "string"
+        },
+        "from": {
+          "description": "Start of the stretch: relative like -2h or RFC 3339 (default: one hour before to).",
+          "type": "string"
+        },
+        "limit": {
+          "description": "Most clients and names (default 10).",
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "scope": {
+          "description": "Which nodes: cluster (default, every node), site:<name>, node:<name or ID>, or node:local (the node you're connected to). Nodes that don't answer within 2 s are listed in missingNodes.",
+          "type": "string"
+        },
+        "to": {
+          "description": "End of the stretch: relative or RFC 3339 (default now).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "traffic_changes"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
     "description": "Read-only. The cluster as this node sees it: members, roles, epochs, sync lag, versions, health checks, each node's machine (memory, CPU, disk, temperature, with the last hour and warnings), each node's maintenance window (until, reason, who), and recent events. On a standalone node it says so and still shows its machine.",
     "inputSchema": {
       "additionalProperties": false,

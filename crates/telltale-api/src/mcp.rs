@@ -790,6 +790,36 @@ pub fn tools() -> Vec<Tool> {
                 )])
             },
         },
+        // REQ: OBS-050 (ADR-320), AGT-004
+        Tool {
+            name: "traffic_changes",
+            description: "Read-only. What caused a jump in traffic: for a stretch of 1 minute to 6 hours, the clients and names that added the most queries compared with the median of the four equal stretches just before, the answers by status (now and usual: tells a retry storm from real demand), and which earlier stretches could be used. Call it once, then again with client set to the client that rose most to get its names. usual and added are absent when there is nothing to compare with (the lists are then simply the busiest). Read the notes: nameCurrent (a name that is who holds the address now), truncated, coveredFromUnixSeconds, loggedPercent, missingNodes. For the changes made in the same window (configuration, restarts, list refreshes), use list_annotations. Needs querylog:read; at privacy level 1 there are no names, at 2 no clients (client is refused), at 3 or with the query log off it is unavailable.",
+            input_schema: || {
+                json!({"type": "object", "properties": {
+                "from": {"type": "string", "description": "Start of the stretch: relative like -2h or RFC 3339 (default: one hour before to)."},
+                "to": {"type": "string", "description": "End of the stretch: relative or RFC 3339 (default now)."},
+                "client": {"type": "string", "description": "Only this client's queries: a clients[].client value (an address, or namespace/kind/name)."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Most clients and names (default 10)."},
+                "scope": scope_schema()
+            }, "additionalProperties": false})
+            },
+            calls: |a| {
+                Ok(vec![(
+                    "changes".into(),
+                    query(
+                        "/api/v1/analytics/changes",
+                        a,
+                        &[
+                            ("from", "from"),
+                            ("to", "to"),
+                            ("client", "client"),
+                            ("limit", "limit"),
+                            ("scope", "scope"),
+                        ],
+                    ),
+                )])
+            },
+        },
         Tool {
             name: "cluster_status",
             description: "Read-only. The cluster as this node sees it: members, roles, epochs, sync lag, versions, health checks, each node's machine (memory, CPU, disk, temperature, with the last hour and warnings), each node's maintenance window (until, reason, who), and recent events. On a standalone node it says so and still shows its machine.",

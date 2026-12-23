@@ -7311,3 +7311,27 @@ REQ: OBS-049, OBS-013, OBS-014, AGT-004, CLU-002.
 **Consequences:** reverse names below such a zone validate as insecure and are served. A zone without apex NS whose parent's DS answer is unsigned or kept from us stays as before. A first cold lookup of a 34-label name still asks over a hundred questions and can exceed its time through slow servers; a repeat is served. A delegation added at a remembered name is still followed, as the next, deeper question gets the referral.
 
 REQ: DNS-011, DNS-012, NFR-001.
+
+## ADR-320 — "What caused this?": a chosen stretch of the dashboard's chart is compared with the stretches before it, from the query log; the core web UI budget rises from 430 KiB to 434 KiB (Accepted)
+
+**Context:** OBS-050, OBS-004, OBS-012, API-005, AGT-001..005, NFR-001. A jump on the dashboard chart could not be explained from the dashboard. The stored top lists count whole hours (ADR-160), keep no baseline, and lose the hours of a replaced resolver pod (its `rollups.db` is not delivered; its query log and minute counts are). The query log, own and delivered, holds every logged query with its time, client, name and status.
+
+**Decision (the owner, 2026-12-22):** `GET /api/v1/analytics/changes` reads the query log, including delivered logs. It compares the chosen stretch with the median of the four equal stretches just before and ranks clients and names by queries added. It needs `querylog:read` (not the `analytics:read` default of `/analytics/*`; a group-restricted token is refused), is limited at privacy level 2 and above and absent with the query log off, and has an MCP tool, `traffic_changes`. The core UI budget may rise to about 434 KiB; the image cap (16.50 MiB) does not move.
+
+**Choices made while building it:**
+- The count is a new column scan (`qlog::scan`): time, client, status and name only, no row structs, newest first, so a bound leaves out the oldest rows.
+- "Usual" never counts empty time as zero: an earlier stretch is left out when the log does not reach it, the read stopped before it, nothing was logged or counted in it, or the log holds under half the share of its counted queries that it holds of the chosen one. A quiet stretch with no query at all is left out too, which can only make "usual" higher.
+- Each node counts what it holds and returns its largest clients and names; the entry node adds them. A key that no node ranks can be missed in an earlier stretch; only small ones.
+- A pod address is a workload only where the address history covers the row's time. Otherwise it stays an address, and the workload that holds it now is shown marked as current.
+- Bounds: one count at a time per node, 5,000,000 rows, 8 s, 8,192 clients, 65,536 names.
+- The budget is **434 KiB**. Measured with ADR-321's view included, on one build VM: the core UI went from 426.7 KiB to 432.1 KiB gzipped (+5.4 KiB), and the stripped release binary compressed with `gzip -9` from 16,800,916 B to 16,894,811 B (+93,895 B, 0.09 MiB).
+
+**Alternatives considered:**
+- *`GET /stats/top` with `from`:* whole hours, no baseline, and it misses replaced pods.
+- *`vqlog` queries from the browser:* at most 200 rows, so a name outside the baseline's top 200 looks new; other live nodes' logs are not read; no workload history.
+- *A new per-slot rollup of top clients:* new storage, shipping and purge, and no history before the upgrade, so it could not explain a jump already seen.
+- *The paged row search:* builds a row and a name string per query, and cuts the oldest rows mid-page; too slow and too hungry for a Raspberry Pi.
+
+**Consequences:** with ADR-321 this does not fit the 16.50 MiB image cap of ADR-307; the cap rises to 16.75 MiB (ADR-322). The panel needs the query log, and reaches as far back as it does. A scan runs when someone asks, not before. A node on an older version is listed as missing.
+
+REQ: OBS-050, API-005, NFR-001.

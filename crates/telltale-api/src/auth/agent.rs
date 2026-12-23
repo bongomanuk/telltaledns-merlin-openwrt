@@ -41,7 +41,7 @@ pub const SCOPES: &[(&str, &str, ScopeGroup)] = &[
     ),
     (
         "querylog:read",
-        "the query log and live tail (who asked for what, when, and the answer), analytics over it (vqlog), a device's day timeline, a recent query in each latency bucket, and change simulations that replay logged queries",
+        "the query log and live tail (who asked for what, when, and the answer), analytics over it (vqlog, and what caused a jump on the dashboard chart), a device's day timeline, a recent query in each latency bucket, and change simulations that replay logged queries",
         G::Read,
     ),
     (
@@ -283,6 +283,8 @@ pub fn required(method: &Method, path: &str) -> Need {
             "/api/v1/queries"
             | "/api/v1/queries/stream"
             | "/api/v1/analytics/vqlog"
+            // REQ: OBS-050 (ADR-320) — who asked what, counted from the query log.
+            | "/api/v1/analytics/changes"
             | "/api/v1/stats/latency/exemplars" => {
                 return Need::Scope("querylog:read");
             }
@@ -782,6 +784,13 @@ mod tests {
             required(&g, "/api/v1/analytics/vqlog"),
             Scope("querylog:read")
         );
+        // REQ: OBS-050 — so does the comparison of a stretch, and a group-restricted token, whose
+        // group it can't narrow to, is refused.
+        assert_eq!(
+            required(&g, "/api/v1/analytics/changes"),
+            Scope("querylog:read")
+        );
+        assert!(!group_aware(&g, "/api/v1/analytics/changes"));
         assert_eq!(required(&g, "/api/v1/clients"), Scope("config:read"));
         assert_eq!(
             required(&Method::PUT, "/api/v1/clients/tv"),

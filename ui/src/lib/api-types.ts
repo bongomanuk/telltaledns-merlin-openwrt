@@ -313,6 +313,34 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/analytics/changes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What caused this? (the traffic of a stretch against the stretches before it).
+         * @description From the query log: the clients and names that added the most queries in `[from, to)` compared
+         *     with the median of the four stretches of the same length just before, and the answers by status.
+         *     With `client`, the names and answers are that client's. A stretch the log does not hold (or holds
+         *     only in part) is left out of "usual" and says why; with none left, the lists are the busiest
+         *     clients and names and have no `usual`. Read from each answering node's own query log and the logs
+         *     delivered to it; a node that keeps its log to itself and does not answer is in `missingNodes`.
+         *     Excluded names and devices are not logged. At privacy level 1 there are no names; at 2 no clients
+         *     either; at 3, or with the query log off, this is a 503. One such read runs on a node at a time.
+         *     Example: `GET /api/v1/analytics/changes?from=-2h&to=-30m`.
+         */
+        get: operations["analytics_changes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/analytics/new-domains": {
         parameters: {
             query?: never;
@@ -5212,6 +5240,85 @@ export interface components {
             /** @description One per bucket; null before any node has data, as `answers`. */
             counts: (number | null)[];
         };
+        /** @description A client that rose (or, with nothing to compare with, one of the busiest). */
+        ChangedClient: {
+            /**
+             * Format: int64
+             * @description `count - usual`.
+             */
+            added?: number | null;
+            /**
+             * @description The client's address, or its workload (`namespace/kind/name`): what `client=` here and on
+             *     `GET /api/v1/queries` take.
+             */
+            client: string;
+            /** Format: int64 */
+            count: number;
+            name?: string | null;
+            /** @description `name` is who holds the address **now**; another device may have held it then. */
+            nameCurrent: boolean;
+            /** @description It asked nothing in any earlier stretch used. */
+            new: boolean;
+            /**
+             * Format: double
+             * @description `added` as a share of the whole rise (percent, at most 100).
+             */
+            sharePercent?: number | null;
+            /** Format: int64 */
+            usual?: number | null;
+        };
+        /** @description A name that rose (or one of the most asked). */
+        ChangedName: {
+            /** Format: int64 */
+            added?: number | null;
+            /** Format: int64 */
+            count: number;
+            name: string;
+            new: boolean;
+            /** Format: int64 */
+            usual?: number | null;
+        };
+        /** @description REQ: OBS-050 — what made a stretch what it was. */
+        ChangesReport: {
+            /** @description The client asked for. */
+            client?: string | null;
+            /**
+             * @description Ranked by added queries; by count when nothing can be compared. Empty with `client`, and
+             *     when `clientsHidden`.
+             */
+            clients: components["schemas"]["ChangedClient"][];
+            /** @description Privacy level 2 and above: the log keeps no clients. */
+            clientsHidden: boolean;
+            /**
+             * Format: int64
+             * @description The log read reaches back to this time.
+             */
+            coveredFromUnixSeconds?: number | null;
+            /** Format: int64 */
+            fromUnixSeconds: number;
+            /**
+             * Format: double
+             * @description The logged queries of the stretch as a percentage of the queries counted (excluded names
+             *     and devices are counted and not logged).
+             */
+            loggedPercent?: number | null;
+            /** @description Nodes whose logs are not in this answer. */
+            missingNodes: string[];
+            /** @description The same for names. Empty when `namesHidden`. */
+            names: components["schemas"]["ChangedName"][];
+            /** @description Privacy level 1 and above: names are stored as hashes. */
+            namesHidden: boolean;
+            statuses: components["schemas"]["StatusChange"][];
+            /** @description The four stretches before, oldest first. */
+            stretches: components["schemas"]["EarlierStretch"][];
+            /** Format: int64 */
+            toUnixSeconds: number;
+            /** @description Logged queries (of `client`, when given). */
+            total: components["schemas"]["Compared"];
+            /** @description The counts are partial (`truncatedReason`). */
+            truncated: boolean;
+            truncatedReason?: string | null;
+        };
         /** @description REQ: API-002 (T9.12) — a pre-save check of a draft upstream or list. */
         CheckResult: {
             /** @description What was seen: `answered NOERROR, 13 records` or `81,234 rules from 81,512 lines`. */
@@ -5803,6 +5910,16 @@ export interface components {
         };
         /** @description One parameter of a [`Coded`] sentence: a whole number, a number, or a text. */
         CodedParam: number | string;
+        /** @description A count in the stretch and what is usual. */
+        Compared: {
+            /** Format: int64 */
+            count: number;
+            /**
+             * Format: int64
+             * @description The median of the earlier stretches used; absent when there is nothing to compare with.
+             */
+            usual?: number | null;
+        };
         /** @description What a change to local names or forwarded domains did (or would do, with `dryRun`). */
         ConfigChange: {
             /** @description The entry after (absent after a delete). */
@@ -6359,6 +6476,21 @@ export interface components {
         } | {
             /** @example iot */
             group: string;
+        };
+        /** @description One of the four stretches before the chosen one. */
+        EarlierStretch: {
+            /** Format: int64 */
+            fromUnixSeconds: number;
+            /**
+             * @description Why not: `before_log` (the log does not reach back that far), `cut_short` (the read stopped
+             *     first), `no_data` (nothing was logged or counted), `partly_logged` (the log holds a much
+             *     smaller part of it than of the chosen stretch).
+             */
+            skipped?: string | null;
+            /** Format: int64 */
+            toUnixSeconds: number;
+            /** @description Part of "usual". */
+            used: boolean;
         };
         /** @description REQ: OBS-019 — answers carrying one EDE code. */
         EdeCount: {
@@ -10671,6 +10803,15 @@ export interface components {
              */
             windowDays: number;
         };
+        /** @description Queries of one status. */
+        StatusChange: {
+            /** Format: int64 */
+            count: number;
+            /** @description `blocked`, `cached`, `forwarded`, ... */
+            status: string;
+            /** Format: int64 */
+            usual?: number | null;
+        };
         /**
          * @description Time-bucket size for [`TimeseriesParams`].
          * @enum {string}
@@ -12598,6 +12739,82 @@ export interface operations {
                 };
             };
             /** @description A replica that can't reach the primary. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    analytics_changes: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Start of the stretch to explain: RFC 3339, Unix seconds, or relative (`-1h`). Default: one
+                 *     hour before `to`. Rounded down to a whole minute.
+                 */
+                from?: string;
+                /**
+                 * @description End of the stretch (default: now). Rounded up to a whole minute. The stretch is 1 minute to
+                 *     6 hours.
+                 */
+                to?: string;
+                /**
+                 * @description Only this client's queries, so that the names are its names: a `clients[].client` value
+                 *     (an address, or `namespace/kind/name`).
+                 */
+                client?: string;
+                /** @description Which nodes: `cluster` (default), `node:<name or ID>`, `node:local`, or `site:<name>`. */
+                scope?: string;
+                /** @description Most clients and most names returned (1 to 100, default 10). */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The comparison. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangesReport"];
+                };
+            };
+            /** @description Invalid request: problem+json says which parameter and how to fix it. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description This node is already counting the query log (`conflict`); retry after Retry-After seconds. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `privacy_level`: `client` was given and the query log's privacy level (2 and above) hides clients; `client_id_device_unsupported` or `client_id_given`: `client` names a device recognized by client ID. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The query log is off. */
             503: {
                 headers: {
                     [name: string]: unknown;
