@@ -1736,6 +1736,47 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
+    "description": "Plans a change (nothing changes until apply_plan). Makes one device learn its usual traffic again, after a lasting change of its query rate (a new backup job, a new app): a reported hour, domain or day is not learned, so such a change is reported again and again, and acknowledge_anomalies doesn't stop that. Resets the volume baselines behind rate_spike, domain_volume and drift on every node (or one). Those three are then quiet for this device for about 72 hours, 24 hours and 3 days. Beacon, chatty loop, NXDOMAIN storm, sweep and DGA detection are not touched; recorded findings stay. Only use it when the cause is known: whatever the device does now becomes its usual, also if it is compromised. The preview lists what each node would reset. Needs config:write:anomalies.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "client": {
+          "description": "The device: a finding's `client` (an address), the name of a configured device (all its addresses), or a workload.",
+          "type": "string"
+        },
+        "node": {
+          "description": "Only this node (default: every node).",
+          "type": "string"
+        },
+        "note": {
+          "description": "Why the traffic changed (audit log).",
+          "maxLength": 200,
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why (required): goes into the audit log and is shown to whoever approves the plan.",
+          "type": "string"
+        },
+        "simulate": {
+          "description": "Optional: also replay the query log over this window (\"24h\", \"7d\"; at most 7 days) and show in preview.simulation what the change would have done to those queries: newly blocked, newly allowed, changed route, changed answer, by name, device, and group. Plans don't simulate unless you pass it (or an operator turned on plans_by_default). Takes seconds; needs the querylog:read scope.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "client",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "plan_relearn_device"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
     "description": "Plans a change (nothing changes until apply_plan). Removes an anomaly mute: findings created from now on count again; ones already muted stay muted. Needs config:write:anomalies.",
     "inputSchema": {
       "additionalProperties": false,

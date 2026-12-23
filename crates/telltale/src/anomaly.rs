@@ -22,7 +22,7 @@ impl std::fmt::Debug for AnomalyHookSlot {
 
 use telltale_config::{AnomalyKind, AnomalySensitivity, Cidr, Config};
 use telltale_telemetry::anomaly::{
-    Engine, Finding, Kind, MuteTable, PairRhythm, RHYTHM_BINS, Sensitivity, Settings,
+    Engine, Finding, Kind, MuteTable, PairRhythm, RHYTHM_BINS, Relearned, Sensitivity, Settings,
 };
 use telltale_telemetry::event::Record;
 use telltale_telemetry::ring::Sink;
@@ -36,6 +36,9 @@ const SAVE_EVERY: Duration = Duration::from_secs(3600);
 pub(crate) struct Anomalies {
     engine: Mutex<Engine>,
     path: PathBuf,
+    /// REQ: OBS-049 — one save at a time: the aggregator's and a relearn's share one temporary
+    /// file, and the later state must be the one that stays.
+    saving: Mutex<()>,
     /// REQ: OBS-010 (T59.2, ADR-292) — non-blocking event sink fan-out hook for new findings.
     hook: AnomalyHookSlot,
 }
@@ -99,7 +102,7 @@ const fn kind(k: AnomalyKind) -> Kind {
 }
 
 /// A network as the engine matches it: the v4-mapped form, the prefix over 128 bits.
-fn mapped(c: &Cidr) -> ([u8; 16], u8) {
+pub(crate) fn mapped(c: &Cidr) -> ([u8; 16], u8) {
     match c.addr {
         std::net::IpAddr::V4(a) => (a.to_ipv6_mapped().octets(), 96 + c.prefix),
         std::net::IpAddr::V6(a) => (a.octets(), c.prefix),
@@ -179,8 +182,34 @@ impl Anomalies {
         Some(Arc::new(Self {
             engine: Mutex::new(engine),
             path,
+            saving: Mutex::new(()),
             hook: AnomalyHookSlot(OnceLock::new()),
         }))
+    }
+
+    /// REQ: OBS-049 — the addresses (keys) of the devices with state.
+    pub(crate) fn keys(&self) -> Vec<[u8; 16]> {
+        self.lock().keys().collect()
+    }
+
+    /// REQ: OBS-049 (ADR-318) — resets the volume baselines of `keys` (see [`Engine::relearn`]),
+    /// or with `dry_run` only counts them; keys without state are left out. What was reset is
+    /// saved at once, so that a restart doesn't bring the old baselines back; `false` with it:
+    /// the save failed.
+    pub(crate) fn relearn(
+        &self,
+        keys: &[[u8; 16]],
+        dry_run: bool,
+    ) -> (Vec<([u8; 16], Relearned)>, bool) {
+        let done: Vec<([u8; 16], Relearned)> = {
+            let mut e = self.lock();
+            keys.iter()
+                .filter_map(|k| e.relearn(*k, !dry_run).map(|r| (*k, r)))
+                .collect()
+        };
+        let changed = !dry_run && done.iter().any(|(_, r)| !r.is_empty());
+        let saved = !changed || self.save();
+        (done, saved)
     }
 
     /// REQ: OBS-010 (T59.2, ADR-292) — installs a non-blocking observer notified when a new
@@ -274,20 +303,23 @@ impl Anomalies {
         }
     }
 
-    /// Writes the state atomically (temp file + rename).
-    pub(crate) fn save(&self) {
+    /// Writes the state atomically (temp file + rename); `false`: it couldn't.
+    pub(crate) fn save(&self) -> bool {
+        let _one = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
         let json = match serde_json::to_vec(&*self.lock()) {
             Ok(j) => j,
             Err(e) => {
                 warn!("anomaly state not saved: {e}");
-                return;
+                return false;
             }
         };
         let tmp = self.path.with_extension("json.tmp");
         if let Err(e) = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, &self.path))
         {
             warn!("anomaly state not saved to {}: {e}", self.path.display());
+            return false;
         }
+        true
     }
 
     /// The aggregator's sink.
@@ -350,14 +382,14 @@ impl Sink for AnomalySink {
     fn tick(&mut self, now: Instant) {
         if now.duration_since(self.saved) >= SAVE_EVERY {
             self.saved = now;
-            self.shared.save();
+            let _ = self.shared.save();
         }
     }
 }
 
 impl Drop for AnomalySink {
     fn drop(&mut self) {
-        self.shared.save();
+        let _ = self.shared.save();
     }
 }
 

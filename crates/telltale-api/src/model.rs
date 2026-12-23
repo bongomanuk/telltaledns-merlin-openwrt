@@ -2914,6 +2914,80 @@ pub struct AnomalyAckResult {
     pub unknown: Vec<String>,
 }
 
+/// REQ: OBS-049 (ADR-318) — `POST /analytics/anomalies/relearn`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AnomalyRelearnRequest {
+    /// The device: an address (a finding's `client`), the name of a configured device (every
+    /// address it is known by, as for a mute), or a Kubernetes workload.
+    #[schema(example = "192.168.1.20")]
+    pub client: String,
+    /// Why, for the audit log: one line, up to 200 characters.
+    #[serde(default)]
+    #[schema(example = "new backup job since Monday")]
+    pub note: Option<String>,
+    /// One node only (its site, pod, or ID); absent: every node.
+    #[serde(default)]
+    pub node: Option<String>,
+}
+
+/// REQ: OBS-049 — what one node reset (or, in a dry run, would reset).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AnomalyRelearnNode {
+    pub node: Option<String>,
+    /// The device's addresses (a device recognized by client ID: its name) with baselines on
+    /// this node: the first 32.
+    #[serde(default)]
+    pub devices: Vec<String>,
+    /// How many of its addresses have baselines on this node.
+    #[serde(default)]
+    pub device_count: u32,
+    /// Hour-of-day query rate baselines that held samples (at most 24 per address).
+    #[serde(default)]
+    pub hourly_baselines: u32,
+    /// Per-domain volume baselines that held samples (at most 16 per address).
+    #[serde(default)]
+    pub domain_baselines: u32,
+    /// New-domains-per-day baselines that held samples (at most 1 per address).
+    #[serde(default)]
+    pub daily_baselines: u32,
+    /// Why this node did nothing, or may not have; absent when it did what was asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// REQ: OBS-049 — how long each volume detector stays quiet for the device after a relearn
+/// (longer while the device is still in its learning period).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AnomalyRelearnQuiet {
+    /// `rate_spike`: hours until an hour of the day is judged again.
+    pub rate_spike_hours: u32,
+    /// `domain_volume`: hours until a tracked domain is judged again.
+    pub domain_volume_hours: u32,
+    /// `drift`: days (UTC, today included) that are not judged.
+    pub drift_days: u32,
+}
+
+/// REQ: OBS-049 — the result of a relearn, or its preview.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AnomalyRelearnResult {
+    pub client: String,
+    pub dry_run: bool,
+    /// Some node reset something (always `false` for a dry run).
+    pub applied: bool,
+    /// What it does, in a sentence.
+    pub impact: String,
+    pub nodes: Vec<AnomalyRelearnNode>,
+    pub quiet: AnomalyRelearnQuiet,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// The configuration version (for `If-Match`); a relearn doesn't change it.
+    pub config_version: u64,
+}
+
 /// REQ: OBS-018 (ADR-109) — what a `shadow` list would have blocked (it never does), since
 /// the node started (every node's, merged, in a cluster).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]

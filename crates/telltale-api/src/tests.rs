@@ -810,6 +810,30 @@ differing = true
             })
         })
     }
+    // REQ: OBS-049 — one node that knows one device.
+    fn anomaly_relearn(
+        &self,
+        client: &str,
+        node: Option<&str>,
+        dry_run: bool,
+    ) -> Result<Vec<crate::model::AnomalyRelearnNode>, Problem> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(format!("relearn {client} node={node:?} dry={dry_run}"));
+        if client != "192.168.1.20" {
+            return Err(Problem::not_found(format!("`{client}` is no device")));
+        }
+        Ok(vec![crate::model::AnomalyRelearnNode {
+            node: Some("pi".into()),
+            devices: vec![client.to_owned()],
+            device_count: 1,
+            hourly_baselines: 24,
+            domain_baselines: 3,
+            daily_baselines: 1,
+            error: None,
+        }])
+    }
     fn promote(&self, _: PromoteRequest, _: String) -> Result<ClusterView, Problem> {
         panic!("a dry run must not promote")
     }
@@ -2574,8 +2598,8 @@ async fn api_001_openapi_is_served_and_documents_every_route() {
     // drill, clients_settings, filter_settings, kubernetes_settings); 148 with OPS-005's
     // /settings/diff (ADR-287); 151 with OBS-010's /telemetry/sinks/{name},
     // /telemetry/sinks/{name}/test, and /system/sinks (T59.3, ADR-292); 152 with OBS-047's
-    // /anomaly-settings/default (ADR-305).
-    assert_eq!(paths.len(), 152);
+    // /anomaly-settings/default (ADR-305); 153 with OBS-049's /analytics/anomalies/relearn.
+    assert_eq!(paths.len(), 153);
     for (path, ops) in paths {
         for (method, op) in ops.as_object().unwrap() {
             // AGT-001: every operation has a summary and a description for agents.
@@ -10676,4 +10700,182 @@ fn obs_048_the_new_explain_fields_are_additive() {
     .unwrap();
     assert_eq!(q["expiresInSeconds"], 300, "{q}");
     assert!(q.get("createdBy").is_none(), "{q}");
+}
+
+// ---- REQ: OBS-049 (ADR-318) — relearning a device (GitHub issue #251) ----
+
+const RELEARN: &str = "/api/v1/analytics/anomalies/relearn";
+
+fn relearn_post(
+    uri: &str,
+    bearer: &str,
+    body: &serde_json::Value,
+    headers: &[(&str, &str)],
+) -> Request<Body> {
+    let mut r = Request::post(uri)
+        .header("authorization", format!("Bearer {bearer}"))
+        .header("content-type", "application/json");
+    for (k, v) in headers {
+        r = r.header(*k, *v);
+    }
+    r.body(Body::from(body.to_string())).unwrap()
+}
+
+fn relearn_calls(fake: &Fake) -> Vec<String> {
+    fake.seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.starts_with("relearn "))
+        .cloned()
+        .collect()
+}
+
+/// REQ: OBS-049, AGT-002, AGT-003, AGT-005 — preview, then apply: audited once, replayed for its
+/// Idempotency-Key, refused for a changed configuration, an unknown device, and a viewer.
+#[tokio::test]
+async fn obs_049_relearning_over_http() {
+    let (app, fake) = app();
+    let body = serde_json::json!({"client": "192.168.1.20", "note": "a new backup job"});
+    let audits = || {
+        app.auth
+            .state()
+            .audit_page(None, 10, Some("anomaly.relearn"), None)
+            .unwrap()
+    };
+
+    let dry = format!("{RELEARN}?dryRun=true");
+    let (s, _, v) = send(&app, relearn_post(&dry, &app.bearer, &body, &[])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (v["dryRun"].as_bool(), v["applied"].as_bool()),
+        (Some(true), Some(false))
+    );
+    assert_eq!(v["nodes"][0]["hourlyBaselines"], 24);
+    assert_eq!(
+        v["quiet"],
+        serde_json::json!({"rateSpikeHours": 72, "domainVolumeHours": 24, "driftDays": 3})
+    );
+    let version = v["configVersion"].as_u64().unwrap();
+    assert!(audits().is_empty(), "a preview changes nothing");
+
+    let key = [("idempotency-key", "relearn-1")];
+    let (s, _, first) = send(&app, relearn_post(RELEARN, &app.bearer, &body, &key)).await;
+    assert_eq!(s, StatusCode::OK, "{first}");
+    assert_eq!(first["applied"], true);
+    let (s, h, again) = send(&app, relearn_post(RELEARN, &app.bearer, &body, &key)).await;
+    assert_eq!((s, &again), (StatusCode::OK, &first));
+    assert_eq!(h["idempotency-replayed"], "true");
+    assert_eq!(
+        relearn_calls(&fake),
+        [
+            "relearn 192.168.1.20 node=None dry=true",
+            "relearn 192.168.1.20 node=None dry=false"
+        ],
+        "the retry was not run again"
+    );
+    let audit = audits();
+    assert_eq!(audit.len(), 1, "{audit:?}");
+    assert_eq!(audit[0].target, "192.168.1.20");
+    let other = serde_json::json!({"client": "192.168.1.21"});
+    let (s, _, v) = send(&app, relearn_post(RELEARN, &app.bearer, &other, &key)).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+
+    let stale = (version + 1).to_string();
+    let (s, _, v) = send(
+        &app,
+        relearn_post(RELEARN, &app.bearer, &body, &[("if-match", &stale)]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{v}");
+    let (s, _, v) = send(&app, relearn_post(RELEARN, &app.bearer, &other, &[])).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    for bad in [serde_json::json!({}), serde_json::json!({"client": " "})] {
+        let (s, _, v) = send(&app, relearn_post(RELEARN, &app.bearer, &bad, &[])).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    }
+    assert_eq!(audits().len(), 1, "only the relearn that ran");
+
+    let vic = app
+        .auth
+        .create_user("vic", "a viewer password", auth::Role::Viewer, false, NOW)
+        .unwrap();
+    let (tid, secret) = (auth::crypto::random_id(), auth::crypto::random_secret());
+    app.auth
+        .state()
+        .create_token(
+            &tid,
+            vic.id,
+            "ro",
+            &auth::crypto::secret_hash(&secret),
+            "read",
+            None,
+            NOW,
+        )
+        .unwrap();
+    let viewer = format!("tt_{tid}_{secret}");
+    let calls = relearn_calls(&fake).len();
+    let (s, _, _) = send(&app, relearn_post(&dry, &viewer, &body, &[])).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(relearn_calls(&fake).len(), calls);
+}
+
+/// REQ: OBS-049, AGT-004, AGT-007 — an agent needs the mute's scope, not the acknowledge one,
+/// and says why; its MCP tool plans (a preview) and applies.
+#[tokio::test]
+async fn obs_049_agents_need_the_mutes_scope_to_relearn() {
+    let (app, fake) = app();
+    let body = serde_json::json!({"client": "192.168.1.20"});
+    let why = [("x-telltale-reason", "new backup job")];
+    let acks = agent_token(&app, "acks", &["ops:anomalies", "analytics:read"]).await;
+    for uri in [RELEARN.to_owned(), format!("{RELEARN}?dryRun=true")] {
+        let (s, _, v) = send(&app, relearn_post(&uri, &acks, &body, &why)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+        assert!(v.to_string().contains("config:write:anomalies"), "{v}");
+    }
+    let args = serde_json::json!({"client": "192.168.1.20", "reason": "new backup job"});
+    let refused = mcp_call(&app, &acks, "plan_relearn_device", args.clone()).await;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert_eq!(relearn_calls(&fake), Vec::<String>::new());
+
+    let muter = agent_token(&app, "muter", &["config:write:anomalies", "config:read"]).await;
+    // Without `config:read` a token may not list devices: it gets the counts, not the addresses.
+    let blind = agent_token(&app, "blind", &["config:write:anomalies"]).await;
+    let dry = format!("{RELEARN}?dryRun=true");
+    let (s, _, v) = send(&app, relearn_post(&dry, &blind, &body, &why)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["nodes"][0]["devices"], serde_json::json!([]), "{v}");
+    assert_eq!(v["nodes"][0]["hourlyBaselines"], 24);
+    let (_, _, v) = send(&app, relearn_post(&dry, &muter, &body, &why)).await;
+    assert_eq!(v["nodes"][0]["devices"][0], "192.168.1.20", "{v}");
+    fake.seen.lock().unwrap().clear();
+    let (s, _, v) = send(&app, relearn_post(RELEARN, &muter, &body, &[])).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "no reason: {v}");
+    let planned = mcp_call(&app, &muter, "plan_relearn_device", args).await;
+    let out = &planned["result"]["structuredContent"];
+    assert_eq!(out["state"], "ready", "{planned}");
+    assert_eq!(out["preview"]["dryRun"], true);
+    assert_eq!(out["preview"]["nodes"][0]["hourlyBaselines"], 24);
+    assert_eq!(
+        relearn_calls(&fake),
+        ["relearn 192.168.1.20 node=None dry=true"]
+    );
+    let applied = mcp_call(
+        &app,
+        &muter,
+        "apply_plan",
+        serde_json::json!({"planId": out["planId"]}),
+    )
+    .await;
+    let done = &applied["result"]["structuredContent"];
+    assert_eq!(done["state"], "applied", "{applied}");
+    assert_eq!(done["result"]["applied"], true);
+    assert_eq!(relearn_calls(&fake).len(), 2);
+    let audit = app
+        .auth
+        .state()
+        .audit_page(None, 10, Some("anomaly.relearn"), None)
+        .unwrap();
+    assert_eq!(audit.len(), 1);
+    assert!(audit[0].actor.starts_with("agent:muter"), "{audit:?}");
 }

@@ -1193,6 +1193,89 @@
         }
       }
     },
+    "/api/v1/analytics/anomalies/relearn": {
+      "post": {
+        "tags": [
+          "stats"
+        ],
+        "summary": "Relearn a device's usual traffic.",
+        "description": "For a device whose traffic changed for good (a new backup job, a new app): an hour, a domain\nor a day that is reported is not learned, so a level that stays above the bar is reported\nagain and again. This resets the volume baselines of one device (`rate_spike`,\n`domain_volume`, `drift`) on every node, or on `node` only, so they are learned afresh from\nwhat the device does now. Until they have their samples those three can't be raised for it:\nabout 72 hours, 24 hours and 3 days. Beaconing, chatty loop, failed-lookup bursts, sweeps and\ngenerated-looking names are not touched, and recorded findings stay. Acknowledging a finding\ndoes not do this. Only do it when you know why the traffic changed: whatever the device does\nnow becomes its usual, also if it has been compromised. A node that can't be reached, or runs\na version without this, is listed with an `error` and keeps its baselines. `?dryRun=true`\nsays what each node would reset. Needs the operator role (agents:\n`config:write:anomalies`; the addresses are listed only to a token that may also read the\ndevices); audit-logged as `anomaly.relearn`.",
+        "operationId": "relearn",
+        "parameters": [
+          {
+            "name": "dryRun",
+            "in": "query",
+            "description": "Say what would be reset on each node, and reset nothing.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnomalyRelearnRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "What each node reset, or would.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnomalyRelearnResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No device, an unknown node, or a long note.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Neither an address, a configured device, nor a workload.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "`If-Match`: the configuration changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/analytics/anomalies/unacknowledge": {
       "post": {
         "tags": [
@@ -15204,6 +15287,165 @@
           "windowStart": {
             "type": "string",
             "description": "The window examined (RFC 3339 start, and length in seconds)."
+          }
+        }
+      },
+      "AnomalyRelearnNode": {
+        "type": "object",
+        "description": "REQ: OBS-049 — what one node reset (or, in a dry run, would reset).",
+        "properties": {
+          "dailyBaselines": {
+            "type": "integer",
+            "format": "int32",
+            "description": "New-domains-per-day baselines that held samples (at most 1 per address).",
+            "minimum": 0
+          },
+          "deviceCount": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many of its addresses have baselines on this node.",
+            "minimum": 0
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The device's addresses (a device recognized by client ID: its name) with baselines on\nthis node: the first 32."
+          },
+          "domainBaselines": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Per-domain volume baselines that held samples (at most 16 per address).",
+            "minimum": 0
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why this node did nothing, or may not have; absent when it did what was asked."
+          },
+          "hourlyBaselines": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Hour-of-day query rate baselines that held samples (at most 24 per address).",
+            "minimum": 0
+          },
+          "node": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "AnomalyRelearnQuiet": {
+        "type": "object",
+        "description": "REQ: OBS-049 — how long each volume detector stays quiet for the device after a relearn\n(longer while the device is still in its learning period).",
+        "required": [
+          "rateSpikeHours",
+          "domainVolumeHours",
+          "driftDays"
+        ],
+        "properties": {
+          "domainVolumeHours": {
+            "type": "integer",
+            "format": "int32",
+            "description": "`domain_volume`: hours until a tracked domain is judged again.",
+            "minimum": 0
+          },
+          "driftDays": {
+            "type": "integer",
+            "format": "int32",
+            "description": "`drift`: days (UTC, today included) that are not judged.",
+            "minimum": 0
+          },
+          "rateSpikeHours": {
+            "type": "integer",
+            "format": "int32",
+            "description": "`rate_spike`: hours until an hour of the day is judged again.",
+            "minimum": 0
+          }
+        }
+      },
+      "AnomalyRelearnRequest": {
+        "type": "object",
+        "description": "REQ: OBS-049 (ADR-318) — `POST /analytics/anomalies/relearn`.",
+        "required": [
+          "client"
+        ],
+        "properties": {
+          "client": {
+            "type": "string",
+            "description": "The device: an address (a finding's `client`), the name of a configured device (every\naddress it is known by, as for a mute), or a Kubernetes workload.",
+            "example": "192.168.1.20"
+          },
+          "node": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One node only (its site, pod, or ID); absent: every node."
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why, for the audit log: one line, up to 200 characters.",
+            "example": "new backup job since Monday"
+          }
+        },
+        "additionalProperties": false
+      },
+      "AnomalyRelearnResult": {
+        "type": "object",
+        "description": "REQ: OBS-049 — the result of a relearn, or its preview.",
+        "required": [
+          "client",
+          "dryRun",
+          "applied",
+          "impact",
+          "nodes",
+          "quiet",
+          "configVersion"
+        ],
+        "properties": {
+          "applied": {
+            "type": "boolean",
+            "description": "Some node reset something (always `false` for a dry run)."
+          },
+          "client": {
+            "type": "string"
+          },
+          "configVersion": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The configuration version (for `If-Match`); a relearn doesn't change it.",
+            "minimum": 0
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
+          "impact": {
+            "type": "string",
+            "description": "What it does, in a sentence."
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AnomalyRelearnNode"
+            }
+          },
+          "quiet": {
+            "$ref": "#/components/schemas/AnomalyRelearnQuiet"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },

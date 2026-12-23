@@ -209,6 +209,12 @@ enum Read {
     Anomalies {
         since_s: u64,
     },
+    /// REQ: OBS-049 (ADR-318) — the peer's own anomaly baselines of one device: reset them, or
+    /// (`dry_run`) say what that would reset. A node without it can't read it, and says so.
+    AnomalyRelearn {
+        client: String,
+        dry_run: bool,
+    },
     /// REQ: OBS-015 — the peer's own health conditions.
     Health,
     /// REQ: OBS-020 — the peer's own probes (older peers don't know it).
@@ -268,11 +274,14 @@ enum Read {
 }
 
 /// The reads that change the answering node: operational actions a user asked for on the
-/// entry node (T7.1 pauses, T6.13 flushes).
+/// entry node (T7.1 pauses, T6.13 flushes, OBS-049 relearns).
 fn changes_state(r: &Read) -> bool {
     matches!(
         r,
-        Read::BlockingPause { .. } | Read::BlockingResume { .. } | Read::CacheFlush { .. }
+        Read::BlockingPause { .. }
+            | Read::BlockingResume { .. }
+            | Read::CacheFlush { .. }
+            | Read::AnomalyRelearn { .. }
     )
 }
 
@@ -479,6 +488,9 @@ fn answer(b: &dyn Backend, r: Read) -> Result<Vec<u8>, String> {
                 .map_err(text)?,
         ),
         Read::Anomalies { since_s } => serde_json::to_vec(&b.anomalies(since_s)),
+        Read::AnomalyRelearn { client, dry_run } => {
+            serde_json::to_vec(&b.anomaly_relearn(&client, None, dry_run).map_err(text)?)
+        }
         Read::Health => serde_json::to_vec(&b.health()),
         Read::Probes => serde_json::to_vec(&b.probes()),
         Read::SystemSinks => serde_json::to_vec(&b.system_sinks()),
@@ -2651,6 +2663,94 @@ impl Backend for Federated {
     fn annotate_acks(&self, items: &mut [AnomalyFinding]) {
         self.local.annotate_acks(items);
     }
+    // REQ: OBS-049, CLU-002 (ADR-318) — each node keeps its own baselines: every node (or one),
+    // as a cache flush; one that didn't take it is listed with why.
+    fn anomaly_relearn(
+        &self,
+        client: &str,
+        node: Option<&str>,
+        dry_run: bool,
+    ) -> Result<Vec<telltale_api::model::AnomalyRelearnNode>, Problem> {
+        use telltale_api::model::AnomalyRelearnNode;
+        let label = |mut v: Vec<AnomalyRelearnNode>, l: &str| {
+            for r in &mut v {
+                r.node = Some(l.to_owned());
+            }
+            v
+        };
+        let failed = |l: String, e: String| AnomalyRelearnNode {
+            node: Some(l),
+            error: Some(e),
+            ..AnomalyRelearnNode::default()
+        };
+        let read = || Read::AnomalyRelearn {
+            client: client.to_owned(),
+            dry_run,
+        };
+        // What a peer's answer, or the lack of one, says.
+        let row = |peer: &str, answer: Result<Vec<u8>, String>| {
+            let l = self.label_of(peer);
+            match answer.and_then(|b| {
+                serde_json::from_slice::<Vec<AnomalyRelearnNode>>(&b)
+                    .map_err(|e| format!("its answer couldn't be read: {e}"))
+            }) {
+                Ok(v) => label(v, &l),
+                // An older node doesn't know the call: it did nothing.
+                Err(e) if e.starts_with("bad read") => vec![failed(
+                    l,
+                    "it runs a version that can't relearn: upgrade it, then relearn again"
+                        .to_owned(),
+                )],
+                Err(e) => vec![failed(
+                    l,
+                    format!("not confirmed: {e}; relearn again once it can take it"),
+                )],
+            }
+        };
+        match node.map(|n| self.resolve_node(n)).transpose()? {
+            Some(None) => Ok(label(
+                self.local.anomaly_relearn(client, None, dry_run)?,
+                &self.own_label(),
+            )),
+            Some(Some(peer)) => Ok(match self.call_one(&peer, &read(), DEADLINE) {
+                Some(answer) => row(&peer, answer),
+                None => vec![failed(self.label_of(&peer), "no runtime".into())],
+            }),
+            None => {
+                // This node first: a `client` that names nothing is refused before any peer is asked.
+                let mut out = label(
+                    self.local.anomaly_relearn(client, None, dry_run)?,
+                    &self.own_label(),
+                );
+                let body = serde_json::to_vec(&read()).unwrap_or_default();
+                let calls: Vec<(String, Vec<u8>)> = self
+                    .peers()
+                    .into_iter()
+                    .map(|p| (p, body.clone()))
+                    .collect();
+                let mut asked = std::collections::BTreeSet::new();
+                if let Ok(rt) = tokio::runtime::Handle::try_current()
+                    && !calls.is_empty()
+                {
+                    for (peer, answer) in self.start_calls(&rt, calls, DEADLINE).wait() {
+                        asked.insert(self.label_of(&peer));
+                        out.extend(row(&peer, answer));
+                    }
+                }
+                // REQ: CLU-002 (ADR-056) — a witness answers no queries: it has no baselines.
+                for m in self.cluster.serving_members() {
+                    let l = self.label_of(&m.node_id);
+                    if !asked.contains(&l) {
+                        out.push(failed(
+                            l,
+                            "not reachable: relearn again when it's back".to_owned(),
+                        ));
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
     // REQ: OBS-014 (ADR-103) — the primary records acknowledgements; a replica forwards them
     // (also in a GitOps cluster: they aren't configuration) and records them at once itself,
     // so its own pages show them before the primary's next version arrives.
@@ -4679,6 +4779,15 @@ mod ephemeral_tests {
             name: None,
             subtree: false
         }));
+        // REQ: OBS-049 — nor does a pod make another node relearn a device.
+        assert!(changes_state(&Read::AnomalyRelearn {
+            client: "192.168.1.9".into(),
+            dry_run: true
+        }));
+        assert!(!pod_may_read(&Read::AnomalyRelearn {
+            client: "192.168.1.9".into(),
+            dry_run: true
+        }));
         assert!(!changes_state(&Read::CacheStats));
         assert!(!changes_state(&Read::BlockingState));
         assert!(!changes_state(&Read::ConfigVersion));
@@ -5393,6 +5502,20 @@ mod bridge_tests {
         }
         fn config_version(&self) -> u64 {
             7
+        }
+        fn anomaly_relearn(
+            &self,
+            client: &str,
+            _: Option<&str>,
+            _: bool,
+        ) -> Result<Vec<telltale_api::model::AnomalyRelearnNode>, Problem> {
+            if client == "nothing-here" {
+                return Err(Problem::not_found("no such device"));
+            }
+            Ok(vec![telltale_api::model::AnomalyRelearnNode {
+                hourly_baselines: 24,
+                ..telltale_api::model::AnomalyRelearnNode::default()
+            }])
         }
         // REQ: API-005, CLU-002 — what this node counted itself: the group `kids`, which no
         // peer of these tests knows.
@@ -7170,6 +7293,16 @@ mod bridge_tests {
                         }])
                     }
                     Read::SupportCollect { .. } => return Ok(empty_part("pi")),
+                    // What a node of a version without the call answers (`rpc_handler`'s text).
+                    Read::AnomalyRelearn { client, .. } if client == "192.0.2.99" => {
+                        return Err("bad read: unknown variant `anomaly_relearn`".to_owned());
+                    }
+                    Read::AnomalyRelearn { .. } => {
+                        serde_json::to_vec(&vec![telltale_api::model::AnomalyRelearnNode {
+                            hourly_baselines: 3,
+                            ..telltale_api::model::AnomalyRelearnNode::default()
+                        }])
+                    }
                     _ => return Err("a read these tests don't ask".to_owned()),
                 };
                 answer.map_err(|e| e.to_string())
@@ -7390,6 +7523,48 @@ mod bridge_tests {
             .map(|r| (r.node, r.removed, r.error))
             .collect();
         assert_eq!(flushed, [(Some("pi".to_owned()), Some(2), None)], "a flush");
+        assert_eq!(n.witness_asked(), 0, "the witness was asked");
+    }
+
+    // REQ: OBS-049, CLU-002 (ADR-318) — a relearn goes to every node that serves, never to a
+    // witness; a node of a version without the call is listed as having done nothing; a device
+    // the asking node can't name is refused before any peer is asked.
+    #[test]
+    fn obs_049_a_relearn_reaches_every_node_and_says_who_did_not() {
+        let n = three_nodes();
+        let _in = n.rt.enter();
+        let fed = n.federated(Box::leak(Box::new(bridge::Limiter::new(8))));
+        let rows = |client: &str, node: Option<&str>| {
+            fed.anomaly_relearn(client, node, false)
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.node.unwrap(), r.hourly_baselines, r.error))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rows("192.168.1.9", None),
+            [("k8s".to_owned(), 24, None), ("pi".to_owned(), 3, None)]
+        );
+        assert_eq!(
+            rows("192.168.1.9", Some("pi")),
+            [("pi".to_owned(), 3, None)]
+        );
+        assert_eq!(
+            rows("192.168.1.9", Some("k8s")),
+            [("k8s".to_owned(), 24, None)]
+        );
+        let older = rows("192.0.2.99", None);
+        assert_eq!(older.len(), 2);
+        assert_eq!(older[1].1, 0);
+        assert_eq!(
+            older[1].2.as_deref(),
+            Some("it runs a version that can't relearn: upgrade it, then relearn again")
+        );
+        assert!(fed.anomaly_relearn("nothing-here", None, false).is_err());
+        assert!(
+            fed.anomaly_relearn("192.168.1.9", Some("nowhere"), false)
+                .is_err()
+        );
         assert_eq!(n.witness_asked(), 0, "the witness was asked");
     }
 

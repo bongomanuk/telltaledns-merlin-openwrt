@@ -1591,6 +1591,33 @@ pub fn write_tools() -> Vec<WriteTool> {
                 })
             },
         },
+        // REQ: OBS-049, AGT-007 (ADR-318) — relearning a device's volume baselines, as a plan.
+        WriteTool {
+            name: "plan_relearn_device",
+            description: "Plans a change (nothing changes until apply_plan). Makes one device learn its usual traffic again, after a lasting change of its query rate (a new backup job, a new app): a reported hour, domain or day is not learned, so such a change is reported again and again, and acknowledge_anomalies doesn't stop that. Resets the volume baselines behind rate_spike, domain_volume and drift on every node (or one). Those three are then quiet for this device for about 72 hours, 24 hours and 3 days. Beacon, chatty loop, NXDOMAIN storm, sweep and DGA detection are not touched; recorded findings stay. Only use it when the cause is known: whatever the device does now becomes its usual, also if it is compromised. The preview lists what each node would reset. Needs config:write:anomalies.",
+            input_schema: || {
+                json!({"type": "object", "properties": {
+                "client": {"type": "string", "description": "The device: a finding's `client` (an address), the name of a configured device (all its addresses), or a workload."},
+                "node": {"type": "string", "description": "Only this node (default: every node)."},
+                "note": {"type": "string", "maxLength": 200, "description": "Why the traffic changed (audit log)."},
+                "reason": reason_schema()
+            }, "required": ["client", "reason"], "additionalProperties": false})
+            },
+            effect: Effect::Plan,
+            destructive: true,
+            write: |a| {
+                let client = need(a, "client")?;
+                let mut body = pick(a, &[("node", "node"), ("note", "note")]);
+                body.insert("client".into(), client.clone().into());
+                Ok(Write {
+                    method: "POST",
+                    path: "/api/v1/analytics/anomalies/relearn".into(),
+                    summary: format!("Relearn the usual traffic of {client}"),
+                    body: Some(Value::Object(body)),
+                    merge: None,
+                })
+            },
+        },
         WriteTool {
             name: "plan_remove_anomaly_mute",
             description: "Plans a change (nothing changes until apply_plan). Removes an anomaly mute: findings created from now on count again; ones already muted stay muted. Needs config:write:anomalies.",

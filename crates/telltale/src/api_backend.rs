@@ -1202,6 +1202,95 @@ impl ApiBackend {
             .collect()
     }
 
+    /// REQ: OBS-049 (ADR-318) — what `client` names for a relearn: a configured device (as a mute
+    /// names one, so all of it), a workload, or one address.
+    fn relearn_target(&self, client: &str) -> Result<RelearnTarget, Problem> {
+        if crate::client_ids::is_id_value(client) {
+            return Err(crate::client_ids::id_value_refused());
+        }
+        let cfg = self.src.config.load();
+        let named = cfg
+            .client
+            .iter()
+            .find(|c| c.name.as_str().eq_ignore_ascii_case(client));
+        if let Some(c) = named {
+            // The device's addresses and networks, matched as a mute matches them.
+            let mut nets = telltale_telemetry::anomaly::MuteTable::default();
+            nets.add(
+                c.name.as_str(),
+                c.match_keys
+                    .iter()
+                    .filter(|k| !k.starts_with("id:"))
+                    .filter_map(|k| telltale_config::Cidr::parse(k).ok())
+                    .map(|c| crate::anomaly::mapped(&c)),
+                &[telltale_telemetry::anomaly::Kind::RateSpike],
+                None,
+            );
+            return Ok(RelearnTarget::Device {
+                name: c.name.to_string(),
+                nets,
+                key: telltale_config::client_id_keyed(c)
+                    .then(|| telltale_telemetry::client_id::key(&c.name)),
+            });
+        }
+        if let Some(ip) = self
+            .workload(client)
+            .and_then(|(_, key)| key.parse::<IpAddr>().ok())
+        {
+            return Ok(RelearnTarget::Address(mapped(ip)));
+        }
+        match client.parse::<IpAddr>().map(mapped) {
+            // A client-ID device's key is never shown, so never given: its name names it.
+            Ok(key) if !telltale_telemetry::client_id::is_key(&key) => {
+                Ok(RelearnTarget::Address(key))
+            }
+            _ => Err(Problem::not_found(format!(
+                "`{client}` is neither an address, a configured device, nor a workload"
+            ))
+            .hint(
+                "Take `client` from a finding, or give the device's name from the Clients page.",
+            )),
+        }
+    }
+
+    /// REQ: OBS-049 — whether the engine's key `key` is (part of) `target`.
+    fn relearn_covers(&self, target: &RelearnTarget, key: [u8; 16]) -> bool {
+        match target {
+            RelearnTarget::Address(a) => *a == key,
+            RelearnTarget::Device {
+                name,
+                nets,
+                key: own,
+            } => {
+                if *own == Some(key)
+                    || nets
+                        .matching(key, telltale_telemetry::anomaly::Kind::RateSpike, 0)
+                        .is_some()
+                {
+                    return true;
+                }
+                // A device named by its MAC (or a workload) has no network to match: how the
+                // address is recognized now.
+                if telltale_telemetry::client_id::synthetic(&key).is_some() {
+                    return false;
+                }
+                let v6 = std::net::Ipv6Addr::from(key);
+                let ip = v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4);
+                let state = self.src.pipeline.current();
+                let clients = &state.policy.clients;
+                let id = clients.identify(
+                    ip,
+                    None,
+                    None,
+                    &self.src.pipeline.neighbors,
+                    &self.src.pipeline.workloads,
+                );
+                id.source != telltale_policy::IdSource::Workload
+                    && clients.client(id).is_some_and(|c| *c.name == **name)
+            }
+        }
+    }
+
     /// REQ: API-010, OBS-001 (ADR-218) — the devices recognized by client ID in the device list in
     /// force (what the aggregator keys by).
     pub(crate) fn id_names(&self) -> crate::client_ids::Names {
@@ -3811,6 +3900,51 @@ impl Backend for ApiBackend {
             .collect();
         self.annotate_acks(&mut items);
         items
+    }
+
+    // REQ: OBS-049 (ADR-318) — this node's baselines of one device.
+    fn anomaly_relearn(
+        &self,
+        client: &str,
+        _node: Option<&str>,
+        dry_run: bool,
+    ) -> Result<Vec<telltale_api::model::AnomalyRelearnNode>, Problem> {
+        let target = self.relearn_target(client)?;
+        let mut row = telltale_api::model::AnomalyRelearnNode::default();
+        let Some(a) = &self.src.anomalies else {
+            row.error = Some(
+                "anomaly detection is off on this node (`[telemetry.anomaly] enabled`, or a \
+                 query-log privacy level that hides names)"
+                    .to_owned(),
+            );
+            return Ok(vec![row]);
+        };
+        let keys: Vec<[u8; 16]> = a
+            .keys()
+            .into_iter()
+            .filter(|k| self.relearn_covers(&target, *k))
+            .collect();
+        let (done, saved) = a.relearn(&keys, dry_run);
+        let ids = self.id_names();
+        for (key, r) in &done {
+            row.device_count = row.device_count.saturating_add(1);
+            if row.devices.len() < MAX_RELEARN_DEVICES
+                && let Some((shown, _)) = shown_client(&ids, *key)
+            {
+                row.devices.push(shown);
+            }
+            row.hourly_baselines = row.hourly_baselines.saturating_add(r.hours);
+            row.domain_baselines = row.domain_baselines.saturating_add(r.domains);
+            row.daily_baselines = row.daily_baselines.saturating_add(r.daily);
+        }
+        if !saved {
+            row.error = Some(
+                "reset, but the state couldn't be saved: a restart before the next hourly save \
+                 would bring the old baselines back (see the server log)"
+                    .to_owned(),
+            );
+        }
+        Ok(vec![row])
     }
 
     // REQ: OBS-014 — this node's acknowledgements (the primary's, on a replica).
@@ -8372,6 +8506,22 @@ fn singleton_change_with(
         body: stored,
         merged,
     })
+}
+
+/// REQ: OBS-049 — how many of a relearned device's addresses one node names.
+const MAX_RELEARN_DEVICES: usize = 32;
+
+/// REQ: OBS-049 (ADR-318) — what a relearn is for.
+enum RelearnTarget {
+    /// One address (or a workload's key).
+    Address([u8; 16]),
+    /// A configured device: its networks, its own key if it is recognized by client ID, and its
+    /// name, for the addresses that are recognized as it.
+    Device {
+        name: String,
+        nets: telltale_telemetry::anomaly::MuteTable,
+        key: Option<[u8; 16]>,
+    },
 }
 
 /// REQ: OBS-047 (ADR-305) — says of each finding whether its kind is switched off on this node (the

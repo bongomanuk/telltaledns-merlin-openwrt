@@ -72,6 +72,7 @@ impl Allowed {
 const FEDERATED_OWN_PARTS: &[(&str, &str, usize)] = &[
     ("annotations", "annotations", 1),
     ("anomalies", "anomalies", 1),
+    ("anomaly_relearn", "anomaly_relearn", 2),
     ("blocking_pause", "blocking_pause", 1),
     ("blocking_resume", "blocking_resume", 1),
     ("blocking_state", "blocking_state", 1),
@@ -237,7 +238,7 @@ const ALLOWED: &[Allowed] = &[
         file: "telltale/src/federated.rs",
         in_fn: "answer",
         method: "*",
-        count: 35,
+        count: 36,
         why: "`answer` runs a peer's read on this node's own backend (`b` is the local \
               `ApiBackend`): one call for each kind of read (`QueriesByDevice` shares the arm of \
               `Queries`: it answers from this node's own rows, ADR-301). A new kind of read adds a call, and has to be looked at. (`Read::Identity` calls `identity_for_peer`, which asks the \
