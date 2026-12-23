@@ -208,7 +208,8 @@ fn probe_reasons(l: &Local<'_>, out: &mut Vec<HealthReason>) {
 }
 
 /// REQ: CLU-005, OBS-015 (ADR-317) — `cluster_proxy_not_shared`: this node is the primary and its
-/// `[outbound]` says `node_only` with `keep_cluster_proxy = false`, so it publishes none.
+/// `[outbound]` says `node_only` with `keep_cluster_proxy = false`, so it publishes none. The
+/// caller gives `primary` only where there was a cluster proxy to leave out.
 pub(crate) fn proxy_reasons(
     primary: bool,
     outbound: &telltale_config::OutboundConfig,

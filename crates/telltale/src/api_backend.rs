@@ -3999,12 +3999,16 @@ impl Backend for ApiBackend {
             &self.src.config.load(),
         ));
         // REQ: CLU-005 (ADR-317) — a primary that publishes no `[outbound]` by its own setting.
+        let running = self.src.config.load();
         reasons.extend(crate::health::proxy_reasons(
-            self.src
-                .cluster
-                .as_ref()
-                .is_some_and(|c| c.role().0 == telltale_cluster::node::Role::Primary),
-            &self.src.config.load().outbound,
+            running.outbound.drops_cluster_proxy()
+                && self
+                    .src
+                    .cluster
+                    .as_ref()
+                    .is_some_and(|c| c.role().0 == telltale_cluster::node::Role::Primary)
+                && crate::replication::held_a_cluster_proxy(&running),
+            &running.outbound,
         ));
         // REQ: OPS-010 — a standalone node in maintenance leaves its own conditions out (in a
         // cluster, the federated health does it from every node's heartbeats).

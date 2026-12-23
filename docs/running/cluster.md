@@ -261,18 +261,23 @@ what was added in its UI or API. Each node keeps its own `[node]`, `[[listen]]`,
   - Such a node keeps what its file says, whatever the primary sends and also after it is
     promoted. A proxy saved in the web UI doesn't replace it. Its Settings page shows its own,
     read-only, on a replica too.
-  - **Failover:** promoted to primary, such a node goes on sharing the cluster's `[outbound]` as it
-    last received it (it survives a restart) and uses its own for its own traffic, so the other
-    nodes reach the internet as before. The cluster's proxy can't be changed while that node is
-    primary (a save is refused): move the role to a node without the key first. A node promoted
-    before it ever received a cluster proxy shares none.
+  - **As primary** (after a failover, or a primary you add the key to), such a node goes on
+    sharing the cluster's `[outbound]` as it last held it: the one it last received, or the one
+    it published itself before it had the key, whichever is newer. This holds under any config
+    authority and survives a restart. It uses its own for its own traffic, so the other nodes
+    reach the internet as before. A proxy the cluster has since dropped isn't brought back.
+    With a Git source the commit's `[outbound]` is what it shares, so change the cluster's proxy
+    there; otherwise it can't be changed while that node is primary (a save is refused): move
+    the role to a node without the key first. No page shows what such a node shares; check
+    another node's Settings.
   - `keep_cluster_proxy = false` under `[outbound]` (only with `node_only = true`; default `true`)
     turns that off: as primary the node shares no `[outbound]`, so nodes without their own connect
-    directly. While it is primary, its log says so once and its health shows
-    `cluster_proxy_not_shared` (degraded).
-  - **Set the key on every node that needs a proxy of its own.** A primary that was never a
-    replica and has `node_only` shares no `[outbound]` at all, so a node without its own gets no
-    proxy.
+    directly. While it is primary and holds a version with a cluster proxy, its log says so once
+    and its health shows `cluster_proxy_not_shared` (degraded). Setting it back to `true` doesn't
+    restore a proxy the node has since published without.
+  - **Set the key on every node that needs a proxy of its own.** A primary with `node_only` that
+    never held a cluster proxy shares none, so a node without its own gets no proxy. To have the
+    cluster stop using a proxy, clear it while a node without the key is primary.
   - In a cluster only the primary downloads blocklists, so a replica's own proxy serves its update
     check and its sinks with `use_proxy` (and list downloads once it is primary). **Test it** on a
     list uses the proxy of the node whose UI you're on, while the download runs on the primary with

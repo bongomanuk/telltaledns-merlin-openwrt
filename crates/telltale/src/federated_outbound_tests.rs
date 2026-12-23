@@ -80,9 +80,24 @@ fn pair(
     replica: &str,
     replica_saved: Option<&str>,
 ) -> Pair {
+    pair_passing(primary, primary_saved, replica, replica_saved, None)
+}
+
+/// [`pair`], where the primary shares `passed_on` as the cluster's proxy in place of its own
+/// (a promoted node with `node_only`).
+fn pair_passing(
+    primary: &str,
+    primary_saved: Option<&str>,
+    replica: &str,
+    replica_saved: Option<&str>,
+    passed_on: Option<&str>,
+) -> Pair {
     let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (primary, published) = node(dirs.0.path(), primary, None, primary_saved);
-    let shared = telltale_config::shared::shared_part(&published);
+    let mut shared = telltale_config::shared::shared_part(&published);
+    if let Some(proxy) = passed_on {
+        shared["outbound"] = serde_json::json!({ "proxy": proxy });
+    }
     let (replica, _) = node(dirs.1.path(), replica, Some(&shared), replica_saved);
     let n = two_nodes_answering(Arc::new(move |_peer, _kind, body| {
         let primary = Arc::clone(&primary);
@@ -176,5 +191,17 @@ fn clu_002_a_replica_lists_the_primarys_proxy_without_node_only() {
         &pair(PRIMARY, Some(SAVED), "", None),
         "override",
         &serde_json::json!({ "proxy": SAVED }),
+    );
+}
+
+// REQ: CLU-006, CLU-005 (ADR-317) — a replica of a promoted node with `node_only`: it runs the
+// cluster's proxy that primary passes on, and shows that, not the primary's own.
+#[test]
+fn clu_006_a_replica_of_a_promoted_node_only_primary_shows_the_proxy_it_runs() {
+    let passed = "http://cluster.example:3128";
+    shows(
+        &pair_passing(OWN, None, "", None, Some(passed)),
+        "file",
+        &serde_json::json!({ "proxy": passed }),
     );
 }
