@@ -53,6 +53,8 @@
   --cat-2: #e0752d;
   --cat-3: #7a5bd6;
   --cat-4: #d65d93;
+  --cat-5: #2f8f2f;
+  --cat-6: #1591b5;
   --seq-1: #6a93cf;
   --seq-2: #3b6fb6;
   --seq-3: #1f3f73;
@@ -104,6 +106,8 @@
     --cat-2: #e07f3e;
     --cat-3: #9f88ef;
     --cat-4: #e8709f;
+    --cat-5: #2fa84f;
+    --cat-6: #3aa9c9;
     --seq-1: #4d72a9;
     --seq-2: #6a9ee8;
     --seq-3: #b9d2f6;
@@ -154,6 +158,8 @@
   --cat-2: #e07f3e;
   --cat-3: #9f88ef;
   --cat-4: #e8709f;
+  --cat-5: #2fa84f;
+  --cat-6: #3aa9c9;
   --seq-1: #4d72a9;
   --seq-2: #6a9ee8;
   --seq-3: #b9d2f6;

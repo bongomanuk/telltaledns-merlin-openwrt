@@ -285,6 +285,8 @@ pub fn required(method: &Method, path: &str) -> Need {
             | "/api/v1/analytics/vqlog"
             // REQ: OBS-050 (ADR-320) — who asked what, counted from the query log.
             | "/api/v1/analytics/changes"
+            // REQ: OBS-051 (ADR-321) — and the chart by client, the same way.
+            | "/api/v1/analytics/breakdown"
             | "/api/v1/stats/latency/exemplars" => {
                 return Need::Scope("querylog:read");
             }
@@ -791,6 +793,12 @@ mod tests {
             Scope("querylog:read")
         );
         assert!(!group_aware(&g, "/api/v1/analytics/changes"));
+        // REQ: OBS-051 — and the chart by client.
+        assert_eq!(
+            required(&g, "/api/v1/analytics/breakdown"),
+            Scope("querylog:read")
+        );
+        assert!(!group_aware(&g, "/api/v1/analytics/breakdown"));
         assert_eq!(required(&g, "/api/v1/clients"), Scope("config:read"));
         assert_eq!(
             required(&Method::PUT, "/api/v1/clients/tv"),

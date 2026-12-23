@@ -407,6 +407,9 @@ Moved to [Monitoring and alerts](running/monitoring.md#monitoring).
 ### What caused this?
 Moved to [Monitoring and alerts](running/monitoring.md#what-caused-this).
 
+### The chart by client
+Moved to [Monitoring and alerts](running/monitoring.md#the-chart-by-client).
+
 ### Saved settings that differ from the files
 Moved to [Monitoring and alerts](running/monitoring.md#saved-settings-that-differ-from-the-files).
 

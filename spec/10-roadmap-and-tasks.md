@@ -1406,6 +1406,8 @@ Started 2026-12-22 from the owner's request: a jump on the chart, and a way to s
 - [ ] **T72.1 "What caused this?" (OBS-050, OBS-003, CLU-002, CLU-007, AGT-001..005, API-005, API-012, DOC-006, ADR-320).** A counting scan of the query log; `GET /api/v1/analytics/changes`; the count over the cluster; MCP `traffic_changes`; drag, click, table and button on the dashboard chart and the panel; docs and site. *AC:* (1) Clients and names are ranked by queries added over the median of the four stretches before; a stretch with no data is never counted as zero. (2) Privacy levels, the log off, partial reads and missing nodes are said, not shown as empty. (3) Bounded rows, time and keys; nothing on the query path. (4) Keyboard and touch reach a stretch.
   - *Not done:* a second baseline ("same time yesterday"); differences by status or group without a query log; detecting spikes by itself; export. A scan time on a Raspberry Pi is not measured.
   - *Size:* the two views needed the image cap raised to 16.75 MiB (ADR-322).
+- [ ] **T72.2 The dashboard chart by client (OBS-051, CLU-002, CLU-007, API-005, API-012, DOC-006, ADR-321).** `GET /api/v1/analytics/breakdown?by=client`; the **Clients** view in the Simple and Advanced dashboard. *AC:* (1) The busiest 6 and the rest add up to the logged total. (2) Read only while shown, at most once a minute. (3) Never an empty chart without a reason; never a 0 for a bucket the log does not hold.
+  - *Not done:* 7 d and 30 d, a device-group filter, merging a client-ID device's addresses, series by name or namespace.
 
 ## M73 — Relearning a device's usual traffic (OBS-049, ADR-318)
 Started 2026-12-22 from GitHub issue #251: a device whose query rate rose for good was reported every hour, for as long as it lasted.

@@ -1,7 +1,9 @@
 //! REQ: OBS-050 (ADR-320) — what made up the traffic of a stretch of time, read from the query log:
 //! the counts each node makes ([`TrafficQuery`], [`TrafficPart`]), how they are merged, and the
 //! answer of `GET /api/v1/analytics/changes` ("what caused this?"): the clients and names that added
-//! the most queries compared with the median of the four equal stretches just before.
+//! the most queries compared with the median of the four equal stretches just before. REQ: OBS-051
+//! (ADR-321) — and the same counts as the dashboard chart's view by client
+//! (`GET /api/v1/analytics/breakdown`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -22,6 +24,10 @@ pub const STRETCHES: u32 = 4;
 pub const MAX_CHANGES_WINDOW_S: u64 = 6 * 3600;
 /// The shortest stretch.
 pub const MIN_WINDOW_S: u64 = 60;
+/// REQ: OBS-051 (ADR-321) — the longest range the view by client draws.
+pub const MAX_BREAKDOWN_WINDOW_S: u64 = 48 * 3600;
+/// Clients a node returns for that view: each has a count per bucket, so fewer than for a list.
+const CHART_NODE_TOP: u32 = 200;
 /// Most bins one count makes.
 pub const MAX_BINS: u32 = 240;
 /// The longest span one count reads (five stretches of six hours, or 48 hours of a chart).
@@ -650,8 +656,224 @@ pub(crate) async fn analytics_changes(
     Ok(Json(out))
 }
 
+/// `GET /api/v1/analytics/breakdown` parameters.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct BreakdownParams {
+    /// What the series are: `client` (the only value now).
+    pub by: Option<String>,
+    /// Start: RFC 3339, Unix seconds, or relative (`-1h`). Default: 24 hours before `to`.
+    pub from: Option<String>,
+    /// End (default: now). `to - from` is 1 minute to 48 hours.
+    pub to: Option<String>,
+    /// Seconds per bucket (default: the range in about 100 buckets; at most 240 of them).
+    pub bucket: Option<u64>,
+    /// Clients with a series of their own (1 to 12, default 6); the rest are `other`.
+    pub top: Option<usize>,
+    /// Which nodes: `cluster` (default), `node:<name or ID>`, `node:local`, or `site:<name>`.
+    pub scope: Option<String>,
+}
+
+/// One client's queries per bucket.
+#[derive(Debug, Clone, Default, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BreakdownSeries {
+    /// The client's address, or its workload (`namespace/kind/name`).
+    pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `name` is who holds the address **now**; another device may have held it then.
+    pub name_current: bool,
+    pub total: u64,
+    /// Per bucket of `times`; `null`: the log read does not hold that bucket.
+    pub values: Vec<Option<u64>>,
+}
+
+/// REQ: OBS-051 — the logged queries of a range by client.
+#[derive(Debug, Clone, Default, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BreakdownReport {
+    pub by: String,
+    pub bucket_seconds: u64,
+    /// Bucket starts, Unix seconds.
+    pub times: Vec<u64>,
+    /// The busiest clients of the range, the busiest first.
+    pub series: Vec<BreakdownSeries>,
+    /// Everyone else, per bucket.
+    pub other: Vec<Option<u64>>,
+    /// Every logged query, per bucket: `series` and `other` add up to it.
+    pub totals: Vec<Option<u64>>,
+    /// The log read reaches back to this time (absent: it holds nothing).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub covered_from_unix_seconds: Option<u64>,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated_reason: Option<String>,
+    /// Nodes whose logs are not in this answer.
+    pub missing_nodes: Vec<String>,
+}
+
+/// The bucket width for a range of `span` seconds.
+fn bucket_width(span: u64, asked: Option<u64>) -> Result<u64, Problem> {
+    const NICE: [u64; 9] = [10, 30, 60, 120, 300, 600, 900, 1800, 3600];
+    let fits = |w: u64| span.div_ceil(w) < u64::from(MAX_BINS);
+    match asked {
+        Some(w) if w >= 1 && fits(w) => Ok(w),
+        Some(_) => Err(Problem::invalid(
+            "`bucket`: at least 1 second, and at most 240 buckets in the range",
+        )
+        .hint("Omit `bucket` for about 100 buckets.")),
+        None => Ok(NICE
+            .into_iter()
+            .find(|&w| span.div_ceil(w) <= 120)
+            .unwrap_or(3600)),
+    }
+}
+
+/// The chart of `q`'s counts: the `top` busiest clients and everyone else.
+pub fn breakdown(
+    q: &TrafficQuery,
+    part: &TrafficPart,
+    top: usize,
+    label: Label<'_>,
+) -> BreakdownReport {
+    let width = q.bin_us / 1_000_000;
+    let start = q.from_us / 1_000_000;
+    let times: Vec<u64> = (0..u64::from(q.bins)).map(|i| start + width * i).collect();
+    // A bucket is drawn only if the log holds it: never a 0 made of missing rows.
+    let held: Vec<bool> = times
+        .iter()
+        .map(|&t| {
+            t * 1_000_000 >= part.complete_from_us
+                && part
+                    .log_from_us
+                    .is_some_and(|f| (t + width) * 1_000_000 > f)
+        })
+        .collect();
+    let at = |v: &[u64], i: usize| v.get(i).copied().unwrap_or(0);
+    let shown = |v: &dyn Fn(usize) -> u64| -> Vec<Option<u64>> {
+        held.iter()
+            .enumerate()
+            .map(|(i, &h)| h.then(|| v(i)))
+            .collect()
+    };
+    let mut ranked: Vec<(u64, &TrafficKey)> = part
+        .clients
+        .iter()
+        .map(|k| {
+            let total = (0..times.len())
+                .filter(|&i| held[i])
+                .map(|i| at(&k.counts, i))
+                .sum();
+            (total, k)
+        })
+        .filter(|(total, _)| *total > 0)
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.key.cmp(&b.1.key)));
+    ranked.truncate(top);
+    let series: Vec<BreakdownSeries> = ranked
+        .iter()
+        .map(|&(total, k)| {
+            let (name, name_current) = label(k);
+            BreakdownSeries {
+                key: k.key.clone(),
+                name,
+                name_current,
+                total,
+                values: shown(&|i| at(&k.counts, i)),
+            }
+        })
+        .collect();
+    let other = shown(&|i| {
+        at(&part.totals, i)
+            .saturating_sub(ranked.iter().map(|(_, k)| at(&k.counts, i)).sum::<u64>())
+    });
+    let reach = part.log_from_us.map(|f| f.max(part.complete_from_us));
+    let truncated_reason = match (&part.stopped, part.keys_capped) {
+        (Some(s), _) => Some(s.clone()),
+        (None, true) => Some("more distinct clients than one count tracks".to_owned()),
+        (None, false) => None,
+    };
+    BreakdownReport {
+        by: "client".to_owned(),
+        bucket_seconds: width,
+        totals: shown(&|i| at(&part.totals, i)),
+        times,
+        series,
+        other,
+        covered_from_unix_seconds: reach.map(|us| us / 1_000_000),
+        truncated: truncated_reason.is_some(),
+        truncated_reason,
+        missing_nodes: Vec::new(),
+    }
+}
+
+/// The logged queries of a range by client (the dashboard chart's Clients view).
+///
+/// From the query log: the busiest clients of `[from, to)` with a count per bucket, everyone else as
+/// `other`, and the total they add up to. A bucket the log read does not hold is `null`, never 0. Read
+/// from each answering node's own query log and the logs delivered to it (`missingNodes` names the
+/// others). At privacy level 2 and above the log keeps no clients (`422`); with the query log off,
+/// `503`. One such read runs on a node at a time.
+/// Example: `GET /api/v1/analytics/breakdown?by=client&from=-6h`.
+#[utoipa::path(get, path = "/api/v1/analytics/breakdown", tag = "queries", params(BreakdownParams),
+    responses((status = 200, body = BreakdownReport, description = "The series."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
+        (status = 409, body = Problem, description = "This node is already counting the query log (`conflict`); retry after Retry-After seconds."),
+        (status = 422, body = Problem, description = "`privacy_level`: the query log's privacy level (2 and above) hides clients."),
+        (status = 503, body = Problem, description = "The query log is off.")))]
+pub(crate) async fn analytics_breakdown(
+    State(b): State<Shared>,
+    Query(p): Query<BreakdownParams>,
+) -> Result<Json<BreakdownReport>, Problem> {
+    if p.by.as_deref().is_some_and(|by| by != "client") {
+        return Err(Problem::invalid("`by`: only `client`").hint("Use by=client (or omit it)."));
+    }
+    refuse_privacy(b.as_ref(), true)?;
+    check_scope(p.scope.as_deref())?;
+    let now = b.now_unix_seconds();
+    let to = time_param(p.to.as_deref(), now, now, "to")?.min(now);
+    let from = time_param(p.from.as_deref(), to.saturating_sub(86_400), now, "from")?;
+    let span = to.saturating_sub(from);
+    // A minute of slack: a relative `from` is worked out a moment before `to`.
+    if !(MIN_WINDOW_S..=MAX_BREAKDOWN_WINDOW_S + 60).contains(&span) {
+        return Err(Problem::invalid(
+            "`from` and `to`: the range must be 1 minute to 48 hours long",
+        )
+        .hint("Choose a shorter range, or use stats/timeseries for longer ones."));
+    }
+    let width = bucket_width(span, p.bucket)?;
+    let start = from / width * width;
+    // The bucket that holds `to`, so that what was just asked is in.
+    let end = (to / width + 1) * width;
+    let bins = u32::try_from((end - start) / width)
+        .unwrap_or(u32::MAX)
+        .min(MAX_BINS);
+    let q = TrafficQuery {
+        from_us: start * 1_000_000,
+        bin_us: width * 1_000_000,
+        bins,
+        names: false,
+        client: None,
+        rise: false,
+        top: CHART_NODE_TOP,
+    };
+    let top = p.top.unwrap_or(6).clamp(1, 12);
+    let whole = Arc::clone(&b);
+    let scope = p.scope.clone();
+    let out = blocking(move || {
+        let (part, missing) = whole.traffic_window(scope.as_deref(), &q)?;
+        let label = |k: &TrafficKey| client_label(whole.as_ref(), k);
+        let mut out = breakdown(&q, &part, top, &label);
+        out.missing_nodes = missing;
+        Ok(out)
+    })
+    .await?;
+    Ok(Json(out))
+}
+
 pub(crate) fn routes(backend: Shared) -> axum::Router {
     axum::Router::new()
+        .route("/api/v1/analytics/breakdown", get(analytics_breakdown))
         .route("/api/v1/analytics/changes", get(analytics_changes))
         .with_state(backend)
 }
@@ -793,6 +1015,54 @@ mod tests {
         assert_eq!((m.complete_from_us, m.log_from_us), (1100 * M, Some(20)));
         assert!(m.names_hidden && !m.clients_hidden);
         assert_eq!(m.stopped.as_deref(), Some("stopped"));
+    }
+
+    #[test]
+    fn obs_051_the_chart_holds_the_busiest_and_the_rest_and_never_a_zero_for_missing_rows() {
+        let q = query();
+        let mut p = part([10, 20, 30, 40, 50]);
+        p.clients = vec![
+            key("192.168.1.2", [1, 2, 3, 4, 5]),
+            key("192.168.1.3", [9, 9, 9, 9, 9]),
+            key("192.168.1.4", [0, 0, 0, 0, 1]),
+        ];
+        // The log begins inside the second bucket.
+        p.log_from_us = Some(1070 * M);
+        let r = breakdown(&q, &p, 2, &|_| (None, false));
+        assert_eq!(r.times, [1000, 1060, 1120, 1180, 1240]);
+        assert_eq!(r.bucket_seconds, 60);
+        let keys: Vec<_> = r.series.iter().map(|s| (s.key.as_str(), s.total)).collect();
+        assert_eq!(keys, [("192.168.1.3", 36), ("192.168.1.2", 14)]);
+        assert_eq!(
+            r.series[1].values,
+            [None, Some(2), Some(3), Some(4), Some(5)]
+        );
+        assert_eq!(r.other, [None, Some(9), Some(18), Some(27), Some(36)]);
+        assert_eq!(r.totals, [None, Some(20), Some(30), Some(40), Some(50)]);
+        assert_eq!(r.covered_from_unix_seconds, Some(1070));
+        // Rows left out by a bound: the buckets before are not drawn either.
+        p.complete_from_us = 1180 * M;
+        p.stopped = Some("stopped".to_owned());
+        let r = breakdown(&q, &p, 2, &|_| (None, false));
+        assert_eq!(r.totals, [None, None, None, Some(40), Some(50)]);
+        assert!(r.truncated);
+        // A log that holds nothing draws nothing.
+        p.log_from_us = None;
+        let r = breakdown(&q, &p, 2, &|_| (None, false));
+        assert!(r.series.is_empty() && r.totals.iter().all(Option::is_none));
+        assert_eq!(r.covered_from_unix_seconds, None);
+    }
+
+    #[test]
+    fn obs_051_a_range_gets_about_a_hundred_buckets() {
+        assert_eq!(bucket_width(900, None).unwrap(), 10);
+        assert_eq!(bucket_width(3600, None).unwrap(), 30);
+        assert_eq!(bucket_width(86_400, None).unwrap(), 900);
+        assert_eq!(bucket_width(172_860, None).unwrap(), 1800);
+        assert_eq!(bucket_width(3600, Some(60)).unwrap(), 60);
+        for bad in [Some(0), Some(1)] {
+            assert!(bucket_width(86_400, bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

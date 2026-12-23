@@ -313,6 +313,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/analytics/breakdown": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The logged queries of a range by client (the dashboard chart's Clients view).
+         * @description From the query log: the busiest clients of `[from, to)` with a count per bucket, everyone else as
+         *     `other`, and the total they add up to. A bucket the log read does not hold is `null`, never 0. Read
+         *     from each answering node's own query log and the logs delivered to it (`missingNodes` names the
+         *     others). At privacy level 2 and above the log keeps no clients (`422`); with the query log off,
+         *     `503`. One such read runs on a node at a time.
+         *     Example: `GET /api/v1/analytics/breakdown?by=client&from=-6h`.
+         */
+        get: operations["analytics_breakdown"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/analytics/changes": {
         parameters: {
             query?: never;
@@ -4897,6 +4922,41 @@ export interface components {
             minutes?: number | null;
             /** @description One node only (its site, pod, or ID); absent: every node. */
             node?: string | null;
+        };
+        /** @description REQ: OBS-051 — the logged queries of a range by client. */
+        BreakdownReport: {
+            /** Format: int64 */
+            bucketSeconds: number;
+            by: string;
+            /**
+             * Format: int64
+             * @description The log read reaches back to this time (absent: it holds nothing).
+             */
+            coveredFromUnixSeconds?: number | null;
+            /** @description Nodes whose logs are not in this answer. */
+            missingNodes: string[];
+            /** @description Everyone else, per bucket. */
+            other: (number | null)[];
+            /** @description The busiest clients of the range, the busiest first. */
+            series: components["schemas"]["BreakdownSeries"][];
+            /** @description Bucket starts, Unix seconds. */
+            times: number[];
+            /** @description Every logged query, per bucket: `series` and `other` add up to it. */
+            totals: (number | null)[];
+            truncated: boolean;
+            truncatedReason?: string | null;
+        };
+        /** @description One client's queries per bucket. */
+        BreakdownSeries: {
+            /** @description The client's address, or its workload (`namespace/kind/name`). */
+            key: string;
+            name?: string | null;
+            /** @description `name` is who holds the address **now**; another device may have held it then. */
+            nameCurrent: boolean;
+            /** Format: int64 */
+            total: number;
+            /** @description Per bucket of `times`; `null`: the log read does not hold that bucket. */
+            values: (number | null)[];
         };
         /** @description The build identity (REQ: OPS-004, ADR-046): the same on every architecture of one commit. */
         BuildInfo: {
@@ -12739,6 +12799,75 @@ export interface operations {
                 };
             };
             /** @description A replica that can't reach the primary. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    analytics_breakdown: {
+        parameters: {
+            query?: {
+                /** @description What the series are: `client` (the only value now). */
+                by?: string;
+                /** @description Start: RFC 3339, Unix seconds, or relative (`-1h`). Default: 24 hours before `to`. */
+                from?: string;
+                /** @description End (default: now). `to - from` is 1 minute to 48 hours. */
+                to?: string;
+                /** @description Seconds per bucket (default: the range in about 100 buckets; at most 240 of them). */
+                bucket?: number;
+                /** @description Clients with a series of their own (1 to 12, default 6); the rest are `other`. */
+                top?: number;
+                /** @description Which nodes: `cluster` (default), `node:<name or ID>`, `node:local`, or `site:<name>`. */
+                scope?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The series. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BreakdownReport"];
+                };
+            };
+            /** @description Invalid request: problem+json says which parameter and how to fix it. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description This node is already counting the query log (`conflict`); retry after Retry-After seconds. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `privacy_level`: the query log's privacy level (2 and above) hides clients. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The query log is off. */
             503: {
                 headers: {
                     [name: string]: unknown;

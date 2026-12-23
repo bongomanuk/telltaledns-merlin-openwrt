@@ -1328,6 +1328,127 @@
         }
       }
     },
+    "/api/v1/analytics/breakdown": {
+      "get": {
+        "tags": [
+          "queries"
+        ],
+        "summary": "The logged queries of a range by client (the dashboard chart's Clients view).",
+        "description": "From the query log: the busiest clients of `[from, to)` with a count per bucket, everyone else as\n`other`, and the total they add up to. A bucket the log read does not hold is `null`, never 0. Read\nfrom each answering node's own query log and the logs delivered to it (`missingNodes` names the\nothers). At privacy level 2 and above the log keeps no clients (`422`); with the query log off,\n`503`. One such read runs on a node at a time.\nExample: `GET /api/v1/analytics/breakdown?by=client&from=-6h`.",
+        "operationId": "analytics_breakdown",
+        "parameters": [
+          {
+            "name": "by",
+            "in": "query",
+            "description": "What the series are: `client` (the only value now).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Start: RFC 3339, Unix seconds, or relative (`-1h`). Default: 24 hours before `to`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "End (default: now). `to - from` is 1 minute to 48 hours.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "bucket",
+            "in": "query",
+            "description": "Seconds per bucket (default: the range in about 100 buckets; at most 240 of them).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "top",
+            "in": "query",
+            "description": "Clients with a series of their own (1 to 12, default 6); the rest are `other`.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "description": "Which nodes: `cluster` (default), `node:<name or ID>`, `node:local`, or `site:<name>`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The series.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BreakdownReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request: problem+json says which parameter and how to fix it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "This node is already counting the query log (`conflict`); retry after Retry-After seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`privacy_level`: the query log's privacy level (2 and above) hides clients.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The query log is off.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/analytics/changes": {
       "get": {
         "tags": [
@@ -15999,6 +16120,138 @@
           }
         },
         "additionalProperties": false
+      },
+      "BreakdownReport": {
+        "type": "object",
+        "description": "REQ: OBS-051 — the logged queries of a range by client.",
+        "required": [
+          "by",
+          "bucketSeconds",
+          "times",
+          "series",
+          "other",
+          "totals",
+          "truncated",
+          "missingNodes"
+        ],
+        "properties": {
+          "bucketSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "by": {
+            "type": "string"
+          },
+          "coveredFromUnixSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The log read reaches back to this time (absent: it holds nothing).",
+            "minimum": 0
+          },
+          "missingNodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Nodes whose logs are not in this answer."
+          },
+          "other": {
+            "type": "array",
+            "items": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "Everyone else, per bucket."
+          },
+          "series": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BreakdownSeries"
+            },
+            "description": "The busiest clients of the range, the busiest first."
+          },
+          "times": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "Bucket starts, Unix seconds."
+          },
+          "totals": {
+            "type": "array",
+            "items": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "Every logged query, per bucket: `series` and `other` add up to it."
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "truncatedReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "BreakdownSeries": {
+        "type": "object",
+        "description": "One client's queries per bucket.",
+        "required": [
+          "key",
+          "nameCurrent",
+          "total",
+          "values"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The client's address, or its workload (`namespace/kind/name`)."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nameCurrent": {
+            "type": "boolean",
+            "description": "`name` is who holds the address **now**; another device may have held it then."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "values": {
+            "type": "array",
+            "items": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "Per bucket of `times`; `null`: the log read does not hold that bucket."
+          }
+        }
       },
       "BuildInfo": {
         "type": "object",

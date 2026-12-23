@@ -771,6 +771,21 @@
     ["{name} {addresses} (terminating)","{name} {addresses} (en cours d’arrêt)"],
     ["→ {group}","→ {group}"]
   ],
+  "clientsChart": [
+    ["From the query log: the 6 busiest clients and the rest, read again once a minute. Names are the ones each address has now.","D’après le journal des requêtes : les 6 clients les plus actifs et le reste, relu une fois par minute. Les noms sont ceux que chaque adresse porte aujourd’hui."],
+    ["No logged query in this range.","Aucune requête journalisée sur cette période."],
+    ["Other clients","Autres clients"],
+    ["Partial: {reason}.","Partiel : {reason}."],
+    ["Queries by client","Requêtes par client"],
+    ["Reading the query log…","Lecture du journal des requêtes…"],
+    ["The log reaches back to {time}.","Le journal remonte à {time}."],
+    ["The query log holds nothing yet.","Le journal des requêtes ne contient encore rien."],
+    ["The view by client covers 15 min to 48 h. Choose a shorter range.","La vue par client couvre de 15 min à 48 h. Choisissez une période plus courte."],
+    ["The “Top lists for” group does not narrow this view.","Le groupe choisi dans « Classements pour » ne filtre pas cette vue."],
+    ["This view is read from the query log.","Cette vue est lue dans le journal des requêtes."],
+    ["Without {nodes}: they didn’t answer, so their queries are not drawn.","Sans {nodes} : pas de réponse, leurs requêtes ne sont donc pas tracées."],
+    ["{name} (name as of now)","{name} (nom actuel)"]
+  ],
   "cluster": [
     ["(epoch {epoch}, published {date} {time})","(époque {epoch}, publié le {date} à {time})"],
     ["<strong>Make {site} the primary again?</strong> The emergency primary ({sites}) steps down by itself, and this node publishes from Git again, continuing from version {n}.","<strong>Rétablir {site} comme primaire ?</strong> Le primaire de secours ({sites}) abandonne automatiquement son rôle et ce nœud publie de nouveau depuis Git, à partir de la version {n}."],

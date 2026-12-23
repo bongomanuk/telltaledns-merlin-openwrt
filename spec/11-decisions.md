@@ -7335,3 +7335,17 @@ REQ: DNS-011, DNS-012, NFR-001.
 **Consequences:** with ADR-321 this does not fit the 16.50 MiB image cap of ADR-307; the cap rises to 16.75 MiB (ADR-322). The panel needs the query log, and reaches as far back as it does. A scan runs when someone asks, not before. A node on an older version is listed as missing.
 
 REQ: OBS-050, API-005, NFR-001.
+
+## ADR-321 — The dashboard chart has a view by client, counted from the query log (Accepted)
+
+**Context:** OBS-051, API-005, OBS-004, ADR-157, ADR-320. The chart showed totals and statuses (and groups in the Advanced view), not which clients made the traffic.
+
+**Decision (the owner, 2026-12-22):** a **Clients** view beside Totals and Status, in the Simple and Advanced views: the 6 busiest clients and everyone else, for 15 minutes to 48 hours, loaded when shown. It reads the query log, including delivered logs, through `GET /api/v1/analytics/breakdown?by=client`, with the access and privacy rules of ADR-320. **Groups stays in the Advanced view.**
+
+**Choices made while building it:** the count of ADR-320 without names; refreshed at most once a minute, not at the dashboard's pace; a bucket the log does not hold is null; "Top lists for" does not narrow the view, and the caption says so; two more series colours (`--cat-5`, `--cat-6`), checked for colour-vision separation in both themes. The core UI budget is the 434 KiB of ADR-320, where the measured sizes (both together) are recorded; the image cap is ADR-322.
+
+**Alternatives considered:** the hourly top lists (`rollups.db`: whole hours, and a replaced resolver pod's are lost); the 5-minute counts in memory (65 minutes only); a new rollup of clients per 5 minutes (new storage and shipping, and no past before the upgrade).
+
+**Consequences:** the view is absent with the query log off or at privacy level 2 and above, and reaches as far back as the log does; 7 and 30 days are not offered.
+
+REQ: OBS-051, API-005.

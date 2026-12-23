@@ -384,7 +384,9 @@
       {#if legend && view.series.length}
         <ul class="legend">
           {#each view.series as s (s.key)}
-            <li><i style:background={css(s.color)}></i><span translate={s.named ? 'no' : undefined}>{s.label}</span>{#if legendValue !== 'none'}<b>{legendText(s)}</b>{/if}</li>
+            <!-- REQ: OBS-051 — only a page of the app is ever linked (the rule the markers follow). -->
+            {@const href = appLink(s.href)}
+            <li><i style:background={css(s.color)}></i>{#if href}<a {href} translate={s.named ? 'no' : undefined}><span>{s.label}</span></a>{:else}<span translate={s.named ? 'no' : undefined}>{s.label}</span>{/if}{#if legendValue !== 'none'}<b>{legendText(s)}</b>{/if}</li>
           {/each}
         </ul>
       {/if}

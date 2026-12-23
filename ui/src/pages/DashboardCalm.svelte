@@ -15,6 +15,7 @@
   import Stat from '../lib/dash/Stat.svelte';
   import TopList from '../lib/dash/TopList.svelte';
   import WhatChanged from '../lib/dash/WhatChanged.svelte';
+  import ClientsChart from '../lib/dash/ClientsChart.svelte';
   import BreakerBadge from '../lib/components/BreakerBadge.svelte';
   import HelpButton from '../lib/components/HelpButton.svelte';
   import LatencyHeatmap from '../lib/components/LatencyHeatmap.svelte';
@@ -63,13 +64,13 @@
     { id: 'other', color: '--s-other', label: t('other') },
   ];
 
-  // The chart's view: Totals (queries and the blocked part) and Status (stacked) for everyone;
-  // Groups and Upstream in the Advanced view.
-  type View = 'totals' | 'status' | 'group' | 'upstream';
+  // The chart's view: Totals (queries and the blocked part), Status (stacked), and Clients (OBS-051,
+  // read from the query log when chosen) for everyone; Groups and Upstream in the Advanced view.
+  type View = 'totals' | 'status' | 'clients' | 'group' | 'upstream';
   let view = $state<View>('totals');
-  const viewName: Record<View, string> = { totals: t('Totals'), status: t('Status'), group: t('Groups'), upstream: t('Upstream') };
+  const viewName: Record<View, string> = { totals: t('Totals'), status: t('Status'), clients: t('Clients'), group: t('Groups'), upstream: t('Upstream') };
   const hasGroups = $derived(d.groupSeries.length > 1 || (d.groupSeries.length === 1 && d.groupSeries[0].label !== 'default'));
-  const views = $derived<View[]>(['totals', 'status', ...(d.advanced ? [...(hasGroups ? (['group'] as const) : []), 'upstream' as const] : [])]);
+  const views = $derived<View[]>(['totals', 'status', 'clients', ...(d.advanced ? [...(hasGroups ? (['group'] as const) : []), 'upstream' as const] : [])]);
   const shown = $derived(views.includes(view) ? view : 'totals');
   const chartTitle = { totals: t('Queries'), status: t('Queries by status'), group: t('Traffic by group'), upstream: t('Upstream exchanges') };
   const chart = $derived(
@@ -259,7 +260,11 @@
         <button aria-pressed={shown === v} onclick={() => (view = v)}>{viewName[v]}</button>
       {/each}
     </div>
-    <SmoothChart title={chart.title} times={d.times} series={chart.series} mode={chart.mode} height={260} axes="minimal" markers={changes.markers} onselect={explain} selected={stretch} />
+    {#if shown === 'clients'}
+      <ClientsChart range={d.range} scope={d.scope} group={d.group} markers={changes.markers} onselect={explain} selected={stretch} />
+    {:else}
+      <SmoothChart title={chart.title} times={d.times} series={chart.series} mode={chart.mode} height={260} axes="minimal" markers={changes.markers} onselect={explain} selected={stretch} />
+    {/if}
     <p class="hint small muted">
       {t('Drag across the chart, or click a point, to see what caused it.')}
       <button type="button" class="link" data-testid="explain-peak" onclick={explainPeak}>{t('What caused the peak?')}</button>

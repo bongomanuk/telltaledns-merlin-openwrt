@@ -691,6 +691,21 @@
     ["{name} {addresses} (terminating)","{name} {addresses}（正在终止）"],
     ["→ {group}","→ {group}"]
   ],
+  "clientsChart": [
+    ["From the query log: the 6 busiest clients and the rest, read again once a minute. Names are the ones each address has now.","来自查询日志：最活跃的 6 个客户端和其余客户端，每分钟重新读取一次。名称是各地址当前的名称。"],
+    ["No logged query in this range.","此范围内没有记录的查询。"],
+    ["Other clients","其他客户端"],
+    ["Partial: {reason}.","部分结果：{reason}。"],
+    ["Queries by client","按客户端统计的查询"],
+    ["Reading the query log…","正在读取查询日志…"],
+    ["The log reaches back to {time}.","日志可追溯到 {time}。"],
+    ["The query log holds nothing yet.","查询日志中还没有任何内容。"],
+    ["The view by client covers 15 min to 48 h. Choose a shorter range.","按客户端查看支持 15 min 到 48 h。请选择更短的范围。"],
+    ["The “Top lists for” group does not narrow this view.","“热门列表统计”所选的组不会缩小此视图。"],
+    ["This view is read from the query log.","此视图读取自查询日志。"],
+    ["Without {nodes}: they didn’t answer, so their queries are not drawn.","不含 {nodes}：这些节点未应答，因此其查询未绘制。"],
+    ["{name} (name as of now)","{name}（当前名称）"]
+  ],
   "cluster": [
     ["(epoch {epoch}, published {date} {time})","（纪元 {epoch}，发布于 {date} {time}）"],
     ["<strong>Make {site} the primary again?</strong> The emergency primary ({sites}) steps down by itself, and this node publishes from Git again, continuing from version {n}.","<strong>再次让 {site} 成为主节点？</strong>应急主节点（{sites}）会自动退位，这个节点将重新从 Git 发布，并从版本 {n} 继续。"],

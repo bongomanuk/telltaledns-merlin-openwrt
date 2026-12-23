@@ -56,6 +56,19 @@ Agents and scripts: `GET /api/v1/analytics/changes?from=-2h&to=-1h` (add `client
 MCP tool `traffic_changes`; both need `querylog:read`. One such read runs on a node at a time (`409` while
 another does), reads at most 5 million logged queries or 8 seconds, and says when it stopped early.
 
+### The chart by client
+
+The **Clients** view of the dashboard chart (beside **Totals** and **Status**) stacks the 6 busiest clients of
+the range and everyone else, for ranges of 15 minutes to 48 hours. A client's name in the legend opens its
+queries in the query log, and a stretch of this view is explained like any other ([What caused
+this?](#what-caused-this)). It is counted from the [query log](#query-log) when you choose it, and again at most
+once a minute, so it shows logged queries: excluded names and devices are not in it. Names are the ones each
+address has now; **(name as of now)** marks a pod address whose workload at the time is not known. Where it
+can't be drawn it says why: a range over 48 hours, privacy level 2 and above (the log keeps no clients), the
+query log off, or a log that holds nothing yet. **Top lists for** does not narrow it.
+
+Agents and scripts: `GET /api/v1/analytics/breakdown?by=client&from=-6h` (`querylog:read`).
+
 **Top clients' colours.** Each device's bar in the dashboard's **Top clients** is split the way
 the status chart is: red for blocked, green for answered from the cache (stale and refreshed
 answers included), blue for forwarded to an upstream, and grey for the rest (local records,
