@@ -7273,9 +7273,15 @@ REQ: CLU-002, CLU-005, CLU-006, CLU-010, OBS-015, OPS-004, FLT-004, API-002, API
 - It sets the sample count of that device's **volume** baselines (24 hourly rates, each tracked domain's volume, the daily new-domain count) to zero. The next window replaces each, and it is judged again once it has its samples: `rate_spike` after 3 days, `domain_volume` after 24 hours, `drift` after the current day and two more. Means and deviations are left until then, since a pair's mean also says whether it may be dropped for another. No new field: `anomaly.json` is unchanged, and older versions read it. Security detectors (beacon, chatty loop, storm, sweep, DGA), learned domains and the learning period are untouched.
 - Permission as for a mute, since it can hide a compromised device: operator; agents `config:write:anomalies`, not `ops:anomalies`, and a plan through MCP. Not a configuration change: allowed under GitOps and a pinned cluster.
 - Sent to every node as a cache flush is, without queuing: a node that can't be reached, or is too old to know the call, is named and keeps its baselines. An ephemeral member can't send it. A relearned state is saved at once.
+- What it can't do: it starts the baselines again, it does not change how they learn. Something that runs only now and then (a nightly job) is reported again, and a device that is idle on the first day after a relearn learns that as its usual. The form, the API text and the docs say so.
 
 **Implementation choices** (not part of the approval, for the owner to confirm):
-- `client` is an address, a configured device's name (its addresses and networks as a mute matches them, its client-ID key, and the addresses recognized as it, as by MAC) or a workload. Names a router or mDNS gives are not accepted: a device could announce another's name.
+- `client` is an address, a configured device's name or a workload. Names a router or mDNS gives are not accepted: a device could announce another's name.
+- A name covers its client-ID key and the addresses the resolver attributes to it when asked (client ID, MAC, address, then the narrowest network). This is narrower than a mute, which matches a device's networks whatever claims an address in them: a relearn can't be taken back.
+- A name defined by a network is marked (`coversNetwork`, with a warning); the UI then starts with the finding's own address and offers the whole name.
+- A node that knows no address for a named device's MAC says so (`warning`), as does one that reset but couldn't save; relearning again saves.
+- A node compares who answered with the member list, so a node it has no link to (a replica's sibling replicas and resolver pods) is named, with the advice to ask the primary, which every node keeps a link to (`telltale_cluster::net::dial`). Nothing is relayed: a replica's request does not reach them.
+- A tracked pair that is quiet in the hour after a relearn has a mean of 0, so it can be replaced by a new domain when all 16 places are taken, its beacon history with it. Keeping it would take a saved mark, or a change to which pairs may be replaced for every device; neither was made.
 - The quiet times are what the detectors' sample counts give; nothing extra suppresses findings, so there is nothing to show or expire afterwards, and there is no undo.
 
 **Alternatives considered:**

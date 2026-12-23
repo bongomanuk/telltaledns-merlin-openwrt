@@ -573,7 +573,7 @@ Acknowledging does not change what the device is compared with.
 ### Relearning a device
 A device whose traffic changes for good (a new backup job, a new app, a new role) is reported again and again: an hour that is over the bar is not learned, so the usual level never moves up to it. When you know why it changed, make the device learn its usual traffic again: **Relearn this device…** on a `rate_spike`, `domain_volume` or `drift` finding. The form shows what would be reset on each node before you confirm.
 
-This resets the three **volume** baselines of that one device. What the device does from then on is learned as its usual, and until a baseline has its samples that kind can't be raised for the device:
+This resets the three **volume** baselines of that one device. They are learned again from what the device does next, and until a baseline has its samples that kind can't be raised for the device:
 
 | Kind | Learns from | Quiet for about |
 |---|---|---|
@@ -584,9 +584,18 @@ This resets the three **volume** baselines of that one device. What the device d
 Beaconing, chatty loop, bursts of failed lookups, sweeps and machine-generated-looking domains are not touched, and neither are the learned domains, the learning period, or the findings already listed. A device still in its learning period stays quiet until that ends too.
 
 - **Only relearn when you know the reason.** Whatever the device does now becomes its usual, also if it has been compromised.
-- A **device name** (`[[client]]`) covers every address the device is known by, as a mute does; an **address** covers that address only. The card's form starts with the device when the finding's device is a named one.
+
+**What it will not fix.** Relearning is for a lasting, steady change. These can be reported again afterwards:
+- **Something that runs only now and then**, such as a nightly backup to one domain. Most of its hours are quiet, so the usual volume to that domain stays low and each run is reported. [Mute](#muting-a-kind-of-finding-for-a-device) it instead. (Each hour of the day is judged again after 3 days, so something weekly can be reported too.)
+- **A device that is idle or off on the first day** after a relearn (a laptop over a weekend, or a node that sees none of its traffic meanwhile): the quiet hours are learned as its usual, and its normal traffic is then reported. Relearn while it is doing its usual work; relearning again puts it right.
+
+**What is covered.**
+- A **device name** (`[[client]]`) covers the addresses the resolver gives that device when you ask: by client ID, MAC, address, then the narrowest network, so an address that a more specific device claims is left alone. An **address** covers that address only. The card's form starts with the named device, unless the name means a whole network: then it starts with the finding's address, and offers the rest, listing how many addresses each node would reset.
+- A device named by its **MAC** is covered only on a node that knows which address has that MAC now. A node that doesn't says so in `warnings`: relearn again once it sees the device, or give the address.
+- Beacon history is kept, with one exception: a tracked domain that is quiet in the first hour after a relearn can make room for a new one if the device already has 16 tracked, and its history goes with it.
 - It needs the operator role, like a mute (agents: `config:write:anomalies`, not `ops:anomalies`), and is recorded in the audit log as `anomaly.relearn`. It changes no configuration, so it works in a GitOps-managed cluster too.
-- **In a cluster** each node keeps its own baselines, and the request goes to all of them, as a cache flush does (`node` limits it to one). A node that can't be reached, or runs a version without relearning, is listed with an error and keeps its old baselines: relearn again once it is back or upgraded.
+- **In a cluster** each node keeps its own baselines, and the request goes to every node the one you ask has a link to, as a cache flush does (`node` limits it to one). **Ask the primary**: every node keeps a link to it. A replica has no link to sibling replicas (with manual failover) or to resolver pods. Every node of the member list that wasn't reached, or runs a version without relearning, is named with why and keeps its old baselines, in the preview and in the result: relearn again on the primary, or once it is back or upgraded.
+- If a node can't save the reset to disk, it says so: a restart before the next save would bring the old baselines back. Fix the disk and relearn again, which saves it.
 - **API:** `POST /api/v1/analytics/anomalies/relearn` with `{"client": "192.168.1.20", "note": "new backup job"}`; `?dryRun=true` previews, and `Idempotency-Key` and `If-Match` work as on other changes. **MCP:** `plan_relearn_device`, then `apply_plan`.
 - There is no undo. The old level is learned again if the device goes back to it: a baseline that comes down is learned as any other change is.
 
