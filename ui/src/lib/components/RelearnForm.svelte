@@ -11,9 +11,9 @@
 
   let { finding, onsaved, oncancel }: { finding: S['AnomalyFinding']; onsaved: (r: S['AnomalyRelearnResult']) => void; oncancel: () => void } = $props();
 
-  // A named device means all its addresses, as for a mute. A name the server doesn't know as a
-  // device (from a router, say) leaves the finding's address.
-  let onlyThis = $state(false);
+  // A named device means all its addresses, as for a mute. A name that means a whole network, or
+  // that the server doesn't know as a device (from a router, say), leaves the finding's address.
+  let choice = $state<'auto' | 'one' | 'all'>('auto');
   const named = $derived(!!finding.clientName && finding.clientName !== finding.client);
   let target = $state('');
   let preview = $state<S['AnomalyRelearnResult'] | null>(null);
@@ -21,8 +21,9 @@
   let saving = $state(false);
 
   $effect(() => {
-    const name = named && !onlyThis ? finding.clientName! : null;
+    const name = named && choice !== 'one' ? finding.clientName! : null;
     const address = finding.client;
+    const auto = choice === 'auto';
     let stale = false;
     preview = null;
     error = null;
@@ -30,8 +31,8 @@
       try {
         const r = await api.relearnDevice(client, true);
         if (stale) return;
-        // A name another device also announces must not stand for this one.
-        if (client !== address && !r.nodes.some((n) => n.devices?.includes(address) || (n.deviceCount ?? 0) > (n.devices?.length ?? 0))) return ask(address);
+        // Nor may a name another device also announces stand for this one.
+        if (auto && client !== address && (r.nodes.some((n) => n.coversNetwork) || !r.nodes.some((n) => n.devices?.includes(address) || (n.deviceCount ?? 0) > (n.devices?.length ?? 0)))) return ask(address);
         target = client;
         preview = r;
       } catch (e) {
@@ -45,7 +46,6 @@
   });
 
   const reached = $derived((preview?.nodes ?? []).filter((n) => n.deviceCount));
-  const failed = $derived((preview?.nodes ?? []).filter((n) => n.error));
 
   async function save() {
     saving = true;
@@ -63,7 +63,8 @@
 {#snippet b(x: string)}<b>{x}</b>{/snippet}
 
 <div class="relearn small" data-testid="relearn-form">
-  <p>{t("For a device whose traffic has changed for good, for example by a new backup job: what it does from now on is learned as its usual. Findings already listed stay.")}</p>
+  <p>{t('For a device whose steady traffic has changed for good: it is learned again from what it does next. Findings already listed stay.')}</p>
+  <p>{t('Relearn while it is at work: after an idle first day it is reported again. So is a job that runs only now and then; mute that.')}</p>
   <p>{t('This finding saw {observed}; the usual value was {usual}.', { observed: num(Math.round(finding.observed)), usual: num(Math.round(finding.baseline)) })}</p>
   {#if preview}
     {@const q = preview.quiet}
@@ -79,16 +80,16 @@
     <div class="notice" data-testid="relearn-preview">
       {#if target !== finding.client}
         <T ctx="relearnForm" msg={'<b>{name}</b>: all its addresses.'} params={{ name: target }} {b} />
-        <button type="button" class="link small" onclick={() => (onlyThis = true)}>{t('Only this address')}</button>
+        <button type="button" class="link small" onclick={() => (choice = 'one')}>{t('Only this address')}</button>
       {:else}
         <span translate="no">{target}</span>
-        {#if named && onlyThis}<button type="button" class="link small" onclick={() => (onlyThis = false)}>{t('All addresses of the device')}</button>{/if}
+        {#if named && choice !== 'all'}<button type="button" class="link small" onclick={() => (choice = 'all')}>{t('All addresses of the device')}</button>{/if}
       {/if}
       <ul translate="no">
-        {#each reached as n, i (i)}<li>{n.node ? `${n.node}: ` : ''}{(n.devices ?? []).join(', ')}</li>{/each}
-        {#each failed as n, i (i)}<li>{n.node ? `${n.node}: ` : ''}{n.error}</li>{/each}
+        <!-- How many, per node: the reach shows also when the list is cut at 32. -->
+        {#each reached as n, i (i)}<li>{n.node ?? ''} ({n.deviceCount}): {(n.devices ?? []).join(', ')}{(n.deviceCount ?? 0) > (n.devices?.length ?? 0) ? ', …' : ''}</li>{/each}
       </ul>
-      {#if reached.length === 0}<p>{t('No node has anything to relearn for this device.')}</p>{/if}
+      {#each preview.warnings ?? [] as w, i (i)}<div class="notice warn" translate="no">{w}</div>{/each}
     </div>
   {/if}
   <ErrorNote {error} />

@@ -208,11 +208,12 @@
   <ErrorNote {error} />
   <ErrorNote error={actionError} />
   {#if relearned}
-    <div class="notice ok small" data-testid="relearn-done">
-      {t('Relearning {name}. Findings already listed stay.', { name: relearned.client })}
+    <!-- Success is said only when something was reset; what wasn't is always said. -->
+    <div class="notice small {relearned.applied ? 'ok' : 'warn'}" data-testid="relearn-done">
+      {#if relearned.applied}{t('Relearning {name}. Findings already listed stay.', { name: relearned.client })}{/if}
+      {#each relearned.warnings ?? [] as w, i (i)}<div translate="no">{w}</div>{/each}
       <button class="link small" onclick={() => (relearned = null)}>{t('Dismiss')}</button>
     </div>
-    {#each relearned.warnings ?? [] as w, i (i)}<div class="notice warn small" translate="no">{w}</div>{/each}
   {/if}
   {#if muted}
     <div class="notice ok small" data-testid="mute-saved">
