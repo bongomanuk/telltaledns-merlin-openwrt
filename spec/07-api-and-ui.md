@@ -25,7 +25,7 @@
 | Blocking | `POST /blocking/pause`, `POST /blocking/resume` (global) |
 | Settings | `GET/PATCH /config` (whole document, JSON-Patch), `GET /config/schema`, `POST /config/validate` |
 | Cluster | `GET /cluster` (members, roles, versions, lag, epochs), `GET /cluster/compare` (every node side by side, odd-one-out findings: OBS-028), `POST /cluster/tokens`, `POST /cluster/promote`, `DELETE /cluster/nodes/{id}`, `GET /cluster/conflicts`, `POST /cluster/conflicts/{id}/reapply` |
-| Analytics | `/analytics/new-domains`, `/analytics/suspicious`, `/analytics/anomalies` (every node's, `acknowledged=false`), `POST /analytics/anomalies/acknowledge` and `/unacknowledge` (`{ids, note?}`, OBS-014), `/analytics/lists/effectiveness`, `/analytics/cache` |
+| Analytics | `/analytics/new-domains`, `/analytics/suspicious`, `/analytics/anomalies` (every node's, `acknowledged=false`), `POST /analytics/anomalies/acknowledge` and `/unacknowledge` (`{ids, note?}`, OBS-014), `POST /analytics/anomalies/relearn` (`{client, note?, node?}`, `?dryRun=true`, OBS-049), `/analytics/lists/effectiveness`, `/analytics/cache` |
 | Alerts | `/alerts/rules`, `/alerts/destinations`, `/alerts/history` |
 | Ops | `/backup`, `/restore`, `/import/pihole`, `/import/technitium`, `/audit`, `/system/info`, `/system/health` (healthy, degraded, or severe, and why; OBS-015), `/healthz`, `/readyz`, `/livez`, `/metrics` |
 

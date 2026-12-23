@@ -505,7 +505,7 @@ TelltaleDNS learns how each device usually behaves and points out when that chan
 
 **New domains:** the Anomalies page also lists each device's first-seen domains (after its first day), with their scores; `GET /api/v1/analytics/new-domains?since=-24h&client=<ip>` and the MCP tool `new_domains` return the same.
 
-Every finding shows its evidence (what was seen, the usual value ± spread, the threshold, the window). Devices are quiet for their first `learning_days` (7) while their baseline forms; an alerted spike doesn't become the new normal. Findings never block anything: act on them yourself (look at the device's queries, move it to a stricter group).
+Every finding shows its evidence (what was seen, the usual value ± spread, the threshold, the window). Devices are quiet for their first `learning_days` (7) while their baseline forms. An hour (or a day) that is over the bar isn't learned, so a spike doesn't become the new normal; if the higher level is the new normal, [relearn the device](#relearning-a-device). Findings never block anything: act on them yourself (look at the device's queries, move it to a stricter group).
 ```toml
 [telemetry.anomaly]
 enabled = true
@@ -530,7 +530,7 @@ Two settings, both off by default, change what the engine reports for the whole 
 **Things to know before you set them**
 - **A switch removes one kind and changes nothing else.** A rate spike that one domain explains is reported as that domain's `domain_volume`; with `domain_volume` off it is not turned into a `rate_spike`. If you switch one of the two volume kinds off, consider switching both off, or neither.
 - **The floor and a domain that explains a spike.** With `volume_floor = 500`, an hour of 700 queries of which 480 went to one domain raises nothing: the 480 to one domain is under the floor, and the rest of the spike is still counted as explained by that domain, so it is not reported as a rate spike either. An hour above the floor is not always reported; a finding under it never is.
-- **A floored hour is not learned.** As with an alerted spike, an hour the floor hides does not become part of the device's usual level. A device that sends 800 queries every morning with a floor of 500 still looks like a spike to the detector every morning; the floor hides it, it does not teach the baseline.
+- **A floored hour is not learned.** As with an alerted spike, an hour the floor hides does not become part of the device's usual level. A device that sends 800 queries every morning with a floor of 500 still looks like a spike to the detector every morning; the floor hides it, it does not teach the baseline ([relearning the device](#relearning-a-device) does).
 - **A switched-off `reverse_sweep` stays a sweep.** Its lookups still leave the burst check, so they do not turn into `nxdomain_storm` findings.
 - **A switched-off `beacon` or `chatty_loop` is not reported or listed**, and no rhythm strip is kept for it. A beacon that is still regular when you switch the kind back on is reported at the next hour.
 - **Which kinds `sensitivity` moves.** `low` raises the spread multiplier of `rate_spike`, `domain_volume` and `drift` from 6 to 8 (`high` lowers it to 4), and the score `dga` needs from 0.6 to 0.75 (`high`: 0.5). It does not change `beacon`, `nxdomain_storm`, `reverse_sweep` or `chatty_loop`. On a device with a quiet baseline the built-in minimums, not the sensitivity, decide, so a different `sensitivity` changes nothing there; use the floor.
@@ -567,6 +567,28 @@ Once you've looked at a finding, acknowledge it: **Acknowledge** on its card (or
 - It needs the operator role (agents: `ops:anomalies`) and is recorded in the audit log as `anomaly.ack` or `anomaly.unack`.
 - **In a cluster** every node learns from the queries it answers, and the Anomalies page shows every node's findings (**Found by** names them; the same finding on two nodes is one entry). An acknowledgement made on any node is recorded by the primary and reaches every node within seconds, with the next configuration version; a node that was down gets it when it reconnects. It works in a GitOps-managed cluster too. On a replica that can't reach the primary, acknowledging fails with 503, like other changes.
 - Acknowledgements are kept for 60 days from the finding's window.
+
+Acknowledging does not change what the device is compared with.
+
+### Relearning a device
+A device whose traffic changes for good (a new backup job, a new app, a new role) is reported again and again: an hour that is over the bar is not learned, so the usual level never moves up to it. When you know why it changed, make the device learn its usual traffic again: **Relearn this device…** on a `rate_spike`, `domain_volume` or `drift` finding. The form shows what would be reset on each node before you confirm.
+
+This resets the three **volume** baselines of that one device. What the device does from then on is learned as its usual, and until a baseline has its samples that kind can't be raised for the device:
+
+| Kind | Learns from | Quiet for about |
+|---|---|---|
+| Many more queries than usual (`rate_spike`) | 3 days of each hour of the day | 3 days |
+| Unusual traffic to one domain (`domain_volume`) | 24 hours | 24 hours |
+| Many new domains (`drift`) | today and the next 2 days (UTC) | 3 days |
+
+Beaconing, chatty loop, bursts of failed lookups, sweeps and machine-generated-looking domains are not touched, and neither are the learned domains, the learning period, or the findings already listed. A device still in its learning period stays quiet until that ends too.
+
+- **Only relearn when you know the reason.** Whatever the device does now becomes its usual, also if it has been compromised.
+- A **device name** (`[[client]]`) covers every address the device is known by, as a mute does; an **address** covers that address only. The card's form starts with the device when the finding's device is a named one.
+- It needs the operator role, like a mute (agents: `config:write:anomalies`, not `ops:anomalies`), and is recorded in the audit log as `anomaly.relearn`. It changes no configuration, so it works in a GitOps-managed cluster too.
+- **In a cluster** each node keeps its own baselines, and the request goes to all of them, as a cache flush does (`node` limits it to one). A node that can't be reached, or runs a version without relearning, is listed with an error and keeps its old baselines: relearn again once it is back or upgraded.
+- **API:** `POST /api/v1/analytics/anomalies/relearn` with `{"client": "192.168.1.20", "note": "new backup job"}`; `?dryRun=true` previews, and `Idempotency-Key` and `If-Match` work as on other changes. **MCP:** `plan_relearn_device`, then `apply_plan`.
+- There is no undo. The old level is learned again if the device goes back to it: a baseline that comes down is learned as any other change is.
 
 ### Muting a kind of finding for a device
 Acknowledging clears one finding; a device that does something harmless every hour makes a new one every hour (two TVs that look up the reverse name of every address on the network get a few hundred NXDOMAINs a minute, which is a sweep of local addresses to the detector and nothing to worry about). A **mute** says: this kind of finding, for this device, stops counting. On the Anomalies page choose **Mute for this device…** on a finding: the device and the kind are filled in, you pick how long (a day, a week, or until you remove it) and write why, and the preview says what it will do before you save. The list of mutes below the findings has **Remove**.

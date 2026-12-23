@@ -484,6 +484,9 @@ Moved to [Monitoring and alerts](running/monitoring.md#a-devices-day).
 ### Acknowledging findings
 Moved to [Monitoring and alerts](running/monitoring.md#acknowledging-findings).
 
+### Relearning a device
+Moved to [Monitoring and alerts](running/monitoring.md#relearning-a-device).
+
 ### Muting a kind of finding for a device
 Moved to [Monitoring and alerts](running/monitoring.md#muting-a-kind-of-finding-for-a-device).
 <!-- stubs:end Device anomalies -->
