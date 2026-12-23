@@ -2589,9 +2589,10 @@ export interface paths {
          *     Supports `http://` (HTTP CONNECT) and `socks5://` / `socks5h://`, with optional `user:password@`
          *     credentials sent verbatim. Credentials are never logged, shown in the UI, or echoed back in API
          *     responses or diffs. Applies live on every cluster node without a restart, except a node whose
-         *     configuration file keeps its own `[outbound]` (`node_only = true`). `node_only` is a key of
-         *     that file only: it is refused here, and so is a proxy saved on a primary whose file has it.
-         *     Admins only.
+         *     configuration file keeps its own `[outbound]` (`node_only = true`). `node_only` and
+         *     `keep_cluster_proxy` are keys of that file only: they are refused here, and so is a proxy
+         *     saved on a primary whose file has `node_only` (the other nodes keep the proxy it last
+         *     received, or none with `keep_cluster_proxy = false`). Admins only.
          */
         put: operations["put_outbound_proxy"];
         post?: never;
@@ -6999,7 +7000,9 @@ export interface components {
              *     degraded, never severe), `site_differs` (a node's groups follow the site it announced, not
              *     the one `[cluster] site` says now), `site_empty` (`TELLTALE_CLUSTER_SITE` is empty, or unset
              *     where a site is required: the node uses its `[cluster] site`), `query_log_failing` (a node's
-             *     query log can't be written: degraded, never severe).
+             *     query log can't be written: degraded, never severe), `cluster_proxy_not_shared` (the
+             *     primary keeps its own `[outbound]` with `keep_cluster_proxy = false` and publishes none:
+             *     degraded).
              * @example upstream_down
              */
             code: string;

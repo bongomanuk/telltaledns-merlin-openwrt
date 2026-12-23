@@ -931,6 +931,16 @@ fn without_unvouched_router_keys(file: &Config, e: &Entries) -> Option<(Entries,
     Some((e, notes))
 }
 
+/// REQ: CLU-006 (ADR-317) — a proxy saved in the web UI or through the API that a node-only
+/// `[outbound]` in the files leaves unused: the Settings row reads "config file" then, so the log
+/// is what says the saved one is still there and comes back when the key is removed.
+fn unused_saved_proxy(file: &Config, e: &Entries) -> Option<LeftOut> {
+    (file.outbound.node_only && e.outbound_proxy.is_some()).then(|| LeftOut {
+        name: "default".to_owned(),
+        what: "the outbound proxy saved in the web UI or through the API isn't used: this node's configuration file keeps its own `[outbound]` (node_only = true). The saved one is kept and applies again if the key is removed; DELETE /api/v1/outbound-proxy/default removes it".to_owned(),
+    })
+}
+
 /// REQ: UPS-011 (ADR-180) — one warning per change the merge makes for plugin entries, when it
 /// starts: a configuration that is built again with the same ones logs nothing (per data
 /// directory, so each node in a test process keeps its own).
@@ -1581,6 +1591,8 @@ pub(crate) fn effective_checked(file: &Config, override_base: bool) -> (Config, 
             .map(|(_, n)| n)
             .unwrap_or_default(),
     );
+    // REQ: CLU-006 (ADR-317) — and a saved proxy the files' node-only `[outbound]` leaves unused.
+    left.extend(unused_saved_proxy(file, &stored));
     warn_left_out(file, &left);
     match merge_with(file, &stored, override_base) {
         Ok(c) => (c, None),
@@ -1627,6 +1639,26 @@ pub(crate) fn fallback_line_with(
 mod tests {
     use super::*;
     use telltale_config::SafeString;
+
+    // REQ: CLU-006 (ADR-317) — a saved proxy that a node-only `[outbound]` leaves unused is said,
+    // without its address; with no saved one, or without the key, nothing is.
+    #[test]
+    fn clu_006_a_saved_proxy_left_unused_is_said() {
+        let mut own = Config::default();
+        own.outbound.node_only = true;
+        let mut e = Entries::default();
+        assert!(unused_saved_proxy(&own, &e).is_none());
+        e.outbound_proxy = Some(telltale_config::OutboundConfig {
+            proxy: Some(SafeString::new("http://saved.example:3128").unwrap()),
+            ..Default::default()
+        });
+        assert!(unused_saved_proxy(&Config::default(), &e).is_none());
+        let said = unused_saved_proxy(&own, &e).unwrap().what;
+        assert!(
+            said.contains("node_only") && !said.contains("saved.example"),
+            "{said}"
+        );
+    }
 
     fn client(name: &str, ip: &str, groups: &[&str]) -> ClientConfig {
         ClientConfig {

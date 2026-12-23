@@ -128,6 +128,10 @@ impl LoadNotes {
 pub(crate) fn effective_received_checked(file: &Config) -> (Config, LoadNotes) {
     let (received, foreign, refused) = received(file);
     let (run, shared) = withhold(file, received, foreign);
+    // REQ: CLU-005, CLU-006 (ADR-317) — what a node with its own `[outbound]` publishes in its
+    // place. A replica makes it too: a promotion publishes before its reload.
+    let shared = with_cluster_outbound(file, &run, shared, true);
+    note_cluster_proxy(file, &run);
     (
         run,
         LoadNotes {
@@ -232,10 +236,98 @@ fn version_in_use(file: &Config) -> (u64, u64) {
         .map_or((0, 0), |m| (m.epoch, m.seq))
 }
 
-/// REQ: CLU-013 — [`effective`] as if the cluster weren't pinned: what the primary would
-/// publish once unpinned (the pin's diff compares the two).
+/// REQ: CLU-013 — [`effective`] as if the cluster weren't pinned.
 pub(crate) fn unpinned(file: &Config) -> Config {
     unpinned_origin(file).0
+}
+
+/// REQ: CLU-013, CLU-005 (ADR-317) — what the primary would publish once unpinned (the pin's
+/// diff compares it with the pinned version).
+pub(crate) fn unpinned_shared(file: &Config) -> serde_json::Value {
+    let run = unpinned(file);
+    with_cluster_outbound(file, &run, None, false).unwrap_or_else(|| shared_part(&run))
+}
+
+/// The shared configuration of version `m`, from the blob store.
+fn stored_shared(file: &Config, m: &ClusterManifest) -> Option<serde_json::Value> {
+    let bytes = BlobStore::open(data_dir(file)).ok()?.read(&m.config).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// REQ: CLU-005, CLU-006 (ADR-317; GitHub issue #249) — the cluster's `[outbound]` as this node
+/// last received it: of the version it pins (`use_pin`, a primary), else of the Git commit in use
+/// (a primary with a Git source), else of the last version it applied as a replica. `None`: that
+/// has none, or there is none (a primary that never was a replica; a primary whose own files are
+/// the source). Nothing is stored for this: the applied version and its blob are on disk, and only
+/// applying a newer version replaces them, so it survives a restart. It holds the proxy's
+/// credentials as the rest of a version does: never log it.
+fn cluster_outbound(file: &Config, use_pin: bool) -> Option<serde_json::Value> {
+    let id = identity(file)?;
+    let primary = matches!(id.meta.role, Some(node::Role::Primary));
+    let pin = (use_pin && primary)
+        .then(|| rollout::pinned_manifest(&node::dir_of(data_dir(file))))
+        .flatten();
+    let shared = if let Some(pm) = pin {
+        stored_shared(file, &pm)?
+    } else if primary
+        && file.cluster.git.is_some()
+        && let Some(commit) = crate::gitsource::shared(file)
+    {
+        commit
+    } else if primary
+        && file.cluster.git.is_none()
+        && id.meta.config_authority == "gitops"
+        && gitops_capable(file)
+    {
+        return None;
+    } else {
+        stored_shared(file, &last_applied(file)?)?
+    };
+    let proxy = shared.get("outbound")?.get("proxy")?.clone();
+    Some(serde_json::json!({ "proxy": proxy }))
+}
+
+/// REQ: CLU-005, CLU-006 (ADR-317) — `received` (what [`withhold`] says this node publishes when
+/// that isn't what it runs) with the cluster's `[outbound]` in it, on a node that keeps its own
+/// (`node_only`) and `keep_cluster_proxy`. Any other node, and one that never received a cluster
+/// proxy: `received` as it is.
+fn with_cluster_outbound(
+    file: &Config,
+    run: &Config,
+    received: Option<serde_json::Value>,
+    use_pin: bool,
+) -> Option<serde_json::Value> {
+    if !run.outbound.node_only || !run.outbound.keeps_cluster_proxy() {
+        return received;
+    }
+    let Some(theirs) = cluster_outbound(file, use_pin) else {
+        return received;
+    };
+    let mut out = received.unwrap_or_else(|| shared_part(run));
+    if let Some(sections) = out.as_object_mut() {
+        sections.insert("outbound".to_owned(), theirs);
+    }
+    Some(out)
+}
+
+/// REQ: CLU-005, OBS-015 (ADR-317) — says, when a node is primary with
+/// `keep_cluster_proxy = false`, that it publishes no `[outbound]`: once, and again when it comes
+/// to be so after it wasn't. Kept per data directory, as [`say_once`] is.
+fn note_cluster_proxy(file: &Config, run: &Config) {
+    static SAID: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::LazyLock::new(std::sync::Mutex::default);
+    let drops = run.outbound.drops_cluster_proxy()
+        && identity(file).is_some_and(|id| matches!(id.meta.role, Some(node::Role::Primary)));
+    let mut said = SAID
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !drops {
+        said.remove(data_dir(file));
+    } else if said.insert(data_dir(file).to_path_buf()) {
+        warn!(
+            "this node is primary and keeps its own [outbound] with keep_cluster_proxy = false: it publishes none, so nodes without their own [outbound] connect directly"
+        );
+    }
 }
 
 /// REQ: UPS-011, CLU-003 (ADR-251) — [`unpinned`], and whether it is built on a version that came
@@ -2965,13 +3057,18 @@ mod tests {
         if primary {
             id.save_role(Role::Primary, 2).unwrap();
         }
+        write_applied(dir, &id.meta.cluster_id, shared, 7);
+    }
+
+    /// Writes `shared`'s shared sections as the version the node at `dir` last applied.
+    fn write_applied(dir: &Path, cluster_id: &str, shared: &Config, seq: u64) {
         let bytes = serde_json::to_vec(&shared_part(shared)).unwrap();
         let blob = blob_ref("config.json", &bytes);
         BlobStore::open(dir).unwrap().put(&blob, &bytes).unwrap();
         let m = ClusterManifest {
-            cluster_id: id.meta.cluster_id.clone(),
+            cluster_id: cluster_id.to_owned(),
             epoch: 1,
-            seq: 7,
+            seq,
             primary: "the-other-primary".into(),
             config: blob,
             authority: "api".into(),
@@ -3195,6 +3292,213 @@ mod tests {
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         writer.join().unwrap();
+    }
+
+    const CLUSTER_PROXY: &str = "[outbound]\nproxy = \"http://cluster.example:3128\"\n";
+    const SITE_PROXY: &str =
+        "[outbound]\nproxy = \"http://site-b.example:3128\"\nnode_only = true\n";
+
+    /// What the node at `dir` with the files `own` runs and publishes as primary, loaded as a
+    /// start loads it (a new state from the same data directory), by the real `gather`.
+    async fn run_and_publish(dir: &Path, own: &Config) -> (Config, serde_json::Value) {
+        let (run, received) = effective_and_received(own);
+        let src = Arc::new(crate::http::tests::sources_in(dir));
+        src.set_running(Arc::new(run.clone()), received);
+        let mut p = publisher(dir, &src);
+        let sent = serde_json::from_slice(&gathered_shared(&mut p).await).unwrap();
+        (run, sent)
+    }
+
+    fn set_role(dir: &Path, role: Role, epoch: u64) {
+        let mut id = node::Identity::load(dir).unwrap().unwrap();
+        id.save_role(role, epoch).unwrap();
+    }
+
+    /// The proxy a node with no `[outbound]` of its own uses once it applies `sent`.
+    fn another_node_uses(sent: &serde_json::Value) -> Option<String> {
+        let other = tempfile::tempdir().unwrap();
+        let merged =
+            telltale_config::shared::with_shared(&own_config(other.path(), ""), sent).unwrap();
+        merged.outbound.proxy.map(|p| p.to_string())
+    }
+
+    fn save_a_proxy_in_the_ui(dir: &Path) {
+        telltale_store::state::State::open(&dir.join("state.db"))
+            .unwrap()
+            .put_managed(
+                crate::managed::OUTBOUND_PROXY,
+                "default",
+                "{\"proxy\":\"http://saved.example:3128\"}",
+                None,
+                None,
+                0,
+                "earlier",
+            )
+            .unwrap();
+    }
+
+    // REQ: CLU-005, CLU-006 (ADR-317; GitHub issue #249) — a node with its own `[outbound]`,
+    // promoted: it runs its own and publishes the cluster's as it last received it (not one
+    // saved in its own store when it was primary before), and a restart publishes the same.
+    #[tokio::test]
+    async fn clu_005_a_promoted_node_only_primary_passes_on_the_clusters_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        applied_version(dir.path(), &own_config(dir.path(), CLUSTER_PROXY), true);
+        save_a_proxy_in_the_ui(dir.path());
+        for keep in ["", "keep_cluster_proxy = true\n"] {
+            let own = own_config(dir.path(), &format!("{SITE_PROXY}{keep}"));
+            for start in ["promotion", "restart"] {
+                let (run, sent) = run_and_publish(dir.path(), &own).await;
+                assert_eq!(
+                    run.outbound.proxy.as_deref(),
+                    Some("http://site-b.example:3128"),
+                    "{start}: its own traffic"
+                );
+                assert_eq!(
+                    sent["outbound"],
+                    serde_json::json!({ "proxy": "http://cluster.example:3128" }),
+                    "{start} {keep:?}"
+                );
+                assert_eq!(
+                    another_node_uses(&sent).as_deref(),
+                    Some("http://cluster.example:3128")
+                );
+            }
+            assert_eq!(
+                unpinned_shared(&own)["outbound"]["proxy"],
+                "http://cluster.example:3128",
+                "what a pin's diff compares with"
+            );
+        }
+    }
+
+    // REQ: CLU-005, OBS-015 (ADR-317) — with `keep_cluster_proxy = false` it publishes no
+    // `[outbound]`, after a restart too, and a node without its own connects directly.
+    #[tokio::test]
+    async fn clu_005_keep_cluster_proxy_false_publishes_none() {
+        let dir = tempfile::tempdir().unwrap();
+        applied_version(dir.path(), &own_config(dir.path(), CLUSTER_PROXY), true);
+        let own = own_config(
+            dir.path(),
+            &format!("{SITE_PROXY}keep_cluster_proxy = false\n"),
+        );
+        for start in ["promotion", "restart"] {
+            let (run, sent) = run_and_publish(dir.path(), &own).await;
+            assert!(run.outbound.drops_cluster_proxy(), "{start}");
+            assert!(sent.get("outbound").is_none(), "{start}: {sent}");
+            assert_eq!(another_node_uses(&sent), None);
+        }
+        assert!(unpinned_shared(&own).get("outbound").is_none());
+    }
+
+    // REQ: CLU-005, CLU-006 (ADR-317) — nothing to pass on: the version it builds on has no
+    // proxy, or it never was a replica (a primary with the key from the start, a proxy it saved
+    // in the UI before included).
+    #[tokio::test]
+    async fn clu_005_a_node_only_primary_that_never_received_a_proxy_publishes_none() {
+        let promoted = tempfile::tempdir().unwrap();
+        applied_version(promoted.path(), &own_config(promoted.path(), ""), true);
+        let first = tempfile::tempdir().unwrap();
+        let mut id = node::Identity::init(
+            first.path(),
+            "home",
+            vec!["https://node.example.test:8443".into()],
+            "home",
+        )
+        .unwrap();
+        id.save_role(Role::Primary, 1).unwrap();
+        save_a_proxy_in_the_ui(first.path());
+        for dir in [promoted.path(), first.path()] {
+            let own = own_config(dir, SITE_PROXY);
+            let (run, sent) = run_and_publish(dir, &own).await;
+            assert_eq!(
+                run.outbound.proxy.as_deref(),
+                Some("http://site-b.example:3128")
+            );
+            assert!(sent.get("outbound").is_none(), "{sent}");
+            assert!(effective_and_received(&own).1.is_none());
+        }
+    }
+
+    // REQ: CLU-005, CLU-003 (ADR-317) — demotion and failback. The original primary that applies
+    // what the node published, and is promoted, runs the cluster's proxy again. Demoted, the
+    // node follows the newer version: what it would pass on (made as a replica already, for a
+    // publication before the promotion's reload) is that version's proxy, or none.
+    #[tokio::test]
+    async fn clu_005_demotion_and_failback_keep_the_clusters_proxy() {
+        let b = tempfile::tempdir().unwrap();
+        applied_version(b.path(), &own_config(b.path(), CLUSTER_PROXY), true);
+        let own_b = own_config(b.path(), SITE_PROXY);
+        let (_, sent_by_b) = run_and_publish(b.path(), &own_b).await;
+
+        // Failback: the original primary (the proxy was its file's) applied that version.
+        let a = tempfile::tempdir().unwrap();
+        let file_a = own_config(a.path(), CLUSTER_PROXY);
+        let applied_by_a = telltale_config::shared::with_shared(&file_a, &sent_by_b).unwrap();
+        applied_version(a.path(), &applied_by_a, true);
+        let (run_a, sent_by_a) = run_and_publish(a.path(), &file_a).await;
+        assert_eq!(
+            run_a.outbound.proxy.as_deref(),
+            Some("http://cluster.example:3128")
+        );
+        assert_eq!(sent_by_a["outbound"], sent_by_b["outbound"]);
+
+        // Demoted, with a newer version from the new primary.
+        set_role(b.path(), Role::Replica, 3);
+        let cluster_id = node::Identity::load(b.path())
+            .unwrap()
+            .unwrap()
+            .meta
+            .cluster_id;
+        let newer = own_config(
+            b.path(),
+            "[outbound]\nproxy = \"http://newer.example:3128\"\n",
+        );
+        write_applied(b.path(), &cluster_id, &newer, 9);
+        let (run, would_send) = effective_and_received(&own_b);
+        assert_eq!(
+            run.outbound.proxy.as_deref(),
+            Some("http://site-b.example:3128")
+        );
+        assert_eq!(
+            would_send.unwrap()["outbound"]["proxy"],
+            "http://newer.example:3128"
+        );
+        set_role(b.path(), Role::Primary, 4);
+        let (_, sent) = run_and_publish(b.path(), &own_b).await;
+        assert_eq!(sent["outbound"]["proxy"], "http://newer.example:3128");
+
+        // The cluster drops its proxy: nothing is kept from before.
+        set_role(b.path(), Role::Replica, 5);
+        write_applied(b.path(), &cluster_id, &own_config(b.path(), ""), 11);
+        set_role(b.path(), Role::Primary, 6);
+        let (_, sent) = run_and_publish(b.path(), &own_b).await;
+        assert!(sent.get("outbound").is_none(), "{sent}");
+    }
+
+    // REQ: CLU-005, CLU-003 (ADR-049, ADR-317) — with a Git source the cluster's `[outbound]` is
+    // the commit's: a node with its own passes that on, and before its first fetch the one of the
+    // version it applied.
+    #[test]
+    fn clu_005_a_git_primary_with_its_own_proxy_passes_on_the_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        applied_version(dir.path(), &own_config(dir.path(), CLUSTER_PROXY), true);
+        let git =
+            "[cluster.git]\nrepo = \"https://git.example.test/homelab\"\npath = \"shared.toml\"\n";
+        let own = own_config(dir.path(), &format!("{git}{SITE_PROXY}"));
+        let sent =
+            |own: &Config| effective_and_received(own).1.unwrap()["outbound"]["proxy"].clone();
+        assert_eq!(sent(&own), "http://cluster.example:3128");
+        std::fs::write(
+            node::dir_of(dir.path()).join("git-shared.toml"),
+            "[outbound]\nproxy = \"http://commit.example:3128\"\n",
+        )
+        .unwrap();
+        assert_eq!(sent(&own), "http://commit.example:3128");
+        assert_eq!(
+            effective(&own).outbound.proxy.as_deref(),
+            Some("http://site-b.example:3128")
+        );
     }
 
     // REQ: UPS-011, CLU-003 (ADR-251) — a primary that reads a Git source, before its first fetch,

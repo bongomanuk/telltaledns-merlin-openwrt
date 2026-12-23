@@ -207,6 +207,23 @@ fn probe_reasons(l: &Local<'_>, out: &mut Vec<HealthReason>) {
     }
 }
 
+/// REQ: CLU-005, OBS-015 (ADR-317) — `cluster_proxy_not_shared`: this node is the primary and its
+/// `[outbound]` says `node_only` with `keep_cluster_proxy = false`, so it publishes none.
+pub(crate) fn proxy_reasons(
+    primary: bool,
+    outbound: &telltale_config::OutboundConfig,
+) -> Vec<HealthReason> {
+    if !(primary && outbound.drops_cluster_proxy()) {
+        return Vec::new();
+    }
+    vec![reason(
+        DEGRADED,
+        "cluster_proxy_not_shared",
+        "this primary keeps its own [outbound] with keep_cluster_proxy = false, so it publishes none: nodes without their own [outbound] connect directly".into(),
+        "#/cluster",
+    )]
+}
+
 /// One node's own conditions.
 #[allow(clippy::too_many_lines)] // one condition after the other, each with its parameters
 pub(crate) fn local_reasons(l: &Local<'_>) -> Vec<HealthReason> {
@@ -920,6 +937,32 @@ mod tests {
         assert_eq!(h.level, "degraded");
     }
 
+    // REQ: CLU-005, OBS-015 (ADR-317) — `cluster_proxy_not_shared` only on a primary whose
+    // node-only `[outbound]` says `keep_cluster_proxy = false`.
+    #[test]
+    fn clu_005_cluster_proxy_not_shared_is_the_primarys_reason() {
+        let outbound = |node_only, keep| telltale_config::OutboundConfig {
+            node_only,
+            keep_cluster_proxy: keep,
+            ..Default::default()
+        };
+        let dropped = outbound(true, Some(false));
+        let h = proxy_reasons(true, &dropped);
+        assert_eq!(h.len(), 1);
+        assert_eq!(
+            (h[0].level.as_str(), h[0].code.as_str()),
+            ("degraded", "cluster_proxy_not_shared")
+        );
+        assert!(proxy_reasons(false, &dropped).is_empty(), "a replica");
+        for kept in [
+            outbound(true, None),
+            outbound(true, Some(true)),
+            outbound(false, None),
+        ] {
+            assert!(proxy_reasons(true, &kept).is_empty(), "{kept:?}");
+        }
+    }
+
     /// One reason of every kind a node or the cluster raises, but `not_serving`, `slo_burn` and
     /// `history_unavailable` (the tests that need them make them).
     #[allow(clippy::too_many_lines)] // one fixture for every code
@@ -1028,6 +1071,13 @@ mod tests {
         all.push(crate::site_scope::site_differs("home1", "home2"));
         // REQ: CLU-009 (ADR-233) — an empty site variable.
         all.push(crate::site_scope::site_empty("k8s", false));
+        // REQ: CLU-005 (ADR-317) — a primary that publishes no `[outbound]`.
+        let dropped = telltale_config::OutboundConfig {
+            node_only: true,
+            keep_cluster_proxy: Some(false),
+            ..Default::default()
+        };
+        all.extend(proxy_reasons(true, &dropped));
         all
     }
 
@@ -1127,6 +1177,7 @@ mod tests {
                 "site_empty",
                 vec![("required", "false".into()), ("site", "k8s".into())],
             ),
+            ("cluster_proxy_not_shared", vec![]),
         ];
         for (code, params) in want {
             let got = all.iter().find(|r| r.code == code).unwrap();
@@ -1218,7 +1269,7 @@ mod tests {
         let mut codes: Vec<&str> = all.iter().map(|r| r.code.as_str()).collect();
         codes.sort_unstable();
         codes.dedup();
-        assert_eq!(codes.len(), 25, "every code of OBS-015: {codes:?}");
+        assert_eq!(codes.len(), 26, "every code of OBS-015: {codes:?}");
         for code in codes {
             let row = docs
                 .lines()

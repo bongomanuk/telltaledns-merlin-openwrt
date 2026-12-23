@@ -1131,8 +1131,9 @@ to = ["hook", "push", "chat"]
     }
 
     // REQ: CLU-006, OPS-004 (ADR-317) — a primary's node-only `[outbound]` isn't shared: a node
-    // without its own gets no proxy, one with its own `node_only` section keeps it. The same holds
-    // for a node promoted to primary that has the key: what it publishes has no `[outbound]`.
+    // without its own gets no proxy, one with its own `node_only` section keeps it. A promoted
+    // node's own isn't in its shared part either; the cluster's that it passes on is added when
+    // it publishes (`replication::with_cluster_outbound`).
     #[test]
     fn clu_006_outbound_node_only_primary_shares_none() {
         let primary = outbound(Some("http://site-a.example:3128"), true);
@@ -1143,7 +1144,7 @@ to = ["hook", "push", "chat"]
         let own = outbound(Some("http://site-b.example:3128"), true);
         let merged = with_shared(&own, &shared).unwrap();
         assert_eq!(merged.outbound, own.outbound);
-        // Promoted: it publishes the rest, not its own proxy.
+        // Promoted: its shared part has the rest, not its own proxy.
         assert!(shared_part(&merged).get("outbound").is_none());
     }
 

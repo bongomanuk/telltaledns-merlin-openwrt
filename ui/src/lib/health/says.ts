@@ -55,6 +55,8 @@ const REASONS: Table = {
       : undefined,
   // REQ: UPS-007, OBS-015, OBS-040 (ADR-273) — no group `default` and no route that applies to every query: the queries no route matches have no upstream.
   no_default_upstream: () => t('No upstream is left for the queries no route matches'),
+  // REQ: CLU-005, OBS-015, OBS-040 (ADR-317) — the primary keeps its own proxy and publishes none.
+  cluster_proxy_not_shared: () => t('The primary keeps its outbound proxy to itself (keep_cluster_proxy = false): nodes without their own connect directly'),
   // REQ: OBS-015, OBS-040 (ADR-280) — the settings saved from the web UI or API are not applied: the merge with the config files was refused at the key path.
   stored_settings_not_applied: (p) =>
     has(p, 'path') ? t('The settings saved from the web UI or API are not applied: the merge with the config files was refused at {path}, so this node runs without them', { path: s(p.path) }) : undefined,

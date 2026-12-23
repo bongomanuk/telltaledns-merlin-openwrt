@@ -2058,9 +2058,10 @@ pub(crate) fn outbound_proxy_routes(backend: Arc<dyn Backend>, auth: Arc<Auth>) 
 /// Supports `http://` (HTTP CONNECT) and `socks5://` / `socks5h://`, with optional `user:password@`
 /// credentials sent verbatim. Credentials are never logged, shown in the UI, or echoed back in API
 /// responses or diffs. Applies live on every cluster node without a restart, except a node whose
-/// configuration file keeps its own `[outbound]` (`node_only = true`). `node_only` is a key of
-/// that file only: it is refused here, and so is a proxy saved on a primary whose file has it.
-/// Admins only.
+/// configuration file keeps its own `[outbound]` (`node_only = true`). `node_only` and
+/// `keep_cluster_proxy` are keys of that file only: they are refused here, and so is a proxy
+/// saved on a primary whose file has `node_only` (the other nodes keep the proxy it last
+/// received, or none with `keep_cluster_proxy = false`). Admins only.
 #[utoipa::path(put, path = "/api/v1/outbound-proxy/default", tag = "system",
     params(DryRun),
     request_body = Object,

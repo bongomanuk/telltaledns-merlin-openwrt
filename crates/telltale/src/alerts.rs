@@ -3821,6 +3821,11 @@ mod tests {
             None,
             "never severe; the gauge `telltale_qlog_writer_failing` shows it, and the chart can alert on that",
         ),
+        (
+            "cluster_proxy_not_shared",
+            None,
+            "a choice written in the primary's file: the Health page shows it",
+        ),
     ];
 
     /// REQ: OBS-010, OBS-015 (ADR-278) — every Health reason has an alert kind or a reason why it
@@ -3847,7 +3852,7 @@ mod tests {
             "every reason code is in REASON_ALERTS (an alert kind, or the reason it has none)"
         );
         let covered = REASON_ALERTS.iter().filter(|(_, k, _)| k.is_some()).count();
-        assert_eq!((covered, REASON_ALERTS.len() - covered), (14, 11));
+        assert_eq!((covered, REASON_ALERTS.len() - covered), (14, 12));
         for (code, kind, why) in REASON_ALERTS {
             match kind {
                 Some(k) if kind_code(*k) == *code => {}

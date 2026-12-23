@@ -3883,7 +3883,9 @@ pub struct HealthReason {
     /// degraded, never severe), `site_differs` (a node's groups follow the site it announced, not
     /// the one `[cluster] site` says now), `site_empty` (`TELLTALE_CLUSTER_SITE` is empty, or unset
     /// where a site is required: the node uses its `[cluster] site`), `query_log_failing` (a node's
-    /// query log can't be written: degraded, never severe).
+    /// query log can't be written: degraded, never severe), `cluster_proxy_not_shared` (the
+    /// primary keeps its own `[outbound]` with `keep_cluster_proxy = false` and publishes none:
+    /// degraded).
     #[schema(example = "upstream_down")]
     pub code: String,
     /// In words, with the numbers.

@@ -107,6 +107,9 @@ const FEDERATED_OWN_PARTS: &[(&str, &str, usize)] = &[
     // REQ: OBS-028, CLU-007 (ADR-219) — a node's scope: this node's own rows when it is the node.
     ("node_log", "queries", 1),
     ("overblocking", "overblocking", 1),
+    // REQ: CLU-006 (ADR-317) — the `outbound_proxy` row a replica shows as its own when
+    // `[outbound]` is not the same on every node.
+    ("own_outbound", "config_entries", 1),
     ("probes", "probes", 1),
     ("queries", "queries", 1),
     ("shadow_lists", "shadow_lists", 1),

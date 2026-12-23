@@ -6354,8 +6354,8 @@ async fn dns_023_the_zone_list_and_the_status_show_the_gateway_api_reader() {
 
 /// REQ: CLU-006, CLU-003, OPS-004 (ADR-317; GitHub issue #249) — a node with a node-only
 /// `[outbound]` that is promoted to primary keeps its own proxy over the inherited version's and
-/// over a saved one, lists it as its file's, refuses a new one, and publishes none. Without the
-/// key the saved one applies, as before.
+/// over a saved one, lists it as its file's, refuses a new one, and goes on publishing the
+/// inherited one. Without the key the saved one applies, as before.
 #[tokio::test]
 async fn clu_006_promoted_primary_keeps_its_node_only_proxy() {
     let saved = json!({ "proxy": "http://saved.example:3128" });
@@ -6392,6 +6392,10 @@ async fn clu_006_promoted_primary_keeps_its_node_only_proxy() {
         .await
         .unwrap_err();
     assert!(said(&refused).contains("node_only"), "{}", said(&refused));
-    let published = telltale_config::shared::shared_part(&n.running());
-    assert!(published.get("outbound").is_none(), "{published}");
+    // What it publishes keeps the cluster's proxy, as it last received it.
+    let published = n.src.running().received_shared.clone().unwrap();
+    assert_eq!(
+        published["outbound"],
+        json!({ "proxy": "http://inherited.example:3128" })
+    );
 }

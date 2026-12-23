@@ -47,6 +47,11 @@ mod guard_tests;
 #[path = "federated_site_tests.rs"]
 mod site_tests;
 
+// REQ: CLU-006, CLU-002 (ADR-317) — the `outbound_proxy` row a replica shows, over a real stream.
+#[cfg(test)]
+#[path = "federated_outbound_tests.rs"]
+mod outbound_tests;
+
 /// How long a replica waits for the primary's configuration version before using its own.
 const VERSION_DEADLINE: Duration = Duration::from_secs(1);
 
@@ -1141,6 +1146,42 @@ impl Federated {
             .map(|m| if m.pod.is_empty() { m.site } else { m.pod })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| node.to_owned())
+    }
+
+    /// REQ: CLU-006, API-002 (ADR-317; GitHub issue #249) — on a replica that took the primary's
+    /// configuration entries (`entries`), the `outbound_proxy` row when `[outbound]` is not the
+    /// same on every node: when this node's own says `node_only = true`, or the primary's does (so
+    /// the primary shares none), the row is this node's own. The primary's would show a proxy this
+    /// node doesn't use, and an edit of it would change the other nodes, not this one. A replica
+    /// applies nothing saved in its own store, so the row reads `file`.
+    fn own_outbound(
+        &self,
+        kind: Option<&str>,
+        entries: &mut Vec<telltale_api::model::ConfigEntry>,
+    ) {
+        const KIND: &str = "outbound_proxy";
+        if kind.is_some_and(|k| k != KIND) {
+            return;
+        }
+        let node_only = |e: &telltale_api::model::ConfigEntry| {
+            e.definition
+                .as_ref()
+                .and_then(|d| d.get("node_only"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        };
+        let Some(mut mine) = self.local.config_entries(Some(KIND)).pop() else {
+            return;
+        };
+        let theirs = entries.iter().position(|e| e.kind == KIND);
+        if !node_only(&mine) && !theirs.and_then(|i| entries.get(i)).is_some_and(node_only) {
+            return;
+        }
+        "file".clone_into(&mut mine.source);
+        match theirs.and_then(|i| entries.get_mut(i)) {
+            Some(slot) => *slot = mine,
+            None => entries.push(mine),
+        }
     }
 
     /// REQ: OBS-028, CLU-007 (ADR-219, GitHub issue #131) — one node's query log, wherever its rows
@@ -3515,6 +3556,7 @@ impl Backend for Federated {
                 v.retain(|e| e.kind != "listen_interfaces");
                 v.extend(self.local.config_entries(Some("listen_interfaces")));
             }
+            self.own_outbound(kind, &mut v);
             return v;
         }
         self.local.config_entries(kind)

@@ -119,6 +119,7 @@ What it can't see: answers a client rejects while the server reports success; a 
 | `query_log_failing` | degraded, never severe | `cause` (`full`, `read_only`, `permission`, or `other`: why the last block couldn't be written), `failures` (blocks that failed since the query log last wrote for a minute) |
 | `site_differs` | degraded, only while a group has `nodes` | `announced` (the site the node announced when it created or joined the cluster: the one its groups follow), `configured` (what `[cluster] site` says now) |
 | `site_empty` | degraded | `site` (the site the node uses instead: its `[cluster] site`), `required` (`true` when the node must take its site from `TELLTALE_CLUSTER_SITE` and is not ready without it, else `false`) |
+| `cluster_proxy_not_shared` | degraded | none (the primary's `[outbound]` says `node_only = true` with `keep_cluster_proxy = false`, so it publishes no `[outbound]` and nodes without their own connect directly: [Running a cluster](cluster.md)) |
 
 ### Changing the configuration in the UI
 The Upstreams page (servers and upstream groups), the Lists page, and the Groups page each end with a **Manage** table: every entry with where it comes from.

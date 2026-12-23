@@ -3998,6 +3998,14 @@ impl Backend for ApiBackend {
             crate::site_scope::site_env(),
             &self.src.config.load(),
         ));
+        // REQ: CLU-005 (ADR-317) — a primary that publishes no `[outbound]` by its own setting.
+        reasons.extend(crate::health::proxy_reasons(
+            self.src
+                .cluster
+                .as_ref()
+                .is_some_and(|c| c.role().0 == telltale_cluster::node::Role::Primary),
+            &self.src.config.load().outbound,
+        ));
         // REQ: OPS-010 — a standalone node in maintenance leaves its own conditions out (in a
         // cluster, the federated health does it from every node's heartbeats).
         let mut maintenance = Vec::new();
@@ -7376,7 +7384,7 @@ fn managed_impact(src: &Sources, kind: ManagedKind, name: &str, setting: bool) -
             "This node's config file [[listen]] settings (or all interfaces by default) apply again right away.".into()
         }
         (ManagedKind::OutboundProxy, true) => {
-            "Applies to update checks and URL blocklist downloads right away on every node, with no restart. DNS answers aren't affected.".into()
+            "Applies right away, with no restart, to update checks, URL blocklist downloads and sinks with use_proxy, on the nodes that share it: a node whose configuration file says node_only = true under [outbound] keeps its own. In a cluster only the primary downloads blocklists. DNS answers aren't affected.".into()
         }
         (ManagedKind::OutboundProxy, false) => {
             "The config file's [outbound] proxy (or direct connections by default) applies again right away.".into()
@@ -8053,12 +8061,24 @@ fn singleton_store(
         text
     } else if kind == ManagedKind::OutboundProxy {
         // REQ: CLU-006, CLU-010 (ADR-317) — a saved proxy is the cluster's, so it can't be
-        // node-only: that is a key of a node's own file.
-        if v.get("node_only").and_then(serde_json::Value::as_bool) == Some(true) {
-            return Err(Problem::new(
-                Code::InvalidConfig,
-                "`node_only` can only be set in the configuration file",
-            ));
+        // node-only, nor say what a node-only primary passes on: those are keys of a node's own
+        // file.
+        for (key, set) in [
+            (
+                "node_only",
+                v.get("node_only").and_then(serde_json::Value::as_bool) == Some(true),
+            ),
+            (
+                "keep_cluster_proxy",
+                v.get("keep_cluster_proxy").is_some_and(|x| !x.is_null()),
+            ),
+        ] {
+            if set {
+                return Err(Problem::new(
+                    Code::InvalidConfig,
+                    format!("`{key}` can only be set in the configuration file"),
+                ));
+            }
         }
         let mut normalized = v.clone();
         if let Some(o) = normalized.as_object_mut() {
@@ -8269,7 +8289,7 @@ fn singleton_change_with(
             Code::InvalidConfig,
             "`[outbound]` in the configuration file has node_only = true (this node's file, or in a cluster the primary's), so a proxy saved here would not be used",
         )
-        .hint("Edit `[outbound]` in that file, or remove `node_only` from it first."));
+        .hint("Edit `[outbound]` in that file. While a node with the key is primary, the cluster's proxy can't be changed here: the other nodes keep the one it last received (none with keep_cluster_proxy = false). Make a node without the key primary, or remove `node_only` from the primary's file, first."));
     }
     let stored = if let Some(v) = body {
         Some(singleton_store(kind, entries, v)?)
@@ -11659,6 +11679,17 @@ mod ratelimit_tests {
         .unwrap_err();
         assert_eq!(err.code, Code::InvalidConfig);
         assert!(err.detail.contains("node_only"), "{}", err.detail);
+        for keep in [true, false] {
+            let err = singleton_change(
+                ManagedKind::OutboundProxy,
+                &file(""),
+                &mut entries,
+                Some(&serde_json::json!({ "keep_cluster_proxy": keep })),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, Code::InvalidConfig);
+            assert!(err.detail.contains("keep_cluster_proxy"), "{}", err.detail);
+        }
 
         let f = file("[outbound]\nproxy = \"http://own.example:3128\"\nnode_only = true\n");
         let back = singleton_change(ManagedKind::OutboundProxy, &f, &mut entries, None).unwrap();

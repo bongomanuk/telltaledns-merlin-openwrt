@@ -259,18 +259,34 @@ what was added in its UI or API. Each node keeps its own `[node]`, `[[listen]]`,
   node_only = true
   ```
   - Such a node keeps what its file says, whatever the primary sends and also after it is
-    promoted. A proxy saved in the web UI doesn't replace it, and saving one on a primary whose
-    file has the key is refused.
-  - **Set it on every node that needs a proxy of its own.** When the primary's file has it (or the
-    node promoted to primary does), its `[outbound]` isn't shared, and a node without its own
-    gets no proxy.
-  - The key is for node files. In a Git source it has no effect other than leaving that
-    `[outbound]` out of what the cluster shares.
-  - **Mixed versions:** upgrade a node before you add the key to its file, and take it out before
-    you roll that node back: an older version refuses a file with a key it doesn't know, and
-    doesn't start with it. The key is never sent to other nodes, so the other nodes' versions don't
-    matter: a newer replica with the key keeps its own under an older primary, and an older
-    replica under a primary with the key gets no proxy, as when the primary sets none.
+    promoted. A proxy saved in the web UI doesn't replace it. Its Settings page shows its own,
+    read-only, on a replica too.
+  - **Failover:** promoted to primary, such a node goes on sharing the cluster's `[outbound]` as it
+    last received it (it survives a restart) and uses its own for its own traffic, so the other
+    nodes reach the internet as before. The cluster's proxy can't be changed while that node is
+    primary (a save is refused): move the role to a node without the key first. A node promoted
+    before it ever received a cluster proxy shares none.
+  - `keep_cluster_proxy = false` under `[outbound]` (only with `node_only = true`; default `true`)
+    turns that off: as primary the node shares no `[outbound]`, so nodes without their own connect
+    directly. While it is primary, its log says so once and its health shows
+    `cluster_proxy_not_shared` (degraded).
+  - **Set the key on every node that needs a proxy of its own.** A primary that was never a
+    replica and has `node_only` shares no `[outbound]` at all, so a node without its own gets no
+    proxy.
+  - In a cluster only the primary downloads blocklists, so a replica's own proxy serves its update
+    check and its sinks with `use_proxy` (and list downloads once it is primary). **Test it** on a
+    list uses the proxy of the node whose UI you're on, while the download runs on the primary with
+    the primary's.
+  - The keys are for node files. In a Git source `node_only` only leaves that `[outbound]` out of
+    what the primary reads from it.
+  - **Mixed versions:** upgrade a node before you add either key to its file, and take them out
+    before you roll that node back: an older version refuses a file with a key it doesn't know,
+    and doesn't start with it. The keys are never sent to other nodes. A newer replica with
+    `node_only` keeps its own under an older primary. Under a primary that shares no
+    `[outbound]`, an older replica gets no proxy and its own is replaced by none: before adding
+    `node_only` to the primary's file, give every node that relies on a proxy its own section
+    (which means upgrading it first). An older node promoted to primary doesn't have this
+    behaviour: it shares what its version of the cluster's settings holds.
 - **Leftovers in a replica's file:** if its file still sets shared sections (upstreams, lists,
   records, groups…), the primary's replace them. The node logs a warning naming them (once, and
   again after each change of role), and the Cluster page's **node_settings** check fails until

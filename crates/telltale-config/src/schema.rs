@@ -2599,11 +2599,35 @@ pub struct OutboundConfig {
     /// `node_only` on a record or an upstream: a cluster primary doesn't share it, a replica
     /// keeps its own in place of the primary's, and a proxy saved in the web UI or through the
     /// API doesn't replace it. With no `proxy` this node connects directly. Set it on every node
-    /// that needs a proxy of its own: when the primary sets it, a node without its own
-    /// `[outbound]` gets no proxy. Don't write it until this node runs a version that has it:
-    /// an older one refuses its file.
+    /// that needs a proxy of its own: a node that was never a replica and has the key shares no
+    /// `[outbound]`, so a node without its own gets no proxy; a node promoted to primary passes
+    /// the cluster's on (`keep_cluster_proxy`). Don't write it until this node runs a version
+    /// that has it: an older one refuses its file.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub node_only: bool,
+    /// REQ: CLU-006, CLU-005 (ADR-317) — only with `node_only = true`: while this node is the
+    /// cluster's primary, go on publishing the cluster's `[outbound]` that it last received, so
+    /// the other nodes reach the internet the same way after a failover (default: `true`).
+    /// `false`: publish none, so nodes without their own `[outbound]` connect directly; the node
+    /// reports that in its health while it is primary. Never sent to other nodes. Don't write it
+    /// until this node runs a version that has it: an older one refuses its file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_cluster_proxy: Option<bool>,
+}
+
+impl OutboundConfig {
+    /// REQ: CLU-005 (ADR-317) — `keep_cluster_proxy`, `true` when not written.
+    #[must_use]
+    pub fn keeps_cluster_proxy(&self) -> bool {
+        self.keep_cluster_proxy.unwrap_or(true)
+    }
+
+    /// REQ: CLU-005 (ADR-317) — a node with its own section that publishes no `[outbound]` when it
+    /// is primary: `node_only` with `keep_cluster_proxy = false`.
+    #[must_use]
+    pub fn drops_cluster_proxy(&self) -> bool {
+        self.node_only && !self.keeps_cluster_proxy()
+    }
 }
 
 /// `[agents]` (REQ: AGT-009, ADR-064).

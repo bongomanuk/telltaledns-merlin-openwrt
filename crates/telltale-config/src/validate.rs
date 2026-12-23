@@ -878,6 +878,14 @@ fn outbound(cfg: &Config, r: &mut Report<'_>) {
     {
         r.err("outbound.proxy", why);
     }
+    // REQ: CLU-005 (ADR-317) — a key that would do nothing is an error, as `dns64_exclude`
+    // without `dns64` is.
+    if cfg.outbound.keep_cluster_proxy.is_some() && !cfg.outbound.node_only {
+        r.err(
+            "outbound.keep_cluster_proxy",
+            "only with `node_only = true`",
+        );
+    }
 }
 
 /// The shape of a proxy URL (`http://`, `socks5://` or `socks5h://`), without storing it.
