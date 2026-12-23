@@ -114,7 +114,7 @@ test('api_005 the rows do not wait for the system information', async ({ page })
 
 test('clu_006 a node-only outbound proxy says so and has no Edit', async ({ page }) => {
   await page.route('**/api/v1/config/entries?kind=outbound_proxy**', (r) =>
-    r.fulfill({ json: [{ kind: 'outbound_proxy', name: 'default', source: 'file', definition: { proxy: 'http://proxy.example:3128', node_only: true } }] }),
+    r.fulfill({ json: { items: [{ kind: 'outbound_proxy', name: 'default', source: 'file', definition: { proxy: 'http://proxy.example:3128', node_only: true } }] } }),
   );
   await signIn(page);
   await page.goto('/#/settings?tab=system');

@@ -1093,14 +1093,9 @@ to = ["hook", "push", "chat"]
     }
 
     fn outbound(proxy: Option<&str>, node_only: bool) -> Config {
-        let mut t = String::from("[outbound]\n");
-        if let Some(p) = proxy {
-            t.push_str(&format!("proxy = \"{p}\"\n"));
-        }
-        if node_only {
-            t.push_str("node_only = true\n");
-        }
-        load(&t)
+        let proxy = proxy.map_or_else(String::new, |p| format!("proxy = \"{p}\"\n"));
+        let node_only = if node_only { "node_only = true\n" } else { "" };
+        load(&format!("[outbound]\n{proxy}{node_only}"))
     }
 
     // REQ: CLU-006, OPS-004, FLT-004 (ADR-317; GitHub issue #249) — a replica whose `[outbound]`
@@ -1108,7 +1103,7 @@ to = ["hook", "push", "chat"]
     // the primary sets a proxy or not; without the key the primary's applies, as before.
     #[test]
     fn clu_006_outbound_node_only_replica_keeps_its_own() {
-        let proxy = |c: &Config| c.outbound.proxy.as_ref().map(|p| p.to_string());
+        let proxy = |c: &Config| c.outbound.proxy.as_ref().map(ToString::to_string);
         for primary in [
             outbound(Some("http://primary.example:3128"), false),
             load(""),
