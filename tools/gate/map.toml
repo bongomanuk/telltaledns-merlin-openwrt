@@ -564,7 +564,7 @@ why = "the three bench test files nothing in CI runs (test_multisource is Linux 
 
 [step.size-proxy]
 tier = "T5"
-cmd = "# runner: the release-size job (cargo build --release -p telltale, strip, gzip -9; ADR-287, ADR-309) on this head and on the base; CI's image job measures the real image against the 16.50 MiB cap (ADR-307)"
+cmd = "# runner: the release-size job (cargo build --release -p telltale, strip, gzip -9; ADR-287, ADR-309) on this head and on the base; CI's image job measures the real image against the 16.75 MiB cap (ADR-322)"
 manual = true
 why = "the binary's compressed size against the image cap"
 

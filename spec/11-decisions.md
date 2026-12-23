@@ -6974,6 +6974,8 @@ REQ: DNS-023, DNS-018, FLT-017, CLU-004, NFR-001.
 
 ## ADR-307 — The image size cap rises from 16.40 MiB to 16.50 MiB per architecture, for zone names from Gateway API routes (Accepted)
 
+- *Amended by ADR-322 (Accepted):* the cap rises from 16.50 to 16.75 MiB per architecture, for the dashboard's "What caused this?" and Clients view.
+
 **Context:** NFR-001, OPS-001, DNS-023, ADR-269, ADR-285, ADR-304. ADR-304 set the compressed image cap to 16.40 MiB per architecture. The `image` workflow's size gate measured amd64, the tightest architecture, at 16.28 MiB at `db2d6433`, and the one fix of the next batch (#237) adds about 16 KB, so about 0.10 MiB is left. The zone names taken from Gateway API routes (DNS-023, GitHub issue #234) are read by one more list-and-watch of the Kubernetes API, merged into a zone away from the query path, shown in the API, and shipped with a chart role. Their size was measured before the design was final, with the gate's size proxy (the stripped release binary, gzip -9, UI built first), base and tip built in the same job on one host (the second build VM) against `935f1cc6` (16,616,046 B):
 - The first reader (typed structs for each of the three kinds, one list-and-watch instantiation each): +102,626 B gzip (+258,176 B stripped). The same reader over `serde_json::Value`: +58,262 B, but a peak of 62.8 MB to parse 2,000 routes (the typed reader: 11.5 MB).
 - The reader with one shared loop over one typed object: +79,535 B gzip (+186,368 B stripped). Of that, the configuration keys and their validation are +13.6 KB, the counting logic, metrics and wiring +12.8 KB, and the reader +53.2 KB. A symbol view showed the derive code for the object built twice (once for the parser of a list, once for `Value`); one of the two is removed in the commit that follows.
@@ -7349,3 +7351,23 @@ REQ: OBS-050, API-005, NFR-001.
 **Consequences:** the view is absent with the query log off or at privacy level 2 and above, and reaches as far back as the log does; 7 and 30 days are not offered.
 
 REQ: OBS-051, API-005.
+
+## ADR-322 — The image size cap rises from 16.50 MiB to 16.75 MiB per architecture, for "What caused this?" and the chart by client (Accepted)
+
+**Context:** NFR-001, OPS-001, OBS-050, OBS-051, ADR-307, ADR-320, ADR-321. ADR-307 set the compressed image cap to 16.50 MiB per architecture. The `image` workflow's size gate on `main` at `5b4a2b0c` (22 December 2026) read amd64, the tightest architecture, at 16.47 MiB, arm64 at 15.65 and arm/v7 at 15.91: about 0.03 MiB was left. The two views of ADR-320 and ADR-321 add, measured on one build VM with one toolchain, stripped release binary compressed with `gzip -9`, 95,194 B (0.091 MiB: 16,800,916 B at `1fe4110a` to 16,896,110 B with the two views; ADR-320 gives a figure read before the Chinese texts were added), and 5.5 KiB of core web UI (426.7 to 432.2 KiB gzipped).
+The expected amd64 image is about 16.56 MiB: over the old cap. No image was built for this estimate.
+
+**Decision (the owner, 2026-12-22):**
+1. **The cap is 16.75 MiB per architecture,** `16 * 1024 * 1024 + 768 * 1024` bytes.
+2. **The number is in one gate and in what states it,** the places ADR-307 listed: `LIMIT` in `deploy/image/size.py`, the step name in `.github/workflows/image.yml`, `Makefile`, `CONTRIBUTING.md`, `spec/00-overview.md`, `docs/v1-gate.md`, `README.md`, `docs/running/install-and-operate.md`, the site pages that state the cap, and the text of the gate map's size step. `AGENTS.md` rule 8 states it too and is the owner's to edit.
+3. **Nothing else changes.** The cap is a gate: a build over it still fails.
+
+**Alternatives:**
+- **Keep 16.50 MiB and leave the views out, or cut them to fit:** not taken; about 0.03 MiB was left, far less than either view.
+- **The cold modules of the `telltale` binary crate in a size-optimized crate of their own (E of ADR-269):** still open; it is the lasting way to win room back and a later decision may lower the cap again.
+
+**Consequences:**
+- The next `image` run on `main` reads the real sizes. About 0.19 MiB should be left on amd64 with these two views; work merged beside them takes its share of it.
+- *Supersedes in part ADR-307 (Accepted):* its number. ADR-307's text stays as it was.
+
+REQ: NFR-001, OPS-001, OBS-050, OBS-051.
