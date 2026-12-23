@@ -28,9 +28,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hickory_net::proto::dnssec::crypto::Ed25519SigningKey;
-use hickory_net::proto::dnssec::rdata::{DNSSECRData, DS, NSEC, RRSIG};
+use hickory_net::proto::dnssec::rdata::{DNSSECRData, DS, NSEC, NSEC3, RRSIG};
 use hickory_net::proto::dnssec::{
-    DigestType, DnssecSigner, PublicKey as _, SigningKey as _, rdata::DNSKEY,
+    DigestType, DnssecSigner, Nsec3HashAlgorithm, PublicKey as _, SigningKey as _, rdata::DNSKEY,
 };
 use hickory_net::proto::op::{Edns, Message, OpCode, ResponseCode};
 use hickory_net::proto::rr::rdata::{A, NS, PTR, SOA};
@@ -192,6 +192,14 @@ enum Case {
     /// [`Case::Forged`], with the forged DS answers carrying a denial signed by someone else's
     /// key.
     ForgedSigned,
+    /// The signed parent denies with NSEC3: a record of the delegation's name that lists no DS.
+    Nsec3,
+    /// The NSEC3 denial is by opt-out: no record of the name, and one that covers it.
+    OptOut,
+    /// [`Case::OptOut`] with the covering record's opt-out flag clear: no denial of the DS.
+    NoOptOut,
+    /// [`Case::Nsec3`] without the signature.
+    UnsignedNsec3,
 }
 
 const REAL: Tree = Tree {
@@ -389,6 +397,91 @@ struct Setup {
     _dir: tempfile::TempDir,
 }
 
+/// The hash of `name` for NSEC3 (SHA-1, no salt, no more iterations).
+fn nsec3_hash(name: &str) -> Vec<u8> {
+    let hash = Nsec3HashAlgorithm::SHA1.hash(&[], &n(name), 0).unwrap();
+    hash.as_ref().to_vec()
+}
+
+/// An NSEC3 record of [`ARIN`] owned by `hash`, up to `next`, signed when `signer` is given.
+fn nsec3(
+    hash: &[u8],
+    next: Vec<u8>,
+    opt_out: bool,
+    types: &[RecordType],
+    signer: Option<&DnssecSigner>,
+) -> Vec<Record> {
+    const T: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
+    // Base32hex: 20 bytes are 32 characters, five bits each.
+    let label: String = (0..32)
+        .map(|i| {
+            let at = i * 5;
+            let two = u16::from_be_bytes([hash[at / 8], *hash.get(at / 8 + 1).unwrap_or(&0)]);
+            char::from(T[usize::from((two >> (11 - at % 8)) & 31)])
+        })
+        .collect();
+    let rdata = NSEC3::try_new(
+        Nsec3HashAlgorithm::SHA1,
+        opt_out,
+        0,
+        Vec::new(),
+        next,
+        types.iter().copied(),
+    )
+    .unwrap();
+    let mut set = records(
+        &n(&format!("{label}.{ARIN}")),
+        vec![RData::DNSSEC(DNSSECRData::NSEC3(rdata))],
+    );
+    sign(&mut set, signer);
+    set
+}
+
+/// `hash` plus or minus one: the ends of a range that covers only it.
+fn beside(hash: &[u8], up: bool) -> Vec<u8> {
+    let mut v = hash.to_vec();
+    for b in v.iter_mut().rev() {
+        let (next, carry) = if up {
+            b.overflowing_add(1)
+        } else {
+            b.overflowing_sub(1)
+        };
+        *b = next;
+        if !carry {
+            break;
+        }
+    }
+    v
+}
+
+/// The signed parent's NSEC3 denial of [`OUTER`]'s DS, as `case` has it.
+fn nsec3_denial(case: Case, signer: &DnssecSigner) -> Vec<Record> {
+    use RecordType::{DNSKEY, NS, NSEC3PARAM, RRSIG, SOA};
+    let signer = (case != Case::UnsignedNsec3).then_some(signer);
+    if matches!(case, Case::Nsec3 | Case::UnsignedNsec3) {
+        let hash = nsec3_hash(OUTER);
+        return nsec3(&hash, beside(&hash, true), false, &[NS], signer);
+    }
+    // The closest name the parent has a record of is its apex; the next one down is covered.
+    let apex = nsec3_hash(ARIN);
+    let mut set = nsec3(
+        &apex,
+        beside(&apex, true),
+        false,
+        &[NS, SOA, DNSKEY, NSEC3PARAM, RRSIG],
+        signer,
+    );
+    let closer = nsec3_hash(&format!("6.{ARIN}"));
+    set.extend(nsec3(
+        &beside(&closer, false),
+        beside(&closer, true),
+        case == Case::OptOut,
+        &[NS],
+        signer,
+    ));
+    set
+}
+
 async fn setup(tree: Tree) -> Setup {
     let (root_key, arin_key) = (key(&n(".")), key(&n(ARIN)));
 
@@ -408,6 +501,12 @@ async fn setup(tree: Tree) -> Setup {
         let ds = DS::from_key(outer_key.1.public_key(), &n(OUTER), DigestType::SHA256).unwrap();
         nsec = records(&n(OUTER), vec![RData::DNSSEC(DNSSECRData::DS(ds))]);
         sign(&mut nsec, Some(&arin_key.0));
+    }
+    if matches!(
+        tree.case,
+        Case::Nsec3 | Case::OptOut | Case::NoOptOut | Case::UnsignedNsec3
+    ) {
+        nsec = nsec3_denial(tree.case, &arin_key.0);
     }
     let arin_data = vec![(n(google_ns), RData::A(A::new(127, 0, 0, 4)))];
     let forging = matches!(tree.case, Case::Forged | Case::ForgedSigned);
@@ -712,7 +811,7 @@ async fn dns_012_a_minimised_step_is_remembered() {
         distinct.len()
     );
     assert!(
-        asked.len() < 10 * distinct.len(),
+        asked.len() <= 8 * distinct.len(),
         "{} minimised A questions for {} names",
         asked.len(),
         distinct.len()
@@ -751,6 +850,32 @@ async fn dns_011_an_unsigned_ds_denial_stays_bogus() {
     let r = lookup(&s).await;
     println!("{}", r.line());
     assert_eq!(r.verdict, Some(Verdict::Bogus), "{r:#?}");
+}
+
+/// REQ: DNS-011 (ADR-319) — a signed parent that denies with NSEC3, opt-out included: the
+/// delegation below the apex without NS records is insecure, as with NSEC.
+#[tokio::test]
+async fn dns_011_012_an_nsec3_parent_makes_the_delegation_insecure() {
+    for case in [Case::Nsec3, Case::OptOut] {
+        let s = setup(Tree { case, ..REAL }).await;
+        for pass in ["first", "repeat"] {
+            let r = lookup(&s).await;
+            println!("{}, {pass}: {}", case == Case::OptOut, r.line());
+            assert!(r.served(), "{pass}: {r:#?}");
+        }
+    }
+}
+
+/// REQ: DNS-011 (ADR-319) — an NSEC3 denial without a signature, or a covering record without
+/// the opt-out flag, makes nothing insecure.
+#[tokio::test]
+async fn dns_011_an_nsec3_parent_that_proves_nothing_stays_bogus() {
+    for case in [Case::UnsignedNsec3, Case::NoOptOut] {
+        let s = setup(Tree { case, ..REAL }).await;
+        let r = lookup(&s).await;
+        println!("unsigned {}: {}", case == Case::UnsignedNsec3, r.line());
+        assert_eq!(r.verdict, Some(Verdict::Bogus), "{r:#?}");
+    }
 }
 
 /// REQ: DNS-011 (ADR-319) — unsigned data in a signed zone, with every NS and DS question about

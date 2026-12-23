@@ -4882,6 +4882,117 @@ mod ds_shape_tests;
 mod tests {
     use super::*;
 
+    /// Where a request went, and whether it had AD set.
+    #[derive(Clone)]
+    struct AdSpy(Arc<Mutex<Vec<bool>>>);
+
+    impl DnsHandle for AdSpy {
+        type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>> + Send>>;
+        type Runtime = TokioRuntimeProvider;
+
+        fn send(&self, request: DnsRequest) -> Self::Response {
+            self.0.lock().push(request.metadata.authentic_data);
+            Box::pin(stream::once(async {
+                Err(NetError::from("spy".to_owned()))
+            }))
+        }
+    }
+
+    /// REQ: DNS-011 (ADR-319) — a CNAME chain's link asks the client's type through the
+    /// validating handle, which sets AD: an NS question of that kind gets no added record, where
+    /// the search for a zone cut, which asks without it, does.
+    #[tokio::test]
+    async fn dns_011_a_links_ns_question_gets_no_added_record() {
+        use hickory_net::proto::dnssec::Algorithm;
+        use hickory_net::proto::dnssec::rdata::RRSIG;
+        use hickory_net::proto::dnssec::rdata::sig::SigInput;
+        use hickory_net::proto::rr::{SerialNumber, rdata};
+
+        let apex = Name::from_ascii("apex.example.").unwrap();
+
+        // What the validating handle sends on for a link's question.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let spy = DnssecDnsHandle::new(AdSpy(Arc::clone(&seen)));
+        let _ = spy.send(request(&apex, RecordType::NS)).next().await;
+        assert_eq!(seen.lock().first(), Some(&true));
+
+        // A server whose NODATA names what was asked, its DS denial signed in shape.
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+                let q = Message::from_vec(&buf[..len]).unwrap();
+                let asked = q.queries[0].clone();
+                let name = asked.name().clone();
+                let mut m = Message::response(q.metadata.id, OpCode::Query);
+                m.add_query(asked.clone());
+                let soa = rdata::SOA::new(name.clone(), name.clone(), 1, 900, 900, 1800, 60);
+                let mut authority = vec![Record::from_rdata(name.clone(), 60, RData::SOA(soa))];
+                if asked.query_type() == RecordType::DS {
+                    let types = [RecordType::NS];
+                    let nsec = NSEC::new(name.clone(), types);
+                    authority.push(Record::from_rdata(
+                        name.clone(),
+                        60,
+                        RData::DNSSEC(DNSSECRData::NSEC(nsec)),
+                    ));
+                    for covered in [RecordType::SOA, RecordType::NSEC] {
+                        let input = SigInput {
+                            type_covered: covered,
+                            algorithm: Algorithm::ED25519,
+                            num_labels: 2,
+                            original_ttl: 60,
+                            sig_expiration: SerialNumber::new(u32::MAX),
+                            sig_inception: SerialNumber::new(0),
+                            key_tag: 1,
+                            signer_name: name.clone(),
+                        };
+                        let sig = RRSIG::from_sig(input, vec![0; 64]);
+                        authority.push(Record::from_rdata(
+                            name.clone(),
+                            60,
+                            RData::DNSSEC(DNSSECRData::RRSIG(sig)),
+                        ));
+                    }
+                }
+                m.add_authorities(authority);
+                let _ = socket.send_to(&m.to_vec().unwrap(), from).await;
+            }
+        });
+
+        let endpoint = crate::Endpoint::parse(&format!("udp://{addr}")).unwrap();
+        let upstream = crate::Upstream::build(
+            1,
+            "server",
+            endpoint,
+            &crate::UpstreamOptions::default(),
+            &crate::TlsOptions::default(),
+        )
+        .unwrap();
+        let stats = Arc::new(Stats::default());
+        let handle = GroupHandle::for_tests(
+            Arc::new(Group::new(
+                "test",
+                vec![Arc::new(upstream)],
+                crate::group::Strategy::Failover,
+            )),
+            Arc::clone(&stats),
+            Arc::new(QuestionCache::new(GROUP_ENTRIES, GROUP_BYTES, stats)),
+        );
+        for (ad, added) in [(false, 1), (true, 0)] {
+            let mut q = request(&apex, RecordType::NS);
+            q.metadata.authentic_data = ad;
+            let answer = handle.send(q).next().await.unwrap().unwrap();
+            let ns = answer
+                .authorities
+                .iter()
+                .filter(|r| r.record_type() == RecordType::NS)
+                .count();
+            assert_eq!(ns, added, "AD {ad}");
+        }
+    }
+
     /// REQ: DNS-011 (T9.8) — both root KSKs are trusted: KSK-2017 (20326) and KSK-2024
     /// (38696), so the root's key rollover doesn't break validation.
     #[test]

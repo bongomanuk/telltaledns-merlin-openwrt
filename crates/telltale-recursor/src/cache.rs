@@ -14,8 +14,9 @@ const MAX_ENTRIES: usize = 20_000;
 /// TTL bounds for delegations and addresses.
 const MIN_TTL: Duration = Duration::from_secs(30);
 const MAX_TTL: Duration = Duration::from_hours(24);
-/// REQ: DNS-012, NFR-001 (ADR-319) — names remembered as not being zone cuts, at most (a name is
-/// 256 bytes, so about 1.2 MiB of entries), and the longest each is remembered.
+/// REQ: DNS-012, NFR-001 (ADR-319) — names remembered as not being zone cuts, at most, and the
+/// longest each is remembered. An entry is 280 bytes, and the table that holds 4,096 of them has
+/// 8,192 slots: about 2.2 MiB for each recursive upstream that fills it.
 const MAX_NOT_CUTS: usize = 4096;
 const NOT_CUT_MAX_TTL: Duration = Duration::from_mins(15);
 
