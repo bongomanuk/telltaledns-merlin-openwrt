@@ -3687,7 +3687,7 @@ mod tests {
 
     const GITOPS: &str = "[cluster]\nconfig_source = \"gitops\"\n";
 
-    /// A promoted primary in a cluster whose authority is GitOps.
+    /// A promoted primary in a cluster whose authority is `GitOps`.
     fn promoted_under_gitops(dir: &Path) {
         applied_version(dir, &own_config(dir, CLUSTER_PROXY), true);
         node::Identity::load(dir)
