@@ -401,6 +401,49 @@ async fn dns_012_resolves_with_qname_minimization() {
     );
 }
 
+/// REQ: DNS-012 (ADR-319) — a shortened name that found no delegation is not asked again of the
+/// same zone's servers: a second name below it sends only the question itself.
+#[tokio::test]
+async fn dns_012_a_name_that_is_no_zone_cut_is_not_asked_again() {
+    let (s, log) = tree(|z| {
+        z[2].1.records.extend([
+            ("x.b.c.d.example.com", rtype::A, a([10, 0, 0, 21])),
+            ("y.b.c.d.example.com", rtype::A, a([10, 0, 0, 22])),
+        ]);
+    })
+    .await;
+    let r = Recursor::new(s);
+    let asked = |log: &Log| {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|(ip, _)| *ip == 4)
+            .map(|(_, n)| n.clone())
+            .collect::<Vec<_>>()
+    };
+    let res = r
+        .resolve(name("x.b.c.d.example.com"), rtype::A, false)
+        .await
+        .unwrap();
+    assert_eq!(addrs(&res), vec![IpAddr::from([10, 0, 0, 21])]);
+    assert_eq!(
+        asked(&log),
+        [
+            ".d.example.com.",
+            ".c.d.example.com.",
+            ".b.c.d.example.com.",
+            ".x.b.c.d.example.com."
+        ]
+    );
+    log.lock().unwrap().clear();
+    let res = r
+        .resolve(name("y.b.c.d.example.com"), rtype::A, false)
+        .await
+        .unwrap();
+    assert_eq!(addrs(&res), vec![IpAddr::from([10, 0, 0, 22])]);
+    assert_eq!(asked(&log), [".y.b.c.d.example.com."]);
+}
+
 /// REQ: DNS-012 — a CNAME into another zone is chased from that zone's servers; an
 /// out-of-bailiwick server name is looked up; NXDOMAIN and NODATA carry the SOA.
 #[tokio::test]

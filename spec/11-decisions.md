@@ -7290,3 +7290,24 @@ REQ: CLU-002, CLU-005, CLU-006, CLU-010, OBS-015, OPS-004, FLT-004, API-002, API
 - *Forget the device.* Security state and the learning period would go with it: a new-device alert and seven quiet days.
 
 REQ: OBS-049, OBS-013, OBS-014, AGT-004, CLU-002.
+
+## ADR-319 — A SOA at the asked name marks a zone apex for the DNSSEC search for a zone cut, and the recursor remembers names that are not zone cuts (Accepted)
+
+**Context:** DNS-011, DNS-012; GitHub issue #247. A validated lookup of a deep `ip6.arpa` name was judged bogus, and a first lookup could run out of time. Two causes.
+1. The validation library finds a zone cut by asking NS at the name and each ancestor, and counts only NS records. A delegated zone that serves no NS records at its own apex answers NODATA with its SOA, so the search walks past the delegation into the signed parent and expects signatures that do not exist. The verdict is bogus on every lookup, through a forwarder too.
+2. Each of those NS questions is a lookup of its own, and QNAME minimization asked the same steps again in each: about 190 questions for 10 distinct names, against the validation's deadline.
+
+**Decision (the owner, 2026-12-23; both together):**
+1. In the validator's group handle, when the library's search asks NS and the answer is NOERROR with an empty answer section and a SOA owned by the asked name, and the DS answer for that name is a denial carrying signatures (NSEC or NSEC3, every authority record set signed), an NS record at that name is added for the search. A boundary is added only on a signed denial: it is the only thing the added record can lead to that changes a verdict. This checks nothing: the library verifies the denial. The search's questions are told from all others by the AD bit, which the library's validating handle sets on everything it validates (the client's question and a CNAME chain's links included) and the search does not. Nothing validated or served holds the record, and the question cache keeps the answer as the group gave it.
+2. The added record proves nothing: the search takes NS records unverified already, and only asks for the DS at that name, whose answer is validated. A signed delegation stays bogus without signatures; only a signed denial of the DS makes it insecure.
+3. The recursor remembers a name a minimized question found no zone cut at (NODATA or an answer), with the label count of the zone whose servers were asked: at most 4,096 names, for the reply's negative or smallest TTL, 30 s at least and 15 min at most. A remembered step is skipped and still counts toward the ten minimized steps, so the names that are sent are a subset of those sent without the memory. NXDOMAIN and failures are not remembered.
+
+**Alternatives considered:**
+- *Walk more levels in our own unsigned-zone proof* (`MAX_ZONE_LEVELS`): more SOA questions, and it widens what is called insecure after a bogus verdict.
+- *Patch the validation library:* a fork to carry.
+- *Ask a single-address server once more after a lost reply:* a separate matter, deferred; one lost reply can still give a bogus verdict that the next lookup does not.
+- *Share a step between questions that are asked at the same moment:* would remove the remaining repeats of a first lookup; not done.
+
+**Consequences:** reverse names below such a zone validate as insecure and are served. A zone without apex NS whose parent's DS answer is unsigned or kept from us stays as before. A first cold lookup of a 34-label name still asks over a hundred questions and can exceed its time through slow servers; a repeat is served. A delegation added at a remembered name is still followed, as the next, deeper question gets the referral.
+
+REQ: DNS-011, DNS-012, NFR-001.

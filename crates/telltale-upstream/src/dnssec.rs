@@ -560,7 +560,21 @@ impl DnsHandle for GroupHandle {
                 .ok_or_else(|| NetError::from(format!("unusable name {}", q.name())))?;
             let question =
                 validator_question(name, u16::from(q.query_type()), u16::from(q.query_class()));
-            handle.ask(&question).await
+            // REQ: DNS-011 (ADR-319) — the library's search for a zone cut asks its NS questions
+            // straight through this handle. Everything it validates, the client's question and
+            // the links of a CNAME chain included, passes its validating handle first, which
+            // sets AD on the request.
+            let zone_cut_search =
+                q.query_type() == RecordType::NS && !request.metadata.authentic_data;
+            let mut response = handle.ask(&question).await?;
+            if zone_cut_search
+                && names_apex_without_ns(&response, q.name())
+                && handle.ds_denial_is_signed(&question).await
+            {
+                let ns = RData::NS(hickory_net::proto::rr::rdata::NS(q.name().clone()));
+                response.add_authority(Record::from_rdata(q.name().clone(), 0, ns));
+            }
+            Ok(response)
         }))
     }
 }
@@ -615,6 +629,17 @@ impl GroupHandle {
     pub(crate) fn with_budget_for_tests(mut self, budget: Duration) -> Self {
         self.budget = budget;
         self
+    }
+
+    /// REQ: DNS-011, NFR-004 (ADR-319) — whether the DS answer at `apex`'s name (asked, or kept:
+    /// the library asks the same question next) is a signed denial ([`is_signed_denial`]). A
+    /// boundary is added only then: it is the only thing the added record can lead to that changes
+    /// a verdict. This checks nothing: the library verifies the denial.
+    async fn ds_denial_is_signed(&self, apex: &Question) -> bool {
+        let ds = validator_question(apex.name, telltale_proto::rtype::DS, apex.qclass);
+        Box::pin(self.ask(&ds))
+            .await
+            .is_ok_and(|m| is_signed_denial(&m))
     }
 
     /// REQ: DNS-011, NFR-004 (ADR-217) — what the question cache has for `key` now (its lookup, for
@@ -775,6 +800,48 @@ impl GroupHandle {
         }
         DnsResponse::from_buffer(a.bytes).map_err(|e| NetError::from(e.to_string()))
     }
+}
+
+/// REQ: DNS-011 (ADR-319; GitHub issue #247) — a zone whose apex has no NS records of its own
+/// answers NS there with NODATA and its SOA. The library's search for the zone cut looks for NS
+/// records only, so it would walk past the delegation into the signed parent and call the unsigned
+/// records below bogus. A SOA owned by the asked name says the same as NS records there would: a
+/// zone starts here. An NS record at the name is then added for the search, which asks for the
+/// name's DS and validates that answer; the added record itself proves nothing (the search takes NS
+/// records unverified as it is), so only a signed denial of the DS makes anything insecure.
+///
+/// Added only for the search's questions ([`GroupHandle::send`]): no answer that is validated or
+/// served holds the record, and the question cache keeps the answer as the group gave it.
+fn names_apex_without_ns(response: &Message, asked: &Name) -> bool {
+    let at = |t: RecordType| {
+        response
+            .authorities
+            .iter()
+            .any(|r| r.record_type() == t && r.name == *asked)
+    };
+    response.metadata.response_code == ResponseCode::NoError
+        && response.answers.is_empty()
+        && at(RecordType::SOA)
+        && !at(RecordType::NS)
+}
+
+/// REQ: DNS-011, NFR-004 (ADR-319) — whether `m` is a NODATA answer that denies with signatures:
+/// an NSEC or NSEC3 record, and a signature over every record set of the authority section. Only
+/// shapes are looked at; the library verifies them when the search asks for the DS.
+fn is_signed_denial(m: &Message) -> bool {
+    let signed = |x: &Record| {
+        m.authorities
+            .iter()
+            .any(|s| s.name == x.name && rrsig_covers(s, x.record_type()))
+    };
+    m.metadata.response_code == ResponseCode::NoError
+        && m.answers.is_empty()
+        && m.authorities
+            .iter()
+            .any(|r| matches!(r.record_type(), RecordType::NSEC | RecordType::NSEC3))
+        && m.authorities
+            .iter()
+            .all(|r| r.record_type() == RecordType::RRSIG || signed(r))
 }
 
 /// REQ: DNS-011, NFR-001 (ADR-196) — the most record-set proofs the validation library keeps per

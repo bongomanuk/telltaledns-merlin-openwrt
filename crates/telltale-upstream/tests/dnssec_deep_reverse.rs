@@ -11,7 +11,11 @@
 //!   its own apex with NODATA ([`Tree::apex_ns`] false), as observed in public DNS on
 //!   2026-12-22.
 //!
-//! The tests marked `ignore` either fail on the current code or only print measurements:
+//! [`Case`] changes the tree: what must stay bogus, and other shapes of the same servers.
+//! ADR-319 is what serves the real layout.
+//!
+//! The tests marked `ignore` are a failure that isn't fixed (one lost reply) or only print
+//! measurements:
 //! `cargo test -p telltale-upstream --test dnssec_deep_reverse -- --include-ignored --nocapture`.
 
 #![allow(clippy::unwrap_used, clippy::too_many_lines, clippy::print_stdout)]
@@ -75,6 +79,18 @@ struct Zone {
     origin: Name,
     sets: Sets,
     cuts: Vec<Cut>,
+    /// Someone else's replies in a signed zone: the target's PTR unsigned, and every NS and DS
+    /// question below the apex answered NODATA with an unsigned SOA owned by the asked name.
+    forge: bool,
+    /// With `forge`: the key the forged DS answers are signed with.
+    forge_key: Option<DnssecSigner>,
+}
+
+/// `zone`'s SOA record, unsigned, owned by `name`.
+fn soa_at(zone: &Zone, name: &Name) -> Vec<Record> {
+    let mut soa = zone.sets[&(zone.origin.clone(), RecordType::SOA)][0].clone();
+    soa.name = name.clone();
+    vec![soa]
 }
 
 fn records(name: &Name, data: Vec<RData>) -> Vec<Record> {
@@ -142,7 +158,13 @@ fn zone(
     for set in sets.values_mut() {
         sign(set, signer.map(|s| &s.0));
     }
-    Zone { origin, sets, cuts }
+    Zone {
+        origin,
+        sets,
+        cuts,
+        forge: false,
+        forge_key: None,
+    }
 }
 
 /// What the fake servers are made of, and how they behave.
@@ -154,12 +176,29 @@ struct Tree {
     /// Ask through a forwarder (a resolver in front of the same tree, as a public one is)
     /// instead of `recursive://`.
     forwarder: bool,
+    case: Case,
+}
+
+/// What else is true of the tree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Case {
+    Plain,
+    /// The signed parent has a DS for [`OUTER`], and nothing below it is signed.
+    SignedChild,
+    /// The parent's NSEC that denies the DS has no signature.
+    UnsignedProof,
+    /// No delegation: the signed zone holds the name, and the replies about it are forged.
+    Forged,
+    /// [`Case::Forged`], with the forged DS answers carrying a denial signed by someone else's
+    /// key.
+    ForgedSigned,
 }
 
 const REAL: Tree = Tree {
     apex_ns: false,
     qname_minimization: true,
     forwarder: false,
+    case: Case::Plain,
 };
 
 const WITH_APEX_NS: Tree = Tree {
@@ -208,6 +247,26 @@ fn respond(zones: &[Zone], q: &Message) -> Option<Message> {
             .cloned()
             .collect()
     };
+    let forged = zone.forge && zone.origin != qn && zone.origin.zone_of(&qn);
+    if forged && matches!(qt, RecordType::NS | RecordType::DS) {
+        m.metadata.authoritative = true;
+        let mut soa = soa_at(zone, &qn);
+        if let (RecordType::DS, Some(key)) = (qt, &zone.forge_key) {
+            sign(&mut soa, Some(key));
+            let types = [RecordType::NS, RecordType::RRSIG, RecordType::NSEC];
+            let next = NSEC::new(zone.origin.clone(), types);
+            let mut nsec = records(&qn, vec![RData::DNSSEC(DNSSECRData::NSEC(next))]);
+            sign(&mut nsec, Some(key));
+            soa.extend(nsec);
+        }
+        m.add_authorities(soa);
+        return Some(reply(m, q, dnssec_ok));
+    }
+    if forged && qt == RecordType::PTR && qn == n(&target()) {
+        m.metadata.authoritative = true;
+        m.add_answers(records(&qn, vec![RData::PTR(PTR(n("forged.invalid.")))]));
+        return Some(reply(m, q, dnssec_ok));
+    }
     let cut = zone
         .cuts
         .iter()
@@ -241,13 +300,17 @@ fn respond(zones: &[Zone], q: &Message) -> Option<Message> {
             }
         }
     }
+    Some(reply(m, q, dnssec_ok))
+}
+
+fn reply(mut m: Message, q: &Message, dnssec_ok: bool) -> Message {
     if q.edns.is_some() {
         let mut edns = Edns::new();
         edns.set_dnssec_ok(dnssec_ok);
         edns.set_max_payload(4096);
         m.set_edns(edns);
     }
-    Some(m)
+    m
 }
 
 fn serve(server: u8, socket: UdpSocket, zones: Vec<Zone>, net: Arc<Net>) {
@@ -337,19 +400,32 @@ async fn setup(tree: Tree) -> Setup {
             [RecordType::NS, RecordType::RRSIG, RecordType::NSEC],
         )))],
     );
-    sign(&mut nsec, Some(&arin_key.0));
-    let arin = zone(
+    if tree.case != Case::UnsignedProof {
+        sign(&mut nsec, Some(&arin_key.0));
+    }
+    if tree.case == Case::SignedChild {
+        let outer_key = key(&n(OUTER));
+        let ds = DS::from_key(outer_key.1.public_key(), &n(OUTER), DigestType::SHA256).unwrap();
+        nsec = records(&n(OUTER), vec![RData::DNSSEC(DNSSECRData::DS(ds))]);
+        sign(&mut nsec, Some(&arin_key.0));
+    }
+    let arin_data = vec![(n(google_ns), RData::A(A::new(127, 0, 0, 4)))];
+    let forging = matches!(tree.case, Case::Forged | Case::ForgedSigned);
+    let delegation = (!forging).then(|| Cut {
+        child: n(OUTER),
+        server: n(google_ns),
+        glue: Ipv4Addr::new(127, 0, 0, 4),
+        proof: nsec,
+    });
+    let mut arin = zone(
         ARIN,
         Some(&arin_key),
         Some("ns.arin."),
-        vec![(n(google_ns), RData::A(A::new(127, 0, 0, 4)))],
-        vec![Cut {
-            child: n(OUTER),
-            server: n(google_ns),
-            glue: Ipv4Addr::new(127, 0, 0, 4),
-            proof: nsec,
-        }],
+        arin_data,
+        delegation.into_iter().collect(),
     );
+    arin.forge = forging;
+    arin.forge_key = (tree.case == Case::ForgedSigned).then(|| key(&n(ARIN)).0);
 
     let ds = DS::from_key(arin_key.1.public_key(), &n(ARIN), DigestType::SHA256).unwrap();
     let mut ds = records(&n(ARIN), vec![RData::DNSSEC(DNSSECRData::DS(ds))]);
@@ -489,6 +565,8 @@ struct Looked {
     took: Duration,
     /// Questions the authoritative servers got.
     asked: Vec<(u8, String, RecordType)>,
+    /// The answer as it would be served.
+    bytes: Vec<u8>,
 }
 
 impl Looked {
@@ -520,10 +598,15 @@ impl Looked {
 
 /// One validated PTR lookup of the target, as the pipeline makes it.
 async fn lookup(s: &Setup) -> Looked {
+    lookup_of(s, &target(), PTR_TYPE).await
+}
+
+/// One validated lookup of `name` `qtype`, as the pipeline makes it.
+async fn lookup_of(s: &Setup, name: &str, qtype: u16) -> Looked {
     s.net.clear();
     let q = Question {
-        name: NameBuf::from_presentation(&target()).unwrap(),
-        qtype: PTR_TYPE,
+        name: NameBuf::from_presentation(name).unwrap(),
+        qtype,
         qclass: 1,
         dnssec_ok: true,
         checking_disabled: false,
@@ -540,18 +623,20 @@ async fn lookup(s: &Setup) -> Looked {
             .wait_prefetch_idle(Duration::from_secs(10))
             .await
     );
-    let (verdict, answers) = match r {
+    let (verdict, answers, bytes) = match r {
         Ok(v) => (
             Some(v.verdict),
             telltale_proto::Header::parse(&v.bytes).map_or(0, |h| h.ancount),
+            v.bytes,
         ),
-        Err(_) => (None, 0),
+        Err(_) => (None, 0, Vec::new()),
     };
     Looked {
         verdict,
         answers,
         took,
         asked: s.net.asked(),
+        bytes,
     }
 }
 
@@ -580,7 +665,6 @@ async fn dns_011_012_deep_reverse_name_in_an_unsigned_zone_is_served() {
 /// delegation is in the signed parent and there is no DS, so the answer is insecure, as
 /// validating resolvers that follow referrals say.
 #[tokio::test]
-#[ignore = "issue #247: fails on current code (bogus, on every lookup)"]
 async fn dns_011_012_unsigned_delegation_without_apex_ns_is_insecure() {
     let s = setup(REAL).await;
     let first = lookup(&s).await;
@@ -592,7 +676,6 @@ async fn dns_011_012_unsigned_delegation_without_apex_ns_is_insecure() {
 
 /// REQ: DNS-011, UPS-012 — the same through a forwarder: the cause is not the recursor's.
 #[tokio::test]
-#[ignore = "issue #247: fails on current code (bogus through a forwarder too)"]
 async fn dns_011_unsigned_delegation_without_apex_ns_is_insecure_when_forwarded() {
     let s = setup(Tree {
         forwarder: true,
@@ -604,28 +687,123 @@ async fn dns_011_unsigned_delegation_without_apex_ns_is_insecure_when_forwarded(
     assert!(r.served(), "{r:#?}");
 }
 
-/// REQ: DNS-012 — a minimised step that found no zone cut is not asked again within one
-/// validation (the recursor has no memory of names that are not cuts).
+/// REQ: DNS-012 (ADR-319) — the recursor remembers a minimised step that found no zone cut: the
+/// validation's many NS questions below one zone don't each ask it again, and a repeat of the
+/// lookup asks none. (Questions asked at the same time, ADR-230's, can each ask a step before the
+/// first reply is in, so the first lookup may still repeat some.) Without the memory: 187 steps
+/// for 10 names.
 #[tokio::test]
-#[ignore = "issue #247: fails on current code (minimised steps are repeated per NS question)"]
-async fn dns_012_a_minimised_step_is_not_asked_twice() {
+async fn dns_012_a_minimised_step_is_remembered() {
     let s = setup(WITH_APEX_NS).await;
-    let r = lookup(&s).await;
-    println!("{}", r.line());
-    let steps: Vec<String> = r
-        .asked
-        .iter()
-        .filter(|q| q.0 == 4 && q.2 == RecordType::A)
-        .map(|q| q.1.clone())
-        .collect();
-    let distinct: BTreeSet<&String> = steps.iter().collect();
-    assert_eq!(
-        steps.len(),
-        distinct.len(),
-        "{} minimised A questions for {} names",
-        steps.len(),
+    let steps = |r: &Looked| -> Vec<String> {
+        r.asked
+            .iter()
+            .filter(|q| q.0 == 4 && q.2 == RecordType::A)
+            .map(|q| q.1.clone())
+            .collect()
+    };
+    let first = lookup(&s).await;
+    let asked = steps(&first);
+    let distinct: BTreeSet<&String> = asked.iter().collect();
+    println!(
+        "first: {}; {} steps for {} names",
+        first.line(),
+        asked.len(),
         distinct.len()
     );
+    assert!(
+        asked.len() < 10 * distinct.len(),
+        "{} minimised A questions for {} names",
+        asked.len(),
+        distinct.len()
+    );
+    let again = lookup(&s).await;
+    println!("again: {}", again.line());
+    assert!(again.served(), "{again:#?}");
+    assert_eq!(steps(&again), Vec::<String>::new());
+}
+
+/// REQ: DNS-011 (ADR-319) — a delegation that the signed parent says is signed stays bogus when
+/// nothing below it is, also where the zone's apex has no NS records.
+#[tokio::test]
+async fn dns_011_signed_delegation_without_apex_ns_and_no_signatures_stays_bogus() {
+    for forwarder in [false, true] {
+        let s = setup(Tree {
+            case: Case::SignedChild,
+            forwarder,
+            ..REAL
+        })
+        .await;
+        let r = lookup(&s).await;
+        println!("forwarder {forwarder}: {}", r.line());
+        assert_eq!(r.verdict, Some(Verdict::Bogus), "{r:#?}");
+    }
+}
+
+/// REQ: DNS-011 (ADR-319) — a denial of the DS that isn't signed makes nothing insecure.
+#[tokio::test]
+async fn dns_011_an_unsigned_ds_denial_stays_bogus() {
+    let s = setup(Tree {
+        case: Case::UnsignedProof,
+        ..REAL
+    })
+    .await;
+    let r = lookup(&s).await;
+    println!("{}", r.line());
+    assert_eq!(r.verdict, Some(Verdict::Bogus), "{r:#?}");
+}
+
+/// REQ: DNS-011 (ADR-319) — unsigned data in a signed zone, with every NS and DS question about
+/// it answered "a zone starts here" (NODATA, an SOA owned by the asked name), is not accepted:
+/// only a signed denial of the DS makes a delegation insecure.
+#[tokio::test]
+async fn dns_011_a_forged_zone_apex_in_a_signed_zone_is_not_accepted() {
+    for (case, qname_minimization) in [
+        (Case::Forged, true),
+        (Case::Forged, false),
+        (Case::ForgedSigned, true),
+    ] {
+        let s = setup(Tree {
+            qname_minimization,
+            case,
+            ..REAL
+        })
+        .await;
+        for pass in ["first", "repeat"] {
+            let r = lookup(&s).await;
+            println!("minimisation {qname_minimization}, {pass}: {}", r.line());
+            assert!(
+                r.asked.iter().any(|q| q.2 == RecordType::PTR),
+                "the forged answer was never fetched: {r:#?}"
+            );
+            assert!(
+                matches!(r.verdict, None | Some(Verdict::Bogus)),
+                "{pass}: {r:#?}"
+            );
+            // The validation's deadline is two budgets (4 s): the search must not outlive it.
+            assert!(r.took < 4 * DEFAULT_BUDGET, "{pass}: {}", r.line());
+        }
+    }
+}
+
+/// The NS records of `owner` in any section of `bytes`.
+fn ns_records_of(bytes: &[u8], owner: &str) -> usize {
+    let m = Message::from_vec(bytes).unwrap();
+    m.all_sections()
+        .filter(|r| r.record_type() == RecordType::NS && r.name == n(owner))
+        .count()
+}
+
+/// REQ: DNS-011 (ADR-319) — the NS record added for the search for a zone cut is in no served
+/// answer: a client that asks NS at the apex without NS records gets the NODATA the zone gives.
+#[tokio::test]
+async fn dns_011_a_client_that_asks_ns_at_the_apex_gets_no_added_record() {
+    let s = setup(REAL).await;
+    let r = lookup_of(&s, OUTER, u16::from(RecordType::NS)).await;
+    println!("{}", r.line());
+    assert_eq!(r.verdict, Some(Verdict::Insecure), "{r:#?}");
+    assert_eq!(r.answers, 0, "{r:#?}");
+    assert_eq!(ns_records_of(&r.bytes, OUTER), 0);
 }
 
 /// REQ: DNS-011, DNS-012 — the second way to "bogus first, fine on repeat": the zone has one
@@ -661,6 +839,7 @@ async fn dns_012_issue_247_question_counts() {
                 apex_ns,
                 qname_minimization,
                 forwarder: false,
+                case: Case::Plain,
             })
             .await;
             for pass in ["first", "repeat"] {

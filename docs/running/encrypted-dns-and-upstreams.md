@@ -190,6 +190,7 @@ members = ["recursive"]
 - **Private by default:** with QNAME minimization the root servers see only `com`, the `com` servers only `example.com`, and only `example.com`'s own servers see `www.example.com`. If a server mishandles the shortened question, the full one is sent (relaxed mode).
 - **Safe:** a random port and ID per query; records are only accepted from servers responsible for them, and server addresses ("glue") only from the zone that delegates to them. With `case_randomization` (off by default), each query asks for a random mix of upper and lower case, and only an answer that echoes it exactly is accepted: it adds about one bit of entropy per letter to the 32 bits of ID and port an off-path spoofer must guess, so it is worth turning on for a recursive resolver. An answer with the case changed is ignored like any other stray packet while the real one is awaited; only a server that never echoes the case is remembered (after one timeout) and asked without it.
 - **Fast after the first time:** zone cuts and server addresses are remembered (bounded, by their TTLs), answers go to the normal cache, and servers are picked by measured response time. A first lookup in a new zone takes a few round trips (about 30 to 400 ms); after that, one.
+- **What it remembers about shortened questions:** a shortened question that found no delegation (`b.example.com` on the way to `a.b.example.com`) isn't asked again of the same zone's servers for the time the reply allows, at least 30 seconds and at most 15 minutes (4,096 names). This matters for deep names, IPv6 reverse names above all, and for DNSSEC validation, which asks about each level.
 - **Hedged:** when a server is slower than usual (1.5 times its usual response time, at least 150 ms), the next server is asked too, and the first good answer wins, so one sluggish server doesn't hold up a lookup.
 - **Root priming** (RFC 8109): on first use, the built-in root server addresses are only used to ask for the root's current list, which is then remembered for a day. A root server that changes address doesn't need a new TelltaleDNS.
 - **DNSSEC:** with `[dnssec] mode = "validate"` the signatures come along and are checked from the root's trust anchor, as for forwarded answers. An answer that a signed zone makes from a wildcard (`*.example.com` answering `anything.example.com`) comes with the zone's proof that the name itself doesn't exist, which the check needs; the resolver keeps that proof (and only that) from the zone's reply, so these names validate. One case is not covered by this change and was not tested: a wildcard CNAME whose target then has no answer (NODATA or NXDOMAIN). The resolver does not carry the CNAME's proof along with that answer, the check asks for it link by link, and such a name may be refused.
@@ -388,6 +389,11 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
 - **Signed but broken** (forged, expired, or tampered): SERVFAIL with Extended DNS Error 6
   (DNSSEC Bogus). In `permissive` mode it's answered anyway and only counted, which is
   useful for trying validation out.
+- **Zones without NS records of their own:** validation finds where a zone starts by asking for
+  NS records. Some zones have none at their top, although their parent delegates to them: such a
+  zone answers with its SOA record only, and TelltaleDNS takes that SOA, at the name asked, as
+  the start of the zone too. It then asks for the zone's DS as usual, so only the parent's signed
+  answer makes anything below it count as unsigned.
 - **NXDOMAIN and "no such record"** answers are checked too, using the zone's NSEC or NSEC3
   proofs.
 - **Opting out:**

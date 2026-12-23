@@ -14,6 +14,10 @@ const MAX_ENTRIES: usize = 20_000;
 /// TTL bounds for delegations and addresses.
 const MIN_TTL: Duration = Duration::from_secs(30);
 const MAX_TTL: Duration = Duration::from_hours(24);
+/// REQ: DNS-012, NFR-001 (ADR-319) — names remembered as not being zone cuts, at most (a name is
+/// 256 bytes, so about 1.2 MiB of entries), and the longest each is remembered.
+const MAX_NOT_CUTS: usize = 4096;
+const NOT_CUT_MAX_TTL: Duration = Duration::from_mins(15);
 
 pub(crate) fn ttl(secs: u32) -> Duration {
     Duration::from_secs(u64::from(secs)).clamp(MIN_TTL, MAX_TTL)
@@ -40,12 +44,12 @@ impl<V> Default for Table<V> {
     }
 }
 
-fn prune<V>(map: &mut HashMap<NameBuf, V>, expired: impl Fn(&V) -> bool) {
-    if map.len() < MAX_ENTRIES {
+fn prune<V>(map: &mut HashMap<NameBuf, V>, max: usize, expired: impl Fn(&V) -> bool) {
+    if map.len() < max {
         return;
     }
     map.retain(|_, v| !expired(v));
-    if map.len() >= MAX_ENTRIES {
+    if map.len() >= max {
         // Still full of live entries: drop an arbitrary half rather than grow.
         let drop: Vec<NameBuf> = map.keys().take(map.len() / 2).copied().collect();
         for k in drop {
@@ -68,6 +72,9 @@ pub(crate) struct Caches {
     zones: Mutex<Table<Delegation>>,
     addrs: Mutex<Table<(Vec<IpAddr>, Instant)>>,
     rtt: Mutex<HashMap<IpAddr, Rtt>>,
+    /// REQ: DNS-012 (ADR-319) — names a minimized question found no zone cut at: the label count
+    /// of the zone whose servers were asked (the zone is that suffix of the name), and until when.
+    not_cuts: Mutex<Table<(usize, Instant)>>,
 }
 
 impl Caches {
@@ -119,7 +126,7 @@ impl Caches {
     pub(crate) fn put_zone(&self, zone: NameBuf, ns: Vec<NameBuf>, addrs: Vec<IpAddr>, ttl_s: u32) {
         let mut z = self.zones.lock();
         let now = Instant::now();
-        prune(&mut z.map, |d: &Delegation| d.expires <= now);
+        prune(&mut z.map, MAX_ENTRIES, |d: &Delegation| d.expires <= now);
         z.map.insert(
             zone,
             Delegation {
@@ -152,7 +159,11 @@ impl Caches {
     pub(crate) fn put_addrs(&self, name: NameBuf, addrs: Vec<IpAddr>, ttl_s: u32) {
         let mut a = self.addrs.lock();
         let now = Instant::now();
-        prune(&mut a.map, |(_, exp): &(Vec<IpAddr>, Instant)| *exp <= now);
+        prune(
+            &mut a.map,
+            MAX_ENTRIES,
+            |(_, exp): &(Vec<IpAddr>, Instant)| *exp <= now,
+        );
         a.map.insert(name, (addrs, now + ttl(ttl_s)));
     }
 
@@ -201,8 +212,75 @@ impl Caches {
             .no_case = true;
     }
 
+    /// REQ: DNS-012 (ADR-319) — whether the servers of the zone with `zone_labels` labels above
+    /// `name` were lately asked and referred nowhere at `name`.
+    pub(crate) fn is_not_cut(&self, name: &NameBuf, zone_labels: usize) -> bool {
+        self.is_not_cut_at(name, zone_labels, Instant::now())
+    }
+
+    fn is_not_cut_at(&self, name: &NameBuf, zone_labels: usize, now: Instant) -> bool {
+        self.not_cuts
+            .lock()
+            .map
+            .get(name)
+            .is_some_and(|(z, until)| *z == zone_labels && *until > now)
+    }
+
+    /// REQ: DNS-012, NFR-001 (ADR-319) — remembers it, for `ttl_s` seconds within the bounds.
+    pub(crate) fn put_not_cut(&self, name: NameBuf, zone_labels: usize, ttl_s: u32) {
+        self.put_not_cut_at(name, zone_labels, ttl_s, Instant::now());
+    }
+
+    fn put_not_cut_at(&self, name: NameBuf, zone_labels: usize, ttl_s: u32, now: Instant) {
+        let mut n = self.not_cuts.lock();
+        prune(&mut n.map, MAX_NOT_CUTS, |(_, until): &(usize, Instant)| {
+            *until <= now
+        });
+        let keep = ttl(ttl_s).min(NOT_CUT_MAX_TTL);
+        n.map.insert(name, (zone_labels, now + keep));
+    }
+
     /// Cached zone cuts (metrics, tests).
     pub(crate) fn zones(&self) -> usize {
         self.zones.lock().map.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(s: &str) -> NameBuf {
+        NameBuf::from_presentation(s).unwrap()
+    }
+
+    #[test]
+    fn dns_012_a_name_that_is_no_cut_is_remembered_per_zone_and_for_a_while() {
+        let c = Caches::default();
+        let (n, now) = (name("b.example.com"), Instant::now());
+        c.put_not_cut_at(n, 2, 60, now);
+        assert!(c.is_not_cut_at(&n, 2, now + Duration::from_secs(59)));
+        assert!(!c.is_not_cut_at(&n, 2, now + Duration::from_secs(61)));
+        assert!(
+            !c.is_not_cut_at(&n, 1, now),
+            "another zone's servers were asked"
+        );
+        assert!(!c.is_not_cut_at(&name("c.example.com"), 2, now));
+        // However long the records say, not for longer than the bound.
+        c.put_not_cut_at(n, 2, 86_400, now);
+        let last = NOT_CUT_MAX_TTL.checked_sub(Duration::from_secs(1)).unwrap();
+        assert!(c.is_not_cut_at(&n, 2, now + last));
+        assert!(!c.is_not_cut_at(&n, 2, now + NOT_CUT_MAX_TTL));
+    }
+
+    #[test]
+    fn dns_012_names_that_are_no_cuts_stay_within_their_bound() {
+        let c = Caches::default();
+        for i in 0..MAX_NOT_CUTS * 3 {
+            c.put_not_cut(name(&format!("n{i}.example.com")), 2, 600);
+            assert!(c.not_cuts.lock().map.len() <= MAX_NOT_CUTS);
+        }
+        let last = name(&format!("n{}.example.com", MAX_NOT_CUTS * 3 - 1));
+        assert!(c.is_not_cut(&last, 2));
     }
 }
