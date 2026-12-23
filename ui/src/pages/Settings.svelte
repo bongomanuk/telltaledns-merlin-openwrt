@@ -1229,7 +1229,7 @@
           summary={(d) => (d.proxy ? String(d.proxy) : t('Direct (no proxy)'))}
         >
           {#snippet caption()}
-            {t('Carries update checks and URL blocklist downloads (which the primary does for a cluster), with no restart. A cluster shares it, except a node whose configuration file says node_only = true. DNS queries and telltale self-update keep connecting directly. In config files, set [outbound] proxy = "...".')}
+            {t('Carries update checks and URL blocklist downloads, with no restart. A cluster shares it, except nodes with node_only = true. DNS queries and telltale self-update connect directly. In files: [outbound] proxy = "...".')}
           {/snippet}
         </ConfigEditor>
         {#if info}
