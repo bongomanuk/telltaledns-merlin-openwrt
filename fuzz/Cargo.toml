@@ -133,3 +133,10 @@ path = "fuzz_targets/prefetch_plan.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "devices_csv"
+path = "fuzz_targets/devices_csv.rs"
+test = false
+doc = false
+bench = false
