@@ -7376,6 +7376,30 @@ The expected amd64 image is about 16.56 MiB: over the old cap. No image was buil
 
 REQ: NFR-001, OPS-001, OBS-050, OBS-051.
 
+## ADR-324 — Devices can be added from a CSV: add-only, on the settings import's route, and a row without a group stores none (Proposed)
+
+**Context:** API-018, API-014, FLT-005, FLT-006, ADR-050, ADR-183, ADR-268. GitHub issue #235 asks to add many devices, with names and groups, from a list. The settings import (ADR-268) already has a preview, one atomic apply, a version check, an audit entry and the refusals of a replica, a GitOps cluster, a pinned cluster and an agent. A CSV differs from a settings file: its rows come from other software, one device may take several rows, many rows have no group, and identification matches a client ID, then a MAC address, before an IP address or a network (ADR-183), so a new device can change what another one's queries count as.
+
+**Decision:**
+1. **The route is the settings import's,** `POST /api/v1/settings/import?format=csv`; `format=toml` stays the default. Everything that gates an import gates this one, so agents are refused and there is no MCP tool. `telltale ctl import-devices` calls it; with `-` (standard input) an apply needs `--yes`. The web UI's import card takes a file named `.csv` or `.tsv` for one.
+2. **It only adds.** A name that is taken (compared without case or a trailing dot; files, inherited and removed entries count) is `unchanged` when the CSV says nothing new about it and `conflict` otherwise. An address another device holds is a `conflict`. Addresses are compared in one spelling: `/32` and `/128` as the address, a network by its network address, an IPv4-mapped IPv6 address as IPv4.
+3. **A missing group refuses the whole apply,** as any refused entry of an import does.
+4. **A row without a group stores no group,** so the device keeps its network's group (ADR-050).
+5. **A new entry never takes a device out of a network device's explicit groups.** An IP address, a narrower network, or a MAC address seen at such an address is a `conflict` when the new device would not get the same groups. Every other take-over that can be seen is said in the preview. A MAC address seen at another device's address is a `conflict`. A MAC address this node does not see, and a client ID, can only be warned about.
+6. **One name is one device,** its rows joined. Rows that give one name different MAC or different IPv4 addresses, with no row holding all of them, are refused: exports repeat host names such as `iPhone`, and an import cannot be undone. A device with two interfaces puts its addresses in one row.
+7. **The preview is what is applied.** The preview answers with a `planHash` over the rows it would store; an apply must send it back and is refused (`412`) when the rows would differ, which the configuration version alone would not show: the MAC table changes without a new version.
+8. **Text is data.** UTF-8; comma, semicolon or tab from the header; quoting as in RFC 4180; other columns ignored and listed; at most 256 KiB, 2,000 rows, 500 devices, 64 columns, 128 characters of name, 2,048 bytes in a cell, 32 addresses and 8 groups per device. Host bits set in a network are refused, not masked. A name that starts with `=`, `+`, `-` or `@` is stored as written and warned about. **Any CSV the product writes later** puts `'` before such a cell, from any source, and quotes it, with a test.
+
+**Alternatives:**
+- **Change the devices that already exist (a bulk re-group):** left out. An import can't be undone through the API.
+- **Give a row without a group `default`, as `PUT /api/v1/clients/{name}` does:** not taken; a list of names alone would move every device out of its network's group.
+- **Change `PUT`, the settings file import and the web editors to store no group as well:** not done here; it changes what the API documents, and is the owner's decision. Until then, saving a CSV-added device in the web UI puts it in `default`, and the docs say so.
+- **A route of its own, `/api/v1/clients/import`:** it would collide with a device named `import`.
+
+**Consequences:**
+- No new dependency and nothing on the query path. The parser is in `telltale-config`, with a fuzz target.
+- What depends on the MAC table is what one node sees at one moment. A conflict it would report today may not be seen tomorrow, or by another node.
+
 ## ADR-326 — The core web UI budget rises from 434 KiB to 440 KiB (Accepted)
 
 **Status:** Accepted (the owner, 2026-12-24).

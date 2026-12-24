@@ -181,6 +181,8 @@ networks = ["192.168.7.0/24"]
 name = "Trust"
 networks = ["192.168.10.0/24"]
 ```
+- **Many devices at once:** [add them from a CSV](install-and-operate.md#adding-devices-from-a-csv).
+  A row with no group keeps the device in its network's group.
 - **Which group a device gets:** the group of the most specific matching network. A
   `[[client]]` entry with its own `groups` still wins. Naming a device (in the UI or with a
   `[[client]]` entry without `groups`) keeps it in its network's group. Devices outside every

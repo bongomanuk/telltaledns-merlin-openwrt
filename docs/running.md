@@ -112,6 +112,9 @@ Moved to [Installing and operating](running/install-and-operate.md#carrying-what
 
 ### Importing settings
 Moved to [Installing and operating](running/install-and-operate.md#importing-settings).
+
+### Adding devices from a CSV
+Moved to [Installing and operating](running/install-and-operate.md#adding-devices-from-a-csv).
 <!-- stubs:end Backups and moving to a new machine -->
 
 <!-- stubs:begin Support package -->

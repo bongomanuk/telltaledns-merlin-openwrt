@@ -1414,3 +1414,12 @@ Started 2026-12-22 from GitHub issue #251: a device whose query rate rose for go
 
 - [ ] **T73.1 Relearn a device (OBS-049, OBS-013, OBS-014, CLU-002, AGT-002..005, AGT-007, API-005, DOC-006, ADR-318).** `Engine::relearn`; `POST /api/v1/analytics/anomalies/relearn` on every node; the card's button and form; MCP `plan_relearn_device`; docs and site.
   - *AC:* (1) After a lasting step up, findings are raised every hour until a relearn; after it, none for the step, and a later rise above the new level is reported against the new usual. (2) Only the sample counts of the three volume baselines change; an unknown device changes nothing; the saved state's format is unchanged. (3) Quiet times are 72 hours (`rate_spike`), 24 hours (`domain_volume`) and the current day plus two (`drift`). (4) A viewer and an agent with only `ops:anomalies` are refused; `config:write:anomalies` may; the change is audited once and replayed for its key. (5) In a cluster every serving node is asked; an older or unreachable node is named; a witness and an ephemeral member's request are not served.
+
+## M75 — Adding devices from a CSV (API-018, ADR-324)
+From GitHub issue #235: many devices, with names and groups, from one list.
+
+- [x] **T75.1 The parser and the plan (API-018, API-014, FLT-005, FLT-006, AGT-004, NFR-005, ADR-324).** `telltale_config::devices_csv` and its fuzz target; `POST /api/v1/settings/import?format=csv` with `planHash`. *AC:* (1) A preview stores nothing; an apply is one change and stores what the preview showed, or nothing. (2) No stored row changes. (3) A missing group stores nothing. (4) A row without a group keeps its network's group. (5) A new entry never takes an address out of a network device's explicit groups. (6) Viewers, agents, replicas and pinned clusters are refused as for a settings file.
+- [x] **T75.2 `telltale ctl import-devices` and the docs (API-018, DOC-006).** *AC:* (1) Preview by default. (2) `-` reads standard input, and `--apply` with it needs `--yes`. (3) What the file says can't drive the terminal.
+  - *Not done:* `PUT /api/v1/clients/{name}`, the settings file import and the web editors still write `default` for an empty group list. The time for 500 devices on a Raspberry Pi is not measured. No paste box and no CSV export.
+- [x] **T75.3 A CSV in the web UI's import card (API-018, API-012, ADR-324, ADR-326).** *AC:* (1) A `.csv` or `.tsv` file is previewed with what would be stored, and applied with the preview's `planHash`. (2) The core UI stays within its budget.
+
