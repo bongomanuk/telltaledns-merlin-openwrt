@@ -7400,6 +7400,31 @@ REQ: NFR-001, OPS-001, OBS-050, OBS-051.
 - No new dependency and nothing on the query path. The parser is in `telltale-config`, with a fuzz target.
 - What depends on the MAC table is what one node sees at one moment. A conflict it would report today may not be seen tomorrow, or by another node.
 
+## ADR-325 — A validation's work and time are bounded (Proposed)
+
+**Context:** DNS-011, NFR-004. A validation has a deadline of two query budgets. The number of questions one validation asks should have a limit of its own too.
+
+**Decision:**
+1. Every question a validation asks its group handle is counted, sent or not. The questions a plan sends ahead (ADR-230) have their own bounds and are counted when the validation asks for them. The limit is 2,000.
+2. A validation that reaches the limit is ended and dropped, as one that ran out of time is: no verdict, so SERVFAIL or an expired entry, in `permissive` mode too. It is never accepted as secure or insecure. The limit leaves nothing behind that another name could meet: no verdict, no failed proof, no unsigned zone and no failed name is remembered because of it. What was verified before it stays, and the answers it used from the question cache are dropped as for any validation without a verdict (ADR-217).
+3. Asking takes part in the runtime's cooperative scheduling.
+4. Counted in `telltale_dnssec_validations_capped_total`; a warning at most once a minute, which names no question (the upstream crate does not know the log's privacy level); the debug line `DNSSEC: questions` gains `asked` and `capped`.
+
+**Measured (loopback servers, one signature on each record set), the most questions of one validation:** a deep `ip6.arpa` name of 34 labels, 36 to 138 across the shapes of the test tree; a name of the full length (124 labels), 137; a chain of eight aliases between such names, 953. No other lookup in the upstream crate's tests asked more, and those of the pipeline's DNSSEC tests asked at most 15. 2,000 is about twice the longest chain tried and over ten times the longest single name. Each further unsigned name of an answer adds about as many questions as it has labels below its zone.
+
+These figures are for one signature on each record set, and more than one asks far more. In a test tree of signed zones, one cold validation through five of them asked 12 questions with one signature on each set, 189 with two and 570 with three; through nine, 20, 765 (1,045 with the prefetch off) and 982; eight aliases across eight chains of five asked 89, 1,002 and, with three signatures, more than the limit. Under the longest names, below an unsigned delegation, the chain of aliases asked 953, 958 and 965.
+
+**Alternatives considered:**
+- *Count only the questions that are sent:* how many one validation may ask would then depend on what was asked before it.
+- *Hand the validation library an error at the limit:* it can keep a verdict it draws from a failed lookup for up to a minute, also for records that other names share. Dropping the validation leaves nothing of it behind.
+- *A deadline alone:* how much one validation does would depend on the machine's speed.
+- *A smaller limit:* less margin over a long chain of aliases between long names.
+- *Remember the names that reached the limit and refuse them for a while:* not done; the limit holds for each lookup on its own.
+
+**Consequences:** a name whose validation needs more than 2,000 questions has no answer under validation (a negative trust anchor exempts its zone). With one signature on each set nothing tried but the largest answers comes near: one answer with about a thousand or more unsigned owner names reaches the limit on a cold lookup (500 does not). Long chains of signed zones with several signatures on every set have much less margin, and the eight chains above with three reach the limit. Every question of a validation now takes part in cooperative scheduling: a validation may be rescheduled once per 128 units of its task's budget.
+
+REQ: DNS-011, NFR-004.
+
 ## ADR-326 — The core web UI budget rises from 434 KiB to 440 KiB (Accepted)
 
 **Status:** Accepted (the owner, 2026-12-24).

@@ -58,6 +58,7 @@ Each shard follows a 1-in-16 sample of keys (fingerprint bits 32–35 clear) aft
 - Every forwarded query sets AD=1 (RFC 6840 §5.7), whatever the mode. With `off`, the upstream's AD is kept and reaches only clients that set DO or AD (§5.8); with validation on, a secure answer is cached with AD whichever client missed first, and each client's copy keeps it only if that client set DO or AD (ADR-222).
 - Bogus → SERVFAIL + EDE (6 DNSSEC Bogus, 7 Signature Expired, 9 DNSKEY Missing, …). Negative trust anchors per domain (e.g., for local AD domains forwarded conditionally).
 - A zone apex without NS records of its own (ADR-319): in the validation library's search for a zone cut, NODATA with a SOA owned by the asked name counts as a cut when the DS answer there is a signed denial, which is then validated. It never applies to the client's question or a CNAME link's, and it never makes anything insecure by itself.
+- Bounds (ADR-325; NFR-004): one validation asks its group handle at most 2,000 questions, and asking takes part in the runtime's cooperative scheduling. One that reaches the limit gives no answer: never secure or insecure, and it leaves no verdict behind.
 - Implementation: use `hickory-proto` DNSSEC verification primitives. Wrap them behind a `Validator` trait so they can be replaced.
 
 ## 6. Recursive resolution (DNS-012, UPS-012) — P1

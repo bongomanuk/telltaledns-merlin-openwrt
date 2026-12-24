@@ -396,6 +396,11 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
   answer makes anything below it count as unsigned.
 - **NXDOMAIN and "no such record"** answers are checked too, using the zone's NSEC or NSEC3
   proofs.
+- **Bounded:** a validation has a deadline, and asks at most 2,000 questions (ordinary names
+  need far fewer, the longest names included). One that reaches the limit gives no answer:
+  SERVFAIL, or an expired entry, in `permissive` mode too. It is counted in `telltale_dnssec_validations_capped_total` and warned about at most once a
+  minute; with `TELLTALE_LOG=debug` its `DNSSEC: questions` line names it (`capped=true`). A
+  negative trust anchor exempts a zone that needs it.
 - **Opting out:**
   - a client that sets CD (checking disabled) gets the unvalidated answer;
   - names under a negative trust anchor, or under a route with `dnssec_nta = true`, aren't

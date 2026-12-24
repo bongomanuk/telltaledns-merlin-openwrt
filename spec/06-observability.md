@@ -122,6 +122,7 @@ A custom, append-only columnar segment format optimized for "filter by time, cli
 | `telltale_proxy_protocol_no_address_total` (DNS-020, ADR-039) | counter | `kind` (`local`, `unspec`, `unix`) |
 | `telltale_doh_forwarded_refused_total` (DNS-003, ADR-194) | counter | `reason` (`unlisted_peer`, `no_client_address`) |
 | `telltale_dnssec_retries_total` (DNS-011, ADR-201) | counter | `result` (`served`, `bogus`, `failed`) |
+| `telltale_dnssec_validations_capped_total` (NFR-004, OBS-001, ADR-325) | counter | |
 | `telltale_dnssec_questions_total`, `telltale_dnssec_question_seconds_total` (OBS-001, DNS-011, ADR-216) | counter | `type` (`question`, `ns`, `ds`, `dnskey`, `soa`, `other`) |
 | `telltale_dnssec_question_cache_total` (DNS-011, ADR-217) | counter | `type` (`ns`, `ds`, `dnskey`, `soa`), `result` (`hit`, `miss`) |
 | `telltale_dnssec_question_cache_entries`, `telltale_dnssec_question_cache_bytes` (NFR-001, ADR-217) | gauge | |
