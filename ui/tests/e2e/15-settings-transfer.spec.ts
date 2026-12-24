@@ -79,7 +79,7 @@ async function seed(page: Page) {
 async function unseed(page: Page) {
   const h = await csrf(page);
   // (`ex-only-*`, `ex-bump` and `ex-late` belong to single tests that make them themselves; the rule goes before its device.)
-  for (const path of ['rules/ex-rule', 'rules/ex-only-rule', 'clients/ex-tv', 'clients/ex-only-tv', 'clients/ex-bump', 'clients/ex-late', 'records/ex-nas.home.arpa', 'lists/ex-list', 'upstreams/ex-corp', 'upstreams/ex-local']) {
+  for (const path of ['rules/ex-rule', 'rules/ex-only-rule', 'clients/ex-tv', 'clients/ex-only-tv', 'clients/ex-bump', 'clients/ex-late', 'clients/ex-csv', 'records/ex-nas.home.arpa', 'lists/ex-list', 'upstreams/ex-corp', 'upstreams/ex-local']) {
     await page.request.delete(`/api/v1/${path}`, { headers: h });
   }
 }
@@ -335,6 +335,33 @@ test('api_014 import: a preview first, then one confirmed change, then nothing i
   await expect(card(page).getByTestId('import-result')).toContainText('Nothing to add');
   await expect(apply).toBeDisabled();
   await expect(card(page).getByTestId('import-done')).toHaveCount(0);
+});
+
+test('api_018 import: a CSV of devices is previewed with what would be stored, then added', async ({ page }) => {
+  await signIn(page);
+  await open(page);
+  const csvFile = { name: 'devices.CSV', mimeType: 'text/csv', buffer: Buffer.from('name,ip\nex-csv,192.168.9.77\n') };
+  await card(page).getByTestId('import-file').setInputFiles(csvFile);
+  const sent: URL[] = [];
+  page.on('request', (r) => {
+    if (r.url().includes('/api/v1/settings/import')) sent.push(new URL(r.url()));
+  });
+  await card(page).getByTestId('import-preview').click();
+  await expect(count(page, 'add')).toHaveText('1');
+  // What will be stored is on the page before anything is stored.
+  const rows = card(page).getByTestId('import-problems');
+  await expect(rows).toContainText('match: 192.168.9.77');
+  await expect(rows).toContainText('no group');
+  expect(await namesOf(page, 'clients')).not.toContain('ex-csv');
+
+  await card(page).getByTestId('import-apply').click();
+  await card(page).getByTestId('import-confirm-apply').click();
+  await expect(card(page).getByTestId('import-done')).toBeVisible();
+  expect(await namesOf(page, 'clients')).toContain('ex-csv');
+  // Both calls said it is a CSV; the apply sent back the preview's plan.
+  expect(sent.map((u) => u.searchParams.get('format'))).toEqual(['csv', 'csv']);
+  expect(sent[0]!.searchParams.get('planHash')).toBeNull();
+  expect(sent[1]!.searchParams.get('planHash')).toMatch(/^[0-9a-f]{64}$/);
 });
 
 test('api_014 import: Apply is only for a preview of exactly this file and these kinds', async ({ page }) => {

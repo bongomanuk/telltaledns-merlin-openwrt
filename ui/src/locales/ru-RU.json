@@ -3020,6 +3020,7 @@
     ["· group {group}","· группа {group}"]
   ],
   "settingsTransfer": [
+    ["A CSV of devices (name, IP or MAC address, group) can be chosen too: it only adds new devices.","Можно выбрать и CSV-файл устройств (имя, IP- или MAC-адрес, группа): он только добавляет новые устройства."],
     ["A config file defines it, so it travels with the config files.","Её задаёт файл конфигурации, поэтому она переносится вместе с файлами конфигурации."],
     ["Anomaly mutes","Приглушения аномалий"],
     ["Anomaly mutes name particular devices, so they are in the file only when ticked.","Приглушения аномалий называют конкретные устройства, поэтому попадают в файл только когда отмечены."],
@@ -3089,6 +3090,7 @@
     ["This can't be undone. TelltaleDNS has no undo for an import: to go back you would restore a backup, or change the entries one by one. The entries are added in one change.","Это нельзя отменить. В TelltaleDNS нет отмены импорта: чтобы вернуться, пришлось бы восстановить резервную копию или менять записи по одной. Записи добавляются одним изменением."],
     ["This cluster's configuration comes from Git, so nothing is imported here: change the Git repository.","Конфигурация этого кластера берётся из Git, поэтому здесь ничего не импортируется: измените репозиторий Git."],
     ["This file is not UTF-8 text, so it is not a settings file.","Этот файл не является текстом в UTF-8, поэтому это не файл настроек."],
+    ["This file is not UTF-8 text. Save it as CSV UTF-8 and choose it again.","Этот файл не является текстом в UTF-8. Сохраните его как CSV UTF-8 и выберите снова."],
     ["This file is {size}: a settings file is at most 2 MiB.","Размер файла — {size}: файл настроек не больше 2 МиБ."],
     ["This node was promoted from a replica: the entries it inherited from the cluster's earlier version are not in this file, and nothing names them. Export from a node that made them, or copy them by hand.","Этот узел повышен из реплики: записи, унаследованные от прежней версии кластера, в этом файле отсутствуют, и ничто их не называет. Экспортируйте с узла, который их создал, или скопируйте вручную."],
     ["This page could not read the header of the file. The file was saved; open it to see what was left out.","Эта страница не смогла прочитать заголовок файла. Файл сохранён; откройте его, чтобы увидеть, что не включено."],
@@ -3098,6 +3100,7 @@
     ["Upstream groups","Группы вышестоящих"],
     ["Upstreams","Вышестоящие серверы"],
     ["What","Что"],
+    ["What the CSV would add has changed since the preview. Preview the file again.","То, что добавил бы CSV-файл, изменилось после предварительного просмотра. Повторите предварительный просмотр файла."],
     ["What to export","Что экспортировать"],
     ["Where","Где"],
     ["Why","Причина"],

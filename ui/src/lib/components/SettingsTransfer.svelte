@@ -108,7 +108,7 @@
   let importKinds = $state(ticks());
   const kindsKey = $derived(KINDS.filter((k) => importKinds[k]).join(','));
   let gen = 0;
-  let file = $state.raw<{ label: string; text: string; gen: number } | null>(null);
+  let file = $state.raw<{ label: string; text: string; csv: boolean; gen: number } | null>(null);
   let fileError = $state('');
   let busy = $state(false);
   let importError = $state<unknown>(null);
@@ -166,11 +166,16 @@
       fileError = t('This file is {size}: a settings file is at most 2 MiB.', { size: bytes(f.size) });
       return;
     }
+    // REQ: API-018 (ADR-324) — a CSV of devices is told by its name, never by what is in it.
+    const csv = /\.(csv|tsv)$/i.test(f.name);
     try {
       const text = new TextDecoder('utf-8', { fatal: true }).decode(await f.arrayBuffer());
-      if (mine === gen) file = { label: `${f.name} (${bytes(f.size)})`, text, gen: mine };
+      if (mine === gen) file = { label: `${f.name} (${bytes(f.size)})`, text, csv, gen: mine };
     } catch {
-      if (mine === gen) fileError = t('This file is not UTF-8 text, so it is not a settings file.');
+      if (mine === gen)
+        fileError = csv
+          ? t('This file is not UTF-8 text. Save it as CSV UTF-8 and choose it again.')
+          : t('This file is not UTF-8 text, so it is not a settings file.');
     }
   }
 
@@ -184,7 +189,7 @@
     previewOf = null;
     const kinds = kindsKey;
     try {
-      previewOf = { gen: f.gen, kinds, result: await api.settingsImport(f.text, { kinds: kinds.split(',') }) };
+      previewOf = { gen: f.gen, kinds, result: await api.settingsImport(f.text, { kinds: kinds.split(','), csv: f.csv }) };
     } catch (e) {
       importError = e;
     } finally {
@@ -210,7 +215,12 @@
     busy = true;
     importError = null;
     try {
-      done = await api.settingsImport(f.text, { kinds: p.kinds.split(','), version: p.result.configVersion });
+      done = await api.settingsImport(f.text, {
+        kinds: p.kinds.split(','),
+        version: p.result.configVersion,
+        csv: f.csv,
+        planHash: p.result.planHash,
+      });
       previewOf = null;
       confirming = false;
       // The button that was pressed is gone: the answer takes the focus (not the page's body).
@@ -237,7 +247,10 @@
           ? t("This cluster's configuration comes from Git, so nothing is imported here: change the Git repository.")
           : t('Ask the primary instead: this node is a cluster replica.');
       case 412:
-        return t('The configuration changed since the preview. Preview the file again.');
+        // For a CSV it is also what the server saw of the addresses (`planHash`).
+        return file?.csv
+          ? t('What the CSV would add has changed since the preview. Preview the file again.')
+          : t('The configuration changed since the preview. Preview the file again.');
       case 413:
         return t('The file is too large for the server.');
       case 422:
@@ -408,10 +421,11 @@
     <h3 id="transfer-import">{t('Import')}</h3>
     <p class="muted small">
       {t('Choose a settings file made by an export. It is checked against this node first, and nothing is changed until you have read the preview and confirmed.')}
+      {t('A CSV of devices (name, IP or MAC address, group) can be chosen too: it only adds new devices.')}
     </p>
     <label class="field">
       {t('Settings file')}
-      <input type="file" accept=".toml,.txt,text/plain,application/toml" onchange={(e) => void choose(e.currentTarget)} data-testid="import-file" />
+      <input type="file" accept=".toml,.txt,.csv,.tsv,text/plain,application/toml,text/csv" onchange={(e) => void choose(e.currentTarget)} data-testid="import-file" />
     </label>
     {#if fileError}<p class="notice bad small" role="alert" data-testid="import-file-error">{fileError}</p>{/if}
     {#if file}

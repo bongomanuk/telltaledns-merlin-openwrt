@@ -218,10 +218,16 @@ export const api = {
     const name = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') ?? '')?.[1] ?? 'telltale-settings.toml';
     return { text: await res.text(), name };
   },
-  settingsImport: (text: string, o: { kinds: string[]; version?: number }) =>
+  // REQ: API-018 (ADR-324) — `csv` for a CSV of devices; an apply of one sends the preview's `planHash`.
+  settingsImport: (text: string, o: { kinds: string[]; version?: number; csv?: boolean; planHash?: string | null }) =>
     call<S['SettingsImport']>('POST', '/settings/import', {
       text,
-      query: { kinds: o.kinds.join(','), dryRun: o.version === undefined ? undefined : false },
+      query: {
+        kinds: o.kinds.join(','),
+        dryRun: o.version === undefined ? undefined : false,
+        format: o.csv ? 'csv' : undefined,
+        planHash: o.planHash || undefined,
+      },
       headers: o.version === undefined ? {} : { 'if-match': `"${o.version}"`, 'idempotency-key': newKey() },
     }),
   // REQ: OPS-004 — "Check now" (admin).

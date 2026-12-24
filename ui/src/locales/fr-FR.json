@@ -3127,6 +3127,7 @@
     ["· {n}/min","· {n}/min"]
   ],
   "settingsTransfer": [
+    ["A CSV of devices (name, IP or MAC address, group) can be chosen too: it only adds new devices.","Un fichier CSV d’appareils (nom, adresse IP ou MAC, groupe) peut aussi être choisi : il ne fait qu’ajouter de nouveaux appareils."],
     ["A config file defines it, so it travels with the config files.","Cette entrée est définie dans un fichier de configuration et est donc transférée avec les fichiers de configuration."],
     ["A config file defines this name and wins, so this entry has no effect. Remove it here; it is not carried over.","Un fichier de configuration définit ce nom et l’emporte : cette entrée est sans effet. Supprimez-la ici ; elle n’est pas reprise dans vos fichiers."],
     ["Anomaly mutes","Mises en sourdine des anomalies"],
@@ -3206,6 +3207,7 @@
     ["This can't be undone. TelltaleDNS has no undo for an import: to go back you would restore a backup, or change the entries one by one. The entries are added in one change.","Cette action est irréversible. TelltaleDNS ne permet pas d’annuler une importation. Pour revenir en arrière, restaurez une sauvegarde ou modifiez les entrées une par une. Les entrées sont ajoutées en une seule modification."],
     ["This cluster's configuration comes from Git, so nothing is imported here: change the Git repository.","La configuration de ce cluster provient de Git ; rien n’est donc importé ici : modifiez le dépôt Git."],
     ["This file is not UTF-8 text, so it is not a settings file.","Ce fichier n’est pas au format texte UTF-8. Il ne s’agit donc pas d’un fichier de paramètres."],
+    ["This file is not UTF-8 text. Save it as CSV UTF-8 and choose it again.","Ce fichier n’est pas au format texte UTF-8. Enregistrez-le en CSV UTF-8, puis choisissez-le à nouveau."],
     ["This file is {size}: a settings file is at most 2 MiB.","Ce fichier fait {size}. Un fichier de paramètres ne doit pas dépasser 2 MiB."],
     ["This node was promoted from a replica: the entries it inherited from the cluster's earlier version are not in this file, and nothing names them. Export from a node that made them, or copy them by hand.","Ce nœud a été promu du rôle de réplique à celui de primaire. Les entrées héritées d’une version antérieure du cluster ne figurent pas dans ce fichier et rien ne les identifie. Exportez-les depuis un nœud sur lequel elles ont été créées ou copiez-les manuellement."],
     ["This page could not read the header of the file. The file was saved; open it to see what was left out.","Cette page n’a pas pu lire l’en-tête du fichier. Le fichier a été enregistré ; ouvrez-le pour voir ce qui a été omis."],
@@ -3215,6 +3217,7 @@
     ["Upstream groups","Groupes de serveurs DNS amont"],
     ["Upstreams","Serveurs DNS amont"],
     ["What","Quoi"],
+    ["What the CSV would add has changed since the preview. Preview the file again.","Ce que le fichier CSV ajouterait a changé depuis l’aperçu. Relancez l’aperçu du fichier."],
     ["What to export","Éléments à exporter"],
     ["Where","Emplacement"],
     ["Why","Pourquoi"],
