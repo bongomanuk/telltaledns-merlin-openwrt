@@ -59,6 +59,18 @@ struct Net {
     groups: Vec<String>,
     /// Quick rules that name the device.
     rules: usize,
+    /// The device of this file that adds it; `None` for a network that is here already.
+    from: Option<usize>,
+}
+
+/// The most specific of `nets` that holds `addr`, of those shorter than `prefix` and not added by
+/// the file's device `me`; of networks that are as long, the first, as identification keeps it.
+fn most_specific(nets: &[Net], addr: IpAddr, prefix: u8, me: usize) -> Option<&Net> {
+    nets.iter()
+        .rev()
+        .filter(|n| n.from != Some(me))
+        .filter(|n| n.cidr.prefix < prefix && n.cidr.contains(addr))
+        .max_by_key(|n| n.cidr.prefix)
 }
 
 /// What is defined and in effect on this node.
@@ -161,6 +173,7 @@ impl Here {
                         name: known.name.clone(),
                         groups: known.groups.clone(),
                         rules,
+                        from: None,
                     });
                 }
             }
@@ -180,12 +193,44 @@ impl Here {
         self.owner.get(key).and_then(|&i| self.devices.get(i))
     }
 
-    /// The most specific network that holds `addr`, of those shorter than `prefix`.
-    fn around(&self, addr: IpAddr, prefix: u8) -> Option<&Net> {
-        self.nets
+    /// The networks the file's device `me` adds.
+    fn add_networks(&mut self, d: &Device, me: usize) {
+        for key in &d.keys {
+            if let MatchKey::Cidr(net) = key {
+                self.nets.push(Net {
+                    cidr: *net,
+                    name: d.name.clone(),
+                    groups: d.groups.clone(),
+                    rules: 0,
+                    from: Some(me),
+                });
+            }
+        }
+    }
+
+    /// Takes the networks of the file's device `me` out again; whether it had any.
+    fn drop_networks(&mut self, me: usize) -> bool {
+        let before = self.nets.len();
+        self.nets.retain(|n| n.from != Some(me));
+        self.nets.len() != before
+    }
+
+    /// A device whose queries a new entry could take away: one that has groups or quick rules, a
+    /// network device first (those of this file included, `grouped` being its other devices with
+    /// groups).
+    fn guarded<'a>(&'a self, me: usize, grouped: &[(usize, &'a str)]) -> Option<&'a str> {
+        let net = self
+            .nets
             .iter()
-            .filter(|n| n.cidr.prefix < prefix && n.cidr.contains(addr))
-            .max_by_key(|n| n.cidr.prefix)
+            .find(|n| n.from != Some(me) && (!n.groups.is_empty() || n.rules > 0));
+        net.map(|n| n.name.as_str())
+            .or_else(|| {
+                self.devices
+                    .iter()
+                    .find(|d| !d.groups.is_empty() || self.rules_naming(&d.name) > 0)
+                    .map(|d| d.name.as_str())
+            })
+            .or_else(|| grouped.iter().find(|(i, _)| *i != me).map(|(_, n)| *n))
     }
 
     /// The addresses this node sees for each of `macs` now, a router's only while `router_macs` is
@@ -246,13 +291,13 @@ impl Here {
 /// (`Err`), or a sentence for the preview.
 fn take_over(
     here: &Here,
-    d: &Device,
+    (me, d): (usize, &Device),
     addr: IpAddr,
     prefix: u8,
     nested: Option<Cidr>,
     what: &str,
 ) -> Result<Option<String>, String> {
-    let Some(around) = here.around(addr, prefix) else {
+    let Some(around) = most_specific(&here.nets, addr, prefix, me) else {
         return Ok(None);
     };
     if !around.groups.is_empty() && !here.same_groups(&d.groups, addr, nested, &around.groups) {
@@ -324,6 +369,7 @@ fn take_overs(
     d: &Device,
     mac_addresses: &HashMap<[u8; 6], Vec<IpAddr>>,
     file_ips: &HashMap<IpAddr, usize>,
+    grouped: &[(usize, &str)],
     me: usize,
 ) -> Result<Vec<String>, String> {
     for key in &d.keys {
@@ -336,11 +382,24 @@ fn take_overs(
         }
     }
     let mut notes = Vec::new();
+    // A quick rule's entry is read as a device's name before it is read as an address.
+    if matches!(
+        MatchKey::parse(&d.name),
+        Ok(MatchKey::Ip(_) | MatchKey::Cidr(_))
+    ) {
+        notes.push(match here.rules_naming(&d.name) {
+            0 => "this name reads as an address: a quick rule that lists it would mean this device"
+                .to_owned(),
+            n => format!(
+                "this name reads as an address that {n} quick rule(s) list: they would apply to this device instead"
+            ),
+        });
+    }
     for key in &d.keys {
         match key {
             MatchKey::Ip(ip) => {
                 let width = if ip.is_ipv4() { 32 } else { 128 };
-                notes.extend(take_over(here, d, *ip, width, None, &key_text(key))?);
+                notes.extend(take_over(here, (me, d), *ip, width, None, &key_text(key))?);
                 // REQ: FLT-006 — the MAC is matched before the address.
                 if let Some(other) = here
                     .mac_at(*ip)
@@ -355,7 +414,7 @@ fn take_overs(
             MatchKey::Cidr(net) => {
                 notes.extend(take_over(
                     here,
-                    d,
+                    (me, d),
                     net.addr,
                     net.prefix,
                     Some(*net),
@@ -381,18 +440,16 @@ fn take_overs(
                         ));
                     }
                     let width = if ip.is_ipv4() { 32 } else { 128 };
-                    notes.extend(take_over(here, d, ip, width, None, &ip.to_string())?);
+                    notes.extend(take_over(here, (me, d), ip, width, None, &ip.to_string())?);
                 }
-                if seen.is_empty()
-                    && let Some(net) = here
-                        .nets
-                        .iter()
-                        .find(|n| !n.groups.is_empty() || n.rules > 0)
+                // Seen over IPv6 only (a link-local entry, the IPv4 one aged out) says nothing of
+                // the addresses devices and networks are mostly named by.
+                if !seen.iter().any(|ip| ip.to_canonical().is_ipv4())
+                    && let Some(other) = here.guarded(me, grouped)
                 {
                     notes.push(format!(
-                        "`{}` is not seen now: in the network of `{}` (or another), it would take over from it",
-                        key_text(key),
-                        net.name
+                        "`{}` is not seen at an IPv4 address now: a MAC wins over an address or network, so it could take queries from `{other}` (or another)",
+                        key_text(key)
                     ));
                 }
             }
@@ -559,8 +616,9 @@ pub(super) fn plan(
         })
         .collect();
     let mac_addresses = here.addresses(src, &macs);
-    // Widest network first, devices without one last: what this file adds around a later entry
-    // counts like what is here.
+    // Every network this file adds counts for each other device of it, wherever it stands in the
+    // file: all of them are in place before any device is decided, and a device that is left out
+    // takes its own back. Widest network first, devices without one last.
     let widest = |i: usize| {
         read.devices
             .get(i)
@@ -577,33 +635,45 @@ pub(super) fn plan(
     };
     let mut order = new.clone();
     order.sort_by_key(|&i| widest(i));
+    let grouped: Vec<(usize, &str)> = new
+        .iter()
+        .filter_map(|&i| read.devices.get(i).map(|d| (i, d)))
+        .filter(|(_, d)| !d.groups.is_empty())
+        .map(|(i, d)| (i, d.name.as_str()))
+        .collect();
+    for &i in &order {
+        if let Some(d) = read.devices.get(i) {
+            here.add_networks(d, i);
+        }
+    }
     let mut notes: HashMap<usize, Vec<String>> = HashMap::new();
-    for i in order {
-        in_time()?;
-        let (Some(d), Some(e)) = (read.devices.get(i), entries.get_mut(i)) else {
-            continue;
-        };
-        match take_overs(&here, d, &mac_addresses, &file_ips, i) {
-            Ok(said) => {
-                let rows = rows_text(&d.rows);
-                notes.insert(
-                    i,
-                    said.into_iter().map(|s| format!("{rows}: {s}")).collect(),
-                );
-                for key in &d.keys {
-                    if let MatchKey::Cidr(net) = key {
-                        here.nets.push(Net {
-                            cidr: *net,
-                            name: d.name.clone(),
-                            groups: d.groups.clone(),
-                            rules: 0,
-                        });
-                    }
-                }
+    let mut left_out: HashSet<usize> = HashSet::new();
+    let mut again = true;
+    // Once more when a network was taken back: what was said of the others may have named it.
+    while std::mem::take(&mut again) {
+        for &i in &order {
+            in_time()?;
+            let (Some(d), Some(e)) = (read.devices.get(i), entries.get_mut(i)) else {
+                continue;
+            };
+            if left_out.contains(&i) {
+                continue;
             }
-            Err(why) => {
-                e.outcome = Outcome::Conflict;
-                e.reason = Some(format!("{}: {why}", rows_text(&d.rows)));
+            match take_overs(&here, d, &mac_addresses, &file_ips, &grouped, i) {
+                Ok(said) => {
+                    let rows = rows_text(&d.rows);
+                    notes.insert(
+                        i,
+                        said.into_iter().map(|s| format!("{rows}: {s}")).collect(),
+                    );
+                }
+                Err(why) => {
+                    e.outcome = Outcome::Conflict;
+                    e.reason = Some(format!("{}: {why}", rows_text(&d.rows)));
+                    notes.remove(&i);
+                    left_out.insert(i);
+                    again |= here.drop_networks(i);
+                }
             }
         }
     }
@@ -688,4 +758,26 @@ pub(super) fn plan(
     }
     plan.hash = Some(hash_of(&plan.rows));
     Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_018_csv_of_equally_long_networks_the_first_is_compared_as_identification_keeps_it() {
+        let net = |name: &str| Net {
+            cidr: Cidr {
+                addr: IpAddr::from([10, 7, 0, 0]),
+                prefix: 24,
+            },
+            name: name.to_owned(),
+            groups: Vec::new(),
+            rules: 0,
+            from: None,
+        };
+        let nets = [net("one"), net("two")];
+        let found = most_specific(&nets, IpAddr::from([10, 7, 0, 9]), 32, 0);
+        assert_eq!(found.map(|n| n.name.as_str()), Some("one"));
+    }
 }

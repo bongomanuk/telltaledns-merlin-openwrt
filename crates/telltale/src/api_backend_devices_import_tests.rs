@@ -403,7 +403,7 @@ async fn api_018_csv_a_new_entry_never_takes_a_device_out_of_its_networks_groups
     let e = entry(&out, "new");
     assert_eq!(e.outcome, "add");
     assert!(
-        said(e).contains("is not seen now") && said(e).contains("`kids-net`"),
+        said(e).contains("is not seen at an IPv4 address now") && said(e).contains("`kids-net`"),
         "{e:?}"
     );
     assert!(
@@ -702,5 +702,126 @@ async fn api_018_csv_five_hundred_devices_within_the_budget() {
     println!(
         "500 devices: preview {preview:?}, preview and apply {:?}",
         started.elapsed()
+    );
+}
+
+/// A device with a group and a quick rule, named by an address only (no network device).
+const BY_ADDRESS: &str = r#"
+[[group]]
+name = "kids"
+priority = 10
+
+[[client]]
+name = "tablet"
+match = ["192.168.0.30"]
+groups = ["kids"]
+
+[[rule]]
+id = "r1"
+action = "block"
+domain = "games.example"
+devices = ["tablet"]
+"#;
+
+const UNSEEN: &str = "is not seen at an IPv4 address now";
+
+#[tokio::test]
+async fn api_018_csv_an_unseen_mac_is_said_beside_any_device_with_groups_or_rules() {
+    let text = "name,mac\nx,aa:bb:cc:00:00:30\n";
+    let n = Node::standalone(BY_ADDRESS);
+    let out = n.csv(text).await;
+    let note = said(entry(&out, "x"));
+    assert!(note.contains(UNSEEN) && note.contains("`tablet`"), "{note}");
+    // A device this file gives a group counts too; with nobody to take from, nothing is said.
+    let n = Node::standalone("");
+    let out = n
+        .csv("name,ip,mac,group\nx,,aa:bb:cc:00:00:30,\nnew,10.1.0.1,,default\n")
+        .await;
+    assert!(said(entry(&out, "x")).contains("`new`"), "{out:#?}");
+    let out = n.csv(text).await;
+    assert!(!said(entry(&out, "x")).contains(UNSEEN), "{out:#?}");
+}
+
+#[tokio::test]
+async fn api_018_csv_a_mac_seen_over_ipv6_only_is_not_checked() {
+    let n = Node::standalone(OWN);
+    let text = "name,mac\nx,aa:bb:cc:00:00:30\n";
+    n.neighbors(&[("fe80::1234", mac(0x30))]);
+    let out = n.csv(text).await;
+    assert!(said(entry(&out, "x")).contains(UNSEEN), "{out:#?}");
+    n.neighbors(&[("fe80::1234", mac(0x30)), ("10.9.0.30", mac(0x30))]);
+    let out = n.csv(text).await;
+    assert!(!said(entry(&out, "x")).contains(UNSEEN), "{out:#?}");
+}
+
+#[tokio::test]
+async fn api_018_csv_a_network_the_file_adds_counts_for_a_device_with_a_wider_one() {
+    let n = Node::standalone(OWN);
+    let out = n
+        .csv("name,ip,group\nlab-net,10.7.0.0/24,kids\nother,10.7.0.5|172.16.0.0/16,\n")
+        .await;
+    let e = entry(&out, "other");
+    assert_eq!(e.outcome, "conflict", "{out:#?}");
+    assert!(reason(e).contains("network of `lab-net`"), "{e:?}");
+    assert_eq!(entry(&out, "lab-net").outcome, "add");
+    // A device's own network is not one it takes an address from.
+    let out = n.csv("name,ip\nself,10.8.0.0/24|10.8.0.5\n").await;
+    let e = entry(&out, "self");
+    assert_eq!(e.outcome, "add", "{e:?}");
+    assert!(!said(e).contains("from `self`"), "{e:?}");
+}
+
+#[tokio::test]
+async fn api_018_csv_a_network_that_is_left_out_is_not_named_to_the_others() {
+    let n = Node::standalone(OWN);
+    // `early` has the wider network, so it is decided before `gone`, which is left out: its
+    // second address is taken.
+    let out = n
+        .csv("name,ip\nearly,10.7.0.5|172.20.0.0/16\ngone,10.7.0.0/24|192.168.0.5\n")
+        .await;
+    assert_eq!(entry(&out, "gone").outcome, "conflict", "{out:#?}");
+    let e = entry(&out, "early");
+    assert_eq!(e.outcome, "add", "{out:#?}");
+    assert!(!said(e).contains("`gone`"), "{e:?}");
+}
+
+#[tokio::test]
+async fn api_018_csv_a_name_that_reads_as_an_address_is_said() {
+    let own = format!(
+        "{OWN}\n[[rule]]\nid = \"r2\"\naction = \"block\"\ndomain = \"x.example\"\ndevices = [\"10.6.0.50\"]\n"
+    );
+    let n = Node::standalone(&own);
+    let out = n
+        .csv("name,ip\n10.6.0.50,10.6.0.99\n10.6.0.60,10.6.0.60\nplain,10.6.0.61\n")
+        .await;
+    assert!(
+        said(entry(&out, "10.6.0.50")).contains("that 1 quick rule(s) list"),
+        "{out:#?}"
+    );
+    assert!(
+        said(entry(&out, "10.6.0.60")).contains("reads as an address"),
+        "{out:#?}"
+    );
+    assert!(
+        !said(entry(&out, "plain")).contains("reads as an address"),
+        "{out:#?}"
+    );
+}
+
+#[tokio::test]
+async fn api_018_csv_why_a_device_is_left_out_is_not_cut() {
+    let n = Node::standalone(OWN);
+    n.store(
+        "client",
+        "a-device-with-a-rather-long-name-in-the-hall-cupboard",
+        &json!({"name": "a-device-with-a-rather-long-name-in-the-hall-cupboard", "match": ["10.1.0.1"], "groups": ["kids", "Lab"]}),
+    );
+    let out = n
+        .csv("name,ip,group,kind\na-device-with-a-rather-long-name-in-the-hall-cupboard,2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff,default,printer\n")
+        .await;
+    let why = reason(&out.entries[0]);
+    assert!(
+        why.chars().count() > 160 && why.ends_with("its kind differs"),
+        "{why}"
     );
 }

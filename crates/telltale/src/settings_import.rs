@@ -67,6 +67,9 @@ pub(crate) const BUDGET: Duration = Duration::from_secs(20);
 
 /// The longest text of a name or a reason in an answer.
 const SHOWN: usize = 160;
+/// REQ: API-018 (ADR-324) — a CSV's preview is what a person decides on: why a device is left out
+/// and what a new one would change are not cut at [`SHOWN`].
+const SHOWN_CSV: usize = 2000;
 
 /// `text` as it is shown in an answer: control characters and the characters that reorder or hide
 /// the text around them (the rule shared by every name that is shown or kept,
@@ -74,12 +77,17 @@ const SHOWN: usize = 160;
 /// long text is cut. A name in the file is the author's, so nothing of it reaches an answer, an
 /// audit entry or a terminal as it is.
 pub(crate) fn shown(text: &str) -> String {
+    shown_to(text, SHOWN)
+}
+
+/// [`shown`] with `max` characters before the cut.
+fn shown_to(text: &str, max: usize) -> String {
     let mut out: String = text
         .chars()
-        .take(SHOWN)
+        .take(max)
         .map(|c| if hides_text_shown(c) { '?' } else { c })
         .collect();
-    if text.chars().count() > SHOWN {
+    if text.chars().count() > max {
         out.push('~');
     }
     out
@@ -184,15 +192,16 @@ impl Entry {
         }
     }
 
-    fn model(&self) -> SettingsImportEntry {
+    /// `long`: where its reason and warnings are cut.
+    fn model(&self, long: usize) -> SettingsImportEntry {
         SettingsImportEntry {
             kind: self.kind.name().to_owned(),
             name: shown(&self.name),
             outcome: self.outcome.name().to_owned(),
             origin: self.origin.map(|o| o.name().to_owned()),
-            reason: self.reason.as_deref().map(shown),
+            reason: self.reason.as_deref().map(|r| shown_to(r, long)),
             fields: self.fields.iter().map(|f| shown(f)).collect(),
-            warnings: self.warnings.iter().map(|w| shown(w)).collect(),
+            warnings: self.warnings.iter().map(|w| shown_to(w, long)).collect(),
         }
     }
 }
@@ -1330,7 +1339,11 @@ fn answer(
         from: shown(&plan.from),
         kinds: plan.kinds.iter().map(|k| k.name().to_owned()).collect(),
         summary,
-        entries: plan.entries.iter().map(Entry::model).collect(),
+        entries: plan
+            .entries
+            .iter()
+            .map(|e| e.model(if csv { SHOWN_CSV } else { SHOWN }))
+            .collect(),
         impact,
         recent_queries: plan.recent_queries,
         warnings: plan.warnings.iter().map(|w| shown(w)).collect(),
