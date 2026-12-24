@@ -4925,12 +4925,16 @@ pub struct SettingsDiff {
     pub truncated: bool,
 }
 
-/// REQ: API-014 (ADR-268) — what `POST /api/v1/settings/import` asks the backend for. Not part of
+/// REQ: API-014 (ADR-268), API-018 (ADR-324) — what `POST /api/v1/settings/import` asks the backend for. Not part of
 /// the API's JSON: the route takes the file as `text/plain` and the rest from the query and headers.
 #[derive(Debug, Clone, Default)]
 pub struct SettingsImportRequest {
-    /// The settings file, as sent (at most 2 MiB).
+    /// The settings file, as sent (at most 2 MiB); with `csv`, a CSV of devices.
     pub text: String,
+    /// REQ: API-018 — the body is a CSV of devices (`format=csv`), not a settings file.
+    pub csv: bool,
+    /// REQ: API-018 — for an apply of a CSV: the preview's `planHash`.
+    pub plan_hash: Option<String>,
     /// The kinds to read from the file (empty: every kind but `anomaly_mute`).
     pub kinds: Vec<String>,
     /// False for a dry run (nothing is stored); true only for a confirmed apply.
@@ -4950,7 +4954,8 @@ pub struct SettingsImportEntry {
     /// `rule` or `anomaly_mute`.
     pub kind: String,
     /// The entry's name as the file writes it, with control characters and invisible or
-    /// reordering characters shown as `?`.
+    /// reordering characters shown as `?`. For a CSV, a device whose name cannot be used is
+    /// `row N`, and the rows with no name are one entry that says how many there are.
     pub name: String,
     /// `add` (it would be, or was, added), `unchanged` (the same entry is stored here already),
     /// `conflict` (an entry of this name exists and is not the same: nothing is replaced),
@@ -4971,6 +4976,7 @@ pub struct SettingsImportEntry {
     pub fields: Vec<String>,
     /// Warnings about this entry: a reference to something only a config file defines, or a
     /// credential in the file for an entry that is stored here (it is not compared and not imported).
+    /// For a CSV, an `add` entry also says here what will be stored: its match keys, groups and kind.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -5013,4 +5019,8 @@ pub struct SettingsImport {
     /// imported entries permanent there (the concatenation of what each entry would give).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_in_git: Option<String>,
+    /// REQ: API-018 (ADR-324) — for a CSV: what an apply would store, as one value. Send it as
+    /// `planHash` with the apply, which is refused (`412`) if it would now store anything else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_hash: Option<String>,
 }

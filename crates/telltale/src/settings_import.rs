@@ -29,6 +29,9 @@
 //! it, and the real database is not touched. An apply then stores every planned row in ONE
 //! transaction with ONE version bump, under the same lock a change through the API takes, and
 //! reloads once. Nothing is stored on a preview, or when any entry is refused.
+//!
+//! REQ: API-018 (ADR-324; GitHub issue #235) — a CSV of devices goes the same way, with its own
+//! reading and classification ([`devices_import`]) and the same planner, scratch copy and apply.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -46,11 +49,15 @@ use telltale_config::{Config, FilterList, Upstream};
 use telltale_store::state::State;
 
 use super::{
-    Sources, WriteBase, kind_name, norm, plan_client, plan_managed, provenance, write_base,
+    Sources, WriteBase, kind_name, norm, plan_client_as, plan_managed, provenance, write_base,
 };
 use crate::managed::{Entries, Ovr, is_plugin_url};
 use crate::routers::pushed::hides_text_shown;
 use crate::settings_file::{self, Kind, SettingsFile};
+
+// REQ: API-018 (ADR-324) — what a CSV of devices becomes: the same kind of plan.
+#[path = "devices_import.rs"]
+mod devices_import;
 
 /// The most entries (names) one import takes: more is a `422` that says to split the file.
 pub(crate) const MAX_ENTRIES: usize = 500;
@@ -222,6 +229,9 @@ pub(crate) struct Plan {
     format: u32,
     from: String,
     kinds: Vec<Kind>,
+    /// REQ: API-018 (ADR-324) — for a CSV: a hash of what an apply would store.
+    /// `planHash`: only a CSV has one.
+    hash: Option<String>,
 }
 
 impl Plan {
@@ -988,14 +998,18 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
+    /// One row written to the scratch copy, so that what is planned next sees it.
+    fn put(&self, kind: &str, name: &str, body: &str) -> Result<(), Problem> {
+        self.scratch
+            .put_managed(kind, name, body, None, None, self.now, self.by)
+            .map(|_| ())
+            .map_err(|e| Problem::internal(e.to_string()))
+    }
+
     /// Plans one new entry on the scratch copy, with the planner of its kind, and writes its rows
     /// there so the next entry sees them.
     fn plan(&self, c: &Cand) -> Result<Planned, Problem> {
-        let put = |kind: &str, name: &str, body: &str| {
-            self.scratch
-                .put_managed(kind, name, body, None, None, self.now, self.by)
-                .map_err(|e| Problem::internal(e.to_string()))
-        };
+        let put = |kind: &str, name: &str, body: &str| self.put(kind, name, body);
         if let Some(kind) = managed_kind(c.kind) {
             let w = ManagedWrite {
                 kind,
@@ -1038,26 +1052,37 @@ impl Run<'_> {
             groups: texts_of(&c.body["groups"]),
             kind: c.body["kind"].as_str().map(str::to_owned),
         };
+        self.plan_device(input, false)
+    }
+
+    /// Plans one new device as [`Self::plan`] does; `keep_no_groups` as in [`plan_client_as`].
+    fn plan_device(&self, input: ClientInput, keep_no_groups: bool) -> Result<Planned, Problem> {
+        let name = input.name.clone().unwrap_or_default();
         let w = ClientWrite {
-            name: c.name.clone(),
+            name,
             input: Some(input),
             dry_run: true,
             expect: None,
             by: self.by.to_owned(),
             simulate: None,
         };
-        let plan = plan_client(self.src, &self.scratch, &w)?;
+        let plan = plan_client_as(self.src, &self.scratch, &w, keep_no_groups)?;
         let after = plan
             .after
             .ok_or_else(|| Problem::internal("the planner stored nothing for a new device"))?;
         let body = serde_json::to_string(&after).map_err(|e| Problem::internal(e.to_string()))?;
-        put(crate::managed::CLIENT, after.name.as_str(), &body)?;
-        let block = json!({
+        self.put(crate::managed::CLIENT, after.name.as_str(), &body)?;
+        let mut block = json!({
             "name": after.name.as_str(),
             "match": texts(&after.match_keys),
-            "groups": texts(&after.groups),
             "kind": after.kind.map(|k| k.as_str().to_owned()),
         });
+        // REQ: API-018 (ADR-324) — no `groups` line for a device that has none (ADR-050).
+        if let Some(o) = block.as_object_mut()
+            && !after.groups.is_empty()
+        {
+            o.insert("groups".to_owned(), json!(texts(&after.groups)));
+        }
         Ok(Planned {
             rows: vec![(
                 crate::managed::CLIENT.to_owned(),
@@ -1129,6 +1154,7 @@ pub(crate) fn plan(
             .into_iter()
             .filter(|k| kinds.contains(k))
             .collect(),
+        hash: None,
     };
     for c in candidates(file, kinds, signed_now) {
         if started.elapsed() > budget {
@@ -1257,8 +1283,31 @@ fn answer(
         .map(|(k, n)| format!("{n} {k}"))
         .collect::<Vec<_>>()
         .join(", ");
+    // REQ: API-018 (ADR-324) — only a CSV has a plan hash.
+    let csv = plan.hash.is_some();
     let impact = if adds == 0 {
         "Nothing to add: nothing is stored.".to_owned()
+    } else if csv {
+        format!(
+            "{} {adds} device{} in one change{}. An import can't be undone through the API{}. {} queries in the last two hours (at least) came from their addresses.",
+            if applied || saved {
+                "Added"
+            } else {
+                "Would add"
+            },
+            if adds == 1 { "" } else { "s" },
+            if applied || saved {
+                ""
+            } else {
+                ", or none if the configuration or what was seen changes first"
+            },
+            if applied || saved {
+                ": restore a backup, or change the devices one by one"
+            } else {
+                ": run `telltale backup create` first"
+            },
+            plan.recent_queries
+        )
     } else if applied || saved {
         format!(
             "Added {adds} entr{} ({kinds_text}) in one change. An import can't be undone through the API: restore a backup, or change the entries one by one. {} queries in the last two hours (at least) are for names an added local name, forwarded domain or quick rule covers.",
@@ -1286,6 +1335,7 @@ fn answer(
         recent_queries: plan.recent_queries,
         warnings: plan.warnings.iter().map(|w| shown(w)).collect(),
         keep_in_git,
+        plan_hash: plan.hash.clone(),
     }
 }
 
@@ -1332,6 +1382,59 @@ fn keep_in_git(plan: &Plan) -> String {
     parts.join("\n")
 }
 
+/// The plan of a settings file, read for `kinds`, or with `csv` of a CSV of devices (ADR-324).
+#[allow(clippy::too_many_arguments)] // [`plan`]'s, and which of the two the text is
+fn plan_text(
+    src: &Sources,
+    state: &State,
+    text: &str,
+    csv: bool,
+    kinds: &[Kind],
+    by: &str,
+    now: u64,
+    budget: Duration,
+) -> Result<Plan, Problem> {
+    if csv {
+        // REQ: API-018 (ADR-324) — a CSV holds devices only. The page sends its default kinds.
+        if !kinds.contains(&Kind::Client) {
+            return Err(Problem::invalid(
+                "a CSV holds devices only: leave `kinds` out, or include `client`",
+            ));
+        }
+        return devices_import::plan(src, state, text, by, now, budget);
+    }
+    let file = settings_file::parse(text).map_err(|e| Problem::invalid(shown(&e)))?;
+    // REQ: API-014, OPS-005 (ADR-313) — a file that lists what differs from a config file is for
+    // pasting into one, never an import.
+    settings_file::refuse_differing(&file).map_err(Problem::invalid)?;
+    plan(src, state, &file, kinds, by, now, budget)
+}
+
+/// Refuses an apply when what it would store is not what the preview was made of: another
+/// configuration version, or (for a CSV, `seen` being the `planHash` sent back) other rows.
+fn check_preview(
+    plan: &Plan,
+    expect: Option<u64>,
+    apply: bool,
+    seen: Option<&str>,
+) -> Result<(), Problem> {
+    if let Some(v) = expect
+        && v != plan.version
+    {
+        return Err(super::version_conflict(plan.version));
+    }
+    // REQ: API-018 (ADR-324) — an apply stores what the preview showed and nothing else. The
+    // version says nothing about the MAC table, which a CSV is classified against.
+    if apply && plan.hash.is_some() && seen != plan.hash.as_deref() {
+        return Err(Problem::new(
+            Code::VersionConflict,
+            "the CSV would now store something else than the preview showed (an address was seen differently, or it is another file): nothing was stored",
+        )
+        .hint("Preview the CSV again and apply with that preview's `planHash`."));
+    }
+    Ok(())
+}
+
 /// `POST /api/v1/settings/import`'s work, on this node.
 ///
 /// The file is read, and the entries planned, on a blocking thread, outside the configuration lock:
@@ -1354,21 +1457,14 @@ pub(crate) async fn run(
         .hint("Fix the config files and restart, then import."));
     }
     let kinds = settings_file::select(&req.kinds).map_err(Problem::invalid)?;
+    let csv = req.csv;
     let (plan, apply, expect, by, git) = {
         let (src, state, by) = (Arc::clone(&src), Arc::clone(&state), req.by.clone());
-        let (text, expect, apply) = (req.text, req.expect, req.apply);
+        let (text, expect, apply, seen) = (req.text, req.expect, req.apply, req.plan_hash);
         let gitops = src.config.load().cluster.config_source.as_str() == "gitops";
         tokio::task::spawn_blocking(move || {
-            let file = settings_file::parse(&text).map_err(|e| Problem::invalid(shown(&e)))?;
-            // REQ: API-014, OPS-005 (ADR-313) — a file that lists what differs from a config file is
-            // for pasting into one, never an import.
-            settings_file::refuse_differing(&file).map_err(Problem::invalid)?;
-            let plan = self::plan(&src, &state, &file, &kinds, &by, now, budget)?;
-            if let Some(v) = expect
-                && v != plan.version
-            {
-                return Err(super::version_conflict(plan.version));
-            }
+            let plan = plan_text(&src, &state, &text, csv, &kinds, &by, now, budget)?;
+            check_preview(&plan, expect, apply, seen.as_deref())?;
             let git = (gitops && apply).then(|| keep_in_git(&plan));
             Ok::<_, Problem>((plan, apply, expect, by, git))
         })
@@ -1402,7 +1498,11 @@ pub(crate) async fn run(
                 named.join("; ")
             ),
         )
-        .hint("Preview the file (the default), fix or remove the refused entries, or read fewer kinds (`kinds`)."));
+        .hint(if csv {
+            "Preview the CSV (the default), then fix or remove the rows of the refused devices."
+        } else {
+            "Preview the file (the default), fix or remove the refused entries, or read fewer kinds (`kinds`)."
+        }));
     }
     if plan.rows.is_empty() {
         return Ok(answer(&plan, false, false, false, plan.version, None));

@@ -6751,11 +6751,25 @@ fn unused_device_impact(
 /// cluster version may be edited, renamed, or deleted via `state.db` overrides/tombstones. Names
 /// are unique, and the base plus every stored entry with this change must validate. While the
 /// files couldn't be read at start-up (ADR-179), the running configuration stands in for them.
-#[allow(clippy::too_many_lines)] // handles both file-owned and inherited device rules
 fn plan_client(
     src: &Sources,
     state: &telltale_store::state::State,
     w: &ClientWrite,
+) -> Result<ClientPlan, Problem> {
+    plan_client_as(src, state, w, false)
+}
+
+/// [`plan_client`]. `keep_no_groups`: a device given no group is stored with none and keeps its
+/// network's group (ADR-050), as a `[[client]]` of a config file does; else it is given `default`,
+/// which is what `PUT /api/v1/clients/{name}` documents.
+///
+/// REQ: API-018 (ADR-324) — only the import of a CSV of devices asks for that.
+#[allow(clippy::too_many_lines)] // handles both file-owned and inherited device rules
+fn plan_client_as(
+    src: &Sources,
+    state: &telltale_store::state::State,
+    w: &ClientWrite,
+    keep_no_groups: bool,
 ) -> Result<ClientPlan, Problem> {
     let rows = state
         .managed(crate::managed::CLIENT)
@@ -6844,7 +6858,7 @@ fn plan_client(
                     format!("there is already a device named `{name}`"),
                 ));
             }
-            let groups = if input.groups.is_empty() {
+            let groups = if input.groups.is_empty() && !keep_no_groups {
                 vec!["default".to_owned()]
             } else {
                 input.groups.clone()

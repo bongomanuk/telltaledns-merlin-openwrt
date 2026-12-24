@@ -1823,6 +1823,243 @@ fn api_014_ctl_import_settings_says_it_cannot_be_undone_before_it_applies() {
     assert!(said < applied, "the warning comes first");
 }
 
+// ---- import-devices (API-018, ADR-324)
+
+fn devices_args(extra: &[&str]) -> settings::ImportDevicesArgs {
+    use clap::Parser as _;
+    #[derive(clap::Parser, Debug)]
+    struct Cli {
+        #[command(subcommand)]
+        cmd: CtlCommand,
+    }
+    let mut argv = vec!["ctl", "import-devices"];
+    argv.extend_from_slice(extra);
+    match Cli::try_parse_from(argv).unwrap().cmd {
+        CtlCommand::ImportDevices(a) => a,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A standard input that must not be read.
+struct Unread;
+
+impl std::io::Read for Unread {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        panic!("standard input was read")
+    }
+}
+
+/// REQ: API-018 (ADR-324) — the command previews by default, `--apply` adds in one change with what
+/// the preview showed, a refused device is a failure, and a question is only for a person.
+#[tokio::test]
+async fn api_018_ctl_import_devices_previews_then_applies() {
+    use settings::Gate;
+    let (base, token, auth, dir) = settings_node(&[], "write").await;
+    let api = Api {
+        client: client(None).unwrap(),
+        base: base.clone(),
+        token: token.clone(),
+        reason: None,
+    };
+    let file = dir.path().join("devices.csv");
+    std::fs::write(&file, "name,ip\ntv,10.0.0.9\nnas,10.0.0.10\n").unwrap();
+    let path = file.to_str().unwrap();
+    let stored = || auth.state().managed("client").unwrap().len();
+
+    let said = run(
+        &base,
+        None,
+        &token,
+        CtlCommand::ImportDevices(devices_args(&[path])),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        said.contains("add client tv") && said.contains("\n    match: 10.0.0.9"),
+        "{said}"
+    );
+    assert!(said.contains("Nothing was changed"), "{said}");
+    assert_eq!(stored(), 0);
+
+    let apply = devices_args(&[path, "--apply"]);
+    let (v, render) = settings::import_devices_with(&api, &apply, Gate::Ask, || false, Unread)
+        .await
+        .unwrap();
+    assert_eq!(v["declined"], true, "{v}");
+    assert!(render.unwrap()(&v).contains("nothing was changed"));
+    assert_eq!(stored(), 0);
+
+    let (v, _) = settings::import_devices_with(&api, &apply, Gate::Ask, || true, Unread)
+        .await
+        .unwrap();
+    assert_eq!(v["applied"], true, "{v}");
+    assert_eq!(stored(), 2);
+    assert_eq!(auth.state().config_version().unwrap(), 1, "one change");
+
+    // Nothing left to add: not asked, not an error.
+    let (v, _) = settings::import_devices_with(&api, &apply, Gate::Ask, || panic!("asked"), Unread)
+        .await
+        .unwrap();
+    assert_eq!(v["summary"]["add"], 0, "{v}");
+
+    std::fs::write(&file, "name,ip,group\nx,10.0.0.11,nope\n").unwrap();
+    for extra in [&[path][..], &[path, "--apply", "--yes"][..]] {
+        let e =
+            settings::import_devices_with(&api, &devices_args(extra), Gate::Go, || true, Unread)
+                .await
+                .err()
+                .unwrap();
+        assert!(
+            e.contains("there is no group `nope`") && e.contains("Nothing was imported"),
+            "{e}"
+        );
+    }
+    assert_eq!(stored(), 2);
+}
+
+/// REQ: API-018 (ADR-324, review condition) — `-` reads standard input; `--apply` with it needs
+/// `--yes`, and is refused before anything is read.
+#[tokio::test]
+async fn api_018_ctl_import_devices_from_standard_input_needs_yes_to_apply() {
+    use settings::Gate;
+    let (base, token, auth, _dir) = settings_node(&[], "write").await;
+    let api = Api {
+        client: client(None).unwrap(),
+        base,
+        token,
+        reason: None,
+    };
+    let stored = || auth.state().managed("client").unwrap().len();
+    let e = settings::import_devices_with(
+        &api,
+        &devices_args(&["-", "--apply"]),
+        Gate::Go,
+        || true,
+        Unread,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(e.contains("--yes"), "{e}");
+    let csv = &b"name,ip\ntv,10.0.0.9\n"[..];
+    let (v, _) = settings::import_devices_with(&api, &devices_args(&["-"]), Gate::Go, || true, csv)
+        .await
+        .unwrap();
+    assert_eq!(
+        (v["summary"]["add"].as_u64(), stored()),
+        (Some(1), 0),
+        "{v}"
+    );
+    let (v, _) = settings::import_devices_with(
+        &api,
+        &devices_args(&["-", "--apply", "--yes"]),
+        Gate::Go,
+        || true,
+        csv,
+    )
+    .await
+    .unwrap();
+    assert_eq!(v["applied"], true, "{v}");
+    assert_eq!(stored(), 1);
+}
+
+/// REQ: API-018 (ADR-324) — the file and standard input are read at most 256 KiB and as UTF-8; a
+/// hostile name can't drive the terminal; a viewer's token is refused.
+#[tokio::test]
+async fn api_018_ctl_import_devices_reads_little_and_prints_safely() {
+    use settings::Gate;
+    let (base, token, _auth, dir) = settings_node(&[], "write").await;
+    let api = Api {
+        client: client(None).unwrap(),
+        base: base.clone(),
+        token,
+        reason: None,
+    };
+    let go = |args: settings::ImportDevicesArgs, stdin: Vec<u8>| {
+        let api = &api;
+        async move {
+            settings::import_devices_with(api, &args, Gate::Go, || true, &stdin[..])
+                .await
+                .map(|(v, render)| render.map_or_else(String::new, |r| r(&v)))
+        }
+    };
+    let big = vec![b'x'; telltale_config::devices_csv::MAX_BYTES + 1];
+    let e = go(devices_args(&["-"]), big.clone()).await.unwrap_err();
+    assert!(e.contains("more than the"), "{e}");
+    let file = dir.path().join("big.csv");
+    std::fs::write(&file, &big).unwrap();
+    let e = go(devices_args(&[file.to_str().unwrap()]), Vec::new())
+        .await
+        .unwrap_err();
+    assert!(e.contains("a CSV of devices holds at most"), "{e}");
+    let e = go(devices_args(&["-"]), b"name,ip\n\xff,10.0.0.1\n".to_vec())
+        .await
+        .unwrap_err();
+    assert!(e.contains("CSV UTF-8"), "{e}");
+
+    let hostile = "name,ip,\u{1b}[31mx\n\"a\u{1b}[2J\u{202e}\",10.0.0.1,\n\"b\",\u{1b}]0;t,\n";
+    let said = match go(devices_args(&["-"]), hostile.as_bytes().to_vec()).await {
+        Ok(s) | Err(s) => s,
+    };
+    assert!(said.contains("refused"), "{said}");
+    assert!(
+        !said.chars().any(|c| c != '\n' && drives_a_terminal(c)),
+        "{said:?}"
+    );
+
+    let (base, token, auth, dir) = settings_node(&[], "read").await;
+    let file = dir.path().join("devices.csv");
+    std::fs::write(&file, "name,ip\ntv,10.0.0.9\n").unwrap();
+    let cmd = CtlCommand::ImportDevices(devices_args(&[file.to_str().unwrap()]));
+    let e = run(&base, None, &token, cmd, false).await.unwrap_err();
+    assert!(e.contains("403"), "{e}");
+    assert_eq!(auth.state().config_version().unwrap(), 0);
+}
+
+/// REQ: API-018 (ADR-324) — a node older than the command reads only settings files: the command
+/// says so and applies nothing.
+#[tokio::test]
+async fn api_018_ctl_import_devices_says_when_the_node_is_older() {
+    use settings::Gate;
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let seen = Arc::clone(&calls);
+    let app = axum::Router::new().route(
+        "/api/v1/settings/import",
+        axum::routing::post(move || {
+            let seen = Arc::clone(&seen);
+            async move {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (
+                    http::StatusCode::BAD_REQUEST,
+                    r#"{"detail":"not a TOML file"}"#,
+                )
+            }
+        }),
+    );
+    let addr = crate::http::serve("127.0.0.1:0".parse().unwrap(), app, std::future::pending())
+        .await
+        .unwrap();
+    let api = Api {
+        client: client(None).unwrap(),
+        base: format!("http://{addr}"),
+        token: "t".into(),
+        reason: None,
+    };
+    let e = settings::import_devices_with(
+        &api,
+        &devices_args(&["-"]),
+        Gate::Go,
+        || true,
+        &b"name,ip\ntv,10.0.0.9\n"[..],
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(e.contains("older"), "{e}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 fn diff_args(extra: &[&str]) -> settings::ConfigDiffArgs {
     use clap::Parser as _;
     #[derive(clap::Parser, Debug)]

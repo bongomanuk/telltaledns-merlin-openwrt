@@ -3259,7 +3259,7 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Import the settings from a settings file (a preview first; one change to apply it).
+         * Import the settings from a settings file, or devices from a CSV (a preview first; one change to apply it).
          * @description The body is a settings file (the answer of `GET /api/v1/settings/export`, `text/plain` or
          *     `application/toml`, at most 2 MiB). By default this only checks it and answers what an import
          *     would do (`dryRun: true`): for each entry of the kinds read (`kinds`) `add` (it is new here),
@@ -3282,6 +3282,16 @@ export interface paths {
          *     configuration source is Git the answer carries `keepInGit`. One import is checked at a time on a
          *     node (`503` with `Retry-After` for another). `Idempotency-Key` is honoured for an import. Audited
          *     as `settings.import` with the counts and the names, never the file.
+         *
+         *     **Devices from a CSV** (`format=csv`, the body at most 256 KiB of UTF-8): a header row with a
+         *     `name` column (or `hostname`, `device`) and at least one of `ip` (IP or CIDR), `mac` and `match`
+         *     (any match key, `id:<client-id>` too), and optionally `group` and `kind`; comma, semicolon or
+         *     tab; several values in a cell are separated by `|` or `;`; other columns are ignored and named
+         *     in a warning. Rows of one name are one device. It only adds: an existing device is `unchanged`
+         *     or `conflict`, as is one whose address another device holds or would lose its groups to. A
+         *     missing group is `refused`, so nothing is stored. A device with no group keeps its network's
+         *     group. Each `add` entry's `warnings` say what will be stored. An apply needs `If-Match` AND the
+         *     preview's `planHash`. The check of MAC addresses uses only what this node sees at that moment.
          */
         post: operations["settings_import"];
         delete?: never;
@@ -10532,6 +10542,11 @@ export interface components {
             /** @description The kinds read from the file. */
             kinds: string[];
             /**
+             * @description REQ: API-018 (ADR-324) — for a CSV: what an apply would store, as one value. Send it as
+             *     `planHash` with the apply, which is refused (`412`) if it would now store anything else.
+             */
+            planHash?: string | null;
+            /**
              * Format: int64
              * @description Queries in the last two hours for the names an added record, forwarded domain or quick rule
              *     covers (a lower bound).
@@ -10563,7 +10578,8 @@ export interface components {
             kind: string;
             /**
              * @description The entry's name as the file writes it, with control characters and invisible or
-             *     reordering characters shown as `?`.
+             *     reordering characters shown as `?`. For a CSV, a device whose name cannot be used is
+             *     `row N`, and the rows with no name are one entry that says how many there are.
              */
             name: string;
             /**
@@ -10585,6 +10601,7 @@ export interface components {
             /**
              * @description Warnings about this entry: a reference to something only a config file defines, or a
              *     credential in the file for an entry that is stored here (it is not compared and not imported).
+             *     For a CSV, an `add` entry also says here what will be stored: its match keys, groups and kind.
              */
             warnings?: string[];
         };
@@ -20206,12 +20223,22 @@ export interface operations {
                  *     `anomaly_mute` (mutes are about particular devices and are imported only when named).
                  */
                 kinds?: string;
+                /**
+                 * @description What the body is: `toml` (the default: a settings file) or `csv` (devices, one per row; then
+                 *     `kinds` is left out or includes `client`).
+                 */
+                format?: string;
+                /**
+                 * @description For `format=csv` with `dryRun=false`: the `planHash` of the preview. Nothing is stored
+                 *     (`412`) if the apply would store anything the preview did not show.
+                 */
+                planHash?: string;
             };
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** @description A settings file (`GET /api/v1/settings/export`), at most 2 MiB. */
+        /** @description A settings file (`GET /api/v1/settings/export`), at most 2 MiB; with `format=csv`, a CSV of devices, at most 256 KiB. */
         requestBody: {
             content: {
                 "text/plain": string;
@@ -20227,7 +20254,7 @@ export interface operations {
                     "application/json": components["schemas"]["SettingsImport"];
                 };
             };
-            /** @description The file is not a settings file, is over 2 MiB, or is a newer format than this node reads; an unknown kind; or an apply without `If-Match` (`invalid_parameter`). */
+            /** @description The file is not a settings file, is over 2 MiB, or is a newer format than this node reads; an unknown kind or `format`; an apply without `If-Match`; or a CSV that can't be read (header, quoting, size) or applied without `planHash` (`invalid_parameter`). */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -20254,7 +20281,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The configuration changed since the preview (`version_conflict`): preview again. */
+            /** @description The configuration changed since the preview, or a CSV apply would store something else than the preview showed (`version_conflict`): preview again. */
             412: {
                 headers: {
                     [name: string]: unknown;
@@ -20263,7 +20290,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description An entry cannot be imported (`invalid_config`; the detail names the entries and why: nothing was stored), or the file has more than 500 entries or names an entry twice. */
+            /** @description An entry cannot be imported (`invalid_config`; the detail names the entries and why: nothing was stored), or the file has more than 500 entries or names an entry twice; a CSV with over 2,000 rows, 500 devices or 64 columns. */
             422: {
                 headers: {
                     [name: string]: unknown;

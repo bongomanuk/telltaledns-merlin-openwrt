@@ -650,8 +650,13 @@ differing = true
         &self,
         req: crate::model::SettingsImportRequest,
     ) -> BoxFuture<Result<crate::model::SettingsImport, Problem>> {
+        let csv = if req.csv {
+            format!(" csv plan={}", req.plan_hash.as_deref().unwrap_or("-"))
+        } else {
+            String::new()
+        };
         self.seen.lock().unwrap().push(format!(
-            "settings_import apply={} expect={:?} kinds={} by={}",
+            "settings_import apply={} expect={:?} kinds={} by={}{csv}",
             req.apply,
             req.expect,
             req.kinds.join("|"),
@@ -704,6 +709,7 @@ differing = true
                 recent_queries: 0,
                 warnings: Vec::new(),
                 keep_in_git: None,
+                plan_hash: None,
             })
         })
     }
@@ -10880,4 +10886,100 @@ async fn obs_049_agents_need_the_mutes_scope_to_relearn() {
         .unwrap();
     assert_eq!(audit.len(), 1);
     assert!(audit[0].actor.starts_with("agent:muter"), "{audit:?}");
+}
+
+/// REQ: API-018 (ADR-324) — `format` is `toml` (the default) or `csv`; `planHash` goes to the
+/// backend only with a CSV, a CSV apply needs it, and a text body that isn't UTF-8 says how to save
+/// a CSV.
+#[tokio::test]
+async fn api_018_import_format_and_plan_hash() {
+    let (app, fake) = app();
+    let h = [("if-match", "7")];
+    for (query, why) in [
+        ("format=xml", "`toml` or `csv`"),
+        ("format=CSV", "`toml` or `csv`"),
+        ("format=csv&dryRun=false", "planHash"),
+        ("format=csv&dryRun=false&planHash=", "planHash"),
+    ] {
+        let (s, _, body) = import_post(&app, query, &app.bearer, "x", &h).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert!(body.contains(why), "{query}: {body}");
+    }
+    let long = format!("format=csv&planHash={}", "a".repeat(129));
+    let (s, _, body) = import_post(&app, &long, &app.bearer, "x", &h).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(import_calls(&fake), Vec::<String>::new());
+
+    for (query, tail) in [
+        ("format=toml&planHash=abc", ""),
+        ("format=csv", " csv plan=-"),
+        ("format=csv&planHash=abc", " csv plan=abc"),
+        ("format=csv&dryRun=false&planHash=abc", " csv plan=abc"),
+    ] {
+        let (s, _, body) = import_post(&app, query, &app.bearer, "x", &h).await;
+        assert_eq!(s, StatusCode::OK, "{query}: {body}");
+        let last = import_calls(&fake).pop().unwrap_or_default();
+        assert_eq!(
+            last.contains(" csv plan="),
+            query.starts_with("format=csv"),
+            "{query}: {last}"
+        );
+        if query.starts_with("format=csv") {
+            assert!(last.ends_with(tail), "{query}: {last}");
+        }
+    }
+
+    let req = Request::post("/api/v1/settings/import?format=csv")
+        .header("authorization", format!("Bearer {}", app.bearer))
+        .body(Body::from(vec![b'n', 0xff]))
+        .unwrap();
+    let (s, _, body) = send(&app, req).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains("CSV UTF-8"), "{body}");
+}
+
+/// REQ: API-018, AGT-004 (ADR-324) — the route's gates hold for a CSV: a viewer and an agent with
+/// every scope never reach the backend; an apply is audited with `"input": "csv"`; the same
+/// Idempotency-Key for another preview's plan is another request.
+#[tokio::test]
+async fn api_018_import_csv_keeps_the_gates_and_is_audited() {
+    let (app, fake) = app();
+    let viewer = user_bearer(&app, "vic", auth::Role::Viewer, "read");
+    let agent = agent_token(
+        &app,
+        "a-everything",
+        &["config:read", "config:write:clients", "cluster:admin"],
+    )
+    .await;
+    for token in [&viewer, &agent] {
+        for query in ["format=csv", "format=csv&dryRun=false&planHash=abc"] {
+            let (s, _, body) = import_post(
+                &app,
+                query,
+                token,
+                "x",
+                &[("if-match", "7"), ("x-telltale-reason", "a CSV import")],
+            )
+            .await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{query}: {body}");
+        }
+    }
+    assert_eq!(import_calls(&fake), Vec::<String>::new());
+
+    let h = [("if-match", "7"), ("idempotency-key", "csv-key-1")];
+    let apply = "format=csv&dryRun=false&planHash=abc";
+    let (s, _, body) = import_post(&app, apply, &app.bearer, "the CSV", &h).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    for other in ["format=csv&dryRun=false&planHash=def", "dryRun=false"] {
+        let (s, _, body) = import_post(&app, other, &app.bearer, "the CSV", &h).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{other}: {body}");
+    }
+    assert_eq!(import_calls(&fake).len(), 1);
+    let rows = app
+        .auth
+        .state()
+        .audit_page(None, 10, Some("settings.import"), None)
+        .unwrap();
+    let d: serde_json::Value = serde_json::from_str(&rows[0].detail).unwrap();
+    assert_eq!(d["input"], "csv", "{d}");
 }
