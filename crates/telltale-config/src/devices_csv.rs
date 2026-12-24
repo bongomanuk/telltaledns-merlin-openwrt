@@ -281,18 +281,21 @@ fn records(text: &str, delimiter: char, line: usize, max: usize) -> Result<Vec<R
     Ok(out)
 }
 
-/// The header onwards, and the line it is on: blank lines, lines of delimiters only and lines that
-/// start with `#` are skipped BEFORE the header only (after it, a `#` is data like any other).
-fn from_header(text: &str) -> (&str, usize) {
+/// The header onwards, the line it is on, and whether a `#` line was skipped on the way: blank
+/// lines, lines of delimiters only and lines that start with `#` are skipped BEFORE the header only
+/// (after it, a `#` is data like any other).
+fn from_header(text: &str) -> (&str, usize, bool) {
     let mut rest = text;
     let mut line = 1;
+    let mut commented = false;
     loop {
         let end = rest.find(['\r', '\n']);
         let first = end.map_or(rest, |e| &rest[..e]);
-        let skip = first.trim_start().starts_with('#')
-            || first.chars().all(|c| matches!(c, ' ' | '\t' | ',' | ';'));
+        let comment = first.trim_start().starts_with('#');
+        let skip = comment || first.chars().all(|c| matches!(c, ' ' | '\t' | ',' | ';'));
+        commented |= comment;
         let Some(e) = end.filter(|_| skip) else {
-            return (rest, line);
+            return (rest, line, commented);
         };
         let step = if rest[e..].starts_with("\r\n") { 2 } else { 1 };
         rest = &rest[e + step..];
@@ -816,11 +819,19 @@ pub fn parse(text: &str, rules: &Rules<'_>) -> Result<Devices, CsvError> {
         )));
     }
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let (body, line) = from_header(text);
+    let (body, line, commented) = from_header(text);
+    // A header such as `#,name,ip` (an index column) is skipped as a comment: the message about the
+    // header that was then not found says so.
+    let header_error = |e: CsvError| match e {
+        CsvError::Unreadable(why) if commented && why == NEEDS => CsvError::Unreadable(format!(
+            "{why} (lines that start with `#` above it are skipped)"
+        )),
+        other => other,
+    };
     let delimiter = delimiter_of(body)?;
     let mut all = records(body, delimiter, line, MAX_ROWS + 1)?.into_iter();
     let Some(header) = all.next() else {
-        return Err(CsvError::Unreadable(NEEDS.to_owned()));
+        return Err(header_error(CsvError::Unreadable(NEEDS.to_owned())));
     };
     let width = header.cells.len();
     if width > MAX_COLUMNS {
@@ -828,7 +839,7 @@ pub fn parse(text: &str, rules: &Rules<'_>) -> Result<Devices, CsvError> {
             "the CSV has {width} columns; at most {MAX_COLUMNS}"
         )));
     }
-    let cols = columns(&header.cells)?;
+    let cols = columns(&header.cells).map_err(header_error)?;
     let mut out = Devices {
         ignored: cols.ignored.clone(),
         ..Devices::default()

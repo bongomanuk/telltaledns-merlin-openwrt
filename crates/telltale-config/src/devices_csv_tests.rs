@@ -126,6 +126,21 @@ fn api_018_csv_comments_are_skipped_before_the_header_only() {
 }
 
 #[test]
+fn api_018_csv_a_header_skipped_as_a_comment_is_said() {
+    // An index column named `#` makes the header row read as a comment.
+    for text in ["#,name,ip\n1,x,10.6.0.1\n", "#,name,ip\n"] {
+        let why = unreadable(text);
+        assert!(
+            why.contains("needs a header row") && why.contains("`#` above it are skipped"),
+            "{why}"
+        );
+        assert!(why.chars().count() <= 160, "{why}");
+    }
+    // Without such a line the message says nothing of it.
+    assert!(!unreadable("host,ip\nx,10.6.0.1\n").contains('#'));
+}
+
+#[test]
 fn api_018_csv_columns_aliases_and_what_is_ignored() {
     let out = ok(
         "Host Name,IP Address,MAC_Address,gruop,Type,Address\nx,10.0.0.1,aa:bb:cc:00:00:01,kids,printer,12 Main St\n",
