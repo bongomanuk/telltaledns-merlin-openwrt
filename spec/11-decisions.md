@@ -7376,7 +7376,7 @@ The expected amd64 image is about 16.56 MiB: over the old cap. No image was buil
 
 REQ: NFR-001, OPS-001, OBS-050, OBS-051.
 
-## ADR-324 — Devices can be added from a CSV: add-only, on the settings import's route, and a row without a group stores none (Proposed)
+## ADR-324 — Devices can be added from a CSV: add-only, on the settings import's route, and a row without a group stores none (Accepted)
 
 **Context:** API-018, API-014, FLT-005, FLT-006, ADR-050, ADR-183, ADR-268. GitHub issue #235 asks to add many devices, with names and groups, from a list. The settings import (ADR-268) already has a preview, one atomic apply, a version check, an audit entry and the refusals of a replica, a GitOps cluster, a pinned cluster and an agent. A CSV differs from a settings file: its rows come from other software, one device may take several rows, many rows have no group, and identification matches a client ID, then a MAC address, before an IP address or a network (ADR-183), so a new device can change what another one's queries count as.
 
@@ -7400,7 +7400,7 @@ REQ: NFR-001, OPS-001, OBS-050, OBS-051.
 - No new dependency and nothing on the query path. The parser is in `telltale-config`, with a fuzz target.
 - What depends on the MAC table is what one node sees at one moment. A conflict it would report today may not be seen tomorrow, or by another node.
 
-## ADR-325 — A validation's work and time are bounded (Proposed)
+## ADR-325 — A validation's work and time are bounded (Accepted)
 
 **Context:** DNS-011, NFR-004. A validation has a deadline of two query budgets. The number of questions one validation asks should have a limit of its own too.
 
