@@ -7375,3 +7375,19 @@ The expected amd64 image is about 16.56 MiB: over the old cap. No image was buil
 - *Supersedes in part ADR-307 (Accepted):* its number. ADR-307's text stays as it was.
 
 REQ: NFR-001, OPS-001, OBS-050, OBS-051.
+
+## ADR-326 — The core web UI budget rises from 434 KiB to 440 KiB (Accepted)
+
+**Status:** Accepted (the owner, 2026-12-24).
+
+**Context:** with the changes of ADR-318, ADR-320 and ADR-321 together, the core UI measures 434.4 KiB gzipped (444,867 B), 451 B over the 434 KiB budget. Each had been measured apart.
+
+**Decision (the owner):** the budget is **440 KiB**, so that the next features have room. The language files' budgets (ADR-189) and the image cap (ADR-322) do not change.
+
+**Alternatives:**
+- **436 KiB:** fits what is built with 1.6 KiB to spare; not taken, as it leaves little for what comes next.
+- **Leave a view or the relearn form out of the UI:** not taken.
+
+**Consequences:** about 5.6 KiB is free. The budget remains a gate: a build over it fails. It does not change the image cap, which the UI also counts against.
+
+REQ: NFR-001, API-012.
