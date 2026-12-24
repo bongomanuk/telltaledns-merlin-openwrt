@@ -79,7 +79,7 @@ async function seed(page: Page) {
 async function unseed(page: Page) {
   const h = await csrf(page);
   // (`ex-only-*`, `ex-bump` and `ex-late` belong to single tests that make them themselves; the rule goes before its device.)
-  for (const path of ['rules/ex-rule', 'rules/ex-only-rule', 'clients/ex-tv', 'clients/ex-only-tv', 'clients/ex-bump', 'clients/ex-late', 'clients/ex-csv', 'records/ex-nas.home.arpa', 'lists/ex-list', 'upstreams/ex-corp', 'upstreams/ex-local']) {
+  for (const path of ['rules/ex-rule', 'rules/ex-only-rule', 'clients/ex-tv', 'clients/ex-only-tv', 'clients/ex-bump', 'clients/ex-late', 'clients/ex-csv', 'clients/ex-held', 'records/ex-nas.home.arpa', 'lists/ex-list', 'upstreams/ex-corp', 'upstreams/ex-local']) {
     await page.request.delete(`/api/v1/${path}`, { headers: h });
   }
 }
@@ -362,6 +362,34 @@ test('api_018 import: a CSV of devices is previewed with what would be stored, t
   expect(sent.map((u) => u.searchParams.get('format'))).toEqual(['csv', 'csv']);
   expect(sent[0]!.searchParams.get('planHash')).toBeNull();
   expect(sent[1]!.searchParams.get('planHash')).toMatch(/^[0-9a-f]{64}$/);
+});
+
+test('api_018 import: every row of a long CSV is drawn, what is not added first', async ({ page }) => {
+  await signIn(page);
+  await open(page);
+  const held = await page.request.put('/api/v1/clients/ex-held', { headers: await csrf(page), data: { match: ['198.51.100.200'], groups: ['default'] } });
+  expect(held.status(), await held.text()).toBe(200);
+  // 150 devices to add, then one with a note (a MAC this node does not see) and one that conflicts.
+  const rows = Array.from({ length: 150 }, (_, i) => `ex-long-${i},198.51.100.${i + 1}`);
+  const csv = ['name,ip,mac', ...rows.map((r) => `${r},`), 'ex-unseen,,aa:bb:cc:00:00:99', 'ex-taken,198.51.100.200,'].join('\n');
+  // The number a CSV's preview gives is of queries from the addresses: the settings file's sentence is not for it.
+  await page.route('**/api/v1/settings/import*', async (route) => {
+    const answer = await route.fetch();
+    await route.fulfill({ response: answer, json: { ...(await answer.json()), recentQueries: 7 } });
+  });
+  await card(page).getByTestId('import-file').setInputFiles({ name: 'long.csv', mimeType: 'text/csv', buffer: Buffer.from(csv) });
+  await card(page).getByTestId('import-preview').click();
+  await expect(count(page, 'add')).toHaveText('151');
+  await expect(count(page, 'conflict')).toHaveText('1');
+  const drawn = card(page).getByTestId('import-problems').locator('tbody tr');
+  await expect(drawn).toHaveCount(152);
+  await expect(drawn.nth(0)).toContainText('ex-taken');
+  await expect(drawn.nth(0)).toContainText('already identifies `ex-held`');
+  await expect(drawn.nth(1)).toContainText('is not seen at an IPv4 address now');
+  await expect(drawn.nth(151)).toContainText('match: 198.51.100.150');
+  await expect(card(page).getByTestId('import-result')).not.toContainText('are not shown');
+  await expect(card(page).getByTestId('import-result')).not.toContainText('in the last two hours');
+  await expect(card(page).getByTestId('import-apply')).toBeEnabled();
 });
 
 test('api_014 import: Apply is only for a preview of exactly this file and these kinds', async ({ page }) => {

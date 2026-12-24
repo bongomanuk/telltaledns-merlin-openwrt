@@ -141,6 +141,14 @@
   });
   /** What needs a look: everything that is not added or already here, and anything with a warning of its own. */
   const problems = $derived(entries.filter((e) => (e.outcome !== 'add' && e.outcome !== 'unchanged') || (e.warnings?.length ?? 0) > 0));
+  /** REQ: API-018 (ADR-324) — a note about a CSV's row, not one of the lines that say what would be stored. */
+  const NOTE = /^rows? \d/;
+  /** What stops a device or changes something first. */
+  const rank = (e: S['SettingsImportEntry']) =>
+    e.outcome === 'refused' ? 0 : e.outcome === 'conflict' ? 1 : e.outcome !== 'add' ? 2 : e.warnings?.some((w) => NOTE.test(w)) ? 3 : 4;
+  // A CSV's preview draws every row (at most 501: the server takes 500 devices), in that order: nothing that an apply would
+  // change, and no reason a device is left out, is behind a cut.
+  const listed = $derived(file?.csv ? [...problems].sort((a, b) => rank(a) - rank(b)) : problems.slice(0, LIST_MAX));
   /** The names of the entries that are added, per kind. */
   const addedBy = (list: S['SettingsImportEntry'][]) => {
     const by = new Map<string, string[]>();
@@ -486,7 +494,7 @@
             <table class="compact" data-testid="import-problems">
               <thead><tr><th>{t('Kind')}</th><th>{t('Name')}</th><th>{t('What')}</th><th>{t('Why')}</th></tr></thead>
               <tbody>
-                {#each problems.slice(0, LIST_MAX) as e, i (i)}
+                {#each listed as e, i (i)}
                   <tr>
                     <td>{kindName(e.kind)}</td>
                     <td class="name mono" translate="no">{e.name}</td>
@@ -507,7 +515,7 @@
               </tbody>
             </table>
           </div>
-          {#if problems.length > LIST_MAX}<p class="muted small">{t('{n} more are not shown.', { n: num(problems.length - LIST_MAX) })}</p>{/if}
+          {#if problems.length > listed.length}<p class="muted small">{t('{n} more are not shown.', { n: num(problems.length - listed.length) })}</p>{/if}
           {#if (summary.needs_value ?? 0) > 0}
             <p class="muted small">
               {t('Needs a value: a credential was taken out of the entry when the file was written, so the entry is not created. Make it in the web UI, or put the value back in the file (a query value in an address, a header value, or the login of a proxy or list address) and preview again.')}
@@ -533,7 +541,8 @@
           <p class="notice warn small">{t('Nothing is stored while an entry is refused: fix the file, or leave those kinds out, and preview again.')}</p>
         {:else if toAdd === 0}
           <p class="notice small">{t('Nothing to add: everything in the file is here already, or cannot be created from it.')}</p>
-        {:else if (result.recentQueries ?? 0) > 0}
+        {:else if !file?.csv && (result.recentQueries ?? 0) > 0}
+          <!-- For a CSV the number counts queries from the devices' addresses, which this sentence does not say. -->
           <p class="muted small">
             {t('At least {n} queries in the last two hours are for names an added local name, forwarded domain or quick rule covers.', { n: num(result.recentQueries ?? 0) })}
           </p>
