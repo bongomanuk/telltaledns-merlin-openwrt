@@ -451,7 +451,10 @@ async fn api_018_csv_a_network_without_explicit_groups_warns_and_one_that_differ
         .csv("name,ip\na,10.4.0.1\nb,10.5.0.1\nc,192.168.2.9\nd,192.168.3.9\ne,192.168.0.0/22\n")
         .await;
     assert_eq!(entry(&out, "a").outcome, "add");
-    assert!(said(entry(&out, "a")).contains("from `plain`"));
+    assert!(
+        said(entry(&out, "a")).contains("from `plain`: its name stops applying there"),
+        "{out:#?}"
+    );
     // Made in the UI with `default`, and `default` is what the new one gets there.
     assert_eq!(entry(&out, "b").outcome, "add");
     // In the iot network the new one would be `iot`, not `default`.

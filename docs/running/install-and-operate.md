@@ -402,7 +402,7 @@ telltale ctl import-devices - --apply --yes < devices.csv        # from standard
 ```
 The question, `--yes`, the token (an operator's or an administrator's; **no agent token**) and the refusals of a replica, a Git-managed cluster and a pinned cluster are those of [a settings file](#importing-settings). Through the API it is `POST /api/v1/settings/import?format=csv` with the CSV as the body. A preview answers with `configVersion` and a `planHash`; an apply sends them back (`dryRun=false&planHash=...` with `If-Match`), and stores what the preview showed or nothing (`412`: preview again).
 
-**In the web UI**, an administrator chooses the CSV in **Settings → Backup & restore → Import**, as a settings file: a name ending in `.csv` or `.tsv` is read as a CSV. The preview lists every device, those that are left out or carry a note first, and each new one with what would be stored; **Import** makes the one change.
+**In the web UI**, an administrator chooses the CSV in **Settings → Backup & restore → Import**, as a settings file: a name ending in `.csv` or `.tsv` is read as a CSV. The preview lists each device it would add (with what would be stored) or leave out, those that are left out or carry a note first; devices that are here already and unchanged are only counted. **Import** makes the one change.
 
 **The file.**
 - UTF-8 (in a spreadsheet, save as "CSV UTF-8"), at most 256 KiB, 2,000 rows and 500 devices. Comma, semicolon or tab, as the header line uses. A cell may be wrapped in double quotes, with a quote inside written twice. Messages count lines, so the header is row 1.

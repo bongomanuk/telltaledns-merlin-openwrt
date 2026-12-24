@@ -115,6 +115,21 @@ fn keys_of(c: &ClientConfig) -> Vec<MatchKey> {
         .collect()
 }
 
+/// The networks of `keys` that queries are matched against, in their one spelling: what another
+/// entry can take an address from.
+fn matched_networks<'a>(keys: impl IntoIterator<Item = &'a str>) -> Vec<Cidr> {
+    keys.into_iter()
+        .filter_map(|k| MatchKey::parse(k).ok())
+        .filter(|k| {
+            !matches!(k, MatchKey::Cidr(n) if n.addr.is_ipv6() && n.addr.to_canonical().is_ipv4())
+        })
+        .filter_map(|k| match normalized(k) {
+            MatchKey::Cidr(net) => Some(net),
+            _ => None,
+        })
+        .collect()
+}
+
 impl Here {
     fn new(src: &Sources, wb: &WriteBase, stored: &crate::managed::Entries) -> Self {
         let cfg = in_effect(wb, stored);
@@ -166,16 +181,16 @@ impl Here {
             here.by_name.entry(fold_name(&known.name)).or_insert(at);
             for key in &known.keys {
                 here.owner.entry(key.clone()).or_insert(at);
-                if let MatchKey::Cidr(net) = key {
-                    let rules = here.rules_naming(&known.name);
-                    here.nets.push(Net {
-                        cidr: *net,
-                        name: known.name.clone(),
-                        groups: known.groups.clone(),
-                        rules,
-                        from: None,
-                    });
-                }
+            }
+            for cidr in matched_networks(c.match_keys.iter().map(|k| &**k)) {
+                let rules = here.rules_naming(&known.name);
+                here.nets.push(Net {
+                    cidr,
+                    name: known.name.clone(),
+                    groups: known.groups.clone(),
+                    rules,
+                    from: None,
+                });
             }
             here.devices.push(known);
         }
@@ -306,13 +321,13 @@ fn take_over(
             around.name
         ));
     }
-    let rules = match around.rules {
-        0 => String::new(),
-        1 => ", 1 quick rule".to_owned(),
-        n => format!(", {n} quick rules"),
+    let stops = match around.rules {
+        0 => "its name stops".to_owned(),
+        1 => "its name, 1 quick rule stop".to_owned(),
+        n => format!("its name, {n} quick rules stop"),
     };
     Ok(Some(format!(
-        "takes `{what}` from `{}`: its name{rules} stop applying there",
+        "takes `{what}` from `{}`: {stops} applying there",
         around.name
     )))
 }
@@ -763,6 +778,18 @@ pub(super) fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_018_csv_only_a_network_queries_are_matched_against_is_taken_from() {
+        let nets = matched_networks([
+            "::ffff:10.7.0.0/120",
+            "10.8.0.0/24",
+            "fd00::/64",
+            "10.9.0.1",
+        ]);
+        let shown: Vec<String> = nets.iter().map(ToString::to_string).collect();
+        assert_eq!(shown, ["10.8.0.0/24", "fd00::/64"]);
+    }
 
     #[test]
     fn api_018_csv_of_equally_long_networks_the_first_is_compared_as_identification_keeps_it() {
