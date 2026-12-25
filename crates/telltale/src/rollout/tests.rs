@@ -292,3 +292,34 @@ fn clu_013_the_diff_between_two_versions() {
     );
     assert_eq!(json_diff(&a, &a), Vec::<serde_json::Value>::new());
 }
+
+// REQ: CLU-005, CLU-013 (ADR-317) — trimming the history keeps the newest version that went to
+// every node, however many pins and canaries came after it.
+#[test]
+fn clu_005_the_history_keeps_the_newest_version_that_went_to_all() {
+    let entry = |seq: u64, outcome: &str| VersionEntry {
+        epoch: 1,
+        seq,
+        outcome: outcome.to_owned(),
+        ..VersionEntry::default()
+    };
+    let history = |all: &[(u64, &str)], keep: usize| {
+        let mut v = Versions {
+            entries: all.iter().map(|(s, o)| entry(*s, o)).collect(),
+        };
+        v.trim(keep);
+        v.entries.iter().map(|e| e.seq).collect::<Vec<_>>()
+    };
+    let pinned = outcome::PINNED_TO;
+    let held = [
+        (1, outcome::STABLE),
+        (2, outcome::PROMOTED),
+        (3, pinned),
+        (4, outcome::CANARY),
+        (5, pinned),
+    ];
+    assert_eq!(history(&held, 2), [2, 4, 5]);
+    assert_eq!(history(&held, 4), [2, 3, 4, 5], "already inside");
+    assert_eq!(history(&held, 9), [1, 2, 3, 4, 5]);
+    assert_eq!(history(&[(1, pinned), (2, pinned)], 1), [2], "none to keep");
+}

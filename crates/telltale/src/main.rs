@@ -82,6 +82,7 @@ mod technitium;
 mod test_log;
 mod tls_policy;
 mod traces;
+mod traffic;
 mod updates;
 mod upstream_checks;
 mod vqlog;

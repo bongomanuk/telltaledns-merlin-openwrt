@@ -67,7 +67,7 @@ fn shared_of(store: &BlobStore, b: &telltale_cluster::sync::BlobRef) -> Option<s
 /// The shared configuration this primary would publish without the pin.
 fn unpinned_shared(src: &Sources) -> Option<serde_json::Value> {
     let file = crate::server::load_files_quiet(&src.config_files)?;
-    Some(shared_part(&crate::replication::unpinned(&file)))
+    Some(crate::replication::unpinned_shared(&file))
 }
 
 /// The shared configuration in effect on this node now.

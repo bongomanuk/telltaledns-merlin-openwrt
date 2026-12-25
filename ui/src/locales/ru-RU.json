@@ -150,6 +150,8 @@
     ["Only machine-generated-looking","Только похожие на сгенерированные"],
     ["Queries","Запросы"],
     ["Regular phone-home","Регулярная связь с сервисом"],
+    ["Relearn this device…","Переучить это устройство…"],
+    ["Relearning {name}. Findings already listed stay.","Переобучение: {name}. Уже показанные находки останутся."],
     ["Remove","Удалить"],
     ["Remove mute","Снять приглушение"],
     ["Remove {name}","Удалить {name}"],
@@ -2296,6 +2298,25 @@
     ["{address} is one pod of <bdi>{workload}</bdi>, and a pod's address changes whenever it restarts.","{address} — один из подов <bdi>{workload}</bdi>, а адрес пода меняется при каждом перезапуске."],
     ["{address} is your device “<bdi>{device}</bdi>”.","{address} — ваше устройство «<bdi>{device}</bdi>»."]
   ],
+  "relearnForm": [
+    ["<b>{name}</b>: all its addresses.","<b>{name}</b>: все его адреса."],
+    ["All addresses of the device","Все адреса устройства"],
+    ["Cancel","Отмена"],
+    ["For a device whose steady traffic has changed for good: it is learned again from what it does next. Findings already listed stay.","Для устройства, чей постоянный трафик изменился надолго: он изучается заново по тому, что будет дальше. Уже показанные находки останутся."],
+    ["Many more queries than usual","Значительно больше запросов, чем обычно"],
+    ["Many new domains","Много новых доменов"],
+    ["Only do this if you know why the traffic changed: if the device has been compromised, that becomes its usual too.","Делайте это, только если знаете, почему изменился трафик: если устройство взломано, это тоже станет для него обычным."],
+    ["Only this address","Только этот адрес"],
+    ["Phone-home, chatty loop, failed-lookup, sweep and generated-name detection keep watching.","Обнаружение регулярных обращений, частых повторов, неудачных запросов, перебора адресов и сгенерированных имён продолжает работать."],
+    ["Relearn","Переучить"],
+    ["Relearn while it is at work: after an idle first day it is reported again. So is a job that runs only now and then; mute that.","Переучивайте, пока оно работает: после первых суток простоя о нём сообщат снова. О редком задании тоже: приглушите его."],
+    ["Saving…","Сохранение…"],
+    ["This finding saw {observed}; the usual value was {usual}.","В этой находке замечено {observed}; обычное значение было {usual}."],
+    ["Unusual traffic to one domain","Необычный трафик к одному домену"],
+    ["While it learns, these findings can't be raised for this device:","Пока идёт обучение, такие находки для этого устройства не появляются:"],
+    [["about {n} day","about {n} days"],{"one":"около {n} дня","few":"около {n} дней","many":"около {n} дней","other":"около {n} дня"}],
+    [["about {n} hour","about {n} hours"],{"one":"около {n} часа","few":"около {n} часов","many":"около {n} часов","other":"около {n} часа"}]
+  ],
   "rhythmStrip": [
     ["1 h","1 ч"],
     ["1 min","1 мин"],
@@ -2999,6 +3020,7 @@
     ["· group {group}","· группа {group}"]
   ],
   "settingsTransfer": [
+    ["A CSV of devices (name, IP or MAC address, group) can be chosen too: it only adds new devices.","Можно выбрать и CSV-файл устройств (имя, IP- или MAC-адрес, группа): он только добавляет новые устройства."],
     ["A config file defines it, so it travels with the config files.","Её задаёт файл конфигурации, поэтому она переносится вместе с файлами конфигурации."],
     ["Anomaly mutes","Приглушения аномалий"],
     ["Anomaly mutes name particular devices, so they are in the file only when ticked.","Приглушения аномалий называют конкретные устройства, поэтому попадают в файл только когда отмечены."],
@@ -3068,6 +3090,7 @@
     ["This can't be undone. TelltaleDNS has no undo for an import: to go back you would restore a backup, or change the entries one by one. The entries are added in one change.","Это нельзя отменить. В TelltaleDNS нет отмены импорта: чтобы вернуться, пришлось бы восстановить резервную копию или менять записи по одной. Записи добавляются одним изменением."],
     ["This cluster's configuration comes from Git, so nothing is imported here: change the Git repository.","Конфигурация этого кластера берётся из Git, поэтому здесь ничего не импортируется: измените репозиторий Git."],
     ["This file is not UTF-8 text, so it is not a settings file.","Этот файл не является текстом в UTF-8, поэтому это не файл настроек."],
+    ["This file is not UTF-8 text. Save it as CSV UTF-8 and choose it again.","Этот файл не является текстом в UTF-8. Сохраните его как CSV UTF-8 и выберите снова."],
     ["This file is {size}: a settings file is at most 2 MiB.","Размер файла — {size}: файл настроек не больше 2 МиБ."],
     ["This node was promoted from a replica: the entries it inherited from the cluster's earlier version are not in this file, and nothing names them. Export from a node that made them, or copy them by hand.","Этот узел повышен из реплики: записи, унаследованные от прежней версии кластера, в этом файле отсутствуют, и ничто их не называет. Экспортируйте с узла, который их создал, или скопируйте вручную."],
     ["This page could not read the header of the file. The file was saved; open it to see what was left out.","Эта страница не смогла прочитать заголовок файла. Файл сохранён; откройте его, чтобы увидеть, что не включено."],
@@ -3077,6 +3100,7 @@
     ["Upstream groups","Группы вышестоящих"],
     ["Upstreams","Вышестоящие серверы"],
     ["What","Что"],
+    ["What the CSV would add has changed since the preview. Preview the file again.","То, что добавил бы CSV-файл, изменилось после предварительного просмотра. Повторите предварительный просмотр файла."],
     ["What to export","Что экспортировать"],
     ["Where","Где"],
     ["Why","Причина"],

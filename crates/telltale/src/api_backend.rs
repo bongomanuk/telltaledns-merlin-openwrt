@@ -1205,6 +1205,105 @@ impl ApiBackend {
             .collect()
     }
 
+    /// REQ: OBS-049 (ADR-318) — what `client` names for a relearn: a configured device (what the
+    /// resolver attributes to it), a workload, or one address.
+    fn relearn_target(&self, client: &str) -> Result<RelearnTarget, Problem> {
+        if crate::client_ids::is_id_value(client) {
+            return Err(crate::client_ids::id_value_refused());
+        }
+        let cfg = self.src.config.load();
+        let named = cfg
+            .client
+            .iter()
+            .find(|c| c.name.as_str().eq_ignore_ascii_case(client));
+        if let Some(c) = named {
+            let network = c
+                .match_keys
+                .iter()
+                .filter(|k| !k.starts_with("id:"))
+                .filter_map(|k| telltale_config::Cidr::parse(k).ok())
+                .any(|n| n.prefix < if n.addr.is_ipv4() { 32 } else { 128 });
+            return Ok(RelearnTarget::Device {
+                name: c.name.to_string(),
+                key: telltale_config::client_id_keyed(c)
+                    .then(|| telltale_telemetry::client_id::key(&c.name)),
+                macs: device_macs(c).collect(),
+                network,
+            });
+        }
+        if let Some(ip) = self
+            .workload(client)
+            .and_then(|(_, key)| key.parse::<IpAddr>().ok())
+        {
+            return Ok(RelearnTarget::Address(mapped(ip)));
+        }
+        match client.parse::<IpAddr>().map(mapped) {
+            // A client-ID device's key is never shown, so never given: its name names it.
+            Ok(key) if !telltale_telemetry::client_id::is_key(&key) => {
+                Ok(RelearnTarget::Address(key))
+            }
+            _ => Err(Problem::not_found(format!(
+                "`{client}` is neither an address, a configured device, nor a workload"
+            ))
+            .hint(
+                "Take `client` from a finding, or give the device's name from the Clients page.",
+            )),
+        }
+    }
+
+    /// REQ: OBS-049 — whether the engine's key `key` is (part of) `target`.
+    fn relearn_covers(&self, target: &RelearnTarget, key: [u8; 16]) -> bool {
+        match target {
+            RelearnTarget::Address(a) => *a == key,
+            RelearnTarget::Device { name, key: own, .. } => {
+                if *own == Some(key) {
+                    return true;
+                }
+                if telltale_telemetry::client_id::synthetic(&key).is_some() {
+                    return false;
+                }
+                let v6 = std::net::Ipv6Addr::from(key);
+                let ip = v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4);
+                self.attributed_to(ip, name)
+            }
+        }
+    }
+
+    /// REQ: OBS-049, FLT-006 — whether the resolver gives the address `ip` to the configured device
+    /// `name` now: its own order (MAC, then address, then the narrowest network), so an address
+    /// that a more specific device claims isn't this one's.
+    fn attributed_to(&self, ip: IpAddr, name: &str) -> bool {
+        let state = self.src.pipeline.current();
+        let clients = &state.policy.clients;
+        let id = clients.identify(
+            ip,
+            None,
+            None,
+            &self.src.pipeline.neighbors,
+            &self.src.pipeline.workloads,
+        );
+        clients.client(id).is_some_and(|c| *c.name == *name)
+    }
+
+    /// REQ: OBS-049 — whether this node knows no address for one of the device's MACs, so that it
+    /// can't say which of its baselines are the device's.
+    fn relearn_mac_unseen(&self, target: &RelearnTarget) -> bool {
+        let RelearnTarget::Device { name, macs, .. } = target else {
+            return false;
+        };
+        if macs.is_empty() {
+            return false;
+        }
+        let seen = mac_addresses(&self.src, macs);
+        macs.iter().any(|m| {
+            !seen
+                .get(m)
+                .into_iter()
+                .flatten()
+                .any(|ip| self.attributed_to(*ip, name))
+        })
+    }
+
     /// REQ: API-010, OBS-001 (ADR-218) — the devices recognized by client ID in the device list in
     /// force (what the aggregator keys by).
     pub(crate) fn id_names(&self) -> crate::client_ids::Names {
@@ -2354,11 +2453,12 @@ impl Backend for ApiBackend {
                         summary: if ignored.is_empty() {
                             "This node's file holds only node-local settings".into()
                         } else {
-                            format!("Ignored in this node's file (the primary's apply): {}", ignored.join(", "))
+                            format!(
+                                "Ignored in this node's file (the primary's apply): {}",
+                                ignored.join(", ")
+                            )
                         },
-                        fix: (!ignored.is_empty()).then(|| {
-                            "Remove them from this node's file, or mark records that should stay on this node with node_only = true.".to_owned()
-                        }),
+                        fix: (!ignored.is_empty()).then(|| node_settings_fix(&ignored)),
                     });
                     v.healthy = v.checks.iter().all(|c| c.ok);
                 }
@@ -3264,6 +3364,72 @@ impl Backend for ApiBackend {
         self.search_logs(q, from_us, to_us, limit, Logs::ShippedFrom(node))
     }
 
+    // REQ: OBS-050 (ADR-320) — a count over this node's query log and, as asked, the logs
+    // delivered to it.
+    fn traffic_own(
+        &self,
+        q: &telltale_api::traffic::TrafficQuery,
+        logs: &telltale_api::traffic::TrafficLogs,
+    ) -> Result<telltale_api::traffic::TrafficPart, Problem> {
+        use telltale_api::traffic::TrafficLogs;
+        q.check().map_err(Problem::invalid)?;
+        let cfg = self.src.config.load();
+        let privacy = cfg.telemetry.qlog.privacy_level;
+        let data_dir = cfg.node.data_dir.to_string();
+        drop(cfg);
+        let shipped = match logs {
+            TrafficLogs::All => Logs::All,
+            TrafficLogs::Own => Logs::Own,
+            TrafficLogs::ShippedFrom(node) => Logs::ShippedFrom(node),
+            TrafficLogs::ShippedSite(site) | TrafficLogs::OwnAndShippedSite(site) => {
+                Logs::ShippedSite(site)
+            }
+        };
+        let own = !matches!(
+            logs,
+            TrafficLogs::ShippedFrom(_) | TrafficLogs::ShippedSite(_)
+        );
+        let (shipped, sites) = self.shipped_dirs_for(&data_dir, shipped);
+        // Nothing was delivered that this read is about: nothing to read, and nothing missing.
+        if !own && shipped.is_empty() {
+            let none = vec![0; q.bins as usize];
+            return Ok(telltale_api::traffic::TrafficPart {
+                all: none.clone(),
+                totals: none,
+                ..telltale_api::traffic::TrafficPart::default()
+            });
+        }
+        if self.src.qlog.is_none() || privacy >= 3 {
+            return Err(
+                Problem::unavailable("the query log is off on this node").hint(
+                    "Enable it with [telemetry.qlog] enabled = true (and privacy_level below 3).",
+                ),
+            );
+        }
+        // REQ: OBS-050 (ADR-320) — whose rows each directory holds: a resolver pod's comes and
+        // goes, so it limits no comparison.
+        let cluster = self.src.cluster.as_ref();
+        let registry = cluster.map(|c| c.identity.registry()).unwrap_or_default();
+        let lasting = |id: &str| registry.iter().any(|n| n.node_id == id && !n.ephemeral);
+        let mut sources = Vec::new();
+        if own {
+            let node = match cluster {
+                None => Some((String::new(), String::new())),
+                Some(c) if c.is_ephemeral() => None,
+                Some(c) => Some((c.identity.meta.node_id.clone(), self.own_site())),
+            };
+            let dir = Path::new(&data_dir).join("qlog");
+            sources.push(crate::traffic::Source { dir, node });
+        }
+        sources.extend(shipped.into_iter().map(|(id, dir)| {
+            let node = lasting(&id).then(|| (id.clone(), site_of(&sites, &id)));
+            crate::traffic::Source { dir, node }
+        }));
+        let workloads = Arc::clone(&self.src.pipeline.workloads.load());
+        let holders = || crate::traffic::Holders::of(&workloads);
+        crate::traffic::count_in_turn(&sources, q, holders, privacy)
+    }
+
     // REQ: CLU-007, OBS-028 (ADR-303) — only what the nodes of `site` delivered here.
     fn shipped_site_queries(
         &self,
@@ -4088,6 +4254,60 @@ impl Backend for ApiBackend {
         items
     }
 
+    // REQ: OBS-049 (ADR-318) — this node's baselines of one device.
+    fn anomaly_relearn(
+        &self,
+        client: &str,
+        _node: Option<&str>,
+        dry_run: bool,
+    ) -> Result<Vec<telltale_api::model::AnomalyRelearnNode>, Problem> {
+        let target = self.relearn_target(client)?;
+        let mut row = telltale_api::model::AnomalyRelearnNode::default();
+        let Some(a) = &self.src.anomalies else {
+            row.error = Some(
+                "anomaly detection is off on this node (`[telemetry.anomaly] enabled`, or a \
+                 query-log privacy level that hides names)"
+                    .to_owned(),
+            );
+            return Ok(vec![row]);
+        };
+        let keys: Vec<[u8; 16]> = a
+            .keys()
+            .into_iter()
+            .filter(|k| self.relearn_covers(&target, *k))
+            .collect();
+        let (done, saved) = a.relearn(&keys, dry_run);
+        let ids = self.id_names();
+        for (key, r) in &done {
+            row.device_count = row.device_count.saturating_add(1);
+            if row.devices.len() < MAX_RELEARN_DEVICES
+                && let Some((shown, _)) = shown_client(&ids, *key)
+            {
+                row.devices.push(shown);
+            }
+            row.hourly_baselines = row.hourly_baselines.saturating_add(r.hours);
+            row.domain_baselines = row.domain_baselines.saturating_add(r.domains);
+            row.daily_baselines = row.daily_baselines.saturating_add(r.daily);
+        }
+        row.covers_network = matches!(target, RelearnTarget::Device { network: true, .. });
+        let mut warnings = Vec::new();
+        if self.relearn_mac_unseen(&target) {
+            warnings.push(
+                "it knows no address for the device's MAC address, so baselines it keeps for the \
+                 device may be unchanged: relearn again when it sees the device, or give the \
+                 address",
+            );
+        }
+        if !saved {
+            warnings.push(
+                "reset, but not saved to disk: a restart before the next save would bring the old \
+                 baselines back. See the server log; relearning again saves it",
+            );
+        }
+        row.warning = (!warnings.is_empty()).then(|| warnings.join("; "));
+        Ok(vec![row])
+    }
+
     // REQ: OBS-014 — this node's acknowledgements (the primary's, on a replica).
     fn annotate_acks(&self, items: &mut [telltale_api::model::AnomalyFinding]) {
         mark_kind_disabled(items, self.src.anomalies.as_deref());
@@ -4272,6 +4492,18 @@ impl Backend for ApiBackend {
         reasons.extend(crate::site_scope::env_reasons(
             crate::site_scope::site_env(),
             &self.src.config.load(),
+        ));
+        // REQ: CLU-005 (ADR-317) — a primary that publishes no `[outbound]` by its own setting.
+        let running = self.src.config.load();
+        reasons.extend(crate::health::proxy_reasons(
+            running.outbound.drops_cluster_proxy()
+                && self
+                    .src
+                    .cluster
+                    .as_ref()
+                    .is_some_and(|c| c.role().0 == telltale_cluster::node::Role::Primary)
+                && crate::replication::held_a_cluster_proxy(&running),
+            &running.outbound,
         ));
         // REQ: OPS-010 — a standalone node in maintenance leaves its own conditions out (in a
         // cluster, the federated health does it from every node's heartbeats).
@@ -5277,7 +5509,8 @@ impl Backend for ApiBackend {
             out.push(telltale_api::model::ConfigEntry {
                 kind: "outbound_proxy".to_owned(),
                 name: "default".to_owned(),
-                source: if e.outbound_proxy.is_some() {
+                // REQ: CLU-006 (ADR-317) — a saved proxy isn't used over a node-only file section.
+                source: if e.outbound_proxy.is_some() && !cfg.outbound.node_only {
                     "override"
                 } else {
                     "file"
@@ -6163,6 +6396,14 @@ struct DeviceLookup<'s> {
     by_mac: Option<MacLookup>,
 }
 
+/// Each wanted MAC's addresses, in one pass of the MAC table: the only place that asks it (FLT-006).
+fn mac_addresses(
+    src: &Sources,
+    wanted: &[[u8; 6]],
+) -> std::collections::HashMap<[u8; 6], Vec<IpAddr>> {
+    src.pipeline.neighbors.table().addresses_of_macs(wanted)
+}
+
 /// The policy in force and each wanted MAC's addresses, as of one request.
 struct MacLookup {
     state: Arc<crate::pipeline::Dynamic>,
@@ -6194,7 +6435,7 @@ impl<'s> DeviceLookup<'s> {
             MAC_TABLE_PASSES.with(|n| n.set(n.get() + 1));
             MacLookup {
                 state: src.pipeline.current(),
-                addresses: src.pipeline.neighbors.table().addresses_of_macs(&wanted),
+                addresses: mac_addresses(src, &wanted),
             }
         });
         Self {
@@ -6786,11 +7027,25 @@ fn unused_device_impact(
 /// cluster version may be edited, renamed, or deleted via `state.db` overrides/tombstones. Names
 /// are unique, and the base plus every stored entry with this change must validate. While the
 /// files couldn't be read at start-up (ADR-179), the running configuration stands in for them.
-#[allow(clippy::too_many_lines)] // handles both file-owned and inherited device rules
 fn plan_client(
     src: &Sources,
     state: &telltale_store::state::State,
     w: &ClientWrite,
+) -> Result<ClientPlan, Problem> {
+    plan_client_as(src, state, w, false)
+}
+
+/// [`plan_client`]. `keep_no_groups`: a device given no group is stored with none and keeps its
+/// network's group (ADR-050), as a `[[client]]` of a config file does; else it is given `default`,
+/// which is what `PUT /api/v1/clients/{name}` documents.
+///
+/// REQ: API-018 (ADR-324) — only the import of a CSV of devices asks for that.
+#[allow(clippy::too_many_lines)] // handles both file-owned and inherited device rules
+fn plan_client_as(
+    src: &Sources,
+    state: &telltale_store::state::State,
+    w: &ClientWrite,
+    keep_no_groups: bool,
 ) -> Result<ClientPlan, Problem> {
     let rows = state
         .managed(crate::managed::CLIENT)
@@ -6879,7 +7134,7 @@ fn plan_client(
                     format!("there is already a device named `{name}`"),
                 ));
             }
-            let groups = if input.groups.is_empty() {
+            let groups = if input.groups.is_empty() && !keep_no_groups {
                 vec!["default".to_owned()]
             } else {
                 input.groups.clone()
@@ -7650,7 +7905,7 @@ fn managed_impact(src: &Sources, kind: ManagedKind, name: &str, setting: bool) -
             "This node's config file [[listen]] settings (or all interfaces by default) apply again right away.".into()
         }
         (ManagedKind::OutboundProxy, true) => {
-            "Applies to update checks and URL blocklist downloads right away on every node, with no restart. DNS answers aren't affected.".into()
+            "Applies right away, with no restart, to update checks, URL blocklist downloads and sinks with use_proxy, on the nodes that share it: a node whose configuration file says node_only = true under [outbound] keeps its own. In a cluster only the primary downloads blocklists. DNS answers aren't affected.".into()
         }
         (ManagedKind::OutboundProxy, false) => {
             "The config file's [outbound] proxy (or direct connections by default) applies again right away.".into()
@@ -8106,6 +8361,24 @@ struct SingletonChange {
     merged: telltale_config::Config,
 }
 
+/// REQ: CLU-006 (ADR-317; GitHub issue #249) — what to do about the shared sections a replica's
+/// own file sets: `node_only` is offered only for the ones that have it.
+fn node_settings_fix(ignored: &[String]) -> String {
+    let can: Vec<&str> = ignored
+        .iter()
+        .map(String::as_str)
+        .filter(|s| telltale_config::shared::supports_node_only(s))
+        .collect();
+    if can.is_empty() {
+        "Remove them from this node's file.".to_owned()
+    } else {
+        format!(
+            "Remove them from this node's file, or mark what should stay on this node with node_only = true (possible for: {}).",
+            can.join(", ")
+        )
+    }
+}
+
 /// REQ: OPS-004, FLT-004 (ADR-240) — `[outbound]` as JSON with any `user:password@` credentials
 /// stripped so secrets never leave the node via API responses, diffs, audit logs, or the UI.
 fn redacted_outbound_json(o: &telltale_config::OutboundConfig) -> serde_json::Value {
@@ -8308,6 +8581,26 @@ fn singleton_store(
         entries.listen_interfaces = Some(x);
         text
     } else if kind == ManagedKind::OutboundProxy {
+        // REQ: CLU-006, CLU-010 (ADR-317) — a saved proxy is the cluster's, so it can't be
+        // node-only, nor say what a node-only primary passes on: those are keys of a node's own
+        // file.
+        for (key, set) in [
+            (
+                "node_only",
+                v.get("node_only").and_then(serde_json::Value::as_bool) == Some(true),
+            ),
+            (
+                "keep_cluster_proxy",
+                v.get("keep_cluster_proxy").is_some_and(|x| !x.is_null()),
+            ),
+        ] {
+            if set {
+                return Err(Problem::new(
+                    Code::InvalidConfig,
+                    format!("`{key}` can only be set in the configuration file"),
+                ));
+            }
+        }
         let mut normalized = v.clone();
         if let Some(o) = normalized.as_object_mut() {
             drop_empty_str(o, "proxy");
@@ -8509,6 +8802,16 @@ fn singleton_change_with(
     let before_cfg =
         crate::managed::merge_with(file, entries, override_base).unwrap_or_else(|_| file.clone());
     let before = singleton_section(kind, &before_cfg);
+    // REQ: CLU-006 (ADR-317) — a proxy saved here would change nothing on this node, and a primary
+    // with a node-only `[outbound]` publishes none: refuse it rather than store it unused.
+    // `DELETE` still removes an entry saved before the file said so.
+    if kind == ManagedKind::OutboundProxy && body.is_some() && file.outbound.node_only {
+        return Err(Problem::new(
+            Code::InvalidConfig,
+            "`[outbound]` in the configuration file has node_only = true (this node's file, or in a cluster the primary's), so a proxy saved here would not be used",
+        )
+        .hint("Edit `[outbound]` in that file. While a node with the key is primary, the cluster's proxy can't be changed here: the other nodes keep the one it last received (none with keep_cluster_proxy = false). Make a node without the key primary, or remove `node_only` from the primary's file, first."));
+    }
     let stored = if let Some(v) = body {
         Some(singleton_store(kind, entries, v)?)
     } else {
@@ -8586,6 +8889,23 @@ fn singleton_change_with(
         body: stored,
         merged,
     })
+}
+
+/// REQ: OBS-049 — how many of a relearned device's addresses one node names.
+const MAX_RELEARN_DEVICES: usize = 32;
+
+/// REQ: OBS-049 (ADR-318) — what a relearn is for.
+enum RelearnTarget {
+    /// One address (or a workload's key).
+    Address([u8; 16]),
+    /// A configured device: its name, for the addresses the resolver gives it, its own key if it
+    /// is recognized by client ID, its MACs, and whether it is defined by a network.
+    Device {
+        name: String,
+        key: Option<[u8; 16]>,
+        macs: Vec<[u8; 6]>,
+        network: bool,
+    },
 }
 
 /// REQ: OBS-047 (ADR-305) — says of each finding whether its kind is switched off on this node (the
@@ -11849,6 +12169,94 @@ mod ratelimit_tests {
             Some("http://file.example:3128")
         );
         assert!(entries.outbound_proxy.is_none());
+    }
+
+    /// REQ: CLU-006, OPS-004, API-002 (ADR-317; GitHub issue #249) — a file's node-only
+    /// `[outbound]` wins over a proxy saved before the file said so (also on an inherited cluster
+    /// version), a new one is refused, so is `node_only` in a request, and `DELETE` still removes
+    /// the saved entry.
+    #[test]
+    fn clu_006_outbound_node_only_file_is_not_replaced_by_a_saved_proxy() {
+        let mut entries = crate::managed::Entries::default();
+        singleton_change(
+            ManagedKind::OutboundProxy,
+            &file(""),
+            &mut entries,
+            Some(&serde_json::json!({ "proxy": "http://saved.example:3128" })),
+        )
+        .unwrap();
+
+        for own in [
+            "[outbound]\nproxy = \"http://own.example:3128\"\nnode_only = true\n",
+            "[outbound]\nnode_only = true\n",
+        ] {
+            let f = file(own);
+            for override_base in [false, true] {
+                let merged = crate::managed::merge_with(&f, &entries, override_base).unwrap();
+                assert_eq!(merged.outbound, f.outbound, "{own}");
+            }
+            let err = singleton_change(
+                ManagedKind::OutboundProxy,
+                &f,
+                &mut entries,
+                Some(&serde_json::json!({ "proxy": "http://new.example:3128" })),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, Code::InvalidConfig);
+            assert!(err.detail.contains("node_only"), "{}", err.detail);
+        }
+        assert_eq!(
+            entries
+                .outbound_proxy
+                .as_ref()
+                .and_then(|o| o.proxy.as_deref()),
+            Some("http://saved.example:3128"),
+            "a refused write stores nothing"
+        );
+
+        let err = singleton_change(
+            ManagedKind::OutboundProxy,
+            &file(""),
+            &mut entries,
+            Some(&serde_json::json!({ "proxy": "http://x.example:3128", "node_only": true })),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, Code::InvalidConfig);
+        assert!(err.detail.contains("node_only"), "{}", err.detail);
+        for keep in [true, false] {
+            let err = singleton_change(
+                ManagedKind::OutboundProxy,
+                &file(""),
+                &mut entries,
+                Some(&serde_json::json!({ "keep_cluster_proxy": keep })),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, Code::InvalidConfig);
+            assert!(err.detail.contains("keep_cluster_proxy"), "{}", err.detail);
+        }
+
+        let f = file("[outbound]\nproxy = \"http://own.example:3128\"\nnode_only = true\n");
+        let back = singleton_change(ManagedKind::OutboundProxy, &f, &mut entries, None).unwrap();
+        assert_eq!(back.merged.outbound, f.outbound);
+        assert!(entries.outbound_proxy.is_none());
+    }
+
+    /// REQ: CLU-006 (ADR-317; GitHub issue #249) — the Cluster page's `node_settings` hint offers
+    /// `node_only` only for the sections that have it.
+    #[test]
+    fn clu_006_node_settings_hint_offers_node_only_only_where_it_exists() {
+        let fix = |s: &[&str]| {
+            super::node_settings_fix(&s.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            fix(&["dnssec", "list"]),
+            "Remove them from this node's file."
+        );
+        let some = fix(&["list", "outbound", "record"]);
+        assert!(
+            some.ends_with("(possible for: outbound, record)."),
+            "{some}"
+        );
     }
 
     /// REQ: DNS-014 (review 01 q1) — a write replaces the files' `[ratelimit]` as a whole (fields

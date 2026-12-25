@@ -23,6 +23,60 @@ Back to [running.md](../running.md).
   rollups.
 - Prometheus counters restart from zero, as Prometheus expects.
 
+### What caused this?
+
+On the dashboard, **drag across the chart** to choose a stretch, or **click** (or tap) a point to choose its
+interval. **What caused the peak?** under the chart chooses the busiest one, and the chart's **Table** view has a
+button on every row, so no mouse is needed. A panel opens under the chart:
+
+- how many queries the stretch had, and how many are usual: the middle value (median) of the 4 stretches of the
+  same length just before it;
+- **Clients that rose** and **Names that rose**, ranked by the queries they added, not by how many they ask in
+  total. A link opens them in the query log for the same stretch. A client's name narrows the panel to that
+  client, so the names listed are *its* names;
+- the answers by status, now and usually (many forwarded or SERVFAIL answers from one client is often a retry
+  loop, not new demand), and the [change markers](#change-markers) in the stretch.
+
+**Earlier**, **Later**, **Wider** and **Narrower** move and resize the stretch (1 minute to 6 hours). Dragging
+needs a mouse: on a touch screen, tap a point and use **Wider**.
+
+It is read from the [query log](#query-log), by each node from its own log and the logs delivered to it, when you
+open it and not before. The panel says when it can't tell you something:
+
+- an earlier stretch the log does not reach, or holds only in part, or that had no query at all, is left out of
+  "usual" (with none left, the lists are simply the busiest);
+- **name as of now** marks a pod address whose workload at the time is not known: the name is the workload that
+  holds the address today;
+- nodes that did not answer are named (a node that keeps its log to itself and is down, or runs an older
+  version);
+- when one node's log begins later than the others' (a new node, or a log that was cleared), stretches before
+  its beginning are left out of "usual" and the node is named; resolver pods, which come and go, do not count
+  here;
+- excluded names and devices are counted by the dashboard but not logged;
+- clients are counted by the address each query came from. A device recognized by client ID shows as that
+  address (behind a router, as the router), though the query log page names the same rows by the device;
+- at privacy level 1 there are no names, at level 2 no clients; at level 3, or with the query log off, the panel
+  says the log is off.
+
+Agents and scripts: `GET /api/v1/analytics/changes?from=-2h&to=-1h` (add `client=` for one client's names), or the
+MCP tool `traffic_changes`; both need `querylog:read`. One such read runs on a node at a time (`409` while
+this node, or another node of the read, is busy with one; the dashboard asks again by itself), reads at most 5 million logged queries or 8 seconds, and says when it stopped early.
+
+### The chart by client
+
+The **Clients** view of the dashboard chart (beside **Totals** and **Status**) stacks the 6 busiest clients of
+the range and everyone else, for ranges of 15 minutes to 48 hours. A client's name in the legend opens its
+queries in the query log, and a stretch of this view is explained like any other ([What caused
+this?](#what-caused-this)). It is counted from the [query log](#query-log) when you choose it, and again at most
+once a minute, so it shows logged queries: excluded names and devices are not in it. Names are the ones each
+address has now; **(name as of now)** marks a pod address whose workload at the time is not known, and a device
+recognized by client ID shows as the address its queries came from. When one node's log begins later than the
+others', the caption says from when every node is in it, and names that node. Where it
+can't be drawn it says why: a range over 48 hours, privacy level 2 and above (the log keeps no clients), the
+query log off, or a log that holds nothing yet. **Top lists for** does not narrow it.
+
+Agents and scripts: `GET /api/v1/analytics/breakdown?by=client&from=-6h` (`querylog:read`).
+
 **Top clients' colours.** Each device's bar in the dashboard's **Top clients** is split the way
 the status chart is: red for blocked, green for answered from the cache (stale and refreshed
 answers included), blue for forwarded to an upstream, and grey for the rest (local records,
@@ -505,7 +559,7 @@ TelltaleDNS learns how each device usually behaves and points out when that chan
 
 **New domains:** the Anomalies page also lists each device's first-seen domains (after its first day), with their scores; `GET /api/v1/analytics/new-domains?since=-24h&client=<ip>` and the MCP tool `new_domains` return the same.
 
-Every finding shows its evidence (what was seen, the usual value ± spread, the threshold, the window). Devices are quiet for their first `learning_days` (7) while their baseline forms; an alerted spike doesn't become the new normal. Findings never block anything: act on them yourself (look at the device's queries, move it to a stricter group).
+Every finding shows its evidence (what was seen, the usual value ± spread, the threshold, the window). Devices are quiet for their first `learning_days` (7) while their baseline forms. An hour (or a day) that is over the bar isn't learned, so a spike doesn't become the new normal; if the higher level is the new normal, [relearn the device](#relearning-a-device). Findings never block anything: act on them yourself (look at the device's queries, move it to a stricter group).
 ```toml
 [telemetry.anomaly]
 enabled = true
@@ -530,7 +584,7 @@ Two settings, both off by default, change what the engine reports for the whole 
 **Things to know before you set them**
 - **A switch removes one kind and changes nothing else.** A rate spike that one domain explains is reported as that domain's `domain_volume`; with `domain_volume` off it is not turned into a `rate_spike`. If you switch one of the two volume kinds off, consider switching both off, or neither.
 - **The floor and a domain that explains a spike.** With `volume_floor = 500`, an hour of 700 queries of which 480 went to one domain raises nothing: the 480 to one domain is under the floor, and the rest of the spike is still counted as explained by that domain, so it is not reported as a rate spike either. An hour above the floor is not always reported; a finding under it never is.
-- **A floored hour is not learned.** As with an alerted spike, an hour the floor hides does not become part of the device's usual level. A device that sends 800 queries every morning with a floor of 500 still looks like a spike to the detector every morning; the floor hides it, it does not teach the baseline.
+- **A floored hour is not learned.** As with an alerted spike, an hour the floor hides does not become part of the device's usual level. A device that sends 800 queries every morning with a floor of 500 still looks like a spike to the detector every morning; the floor hides it, it does not teach the baseline ([relearning the device](#relearning-a-device) does).
 - **A switched-off `reverse_sweep` stays a sweep.** Its lookups still leave the burst check, so they do not turn into `nxdomain_storm` findings.
 - **A switched-off `beacon` or `chatty_loop` is not reported or listed**, and no rhythm strip is kept for it. A beacon that is still regular when you switch the kind back on is reported at the next hour.
 - **Which kinds `sensitivity` moves.** `low` raises the spread multiplier of `rate_spike`, `domain_volume` and `drift` from 6 to 8 (`high` lowers it to 4), and the score `dga` needs from 0.6 to 0.75 (`high`: 0.5). It does not change `beacon`, `nxdomain_storm`, `reverse_sweep` or `chatty_loop`. On a device with a quiet baseline the built-in minimums, not the sensitivity, decide, so a different `sensitivity` changes nothing there; use the floor.
@@ -567,6 +621,37 @@ Once you've looked at a finding, acknowledge it: **Acknowledge** on its card (or
 - It needs the operator role (agents: `ops:anomalies`) and is recorded in the audit log as `anomaly.ack` or `anomaly.unack`.
 - **In a cluster** every node learns from the queries it answers, and the Anomalies page shows every node's findings (**Found by** names them; the same finding on two nodes is one entry). An acknowledgement made on any node is recorded by the primary and reaches every node within seconds, with the next configuration version; a node that was down gets it when it reconnects. It works in a GitOps-managed cluster too. On a replica that can't reach the primary, acknowledging fails with 503, like other changes.
 - Acknowledgements are kept for 60 days from the finding's window.
+
+Acknowledging does not change what the device is compared with.
+
+### Relearning a device
+A device whose traffic changes for good (a new backup job, a new app, a new role) is reported again and again: an hour that is over the bar is not learned, so the usual level never moves up to it. When you know why it changed, make the device learn its usual traffic again: **Relearn this device…** on a `rate_spike`, `domain_volume` or `drift` finding. The form shows what would be reset on each node before you confirm.
+
+This resets the three **volume** baselines of that one device. They are learned again from what the device does next, and until a baseline has its samples that kind can't be raised for the device:
+
+| Kind | Learns from | Quiet for about |
+|---|---|---|
+| Many more queries than usual (`rate_spike`) | 3 days of each hour of the day | 3 days |
+| Unusual traffic to one domain (`domain_volume`) | 24 hours | 24 hours |
+| Many new domains (`drift`) | today and the next 2 days (UTC) | 3 days |
+
+Beaconing, chatty loop, bursts of failed lookups, sweeps and machine-generated-looking domains are not touched, and neither are the learned domains, the learning period, or the findings already listed. A device still in its learning period stays quiet until that ends too.
+
+- **Only relearn when you know the reason.** Whatever the device does now becomes its usual, also if it has been compromised.
+
+**What it will not fix.** Relearning is for a lasting, steady change. These can be reported again afterwards:
+- **Something that runs only now and then**, such as a nightly backup to one domain. Most of its hours are quiet, so the usual volume to that domain stays low and each run is reported. [Mute](#muting-a-kind-of-finding-for-a-device) it instead. (Each hour of the day is judged again after 3 days, so something weekly can be reported too.)
+- **A device that is idle or off on the first day** after a relearn (a laptop over a weekend, or a node that sees none of its traffic meanwhile): the quiet hours are learned as its usual, and its normal traffic is then reported. Relearn while it is doing its usual work; relearning again puts it right.
+
+**What is covered.**
+- A **device name** (`[[client]]`) covers the addresses the resolver gives that device when you ask: by client ID, MAC, address, then the narrowest network, so an address that a more specific device claims is left alone. An **address** covers that address only. The card's form starts with the named device, unless the name means a whole network: then it starts with the finding's address, and offers the rest, listing how many addresses each node would reset.
+- A device named by its **MAC** is covered only on a node that knows which address has that MAC now. A node that doesn't says so in `warnings`: relearn again once it sees the device, or give the address.
+- Beacon history is kept, with one exception: a tracked domain that is quiet in the first hour after a relearn can make room for a new one if the device already has 16 tracked, and its history goes with it.
+- It needs the operator role, like a mute (agents: `config:write:anomalies`, not `ops:anomalies`), and is recorded in the audit log as `anomaly.relearn`. It changes no configuration, so it works in a GitOps-managed cluster too.
+- **In a cluster** each node keeps its own baselines, and the request goes to every node the one you ask has a link to, as a cache flush does (`node` limits it to one). **Ask the primary**: every node keeps a link to it. A replica has no link to sibling replicas (with manual failover) or to resolver pods. Every node of the member list that wasn't reached, or runs a version without relearning, is named with why and keeps its old baselines, in the preview and in the result: relearn again on the primary, or once it is back or upgraded.
+- If a node can't save the reset to disk, it says so: a restart before the next save would bring the old baselines back. Fix the disk and relearn again, which saves it.
+- **API:** `POST /api/v1/analytics/anomalies/relearn` with `{"client": "192.168.1.20", "note": "new backup job"}`; `?dryRun=true` previews, and `Idempotency-Key` and `If-Match` work as on other changes. **MCP:** `plan_relearn_device`, then `apply_plan`.
+- There is no undo. The old level is learned again if the device goes back to it: a baseline that comes down is learned as any other change is.
 
 ### Muting a kind of finding for a device
 Acknowledging clears one finding; a device that does something harmless every hour makes a new one every hour (two TVs that look up the reverse name of every address on the network get a few hundred NXDOMAINs a minute, which is a sweep of local addresses to the detector and nothing to worry about). A **mute** says: this kind of finding, for this device, stops counting. On the Anomalies page choose **Mute for this device…** on a finding: the device and the kind are filled in, you pick how long (a day, a week, or until you remove it) and write why, and the preview says what it will do before you save. The list of mutes below the findings has **Remove**.

@@ -6351,3 +6351,51 @@ async fn dns_023_the_zone_list_and_the_status_show_the_gateway_api_reader() {
     assert!(off.api.zones().iter().all(|z| z.kubernetes.is_none()));
     assert!(off.api.kubernetes_status().gateway_api.is_none());
 }
+
+/// REQ: CLU-006, CLU-003, OPS-004 (ADR-317; GitHub issue #249) — a node with a node-only
+/// `[outbound]` that is promoted to primary keeps its own proxy over the inherited version's and
+/// over a saved one, lists it as its file's, refuses a new one, and goes on publishing the
+/// inherited one. Without the key the saved one applies, as before.
+#[tokio::test]
+async fn clu_006_promoted_primary_keeps_its_node_only_proxy() {
+    let saved = json!({ "proxy": "http://saved.example:3128" });
+    let inherited = config("[outbound]\nproxy = \"http://inherited.example:3128\"\n");
+
+    let plain = Node::promoted(config(""), &inherited);
+    plain.store(crate::managed::OUTBOUND_PROXY, "default", &saved);
+    assert_eq!(
+        plain.running().outbound.proxy.as_deref(),
+        Some("http://saved.example:3128")
+    );
+
+    let own = config("[outbound]\nproxy = \"http://own.example:3128\"\nnode_only = true\n");
+    let n = Node::promoted(own.clone(), &inherited);
+    n.store(crate::managed::OUTBOUND_PROXY, "default", &saved);
+    assert!(
+        !n.falls_back(),
+        "the saved proxy doesn't set the others aside"
+    );
+    assert_eq!(n.running().outbound, own.outbound);
+    let listed = n.api.config_entries(Some("outbound_proxy"));
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].source, "file");
+    assert_eq!(
+        listed[0].definition,
+        Some(json!({ "proxy": "http://own.example:3128", "node_only": true }))
+    );
+    let refused = n
+        .write(
+            ManagedKind::OutboundProxy,
+            "default",
+            Some(json!({ "proxy": "http://new.example:3128" })),
+        )
+        .await
+        .unwrap_err();
+    assert!(said(&refused).contains("node_only"), "{}", said(&refused));
+    // What it publishes keeps the cluster's proxy, as it last received it.
+    let published = n.src.running().received_shared.clone().unwrap();
+    assert_eq!(
+        published["outbound"],
+        json!({ "proxy": "http://inherited.example:3128" })
+    );
+}

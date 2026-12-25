@@ -452,12 +452,12 @@ fn registry_of(dir: &Path, sites: &[&str]) -> (Arc<Cluster>, Vec<String>) {
             id.accept_join(
                 &JoinRequest {
                     witness: false,
-                    ephemeral: false,
+                    ephemeral: *site == "pod",
                     secret: invite.secret,
                     csr_pem: key.csr_pem,
                     advertise: vec![],
                     site: (*site).into(),
-                    eligible: true,
+                    eligible: *site != "pod",
                     version: "0.1.0".into(),
                 },
                 None,
@@ -765,4 +765,200 @@ fn obs_003_a_site_read_by_device_still_asks_the_keepers_and_says_shipped_rows_we
         .collect();
     assert_eq!(delivered.len(), 3, "{:?}", page.items);
     assert!(delivered.iter().all(|r| r.node.as_deref() == Some("pi")));
+}
+
+// REQ: OBS-050, CLU-002, CLU-007 (ADR-320) — a count reads the logs its scope names: its own and
+// every delivered one, its own only, one node's delivered log, or a site's.
+#[test]
+fn obs_050_a_count_reads_the_logs_its_scope_names() {
+    use telltale_api::traffic::TrafficQuery;
+    let dir = tempfile::tempdir().unwrap();
+    let (cluster, ids) = registry_of(dir.path(), &["r", "r", "x"]);
+    let at = |i: usize| dir.path().join("qlog-nodes").join(&ids[i]);
+    write_log(&dir.path().join("qlog"), "own", 1, 0);
+    write_log(&at(0), "ra", 2, 10);
+    write_log(&at(1), "rb", 4, 20);
+    write_log(&at(2), "xx", 8, 40);
+    let b = keeper_backend(dir.path(), Arc::clone(&cluster));
+    let q = TrafficQuery {
+        // The day `write_log` writes into starts a day before the time after its rows.
+        from_us: log_start_us_after_rows() - 86_400_000_000,
+        bin_us: 3_600_000_000,
+        bins: 1,
+        names: true,
+        client: None,
+        rise: false,
+        top: 100,
+    };
+    let _tests = crate::traffic::test_turn();
+    let total = |logs: &TrafficLogs| b.traffic_own(&q, logs).unwrap().totals[0];
+    assert_eq!(total(&TrafficLogs::All), 15);
+    assert_eq!(total(&TrafficLogs::Own), 1);
+    assert_eq!(total(&TrafficLogs::ShippedFrom(ids[1].clone())), 4);
+    assert_eq!(total(&TrafficLogs::ShippedSite("r".into())), 6);
+    assert_eq!(total(&TrafficLogs::ShippedSite("nowhere".into())), 0);
+    assert_eq!(total(&TrafficLogs::OwnAndShippedSite("r".into())), 7);
+    // Its own node and the three that delivered, each with how far its log reaches.
+    let all = b.traffic_own(&q, &TrafficLogs::All).unwrap();
+    assert_eq!(all.nodes.len(), 4, "{:?}", all.nodes);
+    // The cluster read over the same node, with no other node heard from: its own logs and the
+    // delivered ones, and `node:local` its own rows alone.
+    let fed = Federated::new(Arc::new(b), cluster);
+    let (part, _) = fed.traffic_window(None, &q).unwrap();
+    assert_eq!(part.totals, [15]);
+    let (part, _) = fed.traffic_window(Some("node:local"), &q).unwrap();
+    assert_eq!(part.totals, [1]);
+    assert!(fed.traffic_window(Some("node:nobody"), &q).is_err());
+}
+
+// REQ: CLU-009 (ADR-252, ADR-320) — a resolver pod may not ask a node for a count.
+#[test]
+fn clu_009_a_resolver_pod_may_not_send_the_count_read() {
+    let read = Read::Traffic {
+        q: Box::new(telltale_api::traffic::TrafficQuery {
+            from_us: 0,
+            bin_us: 60_000_000,
+            bins: 1,
+            names: false,
+            client: None,
+            rise: false,
+            top: 1,
+        }),
+        logs: TrafficLogs::All,
+    };
+    assert!(!pod_may_read(&read));
+    assert!(!changes_state(&read));
+}
+
+/// A count of the day `write_log` writes into.
+fn day_count() -> telltale_api::traffic::TrafficQuery {
+    telltale_api::traffic::TrafficQuery {
+        from_us: log_start_us_after_rows() - 86_400_000_000,
+        bin_us: 3_600_000_000,
+        bins: 1,
+        names: false,
+        client: None,
+        rise: false,
+        top: 10,
+    }
+}
+
+// REQ: OBS-050 — a resolver pod's delivered log is counted and limits no comparison.
+#[test]
+fn obs_050_a_pods_log_is_counted_but_says_no_reach() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cluster, ids) = registry_of(dir.path(), &["pod"]);
+    write_log(&dir.path().join("qlog-nodes").join(&ids[0]), "p", 3, 0);
+    let b = keeper_backend(dir.path(), cluster);
+    let _tests = crate::traffic::test_turn();
+    let part = b
+        .traffic_own(&day_count(), &TrafficLogs::ShippedFrom(ids[0].clone()))
+        .unwrap();
+    assert_eq!(part.totals, [3]);
+    assert!(part.nodes.is_empty(), "{:?}", part.nodes);
+}
+
+// REQ: OBS-050 — a node with nothing delivered for the read has nothing to be missing, log or no log.
+#[test]
+fn obs_050_nothing_delivered_is_an_empty_count_even_with_the_log_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = device_backend_in(dir.path(), true, 3, true, None);
+    let got = b.traffic_own(&day_count(), &TrafficLogs::ShippedSite("r".into()));
+    assert_eq!(got.unwrap().totals, [0]);
+    assert!(b.traffic_own(&day_count(), &TrafficLogs::Own).is_err());
+}
+
+// REQ: OBS-050, CLU-007 (ADR-320) — a node that is in the site and keeps its delivered logs is asked
+// once: two reads would wait for each other's turn there.
+#[test]
+fn obs_050_a_site_count_asks_each_node_once() {
+    let n = two_nodes_answering(device_peer(
+        Arc::new(backend_in(tempfile::tempdir().unwrap().path())),
+        Seen::default(),
+        false,
+    ));
+    let site = n
+        .fed
+        .cluster
+        .members()
+        .into_iter()
+        .find(|m| m.node_id == n.primary)
+        .unwrap()
+        .site;
+    let (peers, _) = n.fed.count_plan(Some(&format!("site:{site}"))).unwrap();
+    assert_eq!(
+        peers,
+        [(n.primary.clone(), TrafficLogs::OwnAndShippedSite(site))]
+    );
+    let (_, mine) = n.fed.count_plan(Some("site:pi")).unwrap();
+    assert_eq!(mine, [TrafficLogs::OwnAndShippedSite("pi".to_owned())]);
+}
+
+/// A peer that answers every count with `answer`, and says when it was asked.
+fn counting_peer(
+    answer: Result<Vec<u8>, String>,
+    asked: Events,
+) -> telltale_cluster::net::RpcHandler {
+    Arc::new(move |_peer, _kind, _body| {
+        note(&asked, "asked");
+        let answer = answer.clone();
+        Box::pin(async move { answer })
+    })
+}
+
+fn over(n: &Nodes, dir: &Path) -> Federated {
+    write_log(&dir.join("qlog"), "own", 1, 0);
+    Federated::new(Arc::new(backend_in(dir)), Arc::clone(&n.fed.cluster))
+}
+
+// REQ: CLU-004, OBS-050 — the nodes missing from a count are that count's own: a gather made by
+// another request while this node still counts doesn't replace them.
+#[test]
+fn clu_004_a_counts_missing_nodes_are_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let asked = Events::default();
+    let n = two_nodes_answering(counting_peer(Err("down".to_owned()), Arc::clone(&asked)));
+    let fed = over(&n, dir.path());
+    let _tests = crate::traffic::test_turn();
+    let turn = crate::traffic::hold_slot().unwrap();
+    let missing = std::thread::scope(|s| {
+        let read = s.spawn(|| {
+            let _in = n.rt.enter();
+            fed.traffic_window(None, &day_count()).unwrap().1
+        });
+        while events_of(&asked).is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        // Another request's gather, every node answering.
+        fed.record_missing(Vec::new());
+        drop(turn);
+        read.join().unwrap()
+    });
+    assert_eq!(missing.len(), 1, "{missing:?}");
+}
+
+// REQ: OBS-050 — a busy node is not silently left out: the read is refused as busy, whether it is
+// this node or a peer.
+#[test]
+fn obs_050_a_busy_node_makes_the_count_busy_not_partial() {
+    use telltale_api::problem::Code;
+    let empty = serde_json::to_vec(&telltale_api::traffic::TrafficPart::default()).unwrap();
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let _tests = crate::traffic::test_turn();
+    let n = two_nodes_answering(counting_peer(Ok(empty), Events::default()));
+    let fed = over(&n, a.path());
+    {
+        let _turn = crate::traffic::hold_slot().unwrap();
+        let _in = n.rt.enter();
+        let got = fed.traffic_window(None, &day_count()).unwrap_err();
+        assert_eq!(got.code, Code::Conflict);
+    }
+    let busy = Err(crate::traffic::BUSY.to_owned());
+    let n = two_nodes_answering(counting_peer(busy, Events::default()));
+    let fed = over(&n, b.path());
+    let _in = n.rt.enter();
+    let got = fed.traffic_window(None, &day_count()).unwrap_err();
+    assert_eq!(got.code, Code::Conflict);
+    assert!(got.detail.starts_with("node `"), "{}", got.detail);
 }

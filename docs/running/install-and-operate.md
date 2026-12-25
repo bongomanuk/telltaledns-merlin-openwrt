@@ -5,7 +5,7 @@ The container image, Raspberry Pi and Linux, Unraid and OpenWrt, moving in from 
 Back to [running.md](../running.md).
 
 ## Container image
-`ghcr.io/paimonsoror/telltale:latest` is the newest stable release (also `:X.Y.Z`, `:X.Y`, and `:X`; `:edge` is built from every commit on `main`), for `linux/amd64`, `linux/arm64` (Raspberry Pi 3/4/5 with a 64-bit OS), and `linux/arm/v7` (32-bit Pi OS). It contains one static binary and time-zone data, about 16 MiB compressed (15.4 to 16.2 MiB by architecture at v0.13.0; the build fails above 16.50 MiB), with no shell and no certificate bundle: TLS clients use the roots compiled into the binary (ADR-168). It runs as user `65532:65532`.
+`ghcr.io/paimonsoror/telltale:latest` is the newest stable release (also `:X.Y.Z`, `:X.Y`, and `:X`; `:edge` is built from every commit on `main`), for `linux/amd64`, `linux/arm64` (Raspberry Pi 3/4/5 with a 64-bit OS), and `linux/arm/v7` (32-bit Pi OS). It contains one static binary and time-zone data, about 16 MiB compressed (15.4 to 16.2 MiB by architecture at v0.13.0; the build fails above 16.75 MiB), with no shell and no certificate bundle: TLS clients use the roots compiled into the binary (ADR-168). It runs as user `65532:65532`.
 ```sh
 docker run -d --name telltale --restart unless-stopped \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
@@ -218,7 +218,7 @@ The same build identity, and how the node was installed (`native`, `container`, 
 - **How:** once a day, a node reads its channel's `releases.json` (published with every release, signed with the release key) and compares versions: `up_to_date`, `available`, `newer` (a dev build), or `unknown` (not checked yet, or failing). An index whose signature doesn't verify is ignored.
 - **When:** a minute after the node starts, then every 24 hours (an hour after a failed check). To look now, an admin clicks **Check now** under **Settings → System → Version and updates** (`POST /api/v1/system/update-check`). It's handy on the edge channel, which publishes several builds a day. Clicks less than a minute apart show the last result without fetching again. Nothing is installed.
 - **Where it shows:** an **update** pill next to the version in the sidebar, the Version and updates panel (with the step for your install, and a **What's new** link to the release notes: of the new version when one is available, of the running version on an up-to-date stable build), the Cluster page (each node's version), and `telltale_update_available` (1 when an update exists).
-- **Behind a proxy:** `[outbound] proxy = "http://proxy.example:3128"` (also configurable in the web UI under **Settings → System → Outbound proxy**, admin-only) sends the check and URL blocklist downloads through an HTTP CONNECT proxy, or `socks5://…` through SOCKS5; credentials go in the URL (`http://user:password@…`, sent verbatim without percent-decoding) and are never logged, shown back in the UI/API, or included in a support package. An `https://` URL stays TLS end to end, and the release index's signature and each list's checks are unchanged. `http://` proxies tunnel via `CONNECT`, so `https://` list URLs are recommended (or the proxy must allow `CONNECT` on the target port). The key covers the check, **Check now**, and every URL list fetch (first download, schedule, `SIGUSR1`, **Refresh now**), including redirects, and takes effect on reload and cluster sync without a restart; `telltale self-update` and the cluster's update service still download directly.
+- **Behind a proxy:** `[outbound] proxy = "http://proxy.example:3128"` (also configurable in the web UI under **Settings → System → Outbound proxy**, admin-only) sends the check and URL blocklist downloads through an HTTP CONNECT proxy, or `socks5://…` through SOCKS5; credentials go in the URL (`http://user:password@…`, sent verbatim without percent-decoding) and are never logged, shown back in the UI/API, or included in a support package. An `https://` URL stays TLS end to end, and the release index's signature and each list's checks are unchanged. `http://` proxies tunnel via `CONNECT`, so `https://` list URLs are recommended (or the proxy must allow `CONNECT` on the target port). The key covers the check, **Check now**, and every URL list fetch (first download, schedule, `SIGUSR1`, **Refresh now**), including redirects, and takes effect on reload and cluster sync without a restart; `telltale self-update` and the cluster's update service still download directly. In a cluster the setting is shared: the primary's applies to every node. A node that needs its own (or none) adds `node_only = true` under `[outbound]` in its file, once every version involved is ready for it: see [An outbound proxy for one node only](cluster.md) in the cluster guide.
 - **Air-gapped:** `[updates] check = false` means nothing leaves the node; `[updates] index_url` points at a mirror (still verified with the built-in key).
 
 **Checking what you run** (NFR-005):
@@ -382,6 +382,43 @@ Without `--apply` the command only checks the file against this node and prints 
 **Who can import.** An operator or an administrator, as a person. **No agent token can import**, whatever its scopes, and there is no MCP tool for it: moving settings between installs is for a person at a keyboard.
 
 **Treat the file like a backup** (see above): an import brings its device names, MAC addresses and local names into the node it is read on. Delete the file when it has been used.
+
+### Adding devices from a CSV
+To add many devices at once, with their names and groups, from a spreadsheet or a router's, DHCP server's or IPAM's export, give a CSV file instead of a settings file. It **only adds** devices, and like any import it **cannot be undone**: take a backup first.
+
+```csv
+name,ip,mac,group,kind
+Living room TV,192.168.1.42,,kids,tv
+nas,192.168.1.10,aa:bb:cc:dd:ee:10,,
+printer,192.168.1.11,,,printer
+```
+
+```sh
+telltale backup create -o before-import.ttbk
+telltale ctl import-devices devices.csv                          # preview: says what it would add, changes nothing
+telltale ctl import-devices devices.csv --apply                  # shows the preview again, asks, then adds in ONE change
+telltale ctl import-devices - < devices.csv                      # preview rows from standard input (pasted or piped)
+telltale ctl import-devices - --apply --yes < devices.csv        # from standard input, --apply needs --yes
+```
+The question, `--yes`, the token (an operator's or an administrator's; **no agent token**) and the refusals of a replica, a Git-managed cluster and a pinned cluster are those of [a settings file](#importing-settings). Through the API it is `POST /api/v1/settings/import?format=csv` with the CSV as the body. A preview answers with `configVersion` and a `planHash`; an apply sends them back (`dryRun=false&planHash=...` with `If-Match`), and stores what the preview showed or nothing (`412`: preview again).
+
+**In the web UI**, an administrator chooses the CSV in **Settings → Backup & restore → Import**, as a settings file: a name ending in `.csv` or `.tsv` is read as a CSV. The preview lists each device it would add (with what would be stored) or leave out, those that are left out or carry a note first; devices that are here already and unchanged are only counted. **Import** makes the one change.
+
+**The file.**
+- UTF-8 (in a spreadsheet, save as "CSV UTF-8"), at most 256 KiB, 2,000 rows and 500 devices. Comma, semicolon or tab, as the header line uses. A cell may be wrapped in double quotes, with a quote inside written twice. Messages count lines, so the header is row 1.
+- A header row is required. **`name`** (or `hostname`, or `device`) and at least one of **`ip`** (also `ip address`, `ipv4`, `ipv6`, and `address` when there is no other IP column), **`mac`** (also `mac address`, `hwaddr`) or **`match`** (any of an IP, a network, a MAC or `id:<client-id>`). Optional: **`group`** (or `groups`) and **`kind`** (`tv`, `printer`, ...). Other columns are ignored, and the preview names them, so a misspelled header shows. Lines starting with `#` are skipped only above the header.
+- Several addresses or groups go in one cell, separated by `|` or `;`. Rows with the same name are one device. If rows of one name give different MAC addresses or different IPv4 addresses (exports repeat names such as `iPhone`), they are refused: give the devices their own names, or put all the addresses of one device in one row.
+- A network must have no host bits set: `192.168.1.5/24` is refused (write `192.168.1.5` for that host, `192.168.1.0/24` for the network). A row with no name is skipped and counted.
+
+**Groups.** A group must exist already: a name that is not a group here refuses the whole file, so nothing is half-grouped. **A row with no group stores no group:** the device keeps the group of the network it is in (`[[group]] networks`), else `default`. Note that **saving such a device in the web UI puts it in `default`** (the Clients page and the device's name menu both write a group), so check its groups when you edit one. `PUT /api/v1/clients/{name}` and the settings file import do the same with an empty group list.
+
+**What happens to each device.** The preview lists for each new device the addresses, groups and kind that would be stored.
+- `add`: the name and addresses are new.
+- `unchanged` or `conflict`: the name is here already (a config file's names included). Nothing is ever replaced. An address another device holds is a `conflict` too.
+- `conflict` also when the new entry would **take an address out of a network device's groups**: with `kids-net` = `10.0.5.0/24` in the group `kids`, a row naming `10.0.5.7` without `kids` is skipped, because that host would leave the kids' lists. With the same group it is added, and the preview says that the network device's name and quick rules no longer apply to it.
+- `refused`: a row that can't be read (a bad address, an unknown kind or group). Nothing is stored while there is one.
+
+**MAC addresses and client IDs win over IP addresses** when a query is identified, so a new entry that has one can take another device's queries. A MAC address that this server sees at another device's address is a `conflict`. That check is **best effort**: it uses what this node sees at that moment (its neighbor table and your routers' lists), not other nodes', and in Kubernetes it may see nothing. A MAC address that is not seen at an IPv4 address (not at all, or over IPv6 only) can't be checked, and a client ID can't be checked at all: the preview says so. It also says when a device's name reads as an address, because a quick rule that lists that address would then apply to the device.
 
 ## Support package
 When something goes wrong, the most useful thing to attach to an issue is a **support package**: one `.tar.gz` with what a maintainer needs to see, and nothing that identifies you. It holds build and platform facts; your settings without secrets; the cluster view and its timeline; health checks and listener checks; upstream state; list names and counts (no domains); a snapshot of the metrics; aggregate statistics; this node's recent log; and the newest [watchdog dump](#when-a-node-stops-answering-the-watchdog), if the node wrote one (without its log lines at the `strict` level). Nothing is uploaded: you make it, look it over, and attach it yourself.

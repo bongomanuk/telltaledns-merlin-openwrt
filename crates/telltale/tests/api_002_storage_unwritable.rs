@@ -382,6 +382,7 @@ const OTHER_ERRORS: &[(&str, usize, &str)] = &[
         4,
         "JSON that can't be written; the package's start",
     ),
+    ("telltale/src/traffic.rs", 1, "the query log"),
     ("telltale/src/vqlog.rs", 1, "the query log"),
 ];
 

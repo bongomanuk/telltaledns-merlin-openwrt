@@ -1550,6 +1550,17 @@ fn render_dnssec(w: &mut PromWriter, s: &telltale_upstream::dnssec::Stats) {
     ] {
         f.sample(name, &[("result", result)], v.load(Relaxed));
     }
+    // REQ: NFR-004, OBS-001 (ADR-325) — validations ended at their limit of questions.
+    w.family(
+        "telltale_dnssec_validations_capped_total",
+        "counter",
+        "DNSSEC validations ended because they reached their limit of questions: they gave no answer (SERVFAIL, or an expired entry), and are in no verdict of telltale_dnssec_validation_total.",
+    )
+    .sample(
+        "telltale_dnssec_validations_capped_total",
+        &[],
+        s.validations_capped.load(Relaxed),
+    );
     // REQ: OBS-001, DNS-011 (ADR-216) — the validator's own questions, by what they are for.
     let name = "telltale_dnssec_questions_total";
     let f = w.family(

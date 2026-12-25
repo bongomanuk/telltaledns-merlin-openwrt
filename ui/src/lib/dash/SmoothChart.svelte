@@ -30,6 +30,8 @@
     markers = [],
     legendValue = 'total',
     axisFormat,
+    onselect,
+    selected = null,
   }: {
     title: string;
     /** Unix seconds, one per source bucket. */
@@ -56,6 +58,11 @@
     legendValue?: 'total' | 'last' | 'none';
     /** REQ: OBS-040 — the value axis's own words, when `format` is too wide for it (a latency estimate: "≈ 100 ms"). */
     axisFormat?: (n: number) => string;
+    /** REQ: OBS-050 — a stretch was chosen (Unix seconds, `to` exclusive): dragged across the plot, a point clicked or
+     * tapped, or a row's button in the table. Without it the chart has no selection. */
+    onselect?: (from: number, to: number) => void;
+    /** REQ: OBS-050 — the chosen stretch, shaded over the plot. */
+    selected?: { from: number; to: number } | null;
   } = $props();
 
   // REQ: OBS-033 — markers sit over the plot as small buttons (keyboard and screen readers reach
@@ -64,6 +71,28 @@
   let placed = $state<MarkerColumn<Marker>[]>([]);
   let box = $state({ left: 0, top: 0, width: 0, height: 0 });
   let mtip = $state<{ x: number; marks: Marker[] } | null>(null);
+  let band = $state<{ left: number; top: number; width: number; height: number } | null>(null);
+
+  function shade(u: uPlot) {
+    const min = u.scales.x.min;
+    const max = u.scales.x.max;
+    if (!wrap || !selected || min == null || max == null || selected.to <= min || selected.from > max) {
+      band = null;
+      return;
+    }
+    const o = u.over.getBoundingClientRect();
+    const w = wrap.getBoundingClientRect();
+    const a = Math.max(0, u.valToPos(Math.max(selected.from, min), 'x'));
+    const b = Math.min(o.width, u.valToPos(Math.min(selected.to, max), 'x'));
+    band = { left: o.left - w.left + a, top: o.top - w.top, width: Math.max(3, b - a), height: o.height };
+  }
+
+  /** The stretch from the shown bucket `i` to the shown bucket `j`, both whole. */
+  function choose(i: number, j: number) {
+    const a = view.times[i];
+    const b = view.times[j];
+    if (a != null && b != null) onselect?.(Math.min(a, b), Math.max(a, b) + view.span);
+  }
 
   function place(u: uPlot) {
     const min = u.scales.x.min;
@@ -82,6 +111,11 @@
     const rawEnd = (times[times.length - 1] ?? max) + rawStep;
     const shownMarks = visibleMarkers(markers, min, rawEnd, Date.now() / 1000);
     placed = markerColumns(shownMarks, (m) => Math.min(u.valToPos(Math.min(m.time, max), 'x'), o.width - 1));
+  }
+  /** REQ: OBS-050 — a marker covers 9 px of the plot from top to bottom: a drag that starts on one is still the
+   * chart's drag (a plain click still opens the marker's page). */
+  function dragFromMarker(e: MouseEvent) {
+    if (onselect && e.button === 0) plot?.over.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, clientX: e.clientX, clientY: e.clientY }));
   }
   const markLabel = (marks: Marker[]) => marks.map((m) => `${clock(m.time)}: ${m.summary}${m.actor ? ` (${m.actor})` : ''}`).join('; ');
   // REQ: OBS-040 — marker links come from the server's data and only the app's own pages are links.
@@ -196,7 +230,7 @@
       cursor: {
         x: true,
         y: false,
-        drag: { x: false, y: false, setScale: false },
+        drag: { x: !!onselect, y: false, setScale: false },
         points: {
           size: 8,
           width: 2,
@@ -212,8 +246,35 @@
             untrack(() => {
               drawLowerBounds(u);
               place(u);
+              shade(u);
             }),
         ],
+        // REQ: OBS-050 — a drag chooses the stretch under it; a click or a tap, one bucket.
+        ...(onselect
+          ? {
+              setSelect: [
+                (u: uPlot) =>
+                  untrack(() => {
+                    const { left, width: w } = u.select;
+                    if (w < 4) return;
+                    choose(u.posToIdx(left), u.posToIdx(left + w));
+                    u.setSelect({ left: 0, top: 0, width: 0, height: 0 }, false);
+                  }),
+              ],
+              ready: [
+                (u: uPlot) => {
+                  let down = 0;
+                  u.over.addEventListener('pointerdown', (e) => (down = e.clientX));
+                  u.over.addEventListener('click', (e) => {
+                    // The click that ends a drag is the drag's, not a point's.
+                    if (Math.abs(e.clientX - down) >= 4) return;
+                    const i = u.posToIdx(e.clientX - u.over.getBoundingClientRect().left);
+                    choose(i, i);
+                  });
+                },
+              ],
+            }
+          : {}),
         setCursor: [
           (u: uPlot) =>
             untrack(() => {
@@ -287,6 +348,12 @@
     });
   });
 
+  // A new choice moves only its shading.
+  $effect(() => {
+    void selected;
+    untrack(() => (plot ? shade(plot) : (band = null)));
+  });
+
   // New markers move only the overlay, not the plot.
   $effect(() => {
     void markers;
@@ -317,7 +384,9 @@
       {#if legend && view.series.length}
         <ul class="legend">
           {#each view.series as s (s.key)}
-            <li><i style:background={css(s.color)}></i><span translate={s.named ? 'no' : undefined}>{s.label}</span>{#if legendValue !== 'none'}<b>{legendText(s)}</b>{/if}</li>
+            <!-- REQ: OBS-051 — only a page of the app is ever linked (the rule the markers follow). -->
+            {@const href = appLink(s.href)}
+            <li><i style:background={css(s.color)}></i>{#if href}<a {href} translate={s.named ? 'no' : undefined}><span>{s.label}</span></a>{:else}<span translate={s.named ? 'no' : undefined}>{s.label}</span>{/if}{#if legendValue !== 'none'}<b>{legendText(s)}</b>{/if}</li>
           {/each}
         </ul>
       {/if}
@@ -337,6 +406,7 @@
           <tr>
             <th>{tx('Time')}</th>
             {#each view.series as s (s.key)}<th class="num" translate={s.named ? 'no' : undefined}>{s.label}</th>{/each}
+            {#if onselect}<th></th>{/if}
           </tr>
         </thead>
         <tbody>
@@ -344,6 +414,9 @@
             <tr>
               <td>{bucketLabel(t, view.span, multiDay)}</td>
               {#each view.series as s (s.key)}<td class="num">{fmt(s, s.shown[i] ?? null, i)}</td>{/each}
+              {#if onselect}
+                <td><button type="button" class="link small" aria-label={tx('What caused this? {time}', { time: bucketLabel(t, view.span, multiDay) })} onclick={() => choose(i, i)}>{tx('What caused this?')}</button></td>
+              {/if}
             </tr>
           {/each}
         </tbody>
@@ -361,8 +434,11 @@
       {/if}
     </div>
   {/if}
-  <div class="plot" bind:this={wrap} bind:clientWidth={width} hidden={showTable || times.length === 0}>
+  <div class="plot" class:selects={!!onselect} bind:this={wrap} bind:clientWidth={width} hidden={showTable || times.length === 0}>
     <div bind:this={el}></div>
+    {#if band}
+      <div class="band" data-testid="chart-selection" style:inset-inline-start={`${band.left}px`} style:top={`${band.top}px`} style:width={`${band.width}px`} style:height={`${band.height}px`}></div>
+    {/if}
     {#if placed.length}
       <div
         class="mk-layer"
@@ -385,6 +461,7 @@
             onmouseleave={() => (mtip = null)}
             onfocus={() => (mtip = p)}
             onblur={() => (mtip = null)}
+            onmousedown={dragFromMarker}
             onclick={() => openMark(p.marks)}
           >
             {#if p.marks.length > 1}<span class="mk-count">×{p.marks.length}</span>{/if}
@@ -630,5 +707,18 @@
   }
   .sc :global(.u-over) {
     touch-action: pan-y;
+  }
+  /* REQ: OBS-050 — the chosen stretch, and the drag that chooses one. */
+  .selects :global(.u-over) {
+    cursor: crosshair;
+  }
+  .selects :global(.u-select),
+  .band {
+    position: absolute;
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    pointer-events: none;
+  }
+  .band {
+    border-inline: 1px solid var(--accent);
   }
 </style>

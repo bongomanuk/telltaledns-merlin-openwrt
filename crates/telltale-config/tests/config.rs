@@ -116,6 +116,48 @@ fn ops_004_outbound_proxy_is_validated() {
     }
 }
 
+/// REQ: CLU-005, CLU-006 (ADR-317) — `keep_cluster_proxy` is `true` when not written, takes a
+/// boolean, and is an error without `node_only = true`.
+#[test]
+fn clu_005_outbound_keep_cluster_proxy_needs_node_only() {
+    let own = |extra: &str| load_str(&format!("[outbound]\nnode_only = true\n{extra}"));
+    let plain = own("").unwrap().config.outbound;
+    assert!(plain.keeps_cluster_proxy() && !plain.drops_cluster_proxy());
+    assert_eq!(plain.keep_cluster_proxy, None);
+    let kept = own("keep_cluster_proxy = true\n").unwrap().config.outbound;
+    assert!(kept.keeps_cluster_proxy() && !kept.drops_cluster_proxy());
+    let dropped = own("keep_cluster_proxy = false\n").unwrap().config.outbound;
+    assert!(!dropped.keeps_cluster_proxy() && dropped.drops_cluster_proxy());
+    for value in ["true", "false"] {
+        for also in [
+            "",
+            "node_only = false\n",
+            "proxy = \"http://p.example:3128\"\n",
+        ] {
+            let toml = format!("[outbound]\nkeep_cluster_proxy = {value}\n{also}");
+            let errs = load_str(&toml).unwrap_err();
+            assert_eq!(paths(&errs), vec!["outbound.keep_cluster_proxy"], "{toml}");
+        }
+    }
+    assert!(!load_str("").unwrap().config.outbound.drops_cluster_proxy());
+}
+
+/// REQ: OPS-004, CLU-006 (ADR-317; GitHub issue #249) — `[outbound] node_only` loads with and
+/// without a proxy, is off by default, and takes a boolean only. A bad proxy is still an error
+/// beside it.
+#[test]
+fn ops_004_outbound_node_only_loads() {
+    assert!(!load_str("").unwrap().config.outbound.node_only);
+    let c = load_str("[outbound]\nnode_only = true\n").unwrap().config;
+    assert!(c.outbound.node_only && c.outbound.proxy.is_none());
+    let loaded = load_str("[outbound]\nproxy = \"http://proxy.example:3128\"\nnode_only = true\n");
+    assert!(loaded.unwrap().config.outbound.node_only);
+    let errs = load_str("[outbound]\nnode_only = \"yes\"\n").unwrap_err();
+    assert_eq!(paths(&errs), vec!["outbound.node_only"]);
+    let errs = load_str("[outbound]\nproxy = \"nope\"\nnode_only = true\n").unwrap_err();
+    assert_eq!(paths(&errs), vec!["outbound.proxy"]);
+}
+
 #[test]
 fn ops_005_unknown_key_errors_with_path() {
     let errs = load_str("[cache]\nmax_ttl = 600\nbogus = 1\n").unwrap_err();

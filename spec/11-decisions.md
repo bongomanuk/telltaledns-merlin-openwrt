@@ -5022,7 +5022,7 @@ REQ: OPS-002, OPS-003, CLU-009.
 - A node behind an egress proxy can check for updates and refresh URL blocklists without a mirror, while signatures and list sanity checks stay in force.
 - `[outbound] proxy` appears in the configuration schema and reference, the support package's classification, the running guide, and **Settings → System → Outbound proxy** (`PUT`/`DELETE /api/v1/outbound-proxy/default`, admin-only, shared across a cluster; credentials are redacted on read, in diffs, in audit logs, and in `KeepInGit` TOML).
 - Installing a native update behind a proxy is unchanged by this ADR and remains a documented limitation.
-- In a cluster, `[outbound]` is a shared section: the primary's proxy applies to every node. Sites with different egress can point `index_url` / list URLs at reachable mirrors instead.
+- In a cluster, `[outbound]` is a shared section: the primary's proxy applies to every node. Sites with different egress can point `index_url` / list URLs at reachable mirrors instead. *Amended by ADR-317: a node can keep its own with `[outbound] node_only = true`.*
 
 **Verification:** `telltale-filter`: `ops_004_proxy_url_parses_and_redacts`, `ops_004_http_connect_proxy_tunnels`, `ops_004_http_connect_rejects_non_http_and_socks5_bad_auth_version`, `ops_004_socks5_proxy_tunnels_by_name`, `ops_004_client_fetches_and_follows_redirects_through_the_proxy`, `ops_004_link_local_target_is_refused_through_a_proxy`; `telltale-config`: `ops_004_outbound_proxy_is_validated`, `doc_002_committed_schema_matches_the_code`; `telltale-api`: `ops_004_outbound_proxy_url_and_diff_redaction`, `ops_004_agent_scope_for_outbound_proxy`, `api_001_committed_openapi`; `telltale`: `ops_004_bad_proxy_is_reported`, `ops_004_index_and_signature_are_read_through_the_proxy`, `ops_004_url_lists_are_downloaded_through_the_proxy`, `ops_004_fetcher_proxy_updates_on_reload`, `ops_004_check_list_uses_the_outbound_proxy`, `ops_004_outbound_proxy_managed_override_redacts_credentials_and_git_toml`; `telltale-support`: `ops_011_every_string_field_of_the_schema_has_a_class`.
 
@@ -6974,6 +6974,8 @@ REQ: DNS-023, DNS-018, FLT-017, CLU-004, NFR-001.
 
 ## ADR-307 — The image size cap rises from 16.40 MiB to 16.50 MiB per architecture, for zone names from Gateway API routes (Accepted)
 
+- *Amended by ADR-322 (Accepted):* the cap rises from 16.50 to 16.75 MiB per architecture, for the dashboard's "What caused this?" and Clients view.
+
 **Context:** NFR-001, OPS-001, DNS-023, ADR-269, ADR-285, ADR-304. ADR-304 set the compressed image cap to 16.40 MiB per architecture. The `image` workflow's size gate measured amd64, the tightest architecture, at 16.28 MiB at `db2d6433`, and the one fix of the next batch (#237) adds about 16 KB, so about 0.10 MiB is left. The zone names taken from Gateway API routes (DNS-023, GitHub issue #234) are read by one more list-and-watch of the Kubernetes API, merged into a zone away from the query path, shown in the API, and shipped with a chart role. Their size was measured before the design was final, with the gate's size proxy (the stripped release binary, gzip -9, UI built first), base and tip built in the same job on one host (the second build VM) against `935f1cc6` (16,616,046 B):
 - The first reader (typed structs for each of the three kinds, one list-and-watch instantiation each): +102,626 B gzip (+258,176 B stripped). The same reader over `serde_json::Value`: +58,262 B, but a peak of 62.8 MB to parse 2,000 routes (the typed reader: 11.5 MB).
 - The reader with one shared loop over one typed object: +79,535 B gzip (+186,368 B stripped). Of that, the configuration keys and their validation are +13.6 KB, the counting logic, metrics and wiring +12.8 KB, and the reader +53.2 KB. A symbol view showed the derive code for the object built twice (once for the parser of a list, once for `Value`); one of the two is removed in the commit that follows.
@@ -7223,3 +7225,218 @@ REQ: DOC-006, NFR-001.
 **Consequences:** a runner that uses a tree without `.git` has to set `GATE_ALLOW_NO_GIT=1`, or it gets exit 3 with every other step green. For a release that variable does nothing: the gate before a release needs `.git` on the machine that runs it.
 
 REQ: DOC-006, NFR-001.
+
+## ADR-317 — A node can keep its own outbound proxy: `[outbound] node_only = true`; it amends ADR-240 (Accepted)
+
+**Context (GitHub issue #249).** ADR-240 made `[outbound]` a shared section: the primary's proxy applies to every node, and a replica's own is replaced, or reset when the primary sets none. Nodes at sites with different egress can't be configured. The answer ADR-240 gave (point the URLs at mirrors) doesn't cover a node whose only way out is its site's proxy. `record`, `upstream`, `upstream_group`, `route` and `[[telemetry.sink]]` entries already have `node_only` (ADR-052, ADR-292); `[outbound]` had none, and the Cluster page's `node_settings` hint suggested `node_only` for every ignored section.
+
+**Decision** (the owner approved `node_only` and its meaning on 2026-12-22, and after a review, the failover behaviour and `keep_cluster_proxy` of items 5 and 6):
+1. **`[outbound] node_only`** (default `false`) keeps the section on its node, with the meaning `node_only` has elsewhere (CLU-006): it is neither shared nor replaced. With no `proxy` the node connects directly. A primary with the key that never held a cluster proxy publishes no `[outbound]`, so a node without its own gets no proxy. Each node that needs a proxy of its own sets the key.
+2. **The keys are never sent.** `shared_part` leaves the whole section out when `node_only` is set, and does not write `false`, so no shared configuration ever holds a key an older node would refuse (CLU-010). `with_shared` puts the local section back over whatever the primary sent.
+3. **A saved proxy doesn't replace it, and each node shows its own.** A proxy saved in the web UI or through the API is not applied where the file's `[outbound]` is node-only; the node says so once in its log, and `DELETE` still removes it. A new `PUT` that reaches such a node as primary (or a standalone one) is refused (`422`): it would not be used there. `node_only` and `keep_cluster_proxy` are refused in a request body: they are keys of a node's file. Where `[outbound]` is not the same on every node (this node's, or the primary's, says `node_only`), a replica's configuration entry for it is its own view with source `file`, not the primary's, which the other entries are; Settings shows a node-only one without Edit, with the reason.
+4. **The `node_settings` hint** names `node_only` only for the ignored sections that have it.
+5. **A primary with the key keeps the cluster's proxy,** promoted or given the key while primary, under any config authority (API, GitOps files, Git). It publishes, in place of its own section, the `[outbound]` of the newest version it holds: the last it applied as a replica or the last it published to every node itself, whichever has the later (epoch, seq); a pinned publication and a canary that didn't pass don't count. While pinned it passes on the pinned version's; with a Git source, the commit's in use. It runs its own. Only the newest is looked at, so a proxy the cluster dropped or replaced is not brought back. Nothing new is stored: `applied.json`, `versions.json` and their blobs are on disk (the history now always keeps the newest version that went to every node, however many pins follow it), so it holds across a restart. A replica computes it too, so the first publication after a promotion, made before the reload, has it. The value is handled as the rest of a version: it is not logged, is not in the settings export or the support package, and is redacted in diffs. While such a node is primary the cluster's proxy can't be changed from the UI or API (item 3's refusal): make a node without the key primary first; with a Git source, change the commit.
+6. **`[outbound] keep_cluster_proxy`** (default `true`; node-local, never sent) with `false` turns item 5 off: as primary the node publishes no `[outbound]`, and, where a version it holds has a cluster proxy, logs it once and raises the Health reason `cluster_proxy_not_shared` (degraded) while it is primary. Back to `true`, what it has published since (none) is the newest, so no proxy returns until a node without the key sets one. Without `node_only = true` the key is a configuration error, as `dns64_exclude` without `dns64` is.
+
+**Mixed versions.**
+- An older node reading its own file with either key refuses the file (unknown field), and does not start with it. Upgrade a node before adding them, and remove them before rolling that node back.
+- A newer replica with `node_only` under an older primary keeps its own section: the older primary's proxy doesn't replace it.
+- An older replica under a primary that publishes no `[outbound]` reads the default (no proxy), and its own section is replaced by it, as when a primary sets none. It does not refuse the version. So before `node_only` goes into the primary's file, every node that relies on a proxy needs its own section.
+- An older node promoted to primary publishes what it always did; it has no key of its own to honour.
+- Nothing stored in `state.db` or in a published version carries either key.
+- In a Git source, `node_only` only leaves that `[outbound]` out of what the primary reads from it, and an older primary refuses a commit that has it. Node files are the place for it.
+
+**Alternatives considered:**
+- *A node-local key such as `[node] outbound_proxy`.* A second key for one thing, and not what the other shared settings do.
+- *Keep a node's `[outbound]` whenever its file has one.* Changes what existing clusters do on upgrade, and can't say "this node connects directly".
+- *A promoted node-only primary publishes none, always* (the first version of this ADR). A failover to one unusual site would switch every other node to direct connections within seconds. It remains available as `keep_cluster_proxy = false`.
+- *Save the received value in a file of its own.* The applied version and the history already hold it; a second copy of the credentials would be one more to protect.
+- *Pass on only the applied version* (the first version of item 5). A primary that changed the proxy and then got the key would have switched every node back to the retired one.
+- *Under GitOps authority publish none, with a warning.* The same node would behave differently by authority.
+- *Let a save on a node-only primary change the published proxy.* The published settings would differ from what the primary runs and shows; refusing is the simpler rule and can be relaxed later.
+
+**Consequences:**
+- A proxy with credentials that is node-only stays on its node instead of crossing the cluster channel.
+- Adding the key on a primary whose proxy the other nodes are using leaves them on it; to take it away, clear it while a node without the key is primary. What such a node passes on appears on none of its own pages or API rows (its row shows its own): another node's shows it. A plain replica of it still offers Edit on its own row, and a save there answers `422` with the reason.
+- The log line and Health reason of `keep_cluster_proxy = false` look at every version the node still holds: once the last one with a proxy leaves the history, they stop. `telltale config diff` reads a saved proxy on a node-only node as `same`, since it changes nothing there.
+- In a cluster only the primary downloads blocklists, so a replica's own proxy serves its update check and `use_proxy` sinks. A list's **Test it** runs with the proxy of the node asked, the download with the primary's.
+- `telltale self-update`, the update service and OIDC still use no proxy (unchanged).
+
+**Verification:** `telltale-config`: `clu_006_outbound_node_only_replica_keeps_its_own`, `clu_006_outbound_node_only_primary_shares_none`, `clu_010_outbound_node_only_is_never_sent`, `clu_006_supports_node_only_names_the_sections_that_have_the_key`, `ops_004_outbound_node_only_loads`, `clu_005_outbound_keep_cluster_proxy_needs_node_only`; `telltale`: `clu_005_a_promoted_node_only_primary_passes_on_the_clusters_proxy`, `clu_005_keep_cluster_proxy_false_publishes_none`, `clu_005_a_node_only_primary_that_never_received_a_proxy_publishes_none`, `clu_005_demotion_and_failback_keep_the_clusters_proxy`, `clu_005_a_git_primary_with_its_own_proxy_passes_on_the_commits`, `clu_005_a_promoted_node_only_primary_under_gitops_passes_on_the_clusters_proxy`, `clu_005_a_primary_that_adds_node_only_passes_on_what_it_published`, `clu_005_a_retired_proxy_is_not_brought_back`, `clu_005_a_pinned_node_only_primary_passes_on_the_pins_proxy`, `clu_005_health_and_log_say_the_cluster_proxy_is_not_shared`, `clu_006_a_load_says_a_saved_proxy_is_not_used`, `clu_005_the_history_keeps_the_newest_version_that_went_to_all`, `clu_006_a_replica_of_a_promoted_node_only_primary_shows_the_proxy_it_runs`, `clu_005_cluster_proxy_not_shared_is_the_primarys_reason`, `clu_006_a_node_only_replica_lists_its_own_proxy`, `clu_006_a_replica_of_a_node_only_primary_lists_what_it_runs`, `clu_002_a_replica_lists_the_primarys_proxy_without_node_only`, `clu_006_outbound_node_only_file_is_not_replaced_by_a_saved_proxy`, `clu_006_a_saved_proxy_left_unused_is_said`, `clu_006_promoted_primary_keeps_its_node_only_proxy`, `clu_006_node_settings_hint_offers_node_only_only_where_it_exists`; Playwright: `clu_006 a node-only outbound proxy says so and has no Edit`.
+
+REQ: CLU-002, CLU-005, CLU-006, CLU-010, OBS-015, OPS-004, FLT-004, API-002, API-005.
+
+## ADR-318 — A lasting change of a device's traffic is learned on a person's word, by a relearn of its own (Accepted)
+
+**Context:** OBS-013, ADR-043, ADR-103, GitHub issue #251. A window that is over a volume detector's bar does not update the baseline it was judged against, so that an alerted spike doesn't become the new normal. Nothing released such a baseline: a device whose rate rose for good was reported every hour, without end. `spec/06` §7.1 said a sustained change becomes the new normal "unless it was alerted on and left unacknowledged", but acknowledging (ADR-103) only records who saw a finding; the engine never reads it. No setting healed it either: mutes, `disabled_kinds` and `volume_floor` apply after the freeze.
+
+**Decision** (the owner approved the design, 2026-12-22):
+- A separate, audited action, **Relearn this device** (`POST /api/v1/analytics/anomalies/relearn`, MCP `plan_relearn_device`). Acknowledging does not change a baseline. This amends ADR-043 (an alerted window still doesn't update its baseline, and this is how that ends) and ADR-103 (an acknowledgement stays "seen"), and is how `spec/06` §7.1's intent, that a sustained change can become the new normal, is met; its text is corrected.
+- It sets the sample count of that device's **volume** baselines (24 hourly rates, each tracked domain's volume, the daily new-domain count) to zero. The next window replaces each, and it is judged again once it has its samples: `rate_spike` after 3 days, `domain_volume` after 24 hours, `drift` after the current day and two more. Means and deviations are left until then, since a pair's mean also says whether it may be dropped for another. No new field: `anomaly.json` is unchanged, and older versions read it. Security detectors (beacon, chatty loop, storm, sweep, DGA), learned domains and the learning period are untouched.
+- Permission as for a mute, since it can hide a compromised device: operator; agents `config:write:anomalies`, not `ops:anomalies`, and a plan through MCP. Not a configuration change: allowed under GitOps and a pinned cluster.
+- Sent to every node as a cache flush is, without queuing: a node that can't be reached, or is too old to know the call, is named and keeps its baselines. An ephemeral member can't send it. A relearned state is saved at once.
+- What it can't do: it starts the baselines again, it does not change how they learn. Something that runs only now and then (a nightly job) is reported again, and a device that is idle on the first day after a relearn learns that as its usual. The form, the API text and the docs say so.
+
+**Implementation choices** (not part of the approval, for the owner to confirm):
+- `client` is an address, a configured device's name or a workload. Names a router or mDNS gives are not accepted: a device could announce another's name.
+- A name covers its client-ID key and the addresses the resolver attributes to it when asked (client ID, MAC, address, then the narrowest network). This is narrower than a mute, which matches a device's networks whatever claims an address in them: a relearn can't be taken back.
+- A name defined by a network is marked (`coversNetwork`, with a warning); the UI then starts with the finding's own address and offers the whole name.
+- A node that knows no address for a named device's MAC says so (`warning`), as does one that reset but couldn't save; relearning again saves.
+- A node compares who answered with the member list, so a node it has no link to (a replica's sibling replicas and resolver pods) is named, with the advice to ask the primary, which every node keeps a link to (`telltale_cluster::net::dial`). Nothing is relayed: a replica's request does not reach them.
+- A tracked pair that is quiet in the hour after a relearn has a mean of 0, so it can be replaced by a new domain when all 16 places are taken, its beacon history with it. Keeping it would take a saved mark, or a change to which pairs may be replaced for every device; neither was made.
+- The quiet times are what the detectors' sample counts give; nothing extra suppresses findings, so there is nothing to show or expire afterwards, and there is no undo.
+
+**Alternatives considered:**
+- *Acknowledge teaches the baseline* (the spec's literal text). "Seen" may be said of a real incident; an agent with `ops:anomalies` would silently gain the power to blind a detector; and one absorbed window moves one of 24 hourly baselines by 1/7, which may not clear the bar.
+- *Adapt automatically after some days, or learn alerted windows slowly.* Steady malicious traffic would become normal without anyone deciding.
+- *Forget the device.* Security state and the learning period would go with it: a new-device alert and seven quiet days.
+
+REQ: OBS-049, OBS-013, OBS-014, AGT-004, CLU-002.
+
+## ADR-319 — A SOA at the asked name marks a zone apex for the DNSSEC search for a zone cut, and the recursor remembers names that are not zone cuts (Accepted)
+
+**Context:** DNS-011, DNS-012; GitHub issue #247. A validated lookup of a deep `ip6.arpa` name was judged bogus, and a first lookup could run out of time. Two causes.
+1. The validation library finds a zone cut by asking NS at the name and each ancestor, and counts only NS records. A delegated zone that serves no NS records at its own apex answers NODATA with its SOA, so the search walks past the delegation into the signed parent and expects signatures that do not exist. The verdict is bogus on every lookup, through a forwarder too.
+2. Each of those NS questions is a lookup of its own, and QNAME minimization asked the same steps again in each: about 190 questions for 10 distinct names, against the validation's deadline.
+
+**Decision (the owner, 2026-12-23; both together):**
+1. In the validator's group handle, when the library's search asks NS and the answer is NOERROR with an empty answer section and a SOA owned by the asked name, and the DS answer for that name is a denial carrying signatures (NSEC or NSEC3, every authority record set signed), an NS record at that name is added for the search. A boundary is added only on a signed denial: it is the only thing the added record can lead to that changes a verdict. This checks nothing: the library verifies the denial. The search's questions are told from all others by the AD bit, which the library's validating handle sets on everything it validates (the client's question and a CNAME chain's links included) and the search does not. Nothing validated or served holds the record, and the question cache keeps the answer as the group gave it.
+2. The added record proves nothing: the search takes NS records unverified already, and only asks for the DS at that name, whose answer is validated. A signed delegation stays bogus without signatures; only a signed denial of the DS makes it insecure.
+3. The recursor remembers a name a minimized question found no zone cut at (NODATA or an answer), with the label count of the zone whose servers were asked: at most 4,096 names, for the reply's negative or smallest TTL, 30 s at least and 15 min at most. A remembered step is skipped and still counts toward the ten minimized steps, so the names that are sent are a subset of those sent without the memory. NXDOMAIN and failures are not remembered.
+
+**Alternatives considered:**
+- *Walk more levels in our own unsigned-zone proof* (`MAX_ZONE_LEVELS`): more SOA questions, and it widens what is called insecure after a bogus verdict.
+- *Patch the validation library:* a fork to carry.
+- *Ask a single-address server once more after a lost reply:* a separate matter, deferred; one lost reply can still give a bogus verdict that the next lookup does not.
+- *Share a step between questions that are asked at the same moment:* would remove the remaining repeats of a first lookup; not done.
+
+**Consequences:** reverse names below such a zone validate as insecure and are served. A zone without apex NS whose parent's DS answer is unsigned or kept from us stays as before. A first cold lookup of a 34-label name still asks over a hundred questions and can exceed its time through slow servers; a repeat is served. A delegation added at a remembered name is still followed, as the next, deeper question gets the referral.
+
+REQ: DNS-011, DNS-012, NFR-001.
+
+## ADR-320 — "What caused this?": a chosen stretch of the dashboard's chart is compared with the stretches before it, from the query log; the core web UI budget rises from 430 KiB to 434 KiB (Accepted)
+
+**Context:** OBS-050, OBS-004, OBS-012, API-005, AGT-001..005, NFR-001. A jump on the dashboard chart could not be explained from the dashboard. The stored top lists count whole hours (ADR-160), keep no baseline, and lose the hours of a replaced resolver pod (its `rollups.db` is not delivered; its query log and minute counts are). The query log, own and delivered, holds every logged query with its time, client, name and status.
+
+**Decision (the owner, 2026-12-22):** `GET /api/v1/analytics/changes` reads the query log, including delivered logs. It compares the chosen stretch with the median of the four equal stretches just before and ranks clients and names by queries added. It needs `querylog:read` (not the `analytics:read` default of `/analytics/*`; a group-restricted token is refused), is limited at privacy level 2 and above and absent with the query log off, and has an MCP tool, `traffic_changes`. The core UI budget may rise to about 434 KiB; the image cap (16.50 MiB) does not move.
+
+**Choices made while building it:**
+- The count is a new column scan (`qlog::scan`): time, client, status and name only, no row structs, newest first, so a bound leaves out the oldest rows.
+- "Usual" never counts empty time as zero: an earlier stretch is left out when the log does not reach it, the read stopped before it, nothing was logged or counted in it, or the log holds under half the share of its counted queries that it holds of the chosen one. A quiet stretch with no query at all is left out too, which can only make "usual" higher.
+- Each node counts what it holds and returns its largest clients and names; the entry node adds them. A key that no node ranks can be missed in an earlier stretch; only small ones.
+- A pod address is a workload only where the address history covers the row's time. Otherwise it stays an address, and the workload that holds it now is shown marked as current.
+- Bounds: one count at a time per node, 5,000,000 rows, 8 s, 8,192 clients, 65,536 names.
+- A node that is busy with another count makes the whole read a `409` (the dashboard asks again): an answer without it would look complete and be mostly empty when the busy node keeps the delivered logs. A node of a site is asked once, for its own log and what the site delivered to it.
+- Nodes' logs reach back differently. Among the nodes that logged in the chosen stretch, the one whose log begins last sets how far back anything is compared, and is named (`limitedBy`). A node's log is its own and what it delivered, wherever that is kept. Resolver pods are left out of this rule: they are replaced as a matter of course.
+- Clients are told apart by the address in the log, so a device recognized by client ID counts as its address (behind a router, the router). Naming it needs the device history per row; not in this version.
+- **What caused the peak?** takes the stretch around the chart's highest point, at most 6 hours.
+- The budget is **434 KiB**. Measured with ADR-321's view included, on one build VM: the core UI went from 426.7 KiB to 432.1 KiB gzipped (+5.4 KiB), and the stripped release binary compressed with `gzip -9` from 16,800,916 B to 16,894,811 B (+93,895 B, 0.09 MiB).
+
+**Alternatives considered:**
+- *`GET /stats/top` with `from`:* whole hours, no baseline, and it misses replaced pods.
+- *`vqlog` queries from the browser:* at most 200 rows, so a name outside the baseline's top 200 looks new; other live nodes' logs are not read; no workload history.
+- *A new per-slot rollup of top clients:* new storage, shipping and purge, and no history before the upgrade, so it could not explain a jump already seen.
+- *The paged row search:* builds a row and a name string per query, and cuts the oldest rows mid-page; too slow and too hungry for a Raspberry Pi.
+
+**Consequences:** with ADR-321 this does not fit the 16.50 MiB image cap of ADR-307; the cap rises to 16.75 MiB (ADR-322). The panel needs the query log, and reaches as far back as it does. A scan runs when someone asks, not before. A node on an older version is listed as missing.
+
+REQ: OBS-050, API-005, NFR-001.
+
+## ADR-321 — The dashboard chart has a view by client, counted from the query log (Accepted)
+
+**Context:** OBS-051, API-005, OBS-004, ADR-157, ADR-320. The chart showed totals and statuses (and groups in the Advanced view), not which clients made the traffic.
+
+**Decision (the owner, 2026-12-22):** a **Clients** view beside Totals and Status, in the Simple and Advanced views: the 6 busiest clients and everyone else, for 15 minutes to 48 hours, loaded when shown. It reads the query log, including delivered logs, through `GET /api/v1/analytics/breakdown?by=client`, with the access and privacy rules of ADR-320. **Groups stays in the Advanced view.**
+
+**Choices made while building it:** the count of ADR-320 without names (clients by address, as there); a node whose log begins later than the others' is named in the caption; refreshed at most once a minute, not at the dashboard's pace; a bucket the log does not hold is null; "Top lists for" does not narrow the view, and the caption says so; two more series colours (`--cat-5`, `--cat-6`), checked for colour-vision separation in both themes. The core UI budget is the 434 KiB of ADR-320, where the measured sizes (both together) are recorded; the image cap is ADR-322.
+
+**Alternatives considered:** the hourly top lists (`rollups.db`: whole hours, and a replaced resolver pod's are lost); the 5-minute counts in memory (65 minutes only); a new rollup of clients per 5 minutes (new storage and shipping, and no past before the upgrade).
+
+**Consequences:** the view is absent with the query log off or at privacy level 2 and above, and reaches as far back as the log does; 7 and 30 days are not offered.
+
+REQ: OBS-051, API-005.
+
+## ADR-322 — The image size cap rises from 16.50 MiB to 16.75 MiB per architecture, for "What caused this?" and the chart by client (Accepted)
+
+**Context:** NFR-001, OPS-001, OBS-050, OBS-051, ADR-307, ADR-320, ADR-321. ADR-307 set the compressed image cap to 16.50 MiB per architecture. The `image` workflow's size gate on `main` at `5b4a2b0c` (22 December 2026) read amd64, the tightest architecture, at 16.47 MiB, arm64 at 15.65 and arm/v7 at 15.91: about 0.03 MiB was left. The two views of ADR-320 and ADR-321 add, measured on one build VM with one toolchain, stripped release binary compressed with `gzip -9`, 95,194 B (0.091 MiB: 16,800,916 B at `1fe4110a` to 16,896,110 B with the two views; ADR-320 gives a figure read before the Chinese texts were added), and 5.5 KiB of core web UI (426.7 to 432.2 KiB gzipped).
+The expected amd64 image is about 16.56 MiB: over the old cap. No image was built for this estimate.
+
+**Decision (the owner, 2026-12-22):**
+1. **The cap is 16.75 MiB per architecture,** `16 * 1024 * 1024 + 768 * 1024` bytes.
+2. **The number is in one gate and in what states it,** the places ADR-307 listed: `LIMIT` in `deploy/image/size.py`, the step name in `.github/workflows/image.yml`, `Makefile`, `CONTRIBUTING.md`, `spec/00-overview.md`, `docs/v1-gate.md`, `README.md`, `docs/running/install-and-operate.md`, the site pages that state the cap, and the text of the gate map's size step. `AGENTS.md` rule 8 states it too and is the owner's to edit.
+3. **Nothing else changes.** The cap is a gate: a build over it still fails.
+
+**Alternatives:**
+- **Keep 16.50 MiB and leave the views out, or cut them to fit:** not taken; about 0.03 MiB was left, far less than either view.
+- **The cold modules of the `telltale` binary crate in a size-optimized crate of their own (E of ADR-269):** still open; it is the lasting way to win room back and a later decision may lower the cap again.
+
+**Consequences:**
+- The next `image` run on `main` reads the real sizes. About 0.19 MiB should be left on amd64 with these two views; work merged beside them takes its share of it.
+- *Supersedes in part ADR-307 (Accepted):* its number. ADR-307's text stays as it was.
+
+REQ: NFR-001, OPS-001, OBS-050, OBS-051.
+
+## ADR-324 — Devices can be added from a CSV: add-only, on the settings import's route, and a row without a group stores none (Accepted)
+
+**Context:** API-018, API-014, FLT-005, FLT-006, ADR-050, ADR-183, ADR-268. GitHub issue #235 asks to add many devices, with names and groups, from a list. The settings import (ADR-268) already has a preview, one atomic apply, a version check, an audit entry and the refusals of a replica, a GitOps cluster, a pinned cluster and an agent. A CSV differs from a settings file: its rows come from other software, one device may take several rows, many rows have no group, and identification matches a client ID, then a MAC address, before an IP address or a network (ADR-183), so a new device can change what another one's queries count as.
+
+**Decision:**
+1. **The route is the settings import's,** `POST /api/v1/settings/import?format=csv`; `format=toml` stays the default. Everything that gates an import gates this one, so agents are refused and there is no MCP tool. `telltale ctl import-devices` calls it; with `-` (standard input) an apply needs `--yes`. The web UI's import card takes a file named `.csv` or `.tsv` for one.
+2. **It only adds.** A name that is taken (compared without case or a trailing dot; files, inherited and removed entries count) is `unchanged` when the CSV says nothing new about it and `conflict` otherwise. An address another device holds is a `conflict`. Addresses are compared in one spelling: `/32` and `/128` as the address, a network by its network address, an IPv4-mapped IPv6 address as IPv4.
+3. **A missing group refuses the whole apply,** as any refused entry of an import does.
+4. **A row without a group stores no group,** so the device keeps its network's group (ADR-050).
+5. **A new entry never takes a device out of a network device's explicit groups.** An IP address, a narrower network, or a MAC address seen at such an address is a `conflict` when the new device would not get the same groups. Every other take-over that can be seen is said in the preview. A MAC address seen at another device's address is a `conflict`. A MAC address this node does not see at an IPv4 address (not at all, or over IPv6 only), and a client ID, can only be warned about; so can a name that reads as an address, which a quick rule's entry would resolve to the device. Every network the file adds counts for every other device of it.
+6. **One name is one device,** its rows joined. Rows that give one name different MAC or different IPv4 addresses, with no row holding all of them, are refused: exports repeat host names such as `iPhone`, and an import cannot be undone. A device with two interfaces puts its addresses in one row.
+7. **The preview is what is applied.** The preview answers with a `planHash` over the rows it would store; an apply must send it back and is refused (`412`) when the rows would differ, which the configuration version alone would not show: the MAC table changes without a new version.
+8. **Text is data.** UTF-8; comma, semicolon or tab from the header; quoting as in RFC 4180; other columns ignored and listed; at most 256 KiB, 2,000 rows, 500 devices, 64 columns, 128 characters of name, 2,048 bytes in a cell, 32 addresses and 8 groups per device. Host bits set in a network are refused, not masked. A name that starts with `=`, `+`, `-` or `@` is stored as written and warned about. **Any CSV the product writes later** puts `'` before such a cell, from any source, and quotes it, with a test.
+
+**Alternatives:**
+- **Change the devices that already exist (a bulk re-group):** left out. An import can't be undone through the API.
+- **Give a row without a group `default`, as `PUT /api/v1/clients/{name}` does:** not taken; a list of names alone would move every device out of its network's group.
+- **Change `PUT`, the settings file import and the web editors to store no group as well:** not done here; it changes what the API documents, and is the owner's decision. Until then, saving a CSV-added device in the web UI puts it in `default`, and the docs say so.
+- **A route of its own, `/api/v1/clients/import`:** it would collide with a device named `import`.
+
+**Consequences:**
+- No new dependency and nothing on the query path. The parser is in `telltale-config`, with a fuzz target.
+- What depends on the MAC table is what one node sees at one moment. A conflict it would report today may not be seen tomorrow, or by another node.
+
+## ADR-325 — A validation's work and time are bounded (Accepted)
+
+**Context:** DNS-011, NFR-004. A validation has a deadline of two query budgets. The number of questions one validation asks should have a limit of its own too.
+
+**Decision:**
+1. Every question a validation asks its group handle is counted, sent or not. The questions a plan sends ahead (ADR-230) have their own bounds and are counted when the validation asks for them. The limit is 2,000.
+2. A validation that reaches the limit is ended and dropped, as one that ran out of time is: no verdict, so SERVFAIL or an expired entry, in `permissive` mode too. It is never accepted as secure or insecure. The limit leaves nothing behind that another name could meet: no verdict, no failed proof, no unsigned zone and no failed name is remembered because of it. What was verified before it stays, and the answers it used from the question cache are dropped as for any validation without a verdict (ADR-217).
+3. Asking takes part in the runtime's cooperative scheduling.
+4. Counted in `telltale_dnssec_validations_capped_total`; a warning at most once a minute, which names no question (the upstream crate does not know the log's privacy level); the debug line `DNSSEC: questions` gains `asked` and `capped`.
+
+**Measured (loopback servers, one signature on each record set), the most questions of one validation:** a deep `ip6.arpa` name of 34 labels, 36 to 138 across the shapes of the test tree; a name of the full length (124 labels), 137; a chain of eight aliases between such names, 953. No other lookup in the upstream crate's tests asked more, and those of the pipeline's DNSSEC tests asked at most 15. 2,000 is about twice the longest chain tried and over ten times the longest single name. Each further unsigned name of an answer adds about as many questions as it has labels below its zone.
+
+These figures are for one signature on each record set, and more than one asks far more. In a test tree of signed zones, one cold validation through five of them asked 12 questions with one signature on each set, 189 with two and 570 with three; through nine, 20, 765 (1,045 with the prefetch off) and 982; eight aliases across eight chains of five asked 89, 1,002 and, with three signatures, more than the limit. Under the longest names, below an unsigned delegation, the chain of aliases asked 953, 958 and 965.
+
+**Alternatives considered:**
+- *Count only the questions that are sent:* how many one validation may ask would then depend on what was asked before it.
+- *Hand the validation library an error at the limit:* it can keep a verdict it draws from a failed lookup for up to a minute, also for records that other names share. Dropping the validation leaves nothing of it behind.
+- *A deadline alone:* how much one validation does would depend on the machine's speed.
+- *A smaller limit:* less margin over a long chain of aliases between long names.
+- *Remember the names that reached the limit and refuse them for a while:* not done; the limit holds for each lookup on its own.
+
+**Consequences:** a name whose validation needs more than 2,000 questions has no answer under validation (a negative trust anchor exempts its zone). With one signature on each set nothing tried but the largest answers comes near: one answer with about a thousand or more unsigned owner names reaches the limit on a cold lookup (500 does not). Long chains of signed zones with several signatures on every set have much less margin, and the eight chains above with three reach the limit. Every question of a validation now takes part in cooperative scheduling: a validation may be rescheduled once per 128 units of its task's budget.
+
+REQ: DNS-011, NFR-004.
+
+## ADR-326 — The core web UI budget rises from 434 KiB to 440 KiB (Accepted)
+
+**Status:** Accepted (the owner, 2026-12-24).
+
+**Context:** with the changes of ADR-318, ADR-320 and ADR-321 together, the core UI measures 434.4 KiB gzipped (444,867 B), 451 B over the 434 KiB budget. Each had been measured apart.
+
+**Decision (the owner):** the budget is **440 KiB**, so that the next features have room. The language files' budgets (ADR-189) and the image cap (ADR-322) do not change.
+
+**Alternatives:**
+- **436 KiB:** fits what is built with 1.6 KiB to spare; not taken, as it leaves little for what comes next.
+- **Leave a view or the relearn form out of the UI:** not taken.
+
+**Consequences:** about 5.6 KiB is free. The budget remains a gate: a build over it fails. It does not change the image cap, which the UI also counts against.
+
+REQ: NFR-001, API-012.

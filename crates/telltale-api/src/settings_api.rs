@@ -18,6 +18,10 @@
 //! (the owner's decision: agents may read the export and may not import; no scope gives it). One
 //! import plan at a time on a node; audited as `settings.import` with counts and names, never the
 //! file.
+//!
+//! REQ: API-018, API-014 (ADR-324; GitHub issue #235) — the same route with `format=csv` adds
+//! devices from a CSV (a spreadsheet, a DHCP or IPAM export): every gate above, and an apply also
+//! needs the preview's `planHash`.
 
 use std::sync::Arc;
 
@@ -350,9 +354,18 @@ pub(crate) struct ImportQuery {
     /// `schedule`, `group`, `client`, `record`, `forward`, `rule`, `anomaly_mute`. Default: all but
     /// `anomaly_mute` (mutes are about particular devices and are imported only when named).
     pub kinds: Option<String>,
+    /// What the body is: `toml` (the default: a settings file) or `csv` (devices, one per row; then
+    /// `kinds` is left out or includes `client`).
+    pub format: Option<String>,
+    /// For `format=csv` with `dryRun=false`: the `planHash` of the preview. Nothing is stored
+    /// (`412`) if the apply would store anything the preview did not show.
+    pub plan_hash: Option<String>,
 }
 
-/// Import the settings from a settings file (a preview first; one change to apply it).
+/// The longest `planHash` read.
+const MAX_PLAN_HASH: usize = 128;
+
+/// Import the settings from a settings file, or devices from a CSV (a preview first; one change to apply it).
 ///
 /// The body is a settings file (the answer of `GET /api/v1/settings/export`, `text/plain` or
 /// `application/toml`, at most 2 MiB). By default this only checks it and answers what an import
@@ -376,17 +389,27 @@ pub(crate) struct ImportQuery {
 /// configuration source is Git the answer carries `keepInGit`. One import is checked at a time on a
 /// node (`503` with `Retry-After` for another). `Idempotency-Key` is honoured for an import. Audited
 /// as `settings.import` with the counts and the names, never the file.
+///
+/// **Devices from a CSV** (`format=csv`, the body at most 256 KiB of UTF-8): a header row with a
+/// `name` column (or `hostname`, `device`) and at least one of `ip` (IP or CIDR), `mac` and `match`
+/// (any match key, `id:<client-id>` too), and optionally `group` and `kind`; comma, semicolon or
+/// tab; several values in a cell are separated by `|` or `;`; other columns are ignored and named
+/// in a warning. Rows of one name are one device. It only adds: an existing device is `unchanged`
+/// or `conflict`, as is one whose address another device holds or would lose its groups to. A
+/// missing group is `refused`, so nothing is stored. A device with no group keeps its network's
+/// group. Each `add` entry's `warnings` say what will be stored. An apply needs `If-Match` AND the
+/// preview's `planHash`. The check of MAC addresses uses only what this node sees at that moment.
 #[utoipa::path(post, path = "/api/v1/settings/import", tag = "config",
     params(ImportQuery),
     request_body(content = String, content_type = "text/plain",
-        description = "A settings file (`GET /api/v1/settings/export`), at most 2 MiB."),
+        description = "A settings file (`GET /api/v1/settings/export`), at most 2 MiB; with `format=csv`, a CSV of devices, at most 256 KiB."),
     responses(
         (status = 200, body = crate::model::SettingsImport, description = "What an import would do (`dryRun: true`), or did (`applied: true`). Send the `ETag` (the configuration version) as `If-Match` to apply a preview."),
-        (status = 400, body = Problem, description = "The file is not a settings file, is over 2 MiB, or is a newer format than this node reads; an unknown kind; or an apply without `If-Match` (`invalid_parameter`)."),
+        (status = 400, body = Problem, description = "The file is not a settings file, is over 2 MiB, or is a newer format than this node reads; an unknown kind or `format`; an apply without `If-Match`; or a CSV that can't be read (header, quoting, size) or applied without `planHash` (`invalid_parameter`)."),
         (status = 403, body = Problem, description = "Not an operator, or an agent token (agents never import)."),
         (status = 409, body = Problem, description = "This node is a cluster replica (`conflict`, naming the primary), or the cluster's configuration comes from Git (`gitops_managed`)."),
-        (status = 412, body = Problem, description = "The configuration changed since the preview (`version_conflict`): preview again."),
-        (status = 422, body = Problem, description = "An entry cannot be imported (`invalid_config`; the detail names the entries and why: nothing was stored), or the file has more than 500 entries or names an entry twice."),
+        (status = 412, body = Problem, description = "The configuration changed since the preview, or a CSV apply would store something else than the preview showed (`version_conflict`): preview again."),
+        (status = 422, body = Problem, description = "An entry cannot be imported (`invalid_config`; the detail names the entries and why: nothing was stored), or the file has more than 500 entries or names an entry twice; a CSV with over 2,000 rows, 500 devices or 64 columns."),
         (status = 500, body = Problem, description = "The entries were saved but could not be applied (`internal`): the detail names them; the node's log says why."),
         (status = 503, body = Problem, description = "Another import is being checked on this node, the file took too long to check, or too many changes are running (`unavailable`, with `Retry-After`)."),
     ))]
@@ -410,8 +433,20 @@ pub(crate) async fn settings_import(
             .hint("Importing a settings file is for a person: sign in, or use a user's API token.")
             .into_response();
     }
+    // REQ: API-018 (ADR-324) — said explicitly: the content is never sniffed. An older node ignores
+    // the parameter, fails to read a CSV as a settings file, and stores nothing.
+    let csv = match q.format.as_deref() {
+        None | Some("toml") => false,
+        Some("csv") => true,
+        Some(_) => return Problem::invalid("`format` is `toml` or `csv`").into_response(),
+    };
     let text = match body {
         Ok(t) => t,
+        Err(e) if csv => {
+            return Problem::invalid(format!("the CSV can't be read: {}", e.body_text()))
+                .hint("A CSV is UTF-8 text of at most 256 KiB: in a spreadsheet, save it as \"CSV UTF-8\".")
+                .into_response();
+        }
         Err(e) => {
             return Problem::invalid(format!(
                 "the settings file can't be read: {} (a settings file is UTF-8 text of at most {MAX_IMPORT_BODY} bytes)",
@@ -445,6 +480,17 @@ pub(crate) async fn settings_import(
             .hint("Preview first (the default, `dryRun=true`) and send its `configVersion` (the ETag) as `If-Match`; a change made since then stores nothing.")
             .into_response();
     }
+    let plan_hash = q.plan_hash.filter(|h| csv && !h.is_empty());
+    if plan_hash.as_ref().is_some_and(|h| h.len() > MAX_PLAN_HASH) {
+        return Problem::invalid("`planHash` is not one a preview answered with").into_response();
+    }
+    // REQ: API-018 (ADR-324) — what a CSV stores depends on more than the version (the MAC table),
+    // so an apply also says what the preview showed.
+    if csv && apply && plan_hash.is_none() {
+        return Problem::invalid("an import of a CSV needs `planHash`: the one the preview answered with")
+            .hint("Preview first (the default, `dryRun=true`) and send its `planHash` with `dryRun=false`.")
+            .into_response();
+    }
     let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
     let bytes = text.len();
     let now = backend.now_unix_seconds();
@@ -452,11 +498,16 @@ pub(crate) async fn settings_import(
     // says (its hash) and the kinds read, not for the whole text.
     let mut sorted = kinds.clone();
     sorted.sort();
-    let request = format!(
+    let mut request = format!(
         "POST /api/v1/settings/import blake3:{hash} kinds={} if-match={}",
         sorted.join(","),
         expect.map_or_else(String::new, |v| v.to_string())
     );
+    // Only for a CSV, so a settings import's stored keys still replay.
+    if csv {
+        request.push_str(" format=csv plan=");
+        request.push_str(plan_hash.as_deref().unwrap_or(""));
+    }
     let key = headers
         .get(IDEMPOTENCY_KEY)
         .and_then(|v| v.to_str().ok())
@@ -505,6 +556,8 @@ pub(crate) async fn settings_import(
         apply,
         expect,
         by: actor.name.clone(),
+        csv,
+        plan_hash,
     };
     let work = {
         let (backend, auth) = (Arc::clone(&backend), Arc::clone(&auth));
@@ -524,23 +577,24 @@ pub(crate) async fn settings_import(
                             .or_default()
                             .push(e.name.as_str());
                     }
-                    auth.record(
-                        &actor,
-                        "settings.import",
-                        &kinds,
-                        &serde_json::json!({
-                            "format": out.format,
-                            "from": out.from,
-                            "bodyHash": format!("blake3:{hash}"),
-                            "bytes": bytes,
-                            "kinds": out.kinds,
-                            "summary": out.summary,
-                            "added": added,
-                            "configVersion": out.config_version,
-                            "applied": out.applied,
-                            "saved": out.saved,
-                        }),
-                    );
+                    let mut detail = serde_json::json!({
+                        "format": out.format,
+                        "from": out.from,
+                        "bodyHash": format!("blake3:{hash}"),
+                        "bytes": bytes,
+                        "kinds": out.kinds,
+                        "summary": out.summary,
+                        "added": added,
+                        "configVersion": out.config_version,
+                        "applied": out.applied,
+                        "saved": out.saved,
+                    });
+                    // REQ: API-018 (ADR-324) — names and counts as for a settings file, and that
+                    // the input was a CSV.
+                    if csv && let Some(o) = detail.as_object_mut() {
+                        o.insert("input".to_owned(), "csv".into());
+                    }
+                    auth.record(&actor, "settings.import", &kinds, &detail);
                     if out.applied {
                         Ok(out)
                     } else {

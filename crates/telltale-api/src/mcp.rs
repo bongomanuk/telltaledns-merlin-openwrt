@@ -790,6 +790,36 @@ pub fn tools() -> Vec<Tool> {
                 )])
             },
         },
+        // REQ: OBS-050 (ADR-320), AGT-004
+        Tool {
+            name: "traffic_changes",
+            description: "Read-only. What caused a jump in traffic: for a stretch of 1 minute to 6 hours, the clients and names that added the most queries compared with the median of the four equal stretches just before, the answers by status (now and usual: tells a retry storm from real demand), and which earlier stretches could be used. Call it once, then again with client set to the client that rose most to get its names. usual and added are absent when there is nothing to compare with (the lists are then simply the busiest). Read the notes: nameCurrent (a name that is who holds the address now), truncated, coveredFromUnixSeconds, loggedPercent, missingNodes. For the changes made in the same window (configuration, restarts, list refreshes), use list_annotations. Needs querylog:read; at privacy level 1 there are no names, at 2 no clients (client is refused), at 3 or with the query log off it is unavailable.",
+            input_schema: || {
+                json!({"type": "object", "properties": {
+                "from": {"type": "string", "description": "Start of the stretch: relative like -2h or RFC 3339 (default: one hour before to)."},
+                "to": {"type": "string", "description": "End of the stretch: relative or RFC 3339 (default now)."},
+                "client": {"type": "string", "description": "Only this client's queries: a clients[].client value (an address, or namespace/kind/name)."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Most clients and names (default 10)."},
+                "scope": scope_schema()
+            }, "additionalProperties": false})
+            },
+            calls: |a| {
+                Ok(vec![(
+                    "changes".into(),
+                    query(
+                        "/api/v1/analytics/changes",
+                        a,
+                        &[
+                            ("from", "from"),
+                            ("to", "to"),
+                            ("client", "client"),
+                            ("limit", "limit"),
+                            ("scope", "scope"),
+                        ],
+                    ),
+                )])
+            },
+        },
         Tool {
             name: "cluster_status",
             description: "Read-only. The cluster as this node sees it: members, roles, epochs, sync lag, versions, health checks, each node's machine (memory, CPU, disk, temperature, with the last hour and warnings), each node's maintenance window (until, reason, who), and recent events. On a standalone node it says so and still shows its machine.",
@@ -1586,6 +1616,33 @@ pub fn write_tools() -> Vec<WriteTool> {
                     method: "PUT",
                     path: format!("/api/v1/anomaly-mutes/{}", enc(&name)),
                     summary: format!("Mute anomaly findings: {name}"),
+                    body: Some(Value::Object(body)),
+                    merge: None,
+                })
+            },
+        },
+        // REQ: OBS-049, AGT-007 (ADR-318) — relearning a device's volume baselines, as a plan.
+        WriteTool {
+            name: "plan_relearn_device",
+            description: "Plans a change (nothing changes until apply_plan). Makes one device learn its usual traffic again, after a lasting change of its query rate (a new backup job, a new app): a reported hour, domain or day is not learned, so such a change is reported again and again, and acknowledge_anomalies doesn't stop that. Resets the volume baselines behind rate_spike, domain_volume and drift on every node (or one). Those three are then quiet for this device for about 72 hours, 24 hours and 3 days. Beacon, chatty loop, NXDOMAIN storm, sweep and DGA detection are not touched; recorded findings stay. Only use it when the cause is known: whatever the device does now becomes its usual, also if it is compromised. Only for a lasting, steady change: something that runs only now and then (a nightly job) is still reported, so mute that instead, and a device idle on the first day is reported again. The preview lists what each node would reset, and in `warnings` what isn't reached. Needs config:write:anomalies.",
+            input_schema: || {
+                json!({"type": "object", "properties": {
+                "client": {"type": "string", "description": "The device: a finding's `client` (an address), the name of a configured device (all its addresses), or a workload."},
+                "node": {"type": "string", "description": "Only this node (default: every node)."},
+                "note": {"type": "string", "maxLength": 200, "description": "Why the traffic changed (audit log)."},
+                "reason": reason_schema()
+            }, "required": ["client", "reason"], "additionalProperties": false})
+            },
+            effect: Effect::Plan,
+            destructive: true,
+            write: |a| {
+                let client = need(a, "client")?;
+                let mut body = pick(a, &[("node", "node"), ("note", "note")]);
+                body.insert("client".into(), client.clone().into());
+                Ok(Write {
+                    method: "POST",
+                    path: "/api/v1/analytics/anomalies/relearn".into(),
+                    summary: format!("Relearn the usual traffic of {client}"),
                     body: Some(Value::Object(body)),
                     merge: None,
                 })

@@ -1067,6 +1067,25 @@ fn obs_001_metrics_show_dnssec_question_families() {
     }
 }
 
+/// REQ: OBS-001, NFR-004 (ADR-325) — `/metrics` shows the validations ended at their limit of
+/// questions.
+#[test]
+fn nfr_004_metrics_show_capped_validations() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let src = sources();
+    src.pipeline
+        .dnssec_stats
+        .validations_capped
+        .fetch_add(2, Relaxed);
+    let text = render(&src);
+    for line in [
+        "# TYPE telltale_dnssec_validations_capped_total counter",
+        "telltale_dnssec_validations_capped_total 2",
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line}: {text}");
+    }
+}
+
 /// REQ: OBS-001, NFR-001 (ADR-230) — `/metrics` shows the DNSSEC validator's prefetch: 12 series of
 /// `telltale_dnssec_prefetch_total` (3 types, 4 results), the plans, and the questions in flight.
 #[test]

@@ -14,6 +14,8 @@ export interface RawSeries {
   named?: boolean;
   /** A CSS variable name (`--s-blocked`) or a color. */
   color: string;
+  /** REQ: OBS-051 — where the legend's entry goes (an app link). */
+  href?: string;
   /** One value per source bucket. REQ: OBS-040 — `null` is a bucket nobody has data for: it is never
    * drawn or listed as 0 (a bucket past the end of a short array is still counted as 0, as before). */
   values: (number | null)[];

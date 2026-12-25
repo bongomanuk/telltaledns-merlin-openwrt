@@ -566,7 +566,8 @@ fn production_sources() -> Vec<(String, String)> {
 // REQ: FLT-006, OBS-025 (ADR-229) — the one-pass tests count the passes `DeviceLookup` makes, so the
 // code that reads the MAC table is pinned by its text: no production code of this crate asks the
 // table for the addresses of ONE MAC (`MacTable::addresses_of`, a pass of its own; the workloads'
-// `addresses_of` is another call) and the batch call is made in one place, `DeviceLookup::new`.
+// `addresses_of` is another call) and the batch call is made in one place, `mac_addresses`: the
+// device listings reach it through `DeviceLookup::new`, a relearn once per request.
 #[test]
 fn flt_006_the_mac_table_is_read_in_one_place_and_in_one_pass() {
     let sources = production_sources();

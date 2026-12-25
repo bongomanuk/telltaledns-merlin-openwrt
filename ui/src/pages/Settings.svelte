@@ -187,8 +187,13 @@
     if (raw.includes('***@')) {
       return t('Credentials are hidden; enter the full URL with credentials to replace it, or clear the field for direct connections.');
     }
-    return t('Update checks and URL blocklist downloads tunnel through this proxy across the cluster, with no restart.');
+    return t('Update checks and URL blocklist downloads tunnel through this proxy, with no restart. A cluster shares it, except with nodes whose configuration file says node_only = true.');
   };
+  // REQ: CLU-006 (ADR-317) — a node whose file says `node_only = true` shows its own setting; nothing here would change it.
+  const outboundProxyReadOnly = (e: { definition?: unknown }) =>
+    (e.definition as { node_only?: boolean } | null | undefined)?.node_only
+      ? t("Set in the configuration file of this node (node_only = true): it is not shared. Neither it nor the cluster's proxy can be changed from this page.")
+      : null;
   // REQ: API-002 (ADR-284) — Wave 2 cluster-shared settings editors.
   const dnssecFields: Field[] = [
     { key: 'mode', label: t('Mode'), type: 'select', options: ['off', 'validate', 'permissive'], initial: 'off',
@@ -1509,10 +1514,11 @@
           noun={t('outbound proxy')}
           fields={outboundProxyFields}
           note={outboundProxyNote}
+          entryReadOnly={outboundProxyReadOnly}
           summary={(d) => (d.proxy ? String(d.proxy) : t('Direct (no proxy)'))}
         >
           {#snippet caption()}
-            {t('Carries update checks and URL blocklist downloads across every node in a cluster, with no restart. DNS queries and telltale self-update keep connecting directly. In config files, set [outbound] proxy = "...".')}
+            {t('Carries update checks and URL blocklist downloads, with no restart. A cluster shares it, except nodes with node_only = true. DNS queries and telltale self-update connect directly. In files: [outbound] proxy = "...".')}
           {/snippet}
         </ConfigEditor>
         {#if info}

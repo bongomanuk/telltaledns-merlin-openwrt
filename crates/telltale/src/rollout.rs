@@ -87,6 +87,12 @@ pub(crate) struct VersionEntry {
 }
 
 impl VersionEntry {
+    /// Whether it was published to every node as the cluster's own configuration (not a pin's,
+    /// and not a canary's that didn't pass).
+    pub(crate) fn went_to_all(&self) -> bool {
+        self.outcome == outcome::STABLE || self.outcome == outcome::PROMOTED
+    }
+
     /// Every blob it names (kept while it's in the history).
     pub(crate) fn blobs(&self) -> Vec<BlobRef> {
         let mut v = vec![self.config.clone()];
@@ -134,6 +140,23 @@ impl Versions {
         self.entries.sort_by_key(|x| (x.epoch, x.seq));
         let extra = self.entries.len().saturating_sub(keep.max(1));
         self.entries.drain(..extra);
+    }
+
+    /// Keeps the newest `keep`, and (REQ: CLU-005, ADR-317) the newest that went to every node
+    /// even when it is older: it is what a node with its own `[outbound]` passes on.
+    pub(crate) fn trim(&mut self, keep: usize) {
+        let extra = self.entries.len().saturating_sub(keep);
+        if extra == 0 {
+            return;
+        }
+        let newest = self.entries.iter().rposition(VersionEntry::went_to_all);
+        let held = newest
+            .filter(|i| *i < extra)
+            .map(|i| self.entries[i].clone());
+        self.entries.drain(..extra);
+        if let Some(e) = held {
+            self.entries.insert(0, e);
+        }
     }
 
     pub(crate) fn set_outcome(

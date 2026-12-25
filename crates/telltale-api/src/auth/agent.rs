@@ -41,7 +41,7 @@ pub const SCOPES: &[(&str, &str, ScopeGroup)] = &[
     ),
     (
         "querylog:read",
-        "the query log and live tail (who asked for what, when, and the answer), analytics over it (vqlog), a device's day timeline, a recent query in each latency bucket, and change simulations that replay logged queries",
+        "the query log and live tail (who asked for what, when, and the answer), analytics over it (vqlog, and what caused a jump on the dashboard chart), a device's day timeline, a recent query in each latency bucket, and change simulations that replay logged queries",
         G::Read,
     ),
     (
@@ -99,7 +99,7 @@ pub const SCOPES: &[(&str, &str, ScopeGroup)] = &[
     ),
     (
         "config:write:anomalies",
-        "add and remove mutes of kinds of device anomaly for devices or groups (a muted anomaly stops counting in the badge and alerts)",
+        "add and remove mutes of kinds of device anomaly for devices or groups (a muted anomaly stops counting in the badge and alerts), and relearn a device's usual traffic (its volume findings are quiet for up to three days)",
         G::Change,
     ),
     (
@@ -283,6 +283,10 @@ pub fn required(method: &Method, path: &str) -> Need {
             "/api/v1/queries"
             | "/api/v1/queries/stream"
             | "/api/v1/analytics/vqlog"
+            // REQ: OBS-050 (ADR-320) — who asked what, counted from the query log.
+            | "/api/v1/analytics/changes"
+            // REQ: OBS-051 (ADR-321) — and the chart by client, the same way.
+            | "/api/v1/analytics/breakdown"
             | "/api/v1/stats/latency/exemplars" => {
                 return Need::Scope("querylog:read");
             }
@@ -535,6 +539,9 @@ fn post_need(p: &str) -> Option<Need> {
         "/api/v1/analytics/anomalies/acknowledge" | "/api/v1/analytics/anomalies/unacknowledge" => {
             Need::Scope("ops:anomalies")
         }
+        // REQ: OBS-049, AGT-004 (ADR-318) — a relearn can hide a compromised device, as a mute
+        // can: the mute's scope, not the one for acknowledging.
+        "/api/v1/analytics/anomalies/relearn" => Need::Scope("config:write:anomalies"),
         // REQ: T8.2, API-010 (ADR-248) — a DHCP host's own scope: this route and no other.
         "/api/v1/dhcp/leases" => Need::Scope("dhcp:push"),
         "/api/v1/cluster/promote" => Need::Scope("cluster:admin"),
@@ -779,6 +786,19 @@ mod tests {
             required(&g, "/api/v1/analytics/vqlog"),
             Scope("querylog:read")
         );
+        // REQ: OBS-050 — so does the comparison of a stretch, and a group-restricted token, whose
+        // group it can't narrow to, is refused.
+        assert_eq!(
+            required(&g, "/api/v1/analytics/changes"),
+            Scope("querylog:read")
+        );
+        assert!(!group_aware(&g, "/api/v1/analytics/changes"));
+        // REQ: OBS-051 — and the chart by client.
+        assert_eq!(
+            required(&g, "/api/v1/analytics/breakdown"),
+            Scope("querylog:read")
+        );
+        assert!(!group_aware(&g, "/api/v1/analytics/breakdown"));
         assert_eq!(required(&g, "/api/v1/clients"), Scope("config:read"));
         assert_eq!(
             required(&Method::PUT, "/api/v1/clients/tv"),
@@ -1053,6 +1073,17 @@ mod tests {
         assert_eq!(
             required(&Method::GET, "/api/v1/cache/entries"),
             Scope("analytics:read")
+        );
+    }
+
+    /// REQ: OBS-049, AGT-004 (ADR-318) — relearning a device needs the mute's scope: the one for
+    /// acknowledging doesn't reach it.
+    #[test]
+    fn obs_049_relearning_needs_the_mute_scope() {
+        use Need::Scope;
+        assert_eq!(
+            required(&Method::POST, "/api/v1/analytics/anomalies/relearn"),
+            Scope("config:write:anomalies")
         );
     }
 

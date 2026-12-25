@@ -3066,6 +3066,17 @@
       "description": "`[outbound]` (REQ: OPS-004, FLT-004, ADR-240) — the connections this node makes to fetch\nthings: its channel's release index and URL blocklists. DNS upstreams have their own proxy\nsetting (`[[upstream]] proxy`).",
       "type": "object",
       "properties": {
+        "keep_cluster_proxy": {
+          "description": "REQ: CLU-006, CLU-005 (ADR-317) — only with `node_only = true`: while this node is the\ncluster's primary, go on publishing the cluster's `[outbound]` that it last held\n(received, or published itself), so the other nodes reach the internet the same way as\nbefore (default: `true`).\n`false`: publish none, so nodes without their own `[outbound]` connect directly; the node\nreports that in its health while it is primary. Never sent to other nodes. Don't write it\nuntil this node runs a version that has it: an older one refuses its file.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "node_only": {
+          "description": "REQ: CLU-006, CLU-010 (ADR-317) — keep this `[outbound]` section on this node, like\n`node_only` on a record or an upstream: a cluster primary doesn't share it, a replica\nkeeps its own in place of the primary's, and a proxy saved in the web UI or through the\nAPI doesn't replace it. With no `proxy` this node connects directly. Set it on every node\nthat needs a proxy of its own: a primary with the key that never held a cluster proxy\nshares no `[outbound]`, so a node without its own gets no proxy; one that did passes it\non (`keep_cluster_proxy`). Don't write it until this node runs a version that has it: an\nolder one refuses its file.",
+          "type": "boolean"
+        },
         "proxy": {
           "description": "Send outbound HTTP fetches through this proxy:\n`http://[user:password@]host:port` (HTTP CONNECT) or\n`socks5://[user:password@]host:port` (SOCKS5; `socks5h` is an alias). The host is an IP\naddress or a DNS name; the port is required. Credentials are sent verbatim (not\npercent-decoded) and are never logged, shown in the UI, or included in a support package.\nOmitted: a direct connection. Covers the update check (and Check now) and URL list\ndownloads, redirects included, and updates on reload without a restart. `http://` proxies\ntunnel via `CONNECT`, so `https://` list URLs are recommended (or the proxy must permit\n`CONNECT` on the target port).",
           "type": [

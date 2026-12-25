@@ -157,6 +157,18 @@ match = ["10.0.5.0/24"]       # no groups: its network's group, else "default"</
   </div>
 </section>
 
+<section id="devices-csv">
+  <h2>Add many devices from a CSV</h2>
+  <p>A spreadsheet or a router's, DHCP server's or IPAM's export with a header row (<code>name</code>, then <code>ip</code>, <code>mac</code> or <code>match</code>, and optionally <code>group</code> and <code>kind</code>) adds devices in one change: choose it in <b>Settings → Backup &amp; restore → Import</b>, or use the command line or the API. It only adds: it never changes a device, and an import can't be undone, so take a backup first.</p>
+<pre><code>name,ip,mac,group,kind
+Living room TV,192.168.1.42,,kids,tv
+nas,192.168.1.10,aa:bb:cc:dd:ee:10,,</code></pre>
+<pre><code>telltale ctl import-devices devices.csv          # preview: changes nothing
+telltale ctl import-devices devices.csv --apply  # asks, then adds in one change</code></pre>
+  <p>A group must exist already. A row with no group keeps the device in its network's group (saving it in the web UI later puts it in <code>default</code>). A new entry that would take an address out of a network device's groups is skipped as a conflict. MAC addresses are checked only against what the server sees at that moment.</p>
+  <p class="muted">Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/install-and-operate.md#adding-devices-from-a-csv">Adding devices from a CSV</a>.</p>
+</section>
+
 <section id="client-id-devices">
   <h2>Devices recognized by client ID</h2>
   <p>A device with a client ID in its <code>match</code> (<code>id:kids-phone</code>, from its DoT server name or its DoH path) is one device in the top clients, <b>Clients → Last hour</b> (with a <b>client ID</b> tag), the heatmap, the rhythm, anomalies and new devices, under its name, wherever its queries come from: behind a proxy or a tunnel, or on a phone that changes networks.</p>

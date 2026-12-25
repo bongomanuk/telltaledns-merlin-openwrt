@@ -2,8 +2,12 @@
 export function poll(f: () => Promise<unknown> | void, ms: number): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
+  let running = false;
   const tick = async () => {
-    if (stopped) return;
+    // One timer chain: coming back to the tab during a read starts no second one.
+    if (stopped || running) return;
+    running = true;
+    clearTimeout(timer);
     if (document.visibilityState === 'visible') {
       try {
         await f();
@@ -11,13 +15,11 @@ export function poll(f: () => Promise<unknown> | void, ms: number): () => void {
         // Errors are shown by the caller; keep polling.
       }
     }
+    running = false;
     if (!stopped) timer = setTimeout(tick, ms);
   };
   const onVisible = () => {
-    if (document.visibilityState === 'visible' && !stopped) {
-      clearTimeout(timer);
-      void tick();
-    }
+    if (document.visibilityState === 'visible') void tick();
   };
   document.addEventListener('visibilitychange', onVisible);
   void tick();

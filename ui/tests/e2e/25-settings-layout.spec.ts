@@ -112,6 +112,18 @@ test('api_005 the rows do not wait for the system information', async ({ page })
   for (const [card, kind] of ROWS) await expect(page.getByTestId(card).getByTestId(`editor-${kind}`).getByTestId('entry-row')).toHaveCount(1);
 });
 
+test('clu_006 a node-only outbound proxy says so and has no Edit', async ({ page }) => {
+  await page.route('**/api/v1/config/entries?kind=outbound_proxy**', (r) =>
+    r.fulfill({ json: { items: [{ kind: 'outbound_proxy', name: 'default', source: 'file', definition: { proxy: 'http://proxy.example:3128', node_only: true } }] } }),
+  );
+  await signIn(page);
+  await page.goto('/#/settings?tab=system');
+  const row = page.getByTestId('editor-outbound_proxy');
+  await expect(row.getByTestId('entry-row')).toContainText('http://proxy.example:3128');
+  await expect(row.getByTestId('entry-note')).toContainText('node_only = true');
+  await expect(row.getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0);
+});
+
 test('ops_005 Git-managed: one notice on the System tab for the rows, no Edit in them', async ({ page }) => {
   await source(page, { authority: 'gitops' });
   await signIn(page);

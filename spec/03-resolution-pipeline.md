@@ -57,10 +57,13 @@ Each shard follows a 1-in-16 sample of keys (fingerprint bits 32–35 clear) aft
 - Client CD=1 → return unvalidated data. Set AD=1 only when validated and the client set DO or AD.
 - Every forwarded query sets AD=1 (RFC 6840 §5.7), whatever the mode. With `off`, the upstream's AD is kept and reaches only clients that set DO or AD (§5.8); with validation on, a secure answer is cached with AD whichever client missed first, and each client's copy keeps it only if that client set DO or AD (ADR-222).
 - Bogus → SERVFAIL + EDE (6 DNSSEC Bogus, 7 Signature Expired, 9 DNSKEY Missing, …). Negative trust anchors per domain (e.g., for local AD domains forwarded conditionally).
+- A zone apex without NS records of its own (ADR-319): in the validation library's search for a zone cut, NODATA with a SOA owned by the asked name counts as a cut when the DS answer there is a signed denial, which is then validated. It never applies to the client's question or a CNAME link's, and it never makes anything insecure by itself.
+- Bounds (ADR-325; NFR-004): one validation asks its group handle at most 2,000 questions, and asking takes part in the runtime's cooperative scheduling. One that reaches the limit gives no answer: never secure or insecure, and it leaves no verdict behind.
 - Implementation: use `hickory-proto` DNSSEC verification primitives. Wrap them behind a `Validator` trait so they can be replaced.
 
 ## 6. Recursive resolution (DNS-012, UPS-012) — P1
 - Iterative from root hints, with QNAME minimization (relaxed mode), 0x20 case randomization (configurable), NS selection by smoothed RTT, glue validation within bailiwick, a CNAME/DNAME chase limit of 16, and a max 32 referrals per query.
+- A name a minimized question found no zone cut at is remembered for that zone's servers (ADR-319: at most 4,096 names, the reply's TTL within 30 s and 15 min) and not asked again; a skipped step still counts toward the limit on minimized steps.
 - Aggressive NSEC caching (RFC 8198) when DNSSEC is validated (T9.16, ADR-092: NSEC; NSEC3 not yet).
 - Exposed as an upstream of type `recursive`, so the default homelab setup ("Pi-hole + unbound") becomes one upstream group with a single entry.
 - **Stub zones** (DNS-022, ADR-153): `[upstream.recursive] stub_zone` + `stub_servers` make names at or under the zone start at those servers (RD=0) instead of the root; their referrals are followed with the usual bailiwick and glue rules. A cached cut at or above the stub zone (the public view) never wins over it; cuts below it do. Stub names don't trigger root priming. Names an answer leads outside the zone (CNAME targets, out-of-zone server names) start from the root.

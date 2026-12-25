@@ -237,6 +237,7 @@ impl Node {
                 apply,
                 expect,
                 by: "tester".to_owned(),
+                ..SettingsImportRequest::default()
             })
             .await
     }
@@ -1497,6 +1498,7 @@ async fn api_014_import_is_bounded_in_entries_and_time() {
         apply: false,
         expect: None,
         by: "tester".into(),
+        ..SettingsImportRequest::default()
     };
     let e = settings_import::run(Arc::clone(&n.src), req, 1_800_000_000, Duration::ZERO)
         .await
@@ -2680,3 +2682,7 @@ async fn api_014_import_refuses_a_file_of_what_differs() {
         .unwrap();
     assert_eq!(out.summary["add"], 1);
 }
+
+// REQ: API-018 (ADR-324) — the same node, reading a CSV of devices.
+#[path = "api_backend_devices_import_tests.rs"]
+mod devices_import_tests;

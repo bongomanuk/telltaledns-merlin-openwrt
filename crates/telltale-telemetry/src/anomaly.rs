@@ -27,6 +27,12 @@
 //!   faster than every 30 s for an hour ([`CHATTY_MIN_GAPS`] gaps, [`CHATTY_SHARE_PCT`] % in one
 //!   rhythm bin from 1 s to 25 s); once per streak.
 //!
+//! **Relearn** (REQ: OBS-049, ADR-318): a baseline is not updated by the window it reports, so a
+//! level that stays above the bar is never learned by itself. [`Engine::relearn`] sets the sample
+//! count of one device's volume baselines (rate, domain volume, drift) to zero, on a person's
+//! word: the next window replaces them, and each is judged again once it has its samples. Nothing
+//! else of the device's state changes.
+//!
 //! It also keeps a feed of first-seen domains (after a device's first day), with their scores,
 //! and per tracked pair a **rhythm** (REQ: OBS-031): this hour's inter-arrival gaps in
 //! milliseconds as a log-spaced histogram ([`RHYTHM_EDGES_MS`]), and a decayed copy folded at
@@ -72,6 +78,41 @@ pub const CHATTY_BINS: std::ops::RangeInclusive<usize> = 1..=8;
 /// names answered NXDOMAIN in its minute (bits set in a 256-bit map of them): below what a sweep
 /// at the 30-answer bar has, above a DNS-SD browse (4 or 5 names) or a loop on a few.
 pub const SWEEP_MIN_NAMES: u32 = 16;
+
+/// Samples a rate baseline needs before it is judged: one per day for each hour of the day.
+pub const RATE_SAMPLES: u32 = 3;
+/// Samples a tracked pair's volume baseline needs before it is judged: one per hour.
+pub const DOMAIN_SAMPLES: u32 = 24;
+/// Samples the daily new-domain baseline needs before it is judged: one per day.
+pub const DRIFT_SAMPLES: u32 = 3;
+
+/// REQ: OBS-049 (ADR-318) — after a relearn, the hours no `rate_spike` can be raised for the device
+/// (each hour of the day collects its samples again).
+pub const RELEARN_RATE_QUIET_HOURS: u32 = RATE_SAMPLES * 24;
+/// REQ: OBS-049 — after a relearn, the hours no `domain_volume` finding can be raised.
+pub const RELEARN_DOMAIN_QUIET_HOURS: u32 = DOMAIN_SAMPLES;
+/// REQ: OBS-049 — after a relearn, the days (UTC, the current one included) no `drift` can be raised.
+pub const RELEARN_DRIFT_QUIET_DAYS: u32 = DRIFT_SAMPLES;
+
+/// REQ: OBS-049 (ADR-318) — the volume baselines of one device that held samples: what a relearn
+/// resets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Relearned {
+    /// Hour-of-day rate baselines (at most 24).
+    pub hours: u32,
+    /// Tracked (device, domain) volume baselines (at most [`TRACKED`]).
+    pub domains: u32,
+    /// The daily new-domain baseline (0 or 1).
+    pub daily: u32,
+}
+
+impl Relearned {
+    /// Nothing held a sample.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.hours == 0 && self.domains == 0 && self.daily == 0
+    }
+}
 
 /// REQ: OBS-031 — rhythm bins per tracked pair.
 pub const RHYTHM_BINS: usize = 24;
@@ -657,6 +698,33 @@ impl Client {
         out
     }
 
+    /// REQ: OBS-049 (ADR-318) — the volume baselines that hold a sample.
+    fn sampled_baselines(&self) -> Relearned {
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        Relearned {
+            hours: count(self.rate.iter().filter(|r| r.n > 0).count()),
+            domains: count(self.tracked.iter().filter(|t| t.volume.n > 0).count()),
+            daily: u32::from(self.daily_new.n > 0),
+        }
+    }
+
+    /// REQ: OBS-049 (ADR-318) — forgets how many samples the volume baselines have, so that the
+    /// next window replaces each ([`Ewm::update`] at `n == 0`) and none is judged until it has its
+    /// samples again. The first and last time seen, the learned domains, the beacon and chatty
+    /// state, and every counter of the current window stay as they are. Means stay until the next
+    /// window replaces them, but a tracked pair that is quiet in that window then has a mean of 0:
+    /// it counts as idle and, once all [`TRACKED`] places are taken, may make room for another
+    /// domain ([`Client::track`]), its beacon history with it.
+    fn relearn(&mut self) {
+        for r in &mut self.rate {
+            r.n = 0;
+        }
+        for t in &mut self.tracked {
+            t.volume.n = 0;
+        }
+        self.daily_new.n = 0;
+    }
+
     /// Drift: remembers the domain; counts it if it's new for the device (and says so).
     fn learn(&mut self, fp: u64, span: &[u8], day: u32) -> bool {
         let fp32 = u32::try_from((fp >> 32) ^ (fp & 0xffff_ffff)).unwrap_or(0);
@@ -1164,6 +1232,24 @@ impl Engine {
         self.clients.len()
     }
 
+    /// REQ: OBS-049 — the addresses (keys) of the devices with state.
+    pub fn keys(&self) -> impl Iterator<Item = [u8; 16]> + '_ {
+        self.clients.keys().copied()
+    }
+
+    /// REQ: OBS-049 (ADR-318) — makes the device learn its usual volume again (rate, domain volume
+    /// and drift; see [`Client::relearn`]), or with `apply` false only says what that would reset.
+    /// `None`: no state for this device. Findings already recorded stay. The detectors that keep no
+    /// volume baseline (beacon, chatty loop, NXDOMAIN storm, sweep, DGA) go on as before.
+    pub fn relearn(&mut self, client: [u8; 16], apply: bool) -> Option<Relearned> {
+        let c = self.clients.get_mut(&client)?;
+        let done = c.sampled_baselines();
+        if apply {
+            c.relearn();
+        }
+        Some(done)
+    }
+
     /// Approximate memory of one device's state, in bytes (the T3.13 budget of 4 KiB, plus
     /// [`RHYTHM_BYTES`] for the rhythm: ADR-131).
     pub fn client_bytes(&self, ip: [u8; 16]) -> Option<usize> {
@@ -1403,7 +1489,7 @@ impl Engine {
         for t in &mut client.tracked {
             let x = count(t.hour);
             let (spread, thr) = t.volume.bound(rules.mult, 5.0, 0.25);
-            let mature = end.saturating_sub(t.since_s) >= 86_400 && t.volume.n >= 24;
+            let mature = end.saturating_sub(t.since_s) >= 86_400 && t.volume.n >= DOMAIN_SAMPLES;
             if learned && mature && x >= 200.0 && x > thr && x >= 3.0 * t.volume.mean {
                 explained += x - t.volume.mean;
                 out.push(Finding {
@@ -1555,7 +1641,7 @@ impl Engine {
         client.hour_count = 0;
         let r = &mut client.rate[hod];
         let (spread, thr) = r.bound(mult, 10.0, 0.25);
-        if learned && r.n >= 3 && x >= 300.0 && x > thr && x >= 2.0 * r.mean {
+        if learned && r.n >= RATE_SAMPLES && x >= 300.0 && x > thr && x >= 2.0 * r.mean {
             (explained < 0.5 * (x - r.mean)).then(|| Finding {
                 muted_by: None,
                 storm_mute: None,
@@ -1597,7 +1683,7 @@ impl Engine {
             let (spread, thr) = client.daily_new.bound(mult, 2.0, 0.25);
             // Day one teaches the whole set, so its count isn't part of the baseline.
             let first_day = client.first_s >= start;
-            if learned && client.daily_new.n >= 3 && x >= 20.0 && x > thr {
+            if learned && client.daily_new.n >= DRIFT_SAMPLES && x >= 20.0 && x > thr {
                 out.push(Finding {
                     muted_by: None,
                     storm_mute: None,

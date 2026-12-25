@@ -156,6 +156,11 @@ pub(crate) enum CtlCommand {
     /// never replaces an entry, never reads a path, and cannot be undone: run `telltale backup create`
     /// first. Needs an operator's or an administrator's token (an agent's is refused).
     ImportSettings(settings::ImportSettingsArgs),
+    /// REQ: API-018 (ADR-324) — add devices from a CSV (a spreadsheet, a DHCP or IPAM export):
+    /// checks it and says what would be added (nothing is changed), and with `--apply` adds them in
+    /// one change. It only adds, never changes a device, and cannot be undone: run `telltale backup
+    /// create` first. Needs an operator's or an administrator's token (an agent's is refused).
+    ImportDevices(settings::ImportDevicesArgs),
     /// REQ: OPS-005, API-014 (ADR-287) — what the settings made in the web UI or through the API
     /// (stored on the node) change relative to the config files: per entry, `added`, `override`
     /// (with the names of the fields that differ, never values), `hidden`, `stale_hidden`,
@@ -834,6 +839,7 @@ pub(crate) async fn run_outcome(
         ),
         CtlCommand::ExportSettings(a) => settings::export_settings(&api, &a).await?,
         CtlCommand::ImportSettings(a) => settings::import_settings(&api, &a).await?,
+        CtlCommand::ImportDevices(a) => settings::import_devices(&api, &a).await?,
         // REQ: OPS-005, API-014 (ADR-287) — the one command that ends with a status of its own.
         CtlCommand::ConfigDiff(a) => return settings::config_diff(&api, &a, json_out).await,
         CtlCommand::Rules => (

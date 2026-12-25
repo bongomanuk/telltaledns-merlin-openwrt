@@ -290,10 +290,16 @@ export const api = {
     const name = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') ?? '')?.[1] ?? 'telltale-settings.toml';
     return { text: await res.text(), name };
   },
-  settingsImport: (text: string, o: { kinds: string[]; version?: number }) =>
+  // REQ: API-018 (ADR-324) — `csv` for a CSV of devices; an apply of one sends the preview's `planHash`.
+  settingsImport: (text: string, o: { kinds: string[]; version?: number; csv?: boolean; planHash?: string | null }) =>
     call<S['SettingsImport']>('POST', '/settings/import', {
       text,
-      query: { kinds: o.kinds.join(','), dryRun: o.version === undefined ? undefined : false },
+      query: {
+        kinds: o.kinds.join(','),
+        dryRun: o.version === undefined ? undefined : false,
+        format: o.csv ? 'csv' : undefined,
+        planHash: o.planHash || undefined,
+      },
       headers: o.version === undefined ? {} : { 'if-match': `"${o.version}"`, 'idempotency-key': newKey() },
     }),
   // REQ: OPS-004 — "Check now" (admin).
@@ -325,6 +331,10 @@ export const api = {
   // REQ: OBS-029 — queries per slot (network, a device, or a name).
   heatmap: (q: { from?: string; grain?: string; kind?: string; key?: string; measure?: string; scope?: string }) =>
     get<S['Heatmap']>('/stats/heatmap', q),
+  // REQ: OBS-051 — the chart by client, from the query log.
+  breakdown: (q: { by: 'client'; from: string; scope?: string; top?: number }) => get<S['BreakdownReport']>('/analytics/breakdown', q),
+  // REQ: OBS-050 — what made up a stretch of the chart, from the query log.
+  changes: (q: { from: string; to: string; client?: string; scope?: string; limit?: number }) => get<S['ChangesReport']>('/analytics/changes', q),
   // REQ: OBS-032 — where queries went (the network, or one device from the query log).
   flow: (q: { from?: string; client?: string; scope?: string }) => get<S['QueryFlow']>('/stats/flow', q),
   compare: (q: { from?: string; to?: string; step?: string }) => get<S['NodeCompare']>('/cluster/compare', q),
@@ -353,6 +363,9 @@ export const api = {
   acknowledgeAnomalies: (ids: string[], note?: string) =>
     post<S['AnomalyAckResult']>('/analytics/anomalies/acknowledge', { ids, ...(note ? { note } : {}) }),
   unacknowledgeAnomalies: (ids: string[]) => post<S['AnomalyAckResult']>('/analytics/anomalies/unacknowledge', { ids }),
+  // REQ: OBS-049 (ADR-318) — a device's usual traffic is learned again, on every node.
+  relearnDevice: (client: string, dryRun: boolean) =>
+    post<S['AnomalyRelearnResult']>(`/analytics/anomalies/relearn${dryRun ? '?dryRun=true' : ''}`, { client }),
   // REQ: OBS-015 — healthy, degraded, or severe, and why.
   health: () => get<S['Health']>('/system/health'),
   // REQ: OBS-040, OBS-045 (ADR-225) — the Service health overview: the request is the range and nothing else (the browser then

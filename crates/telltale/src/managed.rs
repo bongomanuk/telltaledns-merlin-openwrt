@@ -59,7 +59,8 @@ pub(crate) const ROUTER: &str = "router";
 /// restricting this node's wildcard `[[listen]]` entries to the named interfaces.
 pub(crate) const LISTEN_INTERFACES: &str = "listen_interfaces";
 /// REQ: OPS-004, FLT-004 (ADR-240) — `[outbound]` proxy: one entry, `default`, replacing
-/// `[outbound]`. Shared across a cluster.
+/// `[outbound]`. Shared across a cluster, and left unused by a node whose own `[outbound]` says
+/// `node_only = true` (ADR-317).
 pub(crate) const OUTBOUND_PROXY: &str = "outbound_proxy";
 /// REQ: API-002, DNS-011 — `[dnssec]` (preserves `trust_anchors_file` from config file).
 pub(crate) const DNSSEC: &str = "dnssec";
@@ -930,6 +931,16 @@ fn without_unvouched_router_keys(file: &Config, e: &Entries) -> Option<(Entries,
     Some((e, notes))
 }
 
+/// REQ: CLU-006 (ADR-317) — a proxy saved in the web UI or through the API that a node-only
+/// `[outbound]` in the files leaves unused: the Settings row reads "config file" then, so the log
+/// is what says the saved one is still there and comes back when the key is removed.
+fn unused_saved_proxy(file: &Config, e: &Entries) -> Option<LeftOut> {
+    (file.outbound.node_only && e.outbound_proxy.is_some()).then(|| LeftOut {
+        name: "default".to_owned(),
+        what: "the outbound proxy saved in the web UI or through the API isn't used: this node's configuration file keeps its own `[outbound]` (node_only = true). The saved one is kept and applies again if the key is removed; DELETE /api/v1/outbound-proxy/default removes it".to_owned(),
+    })
+}
+
 /// REQ: UPS-011 (ADR-180) — one warning per change the merge makes for plugin entries, when it
 /// starts: a configuration that is built again with the same ones logs nothing (per data
 /// directory, so each node in a test process keeps its own).
@@ -1001,8 +1012,12 @@ pub(crate) fn apply_one_of(cfg: &mut Config, e: &Entries) {
     if let Some(x) = &e.listen_interfaces {
         apply_listen_interfaces(cfg, x);
     }
-    if let Some(x) = &e.outbound_proxy {
-        cfg.outbound = x.clone();
+    // REQ: CLU-006 (ADR-317) — a node-only `[outbound]` is this node's own: a proxy saved in the
+    // UI or through the API (on this node or replicated to it) doesn't replace it.
+    if let Some(x) = &e.outbound_proxy
+        && !cfg.outbound.node_only
+    {
+        cfg.outbound.proxy.clone_from(&x.proxy);
     }
     if let Some(x) = &e.dnssec {
         let trust_anchors_file = cfg.dnssec.trust_anchors_file.clone();
@@ -1576,6 +1591,8 @@ pub(crate) fn effective_checked(file: &Config, override_base: bool) -> (Config, 
             .map(|(_, n)| n)
             .unwrap_or_default(),
     );
+    // REQ: CLU-006 (ADR-317) — and a saved proxy the files' node-only `[outbound]` leaves unused.
+    left.extend(unused_saved_proxy(file, &stored));
     warn_left_out(file, &left);
     match merge_with(file, &stored, override_base) {
         Ok(c) => (c, None),
@@ -1622,6 +1639,26 @@ pub(crate) fn fallback_line_with(
 mod tests {
     use super::*;
     use telltale_config::SafeString;
+
+    // REQ: CLU-006 (ADR-317) — a saved proxy that a node-only `[outbound]` leaves unused is said,
+    // without its address; with no saved one, or without the key, nothing is.
+    #[test]
+    fn clu_006_a_saved_proxy_left_unused_is_said() {
+        let mut own = Config::default();
+        own.outbound.node_only = true;
+        let mut e = Entries::default();
+        assert!(unused_saved_proxy(&own, &e).is_none());
+        e.outbound_proxy = Some(telltale_config::OutboundConfig {
+            proxy: Some(SafeString::new("http://saved.example:3128").unwrap()),
+            ..Default::default()
+        });
+        assert!(unused_saved_proxy(&Config::default(), &e).is_none());
+        let said = unused_saved_proxy(&own, &e).unwrap().what;
+        assert!(
+            said.contains("node_only") && !said.contains("saved.example"),
+            "{said}"
+        );
+    }
 
     fn client(name: &str, ip: &str, groups: &[&str]) -> ClientConfig {
         ClientConfig {

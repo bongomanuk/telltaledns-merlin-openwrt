@@ -257,6 +257,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/analytics/anomalies/relearn": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Relearn a device's usual traffic.
+         * @description For a device whose traffic changed for good (a new backup job, a new app): an hour, a domain
+         *     or a day that is reported is not learned, so a level that stays above the bar is reported
+         *     again and again. This resets the volume baselines of one device (`rate_spike`,
+         *     `domain_volume`, `drift`) on every node, or on `node` only, so they are learned afresh from
+         *     what the device does now. Until they have their samples those three can't be raised for it:
+         *     about 72 hours, 24 hours and 3 days. Beaconing, chatty loop, failed-lookup bursts, sweeps and
+         *     generated-looking names are not touched, and recorded findings stay. Acknowledging a finding
+         *     does not do this. Only do it when you know why the traffic changed: whatever the device does
+         *     now becomes its usual, also if it has been compromised. It is for a lasting, steady change:
+         *     something that runs only now and then, such as a nightly job, is still reported (mute it), and
+         *     a device that is idle on the first day is reported again (relearn while it is at work). A node
+         *     that can't be reached, has no link from the node asked (ask the primary), or runs a version
+         *     without this, is listed with an `error` and keeps its baselines. `?dryRun=true`
+         *     says what each node would reset. Needs the operator role (agents:
+         *     `config:write:anomalies`; the addresses are listed only to a token that may also read the
+         *     devices); audit-logged as `anomaly.relearn`.
+         */
+        post: operations["relearn"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/analytics/anomalies/unacknowledge": {
         parameters: {
             query?: never;
@@ -272,6 +307,59 @@ export interface paths {
          *     `anomaly.unack`.
          */
         post: operations["unacknowledge"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/analytics/breakdown": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The logged queries of a range by client (the dashboard chart's Clients view).
+         * @description From the query log: the busiest clients of `[from, to)` with a count per bucket, everyone else as
+         *     `other`, and the total they add up to. A bucket the log read does not hold is `null`, never 0. Read
+         *     from each answering node's own query log and the logs delivered to it (`missingNodes` names the
+         *     others). At privacy level 2 and above the log keeps no clients (`422`); with the query log off,
+         *     `503`. One such read runs on a node at a time.
+         *     Example: `GET /api/v1/analytics/breakdown?by=client&from=-6h`.
+         */
+        get: operations["analytics_breakdown"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/analytics/changes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What caused this? (the traffic of a stretch against the stretches before it).
+         * @description From the query log: the clients and names that added the most queries in `[from, to)` compared
+         *     with the median of the four stretches of the same length just before, and the answers by status.
+         *     With `client`, the names and answers are that client's. A stretch the log does not hold (or holds
+         *     only in part) is left out of "usual" and says why; with none left, the lists are the busiest
+         *     clients and names and have no `usual`. Read from each answering node's own query log and the logs
+         *     delivered to it; a node that keeps its log to itself and does not answer is in `missingNodes`.
+         *     Excluded names and devices are not logged. At privacy level 1 there are no names; at 2 no clients
+         *     either; at 3, or with the query log off, this is a 503. One such read runs on a node at a time.
+         *     Example: `GET /api/v1/analytics/changes?from=-2h&to=-30m`.
+         */
+        get: operations["analytics_changes"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2588,7 +2676,11 @@ export interface paths {
          * @description The body holds `{ "proxy": "http://proxy.example:3128" }` (or `{}` to connect directly).
          *     Supports `http://` (HTTP CONNECT) and `socks5://` / `socks5h://`, with optional `user:password@`
          *     credentials sent verbatim. Credentials are never logged, shown in the UI, or echoed back in API
-         *     responses or diffs. Applies live on every cluster node without a restart. Admins only.
+         *     responses or diffs. Applies live on every cluster node without a restart, except a node whose
+         *     configuration file keeps its own `[outbound]` (`node_only = true`). `node_only` and
+         *     `keep_cluster_proxy` are keys of that file only: they are refused here, and so is a proxy
+         *     saved on a primary whose file has `node_only` (the other nodes keep the proxy it last
+         *     received, or none with `keep_cluster_proxy = false`). Admins only.
          */
         put: operations["put_outbound_proxy"];
         post?: never;
@@ -3167,7 +3259,7 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Import the settings from a settings file (a preview first; one change to apply it).
+         * Import the settings from a settings file, or devices from a CSV (a preview first; one change to apply it).
          * @description The body is a settings file (the answer of `GET /api/v1/settings/export`, `text/plain` or
          *     `application/toml`, at most 2 MiB). By default this only checks it and answers what an import
          *     would do (`dryRun: true`): for each entry of the kinds read (`kinds`) `add` (it is new here),
@@ -3190,6 +3282,16 @@ export interface paths {
          *     configuration source is Git the answer carries `keepInGit`. One import is checked at a time on a
          *     node (`503` with `Retry-After` for another). `Idempotency-Key` is honoured for an import. Audited
          *     as `settings.import` with the counts and the names, never the file.
+         *
+         *     **Devices from a CSV** (`format=csv`, the body at most 256 KiB of UTF-8): a header row with a
+         *     `name` column (or `hostname`, `device`) and at least one of `ip` (IP or CIDR), `mac` and `match`
+         *     (any match key, `id:<client-id>` too), and optionally `group` and `kind`; comma, semicolon or
+         *     tab; several values in a cell are separated by `|` or `;`; other columns are ignored and named
+         *     in a warning. Rows of one name are one device. It only adds: an existing device is `unchanged`
+         *     or `conflict`, as is one whose address another device holds or would lose its groups to. A
+         *     missing group is `refused`, so nothing is stored. A device with no group keeps its network's
+         *     group. Each `add` entry's `warnings` say what will be stored. An apply needs `If-Match` AND the
+         *     preview's `planHash`. The check of MAC addresses uses only what this node sees at that moment.
          */
         post: operations["settings_import"];
         delete?: never;
@@ -4537,6 +4639,95 @@ export interface components {
             /** @description The window examined (RFC 3339 start, and length in seconds). */
             windowStart: string;
         };
+        /** @description REQ: OBS-049 — what one node reset (or, in a dry run, would reset). */
+        AnomalyRelearnNode: {
+            /** @description The `client` given names a device defined by a network: every address the resolver gives it is included. */
+            coversNetwork?: boolean;
+            /**
+             * Format: int32
+             * @description New-domains-per-day baselines that held samples (at most 1 per address).
+             */
+            dailyBaselines?: number;
+            /**
+             * Format: int32
+             * @description How many of its addresses have baselines on this node.
+             */
+            deviceCount?: number;
+            /**
+             * @description The device's addresses (a device recognized by client ID: its name) with baselines on
+             *     this node: the first 32.
+             */
+            devices?: string[];
+            /**
+             * Format: int32
+             * @description Per-domain volume baselines that held samples (at most 16 per address).
+             */
+            domainBaselines?: number;
+            /** @description Why this node did nothing, or may not have; absent when it did what was asked. */
+            error?: string | null;
+            /**
+             * Format: int32
+             * @description Hour-of-day query rate baselines that held samples (at most 24 per address).
+             */
+            hourlyBaselines?: number;
+            node?: string | null;
+            /** @description What to know about what this node did: it may be less than asked, or not saved. */
+            warning?: string | null;
+        };
+        /**
+         * @description REQ: OBS-049 — how long each volume detector stays quiet for the device after a relearn
+         *     (longer while the device is still in its learning period).
+         */
+        AnomalyRelearnQuiet: {
+            /**
+             * Format: int32
+             * @description `domain_volume`: hours until a tracked domain is judged again.
+             */
+            domainVolumeHours: number;
+            /**
+             * Format: int32
+             * @description `drift`: days (UTC, today included) that are not judged.
+             */
+            driftDays: number;
+            /**
+             * Format: int32
+             * @description `rate_spike`: hours until an hour of the day is judged again.
+             */
+            rateSpikeHours: number;
+        };
+        /** @description REQ: OBS-049 (ADR-318) — `POST /analytics/anomalies/relearn`. */
+        AnomalyRelearnRequest: {
+            /**
+             * @description The device: an address (a finding's `client`), the name of a configured device (every
+             *     address it is known by, as for a mute), or a Kubernetes workload.
+             * @example 192.168.1.20
+             */
+            client: string;
+            /** @description One node only (its site, pod, or ID); absent: every node. */
+            node?: string | null;
+            /**
+             * @description Why, for the audit log: one line, up to 200 characters.
+             * @example new backup job since Monday
+             */
+            note?: string | null;
+        };
+        /** @description REQ: OBS-049 — the result of a relearn, or its preview. */
+        AnomalyRelearnResult: {
+            /** @description Some node reset something (always `false` for a dry run). */
+            applied: boolean;
+            client: string;
+            /**
+             * Format: int64
+             * @description The configuration version (for `If-Match`); a relearn doesn't change it.
+             */
+            configVersion: number;
+            dryRun: boolean;
+            /** @description What it does, in a sentence. */
+            impact: string;
+            nodes: components["schemas"]["AnomalyRelearnNode"][];
+            quiet: components["schemas"]["AnomalyRelearnQuiet"];
+            warnings?: string[];
+        };
         /**
          * @description REQ: DNS-006, FLT-013 (ADR-246, GitHub issue #152) — one decoded DNS resource record from a
          *     cached or local answer.
@@ -4741,6 +4932,46 @@ export interface components {
             minutes?: number | null;
             /** @description One node only (its site, pod, or ID); absent: every node. */
             node?: string | null;
+        };
+        /** @description REQ: OBS-051 — the logged queries of a range by client. */
+        BreakdownReport: {
+            /** Format: int64 */
+            bucketSeconds: number;
+            by: string;
+            /**
+             * Format: int64
+             * @description The log read reaches back to this time (absent: it holds nothing).
+             */
+            coveredFromUnixSeconds?: number | null;
+            /**
+             * @description The node whose log begins last, when others reach further back: before that time the
+             *     buckets lack its queries.
+             */
+            limitedBy?: string | null;
+            /** @description Nodes whose logs are not in this answer. */
+            missingNodes: string[];
+            /** @description Everyone else, per bucket. */
+            other: (number | null)[];
+            /** @description The busiest clients of the range, the busiest first. */
+            series: components["schemas"]["BreakdownSeries"][];
+            /** @description Bucket starts, Unix seconds. */
+            times: number[];
+            /** @description Every logged query, per bucket: `series` and `other` add up to it. */
+            totals: (number | null)[];
+            truncated: boolean;
+            truncatedReason?: string | null;
+        };
+        /** @description One client's queries per bucket. */
+        BreakdownSeries: {
+            /** @description The client's address, or its workload (`namespace/kind/name`). */
+            key: string;
+            name?: string | null;
+            /** @description `name` is who holds the address **now**; another device may have held it then. */
+            nameCurrent: boolean;
+            /** Format: int64 */
+            total: number;
+            /** @description Per bucket of `times`; `null`: the log read does not hold that bucket. */
+            values: (number | null)[];
         };
         /** @description The build identity (REQ: OPS-004, ADR-046): the same on every architecture of one commit. */
         BuildInfo: {
@@ -5083,6 +5314,90 @@ export interface components {
             cause: string;
             /** @description One per bucket; null before any node has data, as `answers`. */
             counts: (number | null)[];
+        };
+        /** @description A client that rose (or, with nothing to compare with, one of the busiest). */
+        ChangedClient: {
+            /**
+             * Format: int64
+             * @description `count - usual`.
+             */
+            added?: number | null;
+            /**
+             * @description The client's address, or its workload (`namespace/kind/name`): what `client=` here and on
+             *     `GET /api/v1/queries` take.
+             */
+            client: string;
+            /** Format: int64 */
+            count: number;
+            name?: string | null;
+            /** @description `name` is who holds the address **now**; another device may have held it then. */
+            nameCurrent: boolean;
+            /** @description It asked nothing in any earlier stretch used. */
+            new: boolean;
+            /**
+             * Format: double
+             * @description `added` as a share of the whole rise (percent, at most 100).
+             */
+            sharePercent?: number | null;
+            /** Format: int64 */
+            usual?: number | null;
+        };
+        /** @description A name that rose (or one of the most asked). */
+        ChangedName: {
+            /** Format: int64 */
+            added?: number | null;
+            /** Format: int64 */
+            count: number;
+            name: string;
+            new: boolean;
+            /** Format: int64 */
+            usual?: number | null;
+        };
+        /** @description REQ: OBS-050 — what made a stretch what it was. */
+        ChangesReport: {
+            /** @description The client asked for. */
+            client?: string | null;
+            /**
+             * @description Ranked by added queries; by count when nothing can be compared. Empty with `client`, and
+             *     when `clientsHidden`.
+             */
+            clients: components["schemas"]["ChangedClient"][];
+            /** @description Privacy level 2 and above: the log keeps no clients. */
+            clientsHidden: boolean;
+            /**
+             * Format: int64
+             * @description The log read reaches back to this time (in a cluster, for every node that logs now).
+             */
+            coveredFromUnixSeconds?: number | null;
+            /** Format: int64 */
+            fromUnixSeconds: number;
+            /**
+             * @description The node whose log begins last, when others reach further back: it sets
+             *     `coveredFromUnixSeconds`, and stretches before that are not compared.
+             */
+            limitedBy?: string | null;
+            /**
+             * Format: double
+             * @description The logged queries of the stretch as a percentage of the queries counted (excluded names
+             *     and devices are counted and not logged).
+             */
+            loggedPercent?: number | null;
+            /** @description Nodes whose logs are not in this answer. */
+            missingNodes: string[];
+            /** @description The same for names. Empty when `namesHidden`. */
+            names: components["schemas"]["ChangedName"][];
+            /** @description Privacy level 1 and above: names are stored as hashes. */
+            namesHidden: boolean;
+            statuses: components["schemas"]["StatusChange"][];
+            /** @description The four stretches before, oldest first. */
+            stretches: components["schemas"]["EarlierStretch"][];
+            /** Format: int64 */
+            toUnixSeconds: number;
+            /** @description Logged queries (of `client`, when given). */
+            total: components["schemas"]["Compared"];
+            /** @description The counts are partial (`truncatedReason`). */
+            truncated: boolean;
+            truncatedReason?: string | null;
         };
         /** @description REQ: API-002 (T9.12) — a pre-save check of a draft upstream or list. */
         CheckResult: {
@@ -5675,6 +5990,16 @@ export interface components {
         };
         /** @description One parameter of a [`Coded`] sentence: a whole number, a number, or a text. */
         CodedParam: number | string;
+        /** @description A count in the stretch and what is usual. */
+        Compared: {
+            /** Format: int64 */
+            count: number;
+            /**
+             * Format: int64
+             * @description The median of the earlier stretches used; absent when there is nothing to compare with.
+             */
+            usual?: number | null;
+        };
         /** @description What a change to local names or forwarded domains did (or would do, with `dryRun`). */
         ConfigChange: {
             /** @description The entry after (absent after a delete). */
@@ -6231,6 +6556,21 @@ export interface components {
         } | {
             /** @example iot */
             group: string;
+        };
+        /** @description One of the four stretches before the chosen one. */
+        EarlierStretch: {
+            /** Format: int64 */
+            fromUnixSeconds: number;
+            /**
+             * @description Why not: `before_log` (the log does not reach back that far), `cut_short` (the read stopped
+             *     first), `no_data` (nothing was logged or counted), `partly_logged` (the log holds a much
+             *     smaller part of it than of the chosen stretch).
+             */
+            skipped?: string | null;
+            /** Format: int64 */
+            toUnixSeconds: number;
+            /** @description Part of "usual". */
+            used: boolean;
         };
         /** @description REQ: OBS-019 — answers carrying one EDE code. */
         EdeCount: {
@@ -6996,7 +7336,9 @@ export interface components {
              *     degraded, never severe), `site_differs` (a node's groups follow the site it announced, not
              *     the one `[cluster] site` says now), `site_empty` (`TELLTALE_CLUSTER_SITE` is empty, or unset
              *     where a site is required: the node uses its `[cluster] site`), `query_log_failing` (a node's
-             *     query log can't be written: degraded, never severe).
+             *     query log can't be written: degraded, never severe), `cluster_proxy_not_shared` (the
+             *     primary keeps its own `[outbound]` with `keep_cluster_proxy = false` and publishes none:
+             *     degraded).
              * @example upstream_down
              */
             code: string;
@@ -10200,6 +10542,11 @@ export interface components {
             /** @description The kinds read from the file. */
             kinds: string[];
             /**
+             * @description REQ: API-018 (ADR-324) — for a CSV: what an apply would store, as one value. Send it as
+             *     `planHash` with the apply, which is refused (`412`) if it would now store anything else.
+             */
+            planHash?: string | null;
+            /**
              * Format: int64
              * @description Queries in the last two hours for the names an added record, forwarded domain or quick rule
              *     covers (a lower bound).
@@ -10231,7 +10578,8 @@ export interface components {
             kind: string;
             /**
              * @description The entry's name as the file writes it, with control characters and invisible or
-             *     reordering characters shown as `?`.
+             *     reordering characters shown as `?`. For a CSV, a device whose name cannot be used is
+             *     `row N`, and the rows with no name are one entry that says how many there are.
              */
             name: string;
             /**
@@ -10253,6 +10601,7 @@ export interface components {
             /**
              * @description Warnings about this entry: a reference to something only a config file defines, or a
              *     credential in the file for an entry that is stored here (it is not compared and not imported).
+             *     For a CSV, an `add` entry also says here what will be stored: its match keys, groups and kind.
              */
             warnings?: string[];
         };
@@ -10540,6 +10889,15 @@ export interface components {
              * @description Days each error budget covers (`[slo] window_days`).
              */
             windowDays: number;
+        };
+        /** @description Queries of one status. */
+        StatusChange: {
+            /** Format: int64 */
+            count: number;
+            /** @description `blocked`, `cached`, `forwarded`, ... */
+            status: string;
+            /** Format: int64 */
+            usual?: number | null;
         };
         /**
          * @description Time-bucket size for [`TimeseriesParams`].
@@ -12373,6 +12731,69 @@ export interface operations {
             };
         };
     };
+    relearn: {
+        parameters: {
+            query?: {
+                /** @description Say what would be reset on each node, and reset nothing. */
+                dryRun?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AnomalyRelearnRequest"];
+            };
+        };
+        responses: {
+            /** @description What each node reset, or would. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AnomalyRelearnResult"];
+                };
+            };
+            /** @description No device, an unknown node, or a long note. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Neither an address, a configured device, nor a workload. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `If-Match`: the configuration changed. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     unacknowledge: {
         parameters: {
             query?: never;
@@ -12405,6 +12826,151 @@ export interface operations {
                 };
             };
             /** @description A replica that can't reach the primary. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    analytics_breakdown: {
+        parameters: {
+            query?: {
+                /** @description What the series are: `client` (the only value now). */
+                by?: string;
+                /** @description Start: RFC 3339, Unix seconds, or relative (`-1h`). Default: 24 hours before `to`. */
+                from?: string;
+                /** @description End (default: now). `to - from` is 1 minute to 48 hours. */
+                to?: string;
+                /** @description Seconds per bucket (default: the range in about 100 buckets; at most 240 of them). */
+                bucket?: number;
+                /** @description Clients with a series of their own (1 to 12, default 6); the rest are `other`. */
+                top?: number;
+                /** @description Which nodes: `cluster` (default), `node:<name or ID>`, `node:local`, or `site:<name>`. */
+                scope?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The series. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BreakdownReport"];
+                };
+            };
+            /** @description Invalid request: problem+json says which parameter and how to fix it. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description This node, or another node of the read, is already counting the query log (`conflict`); retry after Retry-After seconds. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `privacy_level`: the query log's privacy level (2 and above) hides clients. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The query log is off. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    analytics_changes: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Start of the stretch to explain: RFC 3339, Unix seconds, or relative (`-1h`). Default: one
+                 *     hour before `to`. Rounded down to a whole minute.
+                 */
+                from?: string;
+                /**
+                 * @description End of the stretch (default: now). Rounded up to a whole minute. The stretch is 1 minute to
+                 *     6 hours.
+                 */
+                to?: string;
+                /**
+                 * @description Only this client's queries, so that the names are its names: a `clients[].client` value
+                 *     (an address, or `namespace/kind/name`).
+                 */
+                client?: string;
+                /** @description Which nodes: `cluster` (default), `node:<name or ID>`, `node:local`, or `site:<name>`. */
+                scope?: string;
+                /** @description Most clients and most names returned (1 to 100, default 10). */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The comparison. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangesReport"];
+                };
+            };
+            /** @description Invalid request: problem+json says which parameter and how to fix it. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description This node, or another node of the read, is already counting the query log (`conflict`); retry after Retry-After seconds. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `privacy_level`: `client` was given and the query log's privacy level (2 and above) hides clients; `client_id_device_unsupported` or `client_id_given`: `client` names a device recognized by client ID. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The query log is off. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -19657,12 +20223,22 @@ export interface operations {
                  *     `anomaly_mute` (mutes are about particular devices and are imported only when named).
                  */
                 kinds?: string;
+                /**
+                 * @description What the body is: `toml` (the default: a settings file) or `csv` (devices, one per row; then
+                 *     `kinds` is left out or includes `client`).
+                 */
+                format?: string;
+                /**
+                 * @description For `format=csv` with `dryRun=false`: the `planHash` of the preview. Nothing is stored
+                 *     (`412`) if the apply would store anything the preview did not show.
+                 */
+                planHash?: string;
             };
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** @description A settings file (`GET /api/v1/settings/export`), at most 2 MiB. */
+        /** @description A settings file (`GET /api/v1/settings/export`), at most 2 MiB; with `format=csv`, a CSV of devices, at most 256 KiB. */
         requestBody: {
             content: {
                 "text/plain": string;
@@ -19678,7 +20254,7 @@ export interface operations {
                     "application/json": components["schemas"]["SettingsImport"];
                 };
             };
-            /** @description The file is not a settings file, is over 2 MiB, or is a newer format than this node reads; an unknown kind; or an apply without `If-Match` (`invalid_parameter`). */
+            /** @description The file is not a settings file, is over 2 MiB, or is a newer format than this node reads; an unknown kind or `format`; an apply without `If-Match`; or a CSV that can't be read (header, quoting, size) or applied without `planHash` (`invalid_parameter`). */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -19705,7 +20281,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The configuration changed since the preview (`version_conflict`): preview again. */
+            /** @description The configuration changed since the preview, or a CSV apply would store something else than the preview showed (`version_conflict`): preview again. */
             412: {
                 headers: {
                     [name: string]: unknown;
@@ -19714,7 +20290,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description An entry cannot be imported (`invalid_config`; the detail names the entries and why: nothing was stored), or the file has more than 500 entries or names an entry twice. */
+            /** @description An entry cannot be imported (`invalid_config`; the detail names the entries and why: nothing was stored), or the file has more than 500 entries or names an entry twice; a CSV with over 2,000 rows, 500 devices or 64 columns. */
             422: {
                 headers: {
                     [name: string]: unknown;

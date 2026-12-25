@@ -13,13 +13,18 @@ use telltale_proto::{HEADER_LEN, NameBuf, rcode, read_name, rtype};
 use telltale_recursor::{Error, Recursor, Settings};
 use tokio::net::UdpSocket;
 
-/// A zone: its records, its delegations (child, server name, glue), and quirks.
+/// A delegation: child, server name, glue.
+type Cut = (&'static str, &'static str, Option<[u8; 4]>);
+
+/// A zone: its records, its delegations, and quirks.
 #[derive(Clone, Default)]
 #[allow(clippy::struct_excessive_bools)] // independent quirks
 struct Zone {
     origin: &'static str,
     records: Vec<(&'static str, u16, Vec<u8>)>,
-    cuts: Vec<(&'static str, &'static str, Option<[u8; 4]>)>,
+    cuts: Vec<Cut>,
+    /// Delegations the zone gets once the flag is set (changeable while running).
+    added: Option<(Arc<AtomicBool>, Vec<Cut>)>,
     /// Answers in lowercase whatever case was asked (breaks 0x20).
     lowercase: bool,
     /// Adds a record for another zone's name to every answer (a poisoning attempt).
@@ -250,7 +255,19 @@ async fn serve(ip: u8, port: u16, z: Zone, log: Log) {
                 }
                 let _ = s.send_to(&respond(&fake, q), from).await;
             }
-            let _ = s.send_to(&respond(&z, q), from).await;
+            let grown = z
+                .added
+                .as_ref()
+                .filter(|(on, _)| on.load(Ordering::Relaxed));
+            let out = match grown {
+                Some((_, cuts)) => {
+                    let mut grown = z.clone();
+                    grown.cuts.extend(cuts.iter().copied());
+                    respond(&grown, q)
+                }
+                None => respond(&z, q),
+            };
+            let _ = s.send_to(&out, from).await;
         }
     });
 }
@@ -399,6 +416,154 @@ async fn dns_012_resolves_with_qname_minimization() {
         "{:?}",
         log.lock().unwrap()
     );
+}
+
+/// REQ: DNS-012 (ADR-319) — a shortened name that found no delegation is not asked again of the
+/// same zone's servers: a second name below it sends only the question itself.
+#[tokio::test]
+async fn dns_012_a_name_that_is_no_zone_cut_is_not_asked_again() {
+    let (s, log) = tree(|z| {
+        z[2].1.records.extend([
+            ("x.b.c.d.example.com", rtype::A, a([10, 0, 0, 21])),
+            ("y.b.c.d.example.com", rtype::A, a([10, 0, 0, 22])),
+        ]);
+    })
+    .await;
+    let r = Recursor::new(s);
+    let asked = |log: &Log| {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|(ip, _)| *ip == 4)
+            .map(|(_, n)| n.clone())
+            .collect::<Vec<_>>()
+    };
+    let res = r
+        .resolve(name("x.b.c.d.example.com"), rtype::A, false)
+        .await
+        .unwrap();
+    assert_eq!(addrs(&res), vec![IpAddr::from([10, 0, 0, 21])]);
+    assert_eq!(
+        asked(&log),
+        [
+            ".d.example.com.",
+            ".c.d.example.com.",
+            ".b.c.d.example.com.",
+            ".x.b.c.d.example.com."
+        ]
+    );
+    log.lock().unwrap().clear();
+    let res = r
+        .resolve(name("y.b.c.d.example.com"), rtype::A, false)
+        .await
+        .unwrap();
+    assert_eq!(addrs(&res), vec![IpAddr::from([10, 0, 0, 22])]);
+    assert_eq!(asked(&log), [".y.b.c.d.example.com."]);
+}
+
+/// What the servers at 127.0.0.`ip` were asked.
+fn asked_of(log: &Log, ip: u8) -> Vec<String> {
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter(|(at, _)| *at == ip)
+        .map(|(_, n)| n.clone())
+        .collect()
+}
+
+/// REQ: DNS-012 (ADR-319) — a delegation added at a name that is remembered as no zone cut is
+/// still followed: the next, deeper question gets the referral.
+#[tokio::test]
+async fn dns_012_a_delegation_added_at_a_remembered_name_is_followed() {
+    let on = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&on);
+    let (s, log) = tree(move |z| {
+        z[2].1
+            .records
+            .push(("x.c.d.example.com", rtype::A, a([10, 0, 0, 21])));
+        z[2].1.added = Some((
+            flag,
+            vec![(
+                "c.d.example.com",
+                "ns.c.d.example.com",
+                Some([127, 0, 0, 8]),
+            )],
+        ));
+        z.push((
+            8,
+            Zone {
+                origin: "c.d.example.com",
+                records: vec![("y.c.d.example.com", rtype::A, a([10, 0, 0, 22]))],
+                ..Zone::default()
+            },
+        ));
+    })
+    .await;
+    let r = Recursor::new(s);
+    let res = r
+        .resolve(name("x.c.d.example.com"), rtype::A, false)
+        .await
+        .unwrap();
+    assert_eq!(addrs(&res), vec![IpAddr::from([10, 0, 0, 21])]);
+    on.store(true, Ordering::Relaxed);
+    log.lock().unwrap().clear();
+    let res = r
+        .resolve(name("y.c.d.example.com"), rtype::A, false)
+        .await
+        .unwrap();
+    assert_eq!(addrs(&res), vec![IpAddr::from([10, 0, 0, 22])]);
+    // The remembered names (d and c.d) are not asked: the question itself brings the referral.
+    assert_eq!(asked_of(&log, 4), [".y.c.d.example.com."]);
+    assert_eq!(asked_of(&log, 8), [".y.c.d.example.com."]);
+}
+
+/// REQ: DNS-012 (ADR-319) — a shortened name that is answered with records (it isn't only a
+/// label on the way) and no referral is remembered as no zone cut too.
+#[tokio::test]
+async fn dns_012_a_shortened_name_with_records_is_not_asked_again() {
+    let (s, log) = tree(|z| {
+        z[2].1.records.extend([
+            ("d.example.com", rtype::A, a([10, 0, 0, 20])),
+            ("x.d.example.com", rtype::A, a([10, 0, 0, 21])),
+            ("y.d.example.com", rtype::A, a([10, 0, 0, 22])),
+        ]);
+    })
+    .await;
+    let r = Recursor::new(s);
+    r.resolve(name("x.d.example.com"), rtype::A, false)
+        .await
+        .unwrap();
+    assert_eq!(asked_of(&log, 4), [".d.example.com.", ".x.d.example.com."]);
+    log.lock().unwrap().clear();
+    let res = r
+        .resolve(name("y.d.example.com"), rtype::A, false)
+        .await
+        .unwrap();
+    assert_eq!(addrs(&res), vec![IpAddr::from([10, 0, 0, 22])]);
+    assert_eq!(asked_of(&log, 4), [".y.d.example.com."]);
+}
+
+/// REQ: DNS-012 (ADR-319) — a shortened name that doesn't exist is not remembered: the next
+/// name below it asks it again.
+#[tokio::test]
+async fn dns_012_a_shortened_name_that_does_not_exist_is_not_remembered() {
+    let (s, log) = tree(|_| {}).await;
+    let r = Recursor::new(s);
+    for first in ["x", "y"] {
+        log.lock().unwrap().clear();
+        let res = r
+            .resolve(name(&format!("{first}.nope.example.com")), rtype::A, false)
+            .await
+            .unwrap();
+        assert_eq!(res.rcode, rcode::NXDOMAIN);
+        assert_eq!(
+            asked_of(&log, 4),
+            [
+                ".nope.example.com.".to_owned(),
+                format!(".{first}.nope.example.com.")
+            ]
+        );
+    }
 }
 
 /// REQ: DNS-012 — a CNAME into another zone is chased from that zone's servers; an

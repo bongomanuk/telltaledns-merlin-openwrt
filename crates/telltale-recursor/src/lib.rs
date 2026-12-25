@@ -21,8 +21,9 @@
 //!   during it (`Error::replied`), and a caller can give it a deadline of its own
 //!   (`Recursor::answer_within`) so that a slow lookup still says so. Nothing replying is the
 //!   resolver being cut off; replies that led nowhere are the name's own trouble.
-//! - **Caches:** zone cuts with their server addresses and server-name addresses (bounded,
-//!   TTL-capped); final answers go to the server's answer cache like any upstream's.
+//! - **Caches:** zone cuts with their server addresses, server-name addresses, and the names a
+//!   minimized question found no zone cut at (bounded, TTL-capped); final answers go to the
+//!   server's answer cache like any upstream's.
 //! - **Stub zones** (DNS-022): names at or under a stub zone start at its configured servers
 //!   instead of the root (BIND's `static-stub`, Unbound's `stub-zone`), so an internal zone's
 //!   own delegations are followed; names outside it are resolved from the root as usual.
@@ -302,6 +303,30 @@ fn suffix(name: &NameBuf, n: usize) -> NameBuf {
     out
 }
 
+/// The labels and the step count after a minimized step that found no cut: one label more, or,
+/// after [`MAX_MINIMIZE`] steps, the whole name.
+fn next_step(name: &NameBuf, labels: usize, steps: usize) -> (usize, usize) {
+    let steps = steps + 1;
+    if steps >= MAX_MINIMIZE {
+        (name.label_count(), steps)
+    } else {
+        (labels + 1, steps)
+    }
+}
+
+/// How long a NODATA answer holds (RFC 2308): the SOA's TTL or its MINIMUM field, the smaller;
+/// without a SOA, not at all (the cache's lower bound applies).
+fn negative_ttl(authority: &[Rr]) -> u32 {
+    authority
+        .iter()
+        .find(|r| r.rtype == rtype::SOA)
+        .and_then(|r| {
+            let minimum = r.rdata.get(r.rdata.len().checked_sub(4)?..)?;
+            Some(r.ttl.min(u32::from_be_bytes(minimum.try_into().ok()?)))
+        })
+        .unwrap_or(0)
+}
+
 impl Recursor {
     pub fn new(settings: Settings) -> Self {
         Self {
@@ -560,6 +585,13 @@ impl Recursor {
                     } else {
                         (suffix(&current, labels), rtype::A)
                     };
+                    // REQ: DNS-012 (ADR-319) — a step these servers lately referred nowhere at
+                    // isn't asked again. It counts as a step, so the names that are asked are
+                    // among those that would be without the memory.
+                    if !full && self.caches.is_not_cut(&qn, zone.label_count()) {
+                        (labels, steps) = next_step(&current, labels, steps);
+                        continue;
+                    }
                     let outcome = match self
                         .ask(&servers, &qn, qt, dnssec_ok && full, &zone, work)
                         .await
@@ -620,13 +652,15 @@ impl Recursor {
                         // REQ: DNS-012 — RFC 9156: a minimized query only finds the next cut.
                         _ if !full => {
                             match outcome {
-                                Outcome::NoData { .. } | Outcome::Answer { .. } => {
-                                    steps += 1;
-                                    labels = if steps >= MAX_MINIMIZE {
-                                        current.label_count()
-                                    } else {
-                                        labels + 1
-                                    };
+                                Outcome::NoData { ref authority, .. } => {
+                                    let ttl = negative_ttl(authority);
+                                    self.caches.put_not_cut(qn, zone.label_count(), ttl);
+                                    (labels, steps) = next_step(&current, labels, steps);
+                                }
+                                Outcome::Answer { ref records, .. } => {
+                                    let ttl = records.iter().map(|r| r.ttl).min().unwrap_or(0);
+                                    self.caches.put_not_cut(qn, zone.label_count(), ttl);
+                                    (labels, steps) = next_step(&current, labels, steps);
                                 }
                                 // Relaxed mode: NXDOMAIN or anything odd → ask the full name.
                                 _ => minimize = false,

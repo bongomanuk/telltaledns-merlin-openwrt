@@ -108,7 +108,7 @@
   let importKinds = $state(ticks());
   const kindsKey = $derived(KINDS.filter((k) => importKinds[k]).join(','));
   let gen = 0;
-  let file = $state.raw<{ label: string; text: string; gen: number } | null>(null);
+  let file = $state.raw<{ label: string; text: string; csv: boolean; gen: number } | null>(null);
   let fileError = $state('');
   let busy = $state(false);
   let importError = $state<unknown>(null);
@@ -141,6 +141,14 @@
   });
   /** What needs a look: everything that is not added or already here, and anything with a warning of its own. */
   const problems = $derived(entries.filter((e) => (e.outcome !== 'add' && e.outcome !== 'unchanged') || (e.warnings?.length ?? 0) > 0));
+  /** REQ: API-018 (ADR-324) — a note about a CSV's row, not one of the lines that say what would be stored. */
+  const NOTE = /^rows? \d/;
+  /** What stops a device or changes something first. */
+  const rank = (e: S['SettingsImportEntry']) =>
+    e.outcome === 'refused' ? 0 : e.outcome === 'conflict' ? 1 : e.outcome !== 'add' ? 2 : e.warnings?.some((w) => NOTE.test(w)) ? 3 : 4;
+  // A CSV's preview draws every row (at most 501: the server takes 500 devices), in that order: nothing that an apply would
+  // change, and no reason a device is left out, is behind a cut.
+  const listed = $derived(file?.csv ? [...problems].sort((a, b) => rank(a) - rank(b)) : problems.slice(0, LIST_MAX));
   /** The names of the entries that are added, per kind. */
   const addedBy = (list: S['SettingsImportEntry'][]) => {
     const by = new Map<string, string[]>();
@@ -166,11 +174,16 @@
       fileError = t('This file is {size}: a settings file is at most 2 MiB.', { size: bytes(f.size) });
       return;
     }
+    // REQ: API-018 (ADR-324) — a CSV of devices is told by its name, never by what is in it.
+    const csv = /\.(csv|tsv)$/i.test(f.name);
     try {
       const text = new TextDecoder('utf-8', { fatal: true }).decode(await f.arrayBuffer());
-      if (mine === gen) file = { label: `${f.name} (${bytes(f.size)})`, text, gen: mine };
+      if (mine === gen) file = { label: `${f.name} (${bytes(f.size)})`, text, csv, gen: mine };
     } catch {
-      if (mine === gen) fileError = t('This file is not UTF-8 text, so it is not a settings file.');
+      if (mine === gen)
+        fileError = csv
+          ? t('This file is not UTF-8 text. Save it as CSV UTF-8 and choose it again.')
+          : t('This file is not UTF-8 text, so it is not a settings file.');
     }
   }
 
@@ -184,7 +197,7 @@
     previewOf = null;
     const kinds = kindsKey;
     try {
-      previewOf = { gen: f.gen, kinds, result: await api.settingsImport(f.text, { kinds: kinds.split(',') }) };
+      previewOf = { gen: f.gen, kinds, result: await api.settingsImport(f.text, { kinds: kinds.split(','), csv: f.csv }) };
     } catch (e) {
       importError = e;
     } finally {
@@ -210,7 +223,12 @@
     busy = true;
     importError = null;
     try {
-      done = await api.settingsImport(f.text, { kinds: p.kinds.split(','), version: p.result.configVersion });
+      done = await api.settingsImport(f.text, {
+        kinds: p.kinds.split(','),
+        version: p.result.configVersion,
+        csv: f.csv,
+        planHash: p.result.planHash,
+      });
       previewOf = null;
       confirming = false;
       // The button that was pressed is gone: the answer takes the focus (not the page's body).
@@ -237,7 +255,10 @@
           ? t("This cluster's configuration comes from Git, so nothing is imported here: change the Git repository.")
           : t('Ask the primary instead: this node is a cluster replica.');
       case 412:
-        return t('The configuration changed since the preview. Preview the file again.');
+        // For a CSV it is also what the server saw of the addresses (`planHash`).
+        return file?.csv
+          ? t('What the CSV would add has changed since the preview. Preview the file again.')
+          : t('The configuration changed since the preview. Preview the file again.');
       case 413:
         return t('The file is too large for the server.');
       case 422:
@@ -408,10 +429,11 @@
     <h3 id="transfer-import">{t('Import')}</h3>
     <p class="muted small">
       {t('Choose a settings file made by an export. It is checked against this node first, and nothing is changed until you have read the preview and confirmed.')}
+      {t('A CSV of devices (name, IP or MAC address, group) can be chosen too: it only adds new devices.')}
     </p>
     <label class="field">
       {t('Settings file')}
-      <input type="file" accept=".toml,.txt,text/plain,application/toml" onchange={(e) => void choose(e.currentTarget)} data-testid="import-file" />
+      <input type="file" accept=".toml,.txt,.csv,.tsv,text/plain,application/toml,text/csv" onchange={(e) => void choose(e.currentTarget)} data-testid="import-file" />
     </label>
     {#if fileError}<p class="notice bad small" role="alert" data-testid="import-file-error">{fileError}</p>{/if}
     {#if file}
@@ -472,7 +494,7 @@
             <table class="compact" data-testid="import-problems">
               <thead><tr><th>{t('Kind')}</th><th>{t('Name')}</th><th>{t('What')}</th><th>{t('Why')}</th></tr></thead>
               <tbody>
-                {#each problems.slice(0, LIST_MAX) as e, i (i)}
+                {#each listed as e, i (i)}
                   <tr>
                     <td>{kindName(e.kind)}</td>
                     <td class="name mono" translate="no">{e.name}</td>
@@ -493,7 +515,7 @@
               </tbody>
             </table>
           </div>
-          {#if problems.length > LIST_MAX}<p class="muted small">{t('{n} more are not shown.', { n: num(problems.length - LIST_MAX) })}</p>{/if}
+          {#if problems.length > listed.length}<p class="muted small">{t('{n} more are not shown.', { n: num(problems.length - listed.length) })}</p>{/if}
           {#if (summary.needs_value ?? 0) > 0}
             <p class="muted small">
               {t('Needs a value: a credential was taken out of the entry when the file was written, so the entry is not created. Make it in the web UI, or put the value back in the file (a query value in an address, a header value, or the login of a proxy or list address) and preview again.')}
@@ -519,7 +541,8 @@
           <p class="notice warn small">{t('Nothing is stored while an entry is refused: fix the file, or leave those kinds out, and preview again.')}</p>
         {:else if toAdd === 0}
           <p class="notice small">{t('Nothing to add: everything in the file is here already, or cannot be created from it.')}</p>
-        {:else if (result.recentQueries ?? 0) > 0}
+        {:else if !file?.csv && (result.recentQueries ?? 0) > 0}
+          <!-- For a CSV the number counts queries from the devices' addresses, which this sentence does not say. -->
           <p class="muted small">
             {t('At least {n} queries in the last two hours are for names an added local name, forwarded domain or quick rule covers.', { n: num(result.recentQueries ?? 0) })}
           </p>

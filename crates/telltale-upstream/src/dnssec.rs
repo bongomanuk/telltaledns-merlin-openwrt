@@ -36,7 +36,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
@@ -139,6 +140,8 @@ pub struct Stats {
     /// ...and the permits of the validators' pools in use now (a validator that a reload replaced
     /// still holds its questions in flight).
     pub prefetch_in_flight: AtomicU64,
+    /// REQ: NFR-004, OBS-001 (ADR-325) — validations ended at [`MAX_VALIDATION_QUESTIONS`].
+    pub validations_capped: AtomicU64,
 }
 
 /// REQ: OBS-001, NFR-001 (ADR-230) — the type of a question the prefetch asks ahead.
@@ -336,6 +339,11 @@ struct Tally {
     own: Vec<(NameBuf, u16)>,
     used: Vec<(crate::dnssec_questions::Key, u64)>,
     hits: [u32; 6],
+    /// REQ: NFR-004 (ADR-325) — the questions it has asked its group handle, whether it asked
+    /// for one past the limit, and the limit (`None`: [`MAX_VALIDATION_QUESTIONS`]).
+    asked: u32,
+    capped: bool,
+    limit: Option<u32>,
 }
 
 impl Tally {
@@ -376,6 +384,36 @@ impl Tally {
     fn kept(&self) -> u32 {
         self.hits.iter().sum()
     }
+
+    /// REQ: NFR-004 (ADR-325) — counts one more question; whether it is within the bound.
+    fn admit(&mut self) -> bool {
+        if self.asked >= self.limit.unwrap_or(MAX_VALIDATION_QUESTIONS) {
+            self.capped = true;
+            return false;
+        }
+        self.asked += 1;
+        true
+    }
+}
+
+/// REQ: NFR-004 (ADR-325) — runs `validation`, inside its [`TALLY`], until it ends or it asks a
+/// question past [`MAX_VALIDATION_QUESTIONS`]: `None` then. That question gets no reply
+/// ([`GroupHandle::ask`]) and the validation is dropped where it stands, as one that ran out of
+/// time is: the validation library is handed nothing to judge, so it keeps nothing about it.
+async fn within_bound<T>(validation: impl Future<Output = T>) -> Option<T> {
+    let mut validation = std::pin::pin!(validation);
+    std::future::poll_fn(|cx| {
+        let done = validation.as_mut().poll(cx);
+        let capped = TALLY
+            .try_with(|t| t.try_borrow().is_ok_and(|t| t.capped))
+            .unwrap_or(false);
+        if capped {
+            Poll::Ready(None)
+        } else {
+            done.map(Some)
+        }
+    })
+    .await
 }
 
 /// The debug line's account: `kind count/ms` for each kind with a question, in [`QuestionKind`]'s
@@ -560,7 +598,21 @@ impl DnsHandle for GroupHandle {
                 .ok_or_else(|| NetError::from(format!("unusable name {}", q.name())))?;
             let question =
                 validator_question(name, u16::from(q.query_type()), u16::from(q.query_class()));
-            handle.ask(&question).await
+            // REQ: DNS-011 (ADR-319) — the library's search for a zone cut asks its NS questions
+            // straight through this handle. Everything it validates, the client's question and
+            // the links of a CNAME chain included, passes its validating handle first, which
+            // sets AD on the request.
+            let zone_cut_search =
+                q.query_type() == RecordType::NS && !request.metadata.authentic_data;
+            let mut response = handle.ask(&question).await?;
+            if zone_cut_search
+                && names_apex_without_ns(&response, q.name())
+                && handle.ds_denial_is_signed(&question).await
+            {
+                let ns = RData::NS(hickory_net::proto::rr::rdata::NS(q.name().clone()));
+                response.add_authority(Record::from_rdata(q.name().clone(), 0, ns));
+            }
+            Ok(response)
         }))
     }
 }
@@ -615,6 +667,17 @@ impl GroupHandle {
     pub(crate) fn with_budget_for_tests(mut self, budget: Duration) -> Self {
         self.budget = budget;
         self
+    }
+
+    /// REQ: DNS-011, NFR-004 (ADR-319) — whether the DS answer at `apex`'s name (asked, or kept:
+    /// the library asks the same question next) is a signed denial ([`is_signed_denial`]). A
+    /// boundary is added only then: it is the only thing the added record can lead to that changes
+    /// a verdict. This checks nothing: the library verifies the denial.
+    async fn ds_denial_is_signed(&self, apex: &Question) -> bool {
+        let ds = validator_question(apex.name, telltale_proto::rtype::DS, apex.qclass);
+        Box::pin(self.ask(&ds))
+            .await
+            .is_ok_and(|m| is_signed_denial(&m))
     }
 
     /// REQ: DNS-011, NFR-004 (ADR-217) — what the question cache has for `key` now (its lookup, for
@@ -683,7 +746,18 @@ impl GroupHandle {
     /// waits for that one's answer within its own budget, and takes it kept or not; a failure isn't
     /// shared: it asks itself, with its whole budget). What it asks the group is kept when it may
     /// be. Either way the validation library checks the answer as it checks any other.
+    ///
+    /// REQ: NFR-004 (ADR-325) — a validation's questions are limited, and asking takes part in
+    /// the runtime's cooperative scheduling.
     async fn ask(&self, question: &Question) -> Result<DnsResponse, NetError> {
+        let admitted = TALLY
+            .try_with(|t| t.try_borrow_mut().map_or(true, |mut t| t.admit()))
+            .unwrap_or(true);
+        if !admitted {
+            // Never answered: [`within_bound`] ends the validation.
+            return std::future::pending().await;
+        }
+        tokio::task::consume_budget().await;
         let (kind, own) = TALLY
             .try_with(|t| {
                 t.try_borrow().ok().map(|t| {
@@ -775,6 +849,48 @@ impl GroupHandle {
         }
         DnsResponse::from_buffer(a.bytes).map_err(|e| NetError::from(e.to_string()))
     }
+}
+
+/// REQ: DNS-011 (ADR-319; GitHub issue #247) — a zone whose apex has no NS records of its own
+/// answers NS there with NODATA and its SOA. The library's search for the zone cut looks for NS
+/// records only, so it would walk past the delegation into the signed parent and call the unsigned
+/// records below bogus. A SOA owned by the asked name says the same as NS records there would: a
+/// zone starts here. An NS record at the name is then added for the search, which asks for the
+/// name's DS and validates that answer; the added record itself proves nothing (the search takes NS
+/// records unverified as it is), so only a signed denial of the DS makes anything insecure.
+///
+/// Added only for the search's questions ([`GroupHandle::send`]): no answer that is validated or
+/// served holds the record, and the question cache keeps the answer as the group gave it.
+fn names_apex_without_ns(response: &Message, asked: &Name) -> bool {
+    let at = |t: RecordType| {
+        response
+            .authorities
+            .iter()
+            .any(|r| r.record_type() == t && r.name == *asked)
+    };
+    response.metadata.response_code == ResponseCode::NoError
+        && response.answers.is_empty()
+        && at(RecordType::SOA)
+        && !at(RecordType::NS)
+}
+
+/// REQ: DNS-011, NFR-004 (ADR-319) — whether `m` is a NODATA answer that denies with signatures:
+/// an NSEC or NSEC3 record, and a signature over every record set of the authority section. Only
+/// shapes are looked at; the library verifies them when the search asks for the DS.
+fn is_signed_denial(m: &Message) -> bool {
+    let signed = |x: &Record| {
+        m.authorities
+            .iter()
+            .any(|s| s.name == x.name && rrsig_covers(s, x.record_type()))
+    };
+    m.metadata.response_code == ResponseCode::NoError
+        && m.answers.is_empty()
+        && m.authorities
+            .iter()
+            .any(|r| matches!(r.record_type(), RecordType::NSEC | RecordType::NSEC3))
+        && m.authorities
+            .iter()
+            .all(|r| r.record_type() == RecordType::RRSIG || signed(r))
 }
 
 /// REQ: DNS-011, NFR-001 (ADR-196) — the most record-set proofs the validation library keeps per
@@ -910,6 +1026,10 @@ pub struct Validator {
     anchor_owners: Arc<[NameBuf]>,
     /// Test support: the keys a plan claims in place of the validation's own.
     prefetch_keys: Arc<[Candidate]>,
+    /// REQ: NFR-004 (ADR-325) — when the last warning about a capped validation was logged.
+    capped_warned: Mutex<Option<std::time::Instant>>,
+    /// [`MAX_VALIDATION_QUESTIONS`], but in tests.
+    question_limit: AtomicU32,
     pub stats: Arc<Stats>,
 }
 
@@ -955,6 +1075,8 @@ impl Validator {
             prefetch_pool: Arc::new(tokio::sync::Semaphore::new(PREFETCH_POOL)),
             anchor_owners: Arc::from(Vec::new()),
             prefetch_keys: Arc::from(Vec::new()),
+            capped_warned: Mutex::new(None),
+            question_limit: AtomicU32::new(MAX_VALIDATION_QUESTIONS),
             stats,
         }
     }
@@ -1081,6 +1203,13 @@ impl Validator {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    /// Test support: the limit on one validation's questions (ADR-325), for validations that
+    /// start after the call.
+    #[doc(hidden)]
+    pub fn set_question_limit_for_tests(&self, limit: u32) {
+        self.question_limit.store(limit, Ordering::Relaxed);
     }
 
     /// Test support (`tests/`): a validation's plan claims these keys (name, type: NS, DS or SOA, of
@@ -1355,10 +1484,16 @@ impl Validator {
         ask: &Ask<'_>,
         handle: &DnssecDnsHandle<GroupHandle>,
     ) -> (Result<Validated, ResolveError>, Option<std::time::Instant>) {
+        let mut tally = Tally::of(ask.q);
+        tally.limit = Some(self.question_limit.load(Ordering::Relaxed));
         let scoped = TALLY.scope(
-            RefCell::new(Tally::of(ask.q)),
+            RefCell::new(tally),
             ANSWERED.scope(Cell::new(None), async {
-                let result = self.validate_once(ask, handle).await;
+                // REQ: NFR-004 (ADR-325) — no verdict for one that reaches the bound: no answer,
+                // as for one that ran out of time.
+                let result = within_bound(self.validate_once(ask, handle))
+                    .await
+                    .unwrap_or(Err(ResolveError::Empty));
                 let tally = TALLY
                     .try_with(|t| t.try_borrow_mut().map(|mut t| std::mem::take(&mut *t)))
                     .ok()
@@ -1389,6 +1524,9 @@ impl Validator {
             handle.inner().cache.forget(&tally.used);
             handle.inner().cache.forget(&ended.kept);
         }
+        if tally.capped {
+            self.note_capped(ask);
+        }
         let own_ms = at.map_or(0, |at| {
             u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)
         });
@@ -1399,12 +1537,38 @@ impl Validator {
             retry = handle.inner().without.is_some(),
             questions = tally.total(),
             kept = tally.kept(),
+            asked = tally.asked,
+            capped = tally.capped,
             by_kind = %tally,
             prefetch = %ended.summary(),
             own_ms,
             "DNSSEC: questions"
         );
         (result, at)
+    }
+
+    /// REQ: NFR-004, OBS-001 (ADR-325) — counts a validation ended at the bound, and warns, at
+    /// most once per [`CAPPED_WARNING_EVERY`]. The warning names no question (the log's privacy
+    /// level is not known here): the debug line `DNSSEC: questions` does.
+    fn note_capped(&self, ask: &Ask<'_>) {
+        let total = self
+            .stats
+            .validations_capped
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        let now = std::time::Instant::now();
+        let mut warned = self.capped_warned.lock();
+        if warned.is_some_and(|at| now.duration_since(at) < CAPPED_WARNING_EVERY) {
+            return;
+        }
+        *warned = Some(now);
+        drop(warned);
+        tracing::warn!(
+            limit = self.question_limit.load(Ordering::Relaxed),
+            total,
+            qtype = ask.q.qtype,
+            "DNSSEC: a validation reached its limit of questions and gave no answer; debug logging names it (`DNSSEC: questions`, capped=true)"
+        );
     }
 
     /// REQ: DNS-011, NFR-001 (ADR-230) — what the plan of `ask`'s validation works from, when the
@@ -1696,6 +1860,11 @@ pub fn bogus_reason(msg: &[u8], now: u32) -> u16 {
     }
 }
 
+/// REQ: DNS-011, NFR-004 (ADR-325) — the most questions one validation asks its group handle.
+/// Well above what the deepest names tried need (see the ADR's measurements).
+pub const MAX_VALIDATION_QUESTIONS: u32 = 2_000;
+/// ...and the least time between two warnings that a validation reached it.
+const CAPPED_WARNING_EVERY: Duration = Duration::from_mins(1);
 /// The most CNAMEs followed when an answer is validated link by link.
 const MAX_LINKS: usize = 8;
 /// How many zone levels the unsigned-zone check looks at below the top-level domain.
@@ -4814,6 +4983,220 @@ mod ds_shape_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where a request went, and whether it had AD set.
+    #[derive(Clone)]
+    struct AdSpy(Arc<Mutex<Vec<bool>>>);
+
+    impl DnsHandle for AdSpy {
+        type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>> + Send>>;
+        type Runtime = TokioRuntimeProvider;
+
+        fn send(&self, request: DnsRequest) -> Self::Response {
+            self.0.lock().push(request.metadata.authentic_data);
+            Box::pin(stream::once(async {
+                Err(NetError::from("spy".to_owned()))
+            }))
+        }
+    }
+
+    /// REQ: DNS-011 (ADR-319) — a CNAME chain's link asks the client's type through the
+    /// validating handle, which sets AD: an NS question of that kind gets no added record, where
+    /// the search for a zone cut, which asks without it, does.
+    #[tokio::test]
+    async fn dns_011_a_links_ns_question_gets_no_added_record() {
+        use hickory_net::proto::dnssec::Algorithm;
+        use hickory_net::proto::dnssec::rdata::RRSIG;
+        use hickory_net::proto::dnssec::rdata::sig::SigInput;
+        use hickory_net::proto::rr::{SerialNumber, rdata};
+
+        let apex = Name::from_ascii("apex.example.").unwrap();
+
+        // What the validating handle sends on for a link's question.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let spy = DnssecDnsHandle::new(AdSpy(Arc::clone(&seen)));
+        let _ = spy.send(request(&apex, RecordType::NS)).next().await;
+        assert_eq!(seen.lock().first(), Some(&true));
+
+        // A server whose NODATA names what was asked, its DS denial signed in shape.
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+                let q = Message::from_vec(&buf[..len]).unwrap();
+                let asked = q.queries[0].clone();
+                let name = asked.name().clone();
+                let mut m = Message::response(q.metadata.id, OpCode::Query);
+                m.add_query(asked.clone());
+                let soa = rdata::SOA::new(name.clone(), name.clone(), 1, 900, 900, 1800, 60);
+                let mut authority = vec![Record::from_rdata(name.clone(), 60, RData::SOA(soa))];
+                if asked.query_type() == RecordType::DS {
+                    let types = [RecordType::NS];
+                    let nsec = NSEC::new(name.clone(), types);
+                    authority.push(Record::from_rdata(
+                        name.clone(),
+                        60,
+                        RData::DNSSEC(DNSSECRData::NSEC(nsec)),
+                    ));
+                    for covered in [RecordType::SOA, RecordType::NSEC] {
+                        let input = SigInput {
+                            type_covered: covered,
+                            algorithm: Algorithm::ED25519,
+                            num_labels: 2,
+                            original_ttl: 60,
+                            sig_expiration: SerialNumber::new(u32::MAX),
+                            sig_inception: SerialNumber::new(0),
+                            key_tag: 1,
+                            signer_name: name.clone(),
+                        };
+                        let sig = RRSIG::from_sig(input, vec![0; 64]);
+                        authority.push(Record::from_rdata(
+                            name.clone(),
+                            60,
+                            RData::DNSSEC(DNSSECRData::RRSIG(sig)),
+                        ));
+                    }
+                }
+                m.add_authorities(authority);
+                let _ = socket.send_to(&m.to_vec().unwrap(), from).await;
+            }
+        });
+
+        let endpoint = crate::Endpoint::parse(&format!("udp://{addr}")).unwrap();
+        let upstream = crate::Upstream::build(
+            1,
+            "server",
+            endpoint,
+            &crate::UpstreamOptions::default(),
+            &crate::TlsOptions::default(),
+        )
+        .unwrap();
+        let stats = Arc::new(Stats::default());
+        let handle = GroupHandle::for_tests(
+            Arc::new(Group::new(
+                "test",
+                vec![Arc::new(upstream)],
+                crate::group::Strategy::Failover,
+            )),
+            Arc::clone(&stats),
+            Arc::new(QuestionCache::new(GROUP_ENTRIES, GROUP_BYTES, stats)),
+        );
+        for (ad, added) in [(false, 1), (true, 0)] {
+            let mut q = request(&apex, RecordType::NS);
+            q.metadata.authentic_data = ad;
+            let answer = handle.send(q).next().await.unwrap().unwrap();
+            let ns = answer
+                .authorities
+                .iter()
+                .filter(|r| r.record_type() == RecordType::NS)
+                .count();
+            assert_eq!(ns, added, "AD {ad}");
+        }
+    }
+
+    /// A group handle whose question cache holds an answer for `apex.` DS; its member is never
+    /// asked.
+    fn handle_with_a_kept_answer() -> (GroupHandle, Question) {
+        use hickory_net::proto::rr::rdata::SOA;
+        let apex = Name::from_ascii("apex.").unwrap();
+        let mut m = Message::response(0, OpCode::Query);
+        m.add_query(Query::query(apex.clone(), RecordType::DS));
+        m.add_authority(Record::from_rdata(
+            apex.clone(),
+            60,
+            RData::SOA(SOA::new(apex.clone(), apex.clone(), 1, 60, 60, 60, 60)),
+        ));
+        let endpoint = crate::Endpoint::parse("udp://127.0.0.1:9").unwrap();
+        let upstream = crate::Upstream::build(
+            1,
+            "unused",
+            endpoint,
+            &crate::UpstreamOptions::default(),
+            &crate::TlsOptions::default(),
+        )
+        .unwrap();
+        let stats = Arc::new(Stats::default());
+        let cache = Arc::new(QuestionCache::new(
+            GROUP_ENTRIES,
+            GROUP_BYTES,
+            Arc::clone(&stats),
+        ));
+        let question = validator_question(
+            NameBuf::from_presentation("apex.").unwrap(),
+            telltale_proto::rtype::DS,
+            1,
+        );
+        let kept = cache.store(
+            &Key::new(question.name, question.qtype, question.qclass),
+            &Fetched {
+                bytes: &m.to_vec().unwrap(),
+                by: (1, 1),
+                now: std::time::Instant::now(),
+                unix: unix_now_u32(),
+            },
+        );
+        assert!(kept.is_some(), "the answer is kept");
+        let handle = GroupHandle::for_tests(
+            Arc::new(Group::new(
+                "test",
+                vec![Arc::new(upstream)],
+                crate::group::Strategy::Failover,
+            )),
+            stats,
+            cache,
+        );
+        (handle, question)
+    }
+
+    /// REQ: DNS-011, NFR-004 (ADR-325) — a validation's questions are limited, every one
+    /// counted: at the limit it is ended.
+    #[tokio::test]
+    async fn nfr_004_a_validations_questions_are_bounded() {
+        let (handle, question) = handle_with_a_kept_answer();
+        TALLY
+            .scope(RefCell::new(Tally::default()), async {
+                let asking = within_bound(async {
+                    let mut asked = 0;
+                    while asked < 2 * MAX_VALIDATION_QUESTIONS {
+                        handle.ask(&question).await.unwrap();
+                        asked += 1;
+                    }
+                });
+                // The question past the limit gets no reply: a test that fails must not hang.
+                let ended = tokio::time::timeout(Duration::from_secs(20), asking)
+                    .await
+                    .expect("ends at the limit");
+                assert!(ended.is_none(), "ended at the limit");
+                TALLY.with(|t| {
+                    let t = t.borrow();
+                    assert_eq!(t.asked, MAX_VALIDATION_QUESTIONS);
+                    assert_eq!(t.kept(), MAX_VALIDATION_QUESTIONS);
+                    assert_eq!(t.total(), 0, "nothing was sent");
+                    assert!(t.capped);
+                });
+            })
+            .await;
+    }
+
+    /// REQ: NFR-004 (ADR-325) — asking takes part in the runtime's cooperative scheduling: a
+    /// timeout around a run of questions ends it.
+    #[tokio::test]
+    async fn nfr_004_asking_takes_part_in_cooperative_scheduling() {
+        let (handle, question) = handle_with_a_kept_answer();
+        let start = std::time::Instant::now();
+        let ended = tokio::time::timeout(Duration::from_millis(50), async {
+            // Far more than the deadline leaves time for.
+            for _ in 0..50_000_000_u32 {
+                if handle.ask(&question).await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_err(), "after {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
 
     /// REQ: DNS-011 (T9.8) — both root KSKs are trusted: KSK-2017 (20326) and KSK-2024
     /// (38696), so the root's key rollover doesn't break validation.

@@ -14,6 +14,10 @@
 //! made meanwhile stores nothing. A file with an entry the node refuses is a non-zero exit, for a
 //! preview as for an apply; nothing is stored then. What the file or the node says is printed without
 //! control characters.
+//!
+//! REQ: API-018 (ADR-324; GitHub issue #235) — `telltale ctl import-devices FILE|- [--apply]
+//! [--yes]`: the same, for a CSV of devices (`format=csv`). `-` reads standard input; nobody can be
+//! asked there, so `--apply` with it needs `--yes`.
 
 use std::path::{Path, PathBuf};
 
@@ -425,7 +429,11 @@ fn ask_a_person() -> bool {
 /// a FIFO in that gap could still wait; the check is not a lock). The path is shown without control
 /// characters.
 pub(crate) fn read_capped(path: &Path) -> Result<String, String> {
-    use std::io::Read as _;
+    read_file(path, settings_file::MAX_BYTES, "a settings file")
+}
+
+/// [`read_capped`] for any file of at most `cap` bytes; `what` names it in a refusal.
+fn read_file(path: &Path, cap: usize, what: &str) -> Result<String, String> {
     let shown = printable(&path.display().to_string());
     let fail = |e: std::io::Error| format!("{shown}: {e}");
     let not_a_file = || format!("{shown}: not a regular file");
@@ -437,21 +445,29 @@ pub(crate) fn read_capped(path: &Path) -> Result<String, String> {
     if !meta.is_file() {
         return Err(not_a_file());
     }
-    let cap = settings_file::MAX_BYTES;
     if meta.len() > cap as u64 {
         return Err(format!(
-            "{shown}: {} bytes; a settings file holds at most {cap}",
+            "{shown}: {} bytes; {what} holds at most {cap}",
             meta.len()
         ));
     }
+    read_text(file, cap, what, &shown)
+}
+
+/// The UTF-8 text of `from`, of which at most `cap` bytes and one more are read.
+pub(crate) fn read_text(
+    from: impl std::io::Read,
+    cap: usize,
+    what: &str,
+    shown: &str,
+) -> Result<String, String> {
+    use std::io::Read as _;
     let mut bytes = Vec::new();
-    file.take(cap as u64 + 1)
+    from.take(cap as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(fail)?;
+        .map_err(|e| format!("{shown}: {e}"))?;
     if bytes.len() > cap {
-        return Err(format!(
-            "{shown}: more than the {cap} bytes a settings file holds"
-        ));
+        return Err(format!("{shown}: more than the {cap} bytes {what} holds"));
     }
     String::from_utf8(bytes).map_err(|_| format!("{shown}: not UTF-8 text"))
 }
@@ -585,6 +601,142 @@ pub(crate) async fn import_settings_with(
     ))
 }
 
+// ---- import-devices
+
+/// `telltale ctl import-devices`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct ImportDevicesArgs {
+    /// The CSV file to read, or `-` for standard input (at most 256 KiB): a header row with `name`
+    /// and at least one of `ip`, `mac` or `match`, and optionally `group` and `kind`.
+    pub(crate) file: PathBuf,
+    /// Add the new devices. Without this the command only says what an import would do: nothing is
+    /// changed. An import cannot be undone: run `telltale backup create` first.
+    #[arg(long)]
+    pub(crate) apply: bool,
+    /// Do not ask before importing (see `import-settings`). Required with `--apply` when the file is
+    /// `-`: standard input holds the CSV, so nobody can be asked.
+    #[arg(long)]
+    pub(crate) yes: bool,
+}
+
+/// What `--apply` with `-` and no `--yes` is told, before anything is read.
+pub(crate) const STDIN_NEEDS_YES: &str = "`--apply` with `-` needs `--yes`: standard input holds the CSV, so nobody can be asked. Run without `--apply` first to see what it would add.";
+
+/// The devices of a CSV, read from a file or (`-`) from `stdin`.
+fn read_devices(path: &Path, stdin: impl std::io::Read) -> Result<String, String> {
+    const CAP: usize = telltale_config::devices_csv::MAX_BYTES;
+    const WHAT: &str = "a CSV of devices";
+    let text = if path == Path::new("-") {
+        read_text(stdin, CAP, WHAT, "standard input")
+    } else {
+        read_file(path, CAP, WHAT)
+    };
+    text.map_err(|e| {
+        if e.ends_with("not UTF-8 text") {
+            format!("{e} (in a spreadsheet, save it as \"CSV UTF-8\")")
+        } else {
+            e
+        }
+    })
+}
+
+/// A node that doesn't know `format=csv` reads the CSV as a settings file and refuses it without a
+/// word about CSV: say why.
+fn older_node(e: String) -> String {
+    if e.starts_with("HTTP 400") && !e.contains("CSV") {
+        format!(
+            "{e}\nThe node may be older than this command and read settings files only: upgrade it."
+        )
+    } else {
+        e
+    }
+}
+
+/// Reads the CSV, asks the node what an import would do, and with `--apply` imports it.
+pub(crate) async fn import_devices(api: &Api, a: &ImportDevicesArgs) -> Result<Rendered, String> {
+    use std::io::IsTerminal as _;
+    let (stdin, stderr) = (
+        std::io::stdin().is_terminal(),
+        std::io::stderr().is_terminal(),
+    );
+    import_devices_with(
+        api,
+        a,
+        gate(a.yes, stdin, stderr),
+        ask_a_person,
+        std::io::stdin(),
+    )
+    .await
+}
+
+/// [`import_devices`] with the decision whether to ask, the asking and standard input given.
+pub(crate) async fn import_devices_with(
+    api: &Api,
+    a: &ImportDevicesArgs,
+    gate: Gate,
+    confirm: impl FnOnce() -> bool,
+    stdin: impl std::io::Read,
+) -> Result<Rendered, String> {
+    // Before anything is read: with `-` the gate would see no terminal and go on without asking.
+    if a.apply && !a.yes && a.file == Path::new("-") {
+        return Err(STDIN_NEEDS_YES.to_owned());
+    }
+    let text = read_devices(&a.file, stdin)?;
+    let preview_query = query(&[
+        ("format", Some("csv".to_owned())),
+        ("dryRun", Some("true".to_owned())),
+    ]);
+    let preview = api
+        .import_call(&preview_query, &text, None)
+        .await
+        .map_err(older_node)?;
+    let Some(plan) = preview["planHash"].as_str().map(str::to_owned) else {
+        return Err("the node's answer isn't that of a node that reads a CSV of devices: it may be older than this command. Nothing was changed.".to_owned());
+    };
+    let adds = preview["summary"]["add"].as_u64().unwrap_or(0);
+    let refused = preview["summary"]["refused"].as_u64().unwrap_or(0);
+    if refused > 0 {
+        return Err(format!(
+            "{}Nothing was imported: {refused} device{} can't be imported (see `refused` above). Fix the CSV and try again.",
+            import_text(&preview),
+            if refused == 1 { "" } else { "s" },
+        ));
+    }
+    if !a.apply || adds == 0 {
+        return Ok((
+            preview,
+            Some(Box::new(preview_text) as Box<dyn Fn(&Value) -> String>),
+        ));
+    }
+    // What is about to be stored, and what cannot be taken back, before it is.
+    eprintln!("{}", import_text(&preview));
+    match gate {
+        Gate::Go => eprintln!("{CANNOT_UNDO}"),
+        Gate::Ask => {
+            if !confirm() {
+                return Ok((
+                    json!({"applied": false, "declined": true, "summary": preview["summary"]}),
+                    Some(
+                        Box::new(|_: &Value| "Not imported: nothing was changed.\n".to_owned())
+                            as Box<dyn Fn(&Value) -> String>,
+                    ),
+                ));
+            }
+        }
+    }
+    let version = preview["configVersion"].as_u64();
+    let apply_query = query(&[
+        ("format", Some("csv".to_owned())),
+        ("dryRun", Some("false".to_owned())),
+        ("planHash", Some(plan)),
+    ]);
+    let done = api.import_call(&apply_query, &text, version).await?;
+    Ok((
+        done,
+        Some(Box::new(applied_text) as Box<dyn Fn(&Value) -> String>),
+    ))
+}
+
 /// The counts and the entries that are not unchanged, without control characters or text-direction
 /// controls from the node.
 pub(crate) fn import_text(v: &Value) -> String {
@@ -641,7 +793,14 @@ pub(crate) fn import_text(v: &Value) -> String {
             .map(Vec::as_slice)
             .unwrap_or_default()
         {
-            let _ = writeln!(out, "    warning: {}", printable(w.as_str().unwrap_or("")));
+            let w = w.as_str().unwrap_or("");
+            // REQ: API-018 (ADR-324) — for a CSV the node says here what it will store: no warning.
+            let stored_as = v["from"] == "csv"
+                && ["match: ", "groups: ", "no group", "kind: "]
+                    .iter()
+                    .any(|p| w.starts_with(p));
+            let label = if stored_as { "" } else { "warning: " };
+            let _ = writeln!(out, "    {label}{}", printable(w));
         }
     }
     for w in v["warnings"]

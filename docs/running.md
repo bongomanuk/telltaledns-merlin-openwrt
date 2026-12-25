@@ -112,6 +112,9 @@ Moved to [Installing and operating](running/install-and-operate.md#carrying-what
 
 ### Importing settings
 Moved to [Installing and operating](running/install-and-operate.md#importing-settings).
+
+### Adding devices from a CSV
+Moved to [Installing and operating](running/install-and-operate.md#adding-devices-from-a-csv).
 <!-- stubs:end Backups and moving to a new machine -->
 
 <!-- stubs:begin Support package -->
@@ -404,6 +407,12 @@ Moved to [Changing things safely](running/safe-changes.md#pinning-the-cluster-to
 ## Monitoring
 Moved to [Monitoring and alerts](running/monitoring.md#monitoring).
 
+### What caused this?
+Moved to [Monitoring and alerts](running/monitoring.md#what-caused-this).
+
+### The chart by client
+Moved to [Monitoring and alerts](running/monitoring.md#the-chart-by-client).
+
 ### Saved settings that differ from the files
 Moved to [Monitoring and alerts](running/monitoring.md#saved-settings-that-differ-from-the-files).
 
@@ -483,6 +492,9 @@ Moved to [Monitoring and alerts](running/monitoring.md#a-devices-day).
 
 ### Acknowledging findings
 Moved to [Monitoring and alerts](running/monitoring.md#acknowledging-findings).
+
+### Relearning a device
+Moved to [Monitoring and alerts](running/monitoring.md#relearning-a-device).
 
 ### Muting a kind of finding for a device
 Moved to [Monitoring and alerts](running/monitoring.md#muting-a-kind-of-finding-for-a-device).

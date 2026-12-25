@@ -763,6 +763,71 @@ test('obs_038 mute a kind of finding for a device', async () => {
   await page.unroute('**/api/v1/anomaly-mutes/*');
 });
 
+// REQ: OBS-049 (ADR-318) — "Relearn this device…" on a volume finding previews through a dry run,
+// says for how long each detector is then quiet, and relearns on the second click. A name that
+// means a whole network leaves the finding's address; a node that wasn't reached is named.
+test('obs_049 relearn a device from a finding', async () => {
+  const finding = {
+    id: '6a2c0e00a1b2c3d6',
+    kind: 'rate_spike',
+    client: '192.168.1.40',
+    clientName: 'backup-box',
+    windowStart: '2026-10-08T10:00:00.000Z',
+    windowSeconds: 3600,
+    observed: 1098,
+    baseline: 2,
+    spread: 10,
+    threshold: 62,
+    detail: '1098 queries in an hour; usually 2 ± 10 at this hour',
+    nodes: [],
+  };
+  const sent: { client: string; dry: boolean }[] = [];
+  await page.route('**/api/v1/analytics/anomalies?*', (route) => route.fulfill({ json: { items: [finding] } }));
+  await page.route('**/api/v1/analytics/anomalies/relearn*', (route) => {
+    const { client } = route.request().postDataJSON() as { client: string };
+    const dry = new URL(route.request().url()).searchParams.get('dryRun') === 'true';
+    sent.push({ client, dry });
+    // `backup-box` is a network here: the server says so.
+    const wide = client === 'backup-box';
+    return route.fulfill({
+      json: {
+        client,
+        dryRun: dry,
+        applied: !dry,
+        impact: '',
+        nodes: [{ devices: [wide ? finding.client : client], deviceCount: wide ? 254 : 1, coversNetwork: wide, hourlyBaselines: 24, domainBaselines: 2, dailyBaselines: 1 }],
+        quiet: { rateSpikeHours: 72, domainVolumeHours: 24, driftDays: 3 },
+        warnings: ['k8s: not reachable'],
+        configVersion: 1,
+      },
+    });
+  });
+  try {
+    await page.goto('/#/anomalies');
+    await page.reload(); // already on the page after the test before: read the list again
+    await page.getByTestId('relearn').click();
+    const form = page.getByTestId('relearn-form');
+    await expect(form).toContainText('1,098');
+    await expect(form).toContainText('about 3 days');
+    await expect(form).toContainText('about 24 hours');
+    await expect(page.getByTestId('relearn-preview')).toContainText('(1): 192.168.1.40');
+    await expect(page.getByTestId('relearn-preview')).toContainText('k8s: not reachable');
+    await expect(form.getByRole('button', { name: 'All addresses of the device' })).toBeVisible();
+    await page.getByTestId('relearn-save').click();
+    await expect(page.getByTestId('relearn-done')).toContainText('192.168.1.40');
+    await expect(page.getByTestId('relearn-done')).toContainText('k8s: not reachable');
+    await expect(form).toHaveCount(0);
+    expect(sent).toEqual([
+      { client: 'backup-box', dry: true },
+      { client: '192.168.1.40', dry: true },
+      { client: '192.168.1.40', dry: false },
+    ]);
+  } finally {
+    await page.unroute('**/api/v1/analytics/anomalies?*');
+    await page.unroute('**/api/v1/analytics/anomalies/relearn*');
+  }
+});
+
 // REQ: OBS-038 (ADR-186) — a sweep of local addresses is its own kind: its card says what it is; a
 // mute of bursts of failed lookups made for it before 0.9 (which no longer covers it) is pointed
 // out; "Mute for this device…" ticks the sweep and the real server takes the kind; and the old

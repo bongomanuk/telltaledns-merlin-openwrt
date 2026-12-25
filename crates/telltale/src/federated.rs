@@ -22,6 +22,7 @@ use telltale_api::model::{
     TopItem, TopKind, UpstreamInfo,
 };
 use telltale_api::problem::Problem;
+use telltale_api::traffic::TrafficLogs;
 use telltale_api::{Backend, BoxFuture, ClientWrite, ManagedWrite, Shared};
 use telltale_cluster::net::{Cluster, RpcHandler};
 
@@ -29,6 +30,18 @@ use telltale_cluster::net::{Cluster, RpcHandler};
 const KIND: &str = "api.read";
 /// How long a read waits for peers (CLU-002: a dead node costs at most this).
 const DEADLINE: Duration = Duration::from_secs(2);
+/// REQ: OBS-050 (ADR-320) — how long a query-log count waits for peers: each reads for at most
+/// [`crate::traffic::DEADLINE`], after the count before it.
+const COUNT_DEADLINE: Duration = Duration::from_secs(14);
+
+/// What [`Federated::gather_within`] got.
+struct Gathered {
+    ok: Vec<(String, Vec<u8>)>,
+    /// The nodes that didn't answer, by their labels.
+    missing: Vec<String>,
+    /// A peer that answered that it is counting for another view.
+    busy: Option<String>,
+}
 #[path = "federated_bridge.rs"]
 mod bridge;
 // REQ: CLU-004 (ADR-174) — the bridge for a backend's own async read (the drill-report alert).
@@ -46,6 +59,11 @@ mod guard_tests;
 #[cfg(test)]
 #[path = "federated_site_tests.rs"]
 mod site_tests;
+
+// REQ: CLU-006, CLU-002 (ADR-317) — the `outbound_proxy` row a replica shows, over a real stream.
+#[cfg(test)]
+#[path = "federated_outbound_tests.rs"]
+mod outbound_tests;
 
 /// How long a replica waits for the primary's configuration version before using its own.
 const VERSION_DEADLINE: Duration = Duration::from_secs(1);
@@ -204,6 +222,12 @@ enum Read {
     Anomalies {
         since_s: u64,
     },
+    /// REQ: OBS-049 (ADR-318) — the peer's own anomaly baselines of one device: reset them, or
+    /// (`dry_run`) say what that would reset. A node without it can't read it, and says so.
+    AnomalyRelearn {
+        client: String,
+        dry_run: bool,
+    },
     /// REQ: OBS-015 — the peer's own health conditions.
     Health,
     /// REQ: OBS-020 — the peer's own probes (older peers don't know it).
@@ -260,14 +284,23 @@ enum Read {
     /// so a replica can show sibling replicas it does not link to directly (manual failover,
     /// ephemeral pods).
     ClusterNodes,
+    /// REQ: OBS-050, CLU-002 (ADR-320) — the peer's count of its query logs: its own, or what a
+    /// node or a site delivered to it (older peers don't know it: they are listed as missing).
+    Traffic {
+        q: Box<telltale_api::traffic::TrafficQuery>,
+        logs: telltale_api::traffic::TrafficLogs,
+    },
 }
 
 /// The reads that change the answering node: operational actions a user asked for on the
-/// entry node (T7.1 pauses, T6.13 flushes).
+/// entry node (T7.1 pauses, T6.13 flushes, OBS-049 relearns).
 fn changes_state(r: &Read) -> bool {
     matches!(
         r,
-        Read::BlockingPause { .. } | Read::BlockingResume { .. } | Read::CacheFlush { .. }
+        Read::BlockingPause { .. }
+            | Read::BlockingResume { .. }
+            | Read::CacheFlush { .. }
+            | Read::AnomalyRelearn { .. }
     )
 }
 
@@ -474,6 +507,9 @@ fn answer(b: &dyn Backend, r: Read) -> Result<Vec<u8>, String> {
                 .map_err(text)?,
         ),
         Read::Anomalies { since_s } => serde_json::to_vec(&b.anomalies(since_s)),
+        Read::AnomalyRelearn { client, dry_run } => {
+            serde_json::to_vec(&b.anomaly_relearn(&client, None, dry_run).map_err(text)?)
+        }
         Read::Health => serde_json::to_vec(&b.health()),
         Read::Probes => serde_json::to_vec(&b.probes()),
         Read::SystemSinks => serde_json::to_vec(&b.system_sinks()),
@@ -504,6 +540,8 @@ fn answer(b: &dyn Backend, r: Read) -> Result<Vec<u8>, String> {
             let v = b.cluster();
             serde_json::to_vec(&(v.newest_config_seq, v.nodes))
         }
+        // REQ: CLU-004 (ADR-320) — the bounds of a peer's count are checked where it is made.
+        Read::Traffic { q, logs } => serde_json::to_vec(&b.traffic_own(&q, &logs).map_err(text)?),
     }
     .map_err(|e| e.to_string())
 }
@@ -1143,6 +1181,42 @@ impl Federated {
             .unwrap_or_else(|| node.to_owned())
     }
 
+    /// REQ: CLU-006, API-002 (ADR-317; GitHub issue #249) — on a replica that took the primary's
+    /// configuration entries (`entries`), the `outbound_proxy` row when `[outbound]` is not the
+    /// same on every node: when this node's own says `node_only = true`, or the primary's does (so
+    /// the primary shares none), the row is this node's own. The primary's would show a proxy this
+    /// node doesn't use, and an edit of it would change the other nodes, not this one. A replica
+    /// applies nothing saved in its own store, so the row reads `file`.
+    fn own_outbound(
+        &self,
+        kind: Option<&str>,
+        entries: &mut Vec<telltale_api::model::ConfigEntry>,
+    ) {
+        const KIND: &str = "outbound_proxy";
+        if kind.is_some_and(|k| k != KIND) {
+            return;
+        }
+        let node_only = |e: &telltale_api::model::ConfigEntry| {
+            e.definition
+                .as_ref()
+                .and_then(|d| d.get("node_only"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        };
+        let Some(mut mine) = self.local.config_entries(Some(KIND)).pop() else {
+            return;
+        };
+        let theirs = entries.iter().position(|e| e.kind == KIND);
+        if !node_only(&mine) && !theirs.and_then(|i| entries.get(i)).is_some_and(node_only) {
+            return;
+        }
+        "file".clone_into(&mut mine.source);
+        match theirs.and_then(|i| entries.get_mut(i)) {
+            Some(slot) => *slot = mine,
+            None => entries.push(mine),
+        }
+    }
+
     /// REQ: OBS-028, CLU-007 (ADR-219, GitHub issue #131) — one node's query log, wherever its rows
     /// are kept: the node's own log (`node:local` to it: its own rows, not what others shipped to
     /// it), and the parts it shipped in ship mode, on whichever node keeps them (any serving node is
@@ -1395,6 +1469,15 @@ impl Federated {
     /// nodes didn't answer: those not connected, and those the runtime didn't get an answer from
     /// in time.
     fn gather(&self, reads: Vec<(String, Read)>) -> Vec<(String, Vec<u8>)> {
+        let gathered = self.gather_within(reads, DEADLINE);
+        self.record_missing(gathered.missing);
+        gathered.ok
+    }
+
+    /// [`Federated::gather`] with another deadline (a count over the query logs takes longer than a
+    /// read from memory). Records nothing: the caller gets this read's own list, which another
+    /// request's gather can't replace.
+    fn gather_within(&self, reads: Vec<(String, Read)>, deadline: Duration) -> Gathered {
         let mut missing = self.unconnected();
         let calls: Vec<(String, Vec<u8>)> = reads
             .into_iter()
@@ -1404,25 +1487,107 @@ impl Federated {
         // works from any caller: a blocking-pool thread, a worker (the wait then costs its
         // deadline: nothing else runs on it), or a current-thread runtime.
         let answers = match tokio::runtime::Handle::try_current() {
-            Ok(rt) if !calls.is_empty() => self.start_calls(&rt, calls, DEADLINE).wait(),
+            Ok(rt) if !calls.is_empty() => self.start_calls(&rt, calls, deadline).wait(),
             _ => Vec::new(),
         };
         let mut ok = Vec::new();
         // A peer is labelled once, however many of its calls failed (a refused range of time is
         // hundreds of calls to each peer, and a label reads the member list).
         let mut failed = std::collections::BTreeSet::new();
+        let mut busy = None;
         for (peer, r) in answers {
             match r {
                 Ok(body) => ok.push((peer, body)),
                 Err(e) => {
                     tracing::debug!(peer, error = %e, "federated read failed");
+                    if busy.is_none() && e.contains(crate::traffic::BUSY) {
+                        busy = Some(peer.clone());
+                    }
                     failed.insert(peer);
                 }
             }
         }
         missing.extend(failed.iter().map(|peer| self.label_of(peer)));
-        self.record_missing(missing);
-        ok
+        Gathered { ok, missing, busy }
+    }
+
+    /// REQ: OBS-050, CLU-002, CLU-007 (ADR-320) — who counts what for `scope`: each peer to ask and
+    /// the logs it reads, and the logs this node reads itself. Every row is in one place (a
+    /// sender's buffer until it is delivered), so the parts are added up.
+    #[allow(clippy::type_complexity)] // two short lists
+    fn count_plan(
+        &self,
+        scope: Option<&str>,
+    ) -> Result<(Vec<(String, TrafficLogs)>, Vec<TrafficLogs>), Problem> {
+        let me = self.cluster.identity.meta.node_id.clone();
+        let serving = || self.cluster.serving_peers();
+        Ok(match scope {
+            None | Some("" | "cluster") => (
+                self.peers()
+                    .into_iter()
+                    .map(|p| (p, TrafficLogs::All))
+                    .collect(),
+                if self.with_me() {
+                    vec![TrafficLogs::All]
+                } else {
+                    Vec::new()
+                },
+            ),
+            // The nodes of a site answer their own rows, and the nodes that keep delivered logs
+            // what the site delivered (as `held_pages`, ADR-303).
+            Some(s) if s.starts_with("site:") => {
+                let only = self.narrow(s)?;
+                let site = s.trim_start_matches("site:").to_owned();
+                let registry = self.cluster.identity.registry();
+                let keeps = |id: &str| !registry.iter().any(|n| n.node_id == id && n.ephemeral);
+                let mut peers = Vec::new();
+                // One read per node: two would wait for each other's turn at the node.
+                let logs = |in_site: bool, keeps: bool| match (in_site, keeps) {
+                    (true, true) => Some(TrafficLogs::OwnAndShippedSite(site.clone())),
+                    (true, false) => Some(TrafficLogs::Own),
+                    (false, true) => Some(TrafficLogs::ShippedSite(site.clone())),
+                    (false, false) => None,
+                };
+                for p in serving() {
+                    if let Some(l) = logs(only.peers.contains(&p), keeps(&p)) {
+                        peers.push((p, l));
+                    }
+                }
+                let mine = logs(only.me, !self.cluster.is_ephemeral())
+                    .into_iter()
+                    .collect();
+                (peers, mine)
+            }
+            // One node's rows, wherever they are kept (as `node_log`, ADR-219).
+            Some(s) => {
+                let node = if s == "node:local" {
+                    me.clone()
+                } else {
+                    let only = self.narrow(s)?;
+                    match only.peers.into_iter().next() {
+                        Some(peer) if !only.me => peer,
+                        _ => me.clone(),
+                    }
+                };
+                let logs = |of: &str| {
+                    if of == node {
+                        TrafficLogs::Own
+                    } else {
+                        TrafficLogs::ShippedFrom(node.clone())
+                    }
+                };
+                (
+                    serving()
+                        .into_iter()
+                        .map(|p| {
+                            let l = logs(&p);
+                            (p, l)
+                        })
+                        .collect(),
+                    vec![logs(&me)],
+                )
+            }
+        })
     }
 
     /// The in-scope members that aren't connected, by site (or ID). A witness has nothing to
@@ -2636,6 +2801,135 @@ impl Backend for Federated {
     fn annotate_acks(&self, items: &mut [AnomalyFinding]) {
         self.local.annotate_acks(items);
     }
+    // REQ: OBS-049, CLU-002 (ADR-318) — each node keeps its own baselines: every node (or one),
+    // as a cache flush. Every node of the member list that wasn't reached is listed with why, not
+    // only those this node has heard from: a replica has no link to some of them.
+    #[allow(clippy::too_many_lines)] // what a peer's answer says, then one arm per scope
+    fn anomaly_relearn(
+        &self,
+        client: &str,
+        node: Option<&str>,
+        dry_run: bool,
+    ) -> Result<Vec<telltale_api::model::AnomalyRelearnNode>, Problem> {
+        use telltale_api::model::AnomalyRelearnNode;
+        let label = |mut v: Vec<AnomalyRelearnNode>, l: &str| {
+            for r in &mut v {
+                r.node = Some(l.to_owned());
+            }
+            v
+        };
+        let failed = |l: String, e: String| AnomalyRelearnNode {
+            node: Some(l),
+            error: Some(e),
+            ..AnomalyRelearnNode::default()
+        };
+        let read = || Read::AnomalyRelearn {
+            client: client.to_owned(),
+            dry_run,
+        };
+        // What a peer's answer, or the lack of one, says.
+        let row = |peer: &str, answer: Result<Vec<u8>, String>| {
+            let l = self.label_of(peer);
+            match answer.and_then(|b| {
+                serde_json::from_slice::<Vec<AnomalyRelearnNode>>(&b)
+                    .map_err(|e| format!("its answer couldn't be read: {e}"))
+            }) {
+                Ok(v) => label(v, &l),
+                // An older node doesn't know the call: it did nothing.
+                Err(e) if e.starts_with("bad read") => vec![failed(
+                    l,
+                    "it runs a version that can't relearn: upgrade it, then relearn again"
+                        .to_owned(),
+                )],
+                Err(e) => vec![failed(
+                    l,
+                    format!("not confirmed: {e}; relearn again once it can take it"),
+                )],
+            }
+        };
+        // Every node keeps a link to the primary (`telltale_cluster::net::dial`), so that is where
+        // one without a link here is asked from.
+        let no_link = if self.cluster.is_primary() {
+            "not reachable: relearn again when it's back"
+        } else {
+            "no link from this node: relearn again on the primary, which lists any node it can't \
+             reach either"
+        };
+        let registry = self.cluster.identity.registry();
+        let named = node.map(|n| self.resolve_node(n)).transpose();
+        let named = match named {
+            Ok(n) => n,
+            // A member this node has never heard from is listed, not unknown.
+            Err(unknown) => {
+                let asked = node.unwrap_or_default();
+                let member = registry
+                    .iter()
+                    .find(|n| !n.witness && (n.node_id == asked || n.site == asked));
+                return match member {
+                    Some(_) => Ok(vec![failed(asked.to_owned(), no_link.to_owned())]),
+                    None => Err(unknown),
+                };
+            }
+        };
+        match named {
+            Some(None) => Ok(label(
+                self.local.anomaly_relearn(client, None, dry_run)?,
+                &self.own_label(),
+            )),
+            Some(Some(peer)) => Ok(match self.call_one(&peer, &read(), DEADLINE) {
+                Some(answer) => row(&peer, answer),
+                None => vec![failed(self.label_of(&peer), "no runtime".into())],
+            }),
+            None => {
+                // This node first: a `client` that names nothing is refused before any peer is asked.
+                let mut out = label(
+                    self.local.anomaly_relearn(client, None, dry_run)?,
+                    &self.own_label(),
+                );
+                let body = serde_json::to_vec(&read()).unwrap_or_default();
+                let calls: Vec<(String, Vec<u8>)> = self
+                    .peers()
+                    .into_iter()
+                    .map(|p| (p, body.clone()))
+                    .collect();
+                let mut asked = std::collections::BTreeSet::new();
+                if let Ok(rt) = tokio::runtime::Handle::try_current()
+                    && !calls.is_empty()
+                {
+                    for (peer, answer) in self.start_calls(&rt, calls, DEADLINE).wait() {
+                        out.extend(row(&peer, answer));
+                        asked.insert(peer);
+                    }
+                }
+                // The members heard from, then those only the member list knows. REQ: CLU-002
+                // (ADR-056) — a witness answers no queries: it has no baselines.
+                let me = &self.cluster.identity.meta.node_id;
+                for m in self.cluster.serving_members() {
+                    if asked.insert(m.node_id.clone()) {
+                        out.push(failed(self.label_of(&m.node_id), no_link.to_owned()));
+                    }
+                }
+                for n in &registry {
+                    if !n.witness && n.node_id != *me && asked.insert(n.node_id.clone()) {
+                        // Pods share a site: their ID tells them apart.
+                        let l = if n.ephemeral || n.site.is_empty() {
+                            &n.node_id
+                        } else {
+                            &n.site
+                        };
+                        out.push(failed(l.clone(), no_link.to_owned()));
+                    }
+                }
+                if !self.cluster.is_primary() && !self.cluster.identity.has_registry() {
+                    out.push(failed(
+                        "other nodes".to_owned(),
+                        "this node has no member list yet: relearn again on the primary".to_owned(),
+                    ));
+                }
+                Ok(out)
+            }
+        }
+    }
     // REQ: OBS-014 (ADR-103) — the primary records acknowledgements; a replica forwards them
     // (also in a GitOps cluster: they aren't configuration) and records them at once itself,
     // so its own pages show them before the primary's next version arrives.
@@ -3138,6 +3432,76 @@ impl Backend for Federated {
     fn forwards(&self) -> Vec<ForwardInfo> {
         self.local.forwards()
     }
+    fn traffic_own(
+        &self,
+        q: &telltale_api::traffic::TrafficQuery,
+        logs: &TrafficLogs,
+    ) -> Result<telltale_api::traffic::TrafficPart, Problem> {
+        self.local.traffic_own(q, logs)
+    }
+    // REQ: OBS-050, CLU-002, CLU-004 (ADR-320) — every node in scope counts its logs at once;
+    // one that doesn't answer in time is listed, and the answer is from the others.
+    fn traffic_window(
+        &self,
+        scope: Option<&str>,
+        q: &telltale_api::traffic::TrafficQuery,
+    ) -> Result<(telltale_api::traffic::TrafficPart, Vec<String>), Problem> {
+        let (peers, mine) = self.count_plan(scope)?;
+        let reads = peers
+            .into_iter()
+            .map(|(p, logs)| {
+                (
+                    p,
+                    Read::Traffic {
+                        q: Box::new(q.clone()),
+                        logs,
+                    },
+                )
+            })
+            .collect();
+        // This node counts while the peers do.
+        let (answers, own) = std::thread::scope(|s| {
+            let own = s.spawn(|| {
+                mine.iter()
+                    .map(|logs| self.local.traffic_own(q, logs))
+                    .collect::<Vec<_>>()
+            });
+            let answers = self.gather_within(reads, COUNT_DEADLINE);
+            (answers, own.join())
+        });
+        // A busy node is neither silent nor gone: the whole read is asked again, rather than
+        // answered without that node's logs.
+        if let Some(peer) = &answers.busy {
+            let who = self.label_of(peer);
+            return Err(Problem::new(
+                telltale_api::problem::Code::Conflict,
+                format!("node `{who}` is already counting the query log for another view"),
+            )
+            .hint("Retry in a few seconds: one such count runs at a time on a node.")
+            .retry_after(5));
+        }
+        let mut parts: Vec<telltale_api::traffic::TrafficPart> = answers
+            .ok
+            .iter()
+            .filter_map(|(_, body)| serde_json::from_slice(body).ok())
+            .collect();
+        let mut missing = answers.missing;
+        let own = own.map_err(|_| Problem::internal("the query-log count failed"))?;
+        for part in own {
+            match part {
+                Ok(p) => parts.push(p),
+                // Busy here: without this node's logs (and what was delivered to it) the rest
+                // is not the answer.
+                Err(e) if e.code == telltale_api::problem::Code::Conflict => return Err(e),
+                // Only this node can say why its own log is unavailable; peers' counts help.
+                Err(e) if parts.is_empty() => return Err(e),
+                Err(_) => missing.push(self.own_label()),
+            }
+        }
+        missing.sort();
+        missing.dedup();
+        Ok((telltale_api::traffic::merge(parts, q.bins), missing))
+    }
     // REQ: OBS-018 (ADR-109) — every node's counts, merged by list.
     fn shadow_lists(&self) -> Vec<telltale_api::model::ShadowListStats> {
         let label = |rows: Vec<telltale_api::model::ShadowListStats>, node: &str| {
@@ -3541,6 +3905,7 @@ impl Backend for Federated {
                 v.retain(|e| e.kind != "listen_interfaces");
                 v.extend(self.local.config_entries(Some("listen_interfaces")));
             }
+            self.own_outbound(kind, &mut v);
             return v;
         }
         self.local.config_entries(kind)
@@ -4663,6 +5028,15 @@ mod ephemeral_tests {
             name: None,
             subtree: false
         }));
+        // REQ: OBS-049 — nor does a pod make another node relearn a device.
+        assert!(changes_state(&Read::AnomalyRelearn {
+            client: "192.168.1.9".into(),
+            dry_run: true
+        }));
+        assert!(!pod_may_read(&Read::AnomalyRelearn {
+            client: "192.168.1.9".into(),
+            dry_run: true
+        }));
         assert!(!changes_state(&Read::CacheStats));
         assert!(!changes_state(&Read::BlockingState));
         assert!(!changes_state(&Read::ConfigVersion));
@@ -5377,6 +5751,20 @@ mod bridge_tests {
         }
         fn config_version(&self) -> u64 {
             7
+        }
+        fn anomaly_relearn(
+            &self,
+            client: &str,
+            _: Option<&str>,
+            _: bool,
+        ) -> Result<Vec<telltale_api::model::AnomalyRelearnNode>, Problem> {
+            if client == "nothing-here" {
+                return Err(Problem::not_found("no such device"));
+            }
+            Ok(vec![telltale_api::model::AnomalyRelearnNode {
+                hourly_baselines: 24,
+                ..telltale_api::model::AnomalyRelearnNode::default()
+            }])
         }
         // REQ: API-005, CLU-002 — what this node counted itself: the group `kids`, which no
         // peer of these tests knows.
@@ -7154,6 +7542,16 @@ mod bridge_tests {
                         }])
                     }
                     Read::SupportCollect { .. } => return Ok(empty_part("pi")),
+                    // What a node of a version without the call answers (`rpc_handler`'s text).
+                    Read::AnomalyRelearn { client, .. } if client == "192.0.2.99" => {
+                        return Err("bad read: unknown variant `anomaly_relearn`".to_owned());
+                    }
+                    Read::AnomalyRelearn { .. } => {
+                        serde_json::to_vec(&vec![telltale_api::model::AnomalyRelearnNode {
+                            hourly_baselines: 3,
+                            ..telltale_api::model::AnomalyRelearnNode::default()
+                        }])
+                    }
                     _ => return Err("a read these tests don't ask".to_owned()),
                 };
                 answer.map_err(|e| e.to_string())
@@ -7374,6 +7772,97 @@ mod bridge_tests {
             .map(|r| (r.node, r.removed, r.error))
             .collect();
         assert_eq!(flushed, [(Some("pi".to_owned()), Some(2), None)], "a flush");
+        assert_eq!(n.witness_asked(), 0, "the witness was asked");
+    }
+
+    // REQ: OBS-049, CLU-002 (ADR-318) — a relearn goes to every node that serves, never to a
+    // witness; a node of a version without the call is listed as having done nothing; a device
+    // the asking node can't name is refused before any peer is asked.
+    #[test]
+    fn obs_049_a_relearn_reaches_every_node_and_says_who_did_not() {
+        let n = three_nodes();
+        let _in = n.rt.enter();
+        let fed = n.federated(Box::leak(Box::new(bridge::Limiter::new(8))));
+        let rows = |client: &str, node: Option<&str>| {
+            fed.anomaly_relearn(client, node, false)
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.node.unwrap(), r.hourly_baselines, r.error))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rows("192.168.1.9", None),
+            [("k8s".to_owned(), 24, None), ("pi".to_owned(), 3, None)]
+        );
+        assert_eq!(
+            rows("192.168.1.9", Some("pi")),
+            [("pi".to_owned(), 3, None)]
+        );
+        assert_eq!(
+            rows("192.168.1.9", Some("k8s")),
+            [("k8s".to_owned(), 24, None)]
+        );
+        let older = rows("192.0.2.99", None);
+        assert_eq!(older.len(), 2);
+        assert_eq!(older[1].1, 0);
+        assert_eq!(
+            older[1].2.as_deref(),
+            Some("it runs a version that can't relearn: upgrade it, then relearn again")
+        );
+        assert!(fed.anomaly_relearn("nothing-here", None, false).is_err());
+        assert!(
+            fed.anomaly_relearn("192.168.1.9", Some("nowhere"), false)
+                .is_err()
+        );
+
+        // A member that has a link to neither node: a sibling replica or a pod, as a replica
+        // sees it, or a node that has been down since this one started.
+        let mut members = n.primary.identity.registry();
+        members.push(telltale_cluster::node::NodeRecord {
+            node_id: "0123456789abcdef".into(),
+            site: "nas".into(),
+            eligible: false,
+            advertise: vec![],
+            joined: 1,
+            witness: false,
+            ephemeral: false,
+        });
+        n.primary.identity.save_registry(&members).unwrap();
+        n.replica.identity.save_registry(&members).unwrap();
+        let away = "not reachable: relearn again when it's back";
+        assert_eq!(
+            rows("192.168.1.9", None).last().unwrap(),
+            &("nas".to_owned(), 0, Some(away.to_owned()))
+        );
+        // The replica has a link to the primary only: it names the node and says where to go.
+        let replica = Federated {
+            limiter: Box::leak(Box::new(bridge::Limiter::new(8))),
+            ..Federated::new(Arc::new(Local::default()), Arc::clone(&n.replica))
+        };
+        let seen: Vec<(String, u32, Option<String>)> = replica
+            .anomaly_relearn("192.168.1.9", None, true)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.node.unwrap(), r.hourly_baselines, r.error))
+            .collect();
+        assert_eq!(
+            seen[..2],
+            [("pi".to_owned(), 24, None), ("k8s".to_owned(), 24, None)]
+        );
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert_eq!((seen[2].0.as_str(), seen[2].1), ("nas", 0));
+        assert!(
+            seen[2]
+                .2
+                .as_deref()
+                .is_some_and(|e| e.contains("on the primary")),
+            "{seen:?}"
+        );
+        let named = replica
+            .anomaly_relearn("192.168.1.9", Some("nas"), false)
+            .unwrap();
+        assert_eq!(named.len(), 1);
+        assert!(named[0].error.is_some(), "listed, not unknown: {named:?}");
         assert_eq!(n.witness_asked(), 0, "the witness was asked");
     }
 
