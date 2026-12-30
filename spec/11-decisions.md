@@ -7358,6 +7358,8 @@ REQ: OBS-051, API-005.
 
 ## ADR-322 — The image size cap rises from 16.50 MiB to 16.75 MiB per architecture, for "What caused this?" and the chart by client (Accepted)
 
+- *Amended by ADR-327 (Accepted):* the cap rises from 16.75 to 17.00 MiB per architecture, so that the next features and fixes have room.
+
 **Context:** NFR-001, OPS-001, OBS-050, OBS-051, ADR-307, ADR-320, ADR-321. ADR-307 set the compressed image cap to 16.50 MiB per architecture. The `image` workflow's size gate on `main` at `5b4a2b0c` (22 December 2026) read amd64, the tightest architecture, at 16.47 MiB, arm64 at 15.65 and arm/v7 at 15.91: about 0.03 MiB was left. The two views of ADR-320 and ADR-321 add, measured on one build VM with one toolchain, stripped release binary compressed with `gzip -9`, 95,194 B (0.091 MiB: 16,800,916 B at `1fe4110a` to 16,896,110 B with the two views; ADR-320 gives a figure read before the Chinese texts were added), and 5.5 KiB of core web UI (426.7 to 432.2 KiB gzipped).
 The expected amd64 image is about 16.56 MiB: over the old cap. No image was built for this estimate.
 
@@ -7440,3 +7442,26 @@ REQ: DNS-011, NFR-004.
 **Consequences:** about 5.6 KiB is free. The budget remains a gate: a build over it fails. It does not change the image cap, which the UI also counts against.
 
 REQ: NFR-001, API-012.
+
+## ADR-327 — The image size cap rises from 16.75 MiB to 17.00 MiB per architecture (Accepted)
+
+**Status:** Accepted (the owner, 2026-12-29).
+
+**Context:** NFR-001, OPS-001, ADR-269, ADR-322. ADR-322 set the compressed image cap to 16.75 MiB per architecture. The published amd64 image, the tightest architecture, reads 16.71 MiB, with arm64 at 15.88 and arm/v7 at 16.15 (the `image` workflow's size gate on `main` at `ebce98a6`, 24 December 2026): about 0.04 MiB is left. The next feature or fix of any size would stop the `image` job, and with it the edge image, the chart and any release.
+
+**Decision (the owner):**
+1. **The cap is 17.00 MiB per architecture,** `17 * 1024 * 1024` bytes, so that the next features and fixes have room.
+2. **The number is in one gate and in what states it,** the places ADR-322 listed: `LIMIT` in `deploy/image/size.py`, the step name in `.github/workflows/image.yml`, `Makefile`, `CONTRIBUTING.md`, `spec/00-overview.md`, `docs/v1-gate.md`, `README.md`, `docs/running/install-and-operate.md`, the site pages that state the cap, and the text of the gate map's size step. `AGENTS.md` rule 8 states it too and is the owner's to edit.
+3. **Nothing else changes.** The cap is a gate: a build over it still fails. The web UI budgets (ADR-189, ADR-326) do not change.
+
+**Alternatives:**
+- **Keep 16.75 MiB and leave new work out, or cut it to fit:** not taken; about 0.04 MiB is left.
+- **Keep 16.75 MiB and take the small cuts measured for ADR-269** (BuildKit's gzip at level 9, -0.033 MiB; seven more cold crates at `"s"`, -0.021 MiB, both as measured then): not taken; together they win back about as much as is left now, less than the next feature may need.
+- **The cold modules of the `telltale` binary crate in a size-optimized crate of their own (E of ADR-269):** still open; it is the lasting way to win room back and a later decision may lower the cap again.
+
+**Consequences:**
+- About 0.29 MiB is left on amd64.
+- A higher cap does not stop the image growing: the next rise needs the owner's decision again.
+- *Supersedes in part ADR-322 (Accepted):* its number. ADR-322's text stays as it was.
+
+REQ: NFR-001, OPS-001.

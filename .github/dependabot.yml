@@ -59,6 +59,11 @@ updates:
       # TypeScript 7 doesn't install with the rest of the UI's toolchain yet (npm ci fails): wait.
       - dependency-name: "typescript"
         update-types: ["version-update:semver-major"]
+      # Newer Svelte deprecates `{@const}` and `class:` (186 warnings in this UI with 5.63), and the
+      # UI check fails on warnings: stay on 5.61 (`~5.61.1` in ui/package.json). Moving the UI to the
+      # new syntax is a separate task; remove this with it.
+      - dependency-name: "svelte"
+        versions: [">= 5.62.0"]
 
   # The MCP end-to-end test's client (test tooling only).
   - package-ecosystem: npm
