@@ -563,7 +563,9 @@ impl Pipeline {
         let quick = self
             .quick_decision(&st.policy, chain.target.as_wire(), ident, who)
             .is_some();
-        if !quick && let Some(l) = self.schedule_block(q, out, &st.policy, ident, oc) {
+        if !quick
+            && let Some(l) = self.schedule_block(q, out, &st.policy, ident, oc, meta.transport)
+        {
             return Response::Ready(self.finish(q, out, l, meta.transport));
         }
         let filter = self.filter.load();
@@ -572,8 +574,8 @@ impl Pipeline {
         {
             oc.status = Status::Blocked;
             oc.rule = Some(rule);
-            let l = self.block_answer(q, out, group, reason);
-            return ready(l.map(|l| self.finish(q, out, l, meta.transport)));
+            let l = self.block_answer(q, out, group, reason, meta.transport);
+            return Response::Ready(self.finish(q, out, l, meta.transport));
         }
         // Resolve the target: a query for it with the client's type, flags and EDNS.
         let edns = q.edns.as_ref().map(|e| EdnsOut {

@@ -480,6 +480,7 @@
     ["Put the workload in a group","把工作负载放入分组"],
     ["Queries from <code>{ip}</code> will show this name everywhere, including past ones. The device is recognized by {keys}.","来自 <code>{ip}</code> 的查询将到处显示这个名称，包括过去的查询。设备通过 {keys} 识别。"],
     ["Queries from this device (<code>{mac}</code>, now at <code>{ip}</code>) will show this name everywhere, including past ones. The device is recognized by {keys}.","来自此设备（<code>{mac}</code>，现在的地址是 <code>{ip}</code>）的查询将到处显示这个名称，包括过去的查询。设备通过 {keys} 识别。"],
+    ["Queries from {who} will show “{name}”, past ones included, and get the lists of its network's group, or of the default group.","来自 {who} 的查询将显示“{name}”，包括过去的查询，并应用其网络分组或默认分组的列表。"],
     ["Queries from {who} will show “{name}”, past ones included, and get the lists of {groups}.","来自 {who} 的查询将显示“{name}”，包括过去的查询，并应用 {groups} 的列表。"],
     ["Recognition by the routers' MAC addresses is off.","按路由器提供的 MAC 地址识别设备的功能已关闭。"],
     ["Recognize it by","识别方式"],

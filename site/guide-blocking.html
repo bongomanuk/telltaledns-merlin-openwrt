@@ -117,7 +117,7 @@ block_ips = ["192.168.1.2", "fd00::2"]   # for "custom_ip", e.g. a "blocked" pag
 block_ttl = 60              # how long clients may cache the block
 ede = "filtered"            # "blocked" (EDE 15, default) or "filtered" (EDE 17: parental controls)
 ede_text = true             # name the list in the EDE text (false hides list names)</code></pre>
-  <p><code>null_ip</code> is the default, as in Pi-hole and Technitium: apps treat it as unreachable and give up quickly, while NXDOMAIN makes some apps retry or fall back to another resolver. In the UI, <code>block_mode</code>, <code>block_ips</code> (for <code>custom_ip</code>), <code>block_ttl</code>, <code>ede</code>, and <code>ede_text</code> are all in the group's editor in the Advanced view.</p>
+  <p><code>null_ip</code> is the default, as in Pi-hole and Technitium: apps treat it as unreachable and give up quickly, while NXDOMAIN makes some apps retry or fall back to another resolver. In the UI, <code>block_mode</code>, <code>block_ips</code> (for <code>custom_ip</code>), <code>block_ttl</code>, <code>ede</code>, and <code>ede_text</code> are all in the group's editor in the Advanced view. With <code>custom_ip</code>, a long <code>block_ips</code> list may not fit in a UDP reply: the client is then told to ask again over TCP (a truncated reply) and gets the block answer there. Only a list too long for any DNS message gives SERVFAIL.</p>
   <p><b>CNAMEs are checked too:</b> if an answer leads through a CNAME to a blocked name, the client gets its block answer. A quick allow on the name asked does not cover the names it points to: allow the blocked one (<a href="#explain">Explain</a> names it). When rules disagree, the most important one wins:</p>
   <ol class="guide">
     <li>Important allow (<code>@@||cdn.example.com^$important</code>)</li>
@@ -260,7 +260,7 @@ mode = "shadow"          # enforce (the default) or shadow</code></pre>
 
 <section id="explain">
   <h2>Find out why</h2>
-  <p>Explain shows what happens to a name for a given device: who the device is recognized as and its groups, every matching rule in every list with its file line, which rule decides, and where the query would be forwarded. It follows the same steps as the server, including quick rules, a schedule that blocks everything, rewrites, and safe search.</p>
+  <p>Explain shows what happens to a name for a given device: who the device is recognized as and its groups, every matching rule in every list with its file line, which rule decides, and where the query would be forwarded. For a group with <a href="guide-devices.html">rebinding protection</a> it also says whether the name is exempt, and by what, and whether the answer it has cached would be refused; without a cached answer the addresses are only known after the lookup. It follows the same steps as the server, including quick rules, a schedule that blocks everything, rewrites, and safe search.</p>
   <div class="tabs">
     <div role="tablist" aria-label="Explain">
       <button role="tab" type="button">Web UI</button>

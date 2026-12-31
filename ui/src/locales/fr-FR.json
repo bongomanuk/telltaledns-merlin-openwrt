@@ -554,6 +554,7 @@
     ["Put the workload in a group","Ajouter la charge de travail à un groupe"],
     ["Queries from <code>{ip}</code> will show this name everywhere, including past ones. The device is recognized by {keys}.","Les requêtes provenant de <code>{ip}</code> afficheront ce nom partout, y compris les anciennes. L’appareil est reconnu par {keys}."],
     ["Queries from this device (<code>{mac}</code>, now at <code>{ip}</code>) will show this name everywhere, including past ones. The device is recognized by {keys}.","Les requêtes de cet appareil (<code>{mac}</code>, actuellement à l’adresse <code>{ip}</code>) afficheront ce nom partout, y compris les anciennes. L’appareil est reconnu par {keys}."],
+    ["Queries from {who} will show “{name}”, past ones included, and get the lists of its network's group, or of the default group.","Les requêtes de {who} afficheront « {name} », y compris les anciennes, et utiliseront les listes du groupe de son réseau, ou du groupe par défaut."],
     ["Queries from {who} will show “{name}”, past ones included, and get the lists of {groups}.","Les requêtes de {who} afficheront « {name} », y compris les anciennes, et utiliseront les listes de {groups}."],
     ["Recognition by the routers' MAC addresses is off.","La reconnaissance par les adresses MAC fournies par les routeurs est désactivée."],
     ["Recognize it by","Identifier par"],

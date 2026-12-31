@@ -87,6 +87,7 @@ match = ["10.0.5.0/24"]                  # no groups: its network's group, else 
 - A device in several groups gets every list of all of them. Other settings, such as block mode, come from its highest-priority group.
 - The **Groups** page and `GET /api/v1/groups` add a group's queries, blocked counts and devices up over every node of the cluster; a device seen by several nodes counts once. Nodes that did not answer are named on the page, and their numbers are left out.
 - **How a query's device is recognized,** first match wins: client ID (`id:…`, from the DoH URL path `/dns-query/<id>` or the DoT/DoH server name `<id>.dns.example.com`) → MAC address, from a trusted router's EDNS option or from the MAC table (the kernel's neighbor table, then the MAC addresses your routers report: see below) → exact IP → the most specific CIDR → `default`.
+- **An address identifies one device.** A network is written with no bits set past its prefix (`192.168.1.0/24`, or `192.168.1.5` for that one host): a new `192.168.1.5/24` is refused, and the message says both. One already in a config file or stored by an earlier release still loads and still means the whole network, with a warning in the log. To fix a stored one, edit the device; a new device in a settings file with one is refused on import until you edit the file.
 - **MAC addresses** survive DHCP changes and IPv6 privacy addresses, which makes them the most dependable key for a home network. Where a query's MAC address comes from, in this order (the first that has one for the address wins):
   1. **The kernel's neighbor table** (ARP and IPv6 NDP), read every 60 s (`[clients] neighbor_refresh_secs`) while `[clients] neighbor_table` is on (the default). It only holds devices on the node's own subnets, and only with host networking (as on a Pi): in a container's bridge network or a Kubernetes pod, every query appears to come from the gateway.
   2. **The MAC addresses this node's routers report** ([Names from your router](routers.md#names-from-your-router-unifi-opnsense-mikrotik-fritzbox)): UniFi's connected clients, OPNsense's DHCP leases, MikroTik's bound leases, a FRITZ!Box's active hosts in its `client_subnets`.
@@ -187,6 +188,12 @@ networks = ["192.168.10.0/24"]
   `[[client]]` entry with its own `groups` still wins. Naming a device (in the UI or with a
   `[[client]]` entry without `groups`) keeps it in its network's group. Devices outside every
   network are in `default`.
+- **A device saved with no group has none:** the web UI with no group ticked, `PUT
+  /api/v1/clients/{name}` without `groups` (or with `[]`), and a settings file or CSV without them
+  all store no group. `["default"]` is a choice of its own: that device is in `default` whatever
+  its network. Releases up to 0.14.0 stored `default` for a save with no group, in the web UI and
+  the API. Those entries are left as they are, since they can't be told from a choice: to give one
+  its network's group again, edit it, untick `default`, and save.
 - **Filtering doesn't change** unless you give the group `lists`: a group without `lists` uses
   every list, like `default`.
 - **A network belongs to one group:** the same CIDR in two groups is a configuration error,
@@ -493,9 +500,14 @@ rebinding_protection = true                   # refuse private answers for publi
 rebinding_allow = ["plex.direct", "home.example.com"]   # names allowed to answer private addresses
 block_answer_ips = ["203.0.113.0/24"]         # answers in these networks are refused for any name
 ```
-- With `rebinding_protection`, answers in private (10/8, 172.16/12, 192.168/16, fc00::/7), loopback, link-local, CGNAT (100.64/10), and unspecified ranges are blocked, with the block answer and the reason in the query log. Your [local records](#local-records) and domains with a `[[route]]` (conditional forwarding to your router or AD server) are never affected.
-- `block_answer_ips` refuses answers in any network you list, whatever the name (a known-bad range, or your own WAN address).
-- Cached answers are checked too, and a paused group isn't filtered.
+- With `rebinding_protection`, answers in private (10/8, 172.16/12, 192.168/16, fc00::/7, fec0::/10), loopback, link-local, CGNAT (100.64/10), and unspecified ranges are blocked, with the block answer and the reason in the query log. Cached answers are checked too, and a paused group isn't filtered.
+- **What is checked:** the addresses of A and AAAA answers, and the `ipv4hint` and `ipv6hint` addresses of HTTPS and SVCB answers. An IPv6 address that carries an IPv4 one is judged by that one too, by the protection and by `block_answer_ips`: IPv4-mapped (`::ffff:0:0/96`), IPv4-compatible (`::/96`), IPv4-translated (`::ffff:0:0:0/96`), NAT64's well-known prefix (`64:ff9b::/96`), the group's own `dns64_prefix`, and 6to4 (`2002::/16`). [DNS64](#dns64) makes no address from an A answer that is refused.
+- **Which names are exempt.** It is the name your device asked for that counts, not the names the answer passes through:
+  - a name under a domain in the group's `rebinding_allow`;
+  - a name under a domain that a `[[route]]` forwards (`match_suffix`, conditional forwarding to your router or AD server), **for the queries that route takes**: a route with `match_group` exempts for those groups' devices, and one with `match_qtype` for those types. A route for `.` (everything), and a route without `match_suffix`, exempt nothing.
+  - Your [local records](#local-records) and zones are never filtered. A local CNAME to a name that is looked up is judged by that target's name.
+- **A name of yours is refused?** Add it, or its domain, to `rebinding_allow`. Use the name your device asks for, also when that is a public alias (a CNAME) of another name. For a [local CNAME record](#local-records) or a rewrite to a name, add the **target** instead: that is the name that is looked up. [Explain](blocking.md#why-was-it-blocked-explain) says whether a name is exempt, and by what.
+- `block_answer_ips` refuses answers in any network you list, whatever the name, exempt or not (a known-bad range, or your own WAN address).
 
 ### Safe search
 Make search engines show only safe results for a group, whatever the browser's settings:

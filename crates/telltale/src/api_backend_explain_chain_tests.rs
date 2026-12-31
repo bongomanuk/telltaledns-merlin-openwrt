@@ -239,3 +239,80 @@ async fn flt_007_explain_reads_the_cache_entry_of_the_clients_view() {
             .is_none()
     );
 }
+
+/// REQ: FLT-013, FLT-015 (ADR-328) — rebinding protection set on `default` through the API, over
+/// configuration files that do not set it: the running pipeline refuses a private answer for a
+/// public name, and Explain says so.
+#[tokio::test]
+async fn flt_015_protection_set_through_the_api_refuses_and_explain_says_so() {
+    use telltale_net::{QueryHandler, RequestMeta, Response, Transport};
+
+    // Files with an upstream, so the node has somewhere to send a query, and no protection.
+    let files = telltale_config::Loader::new()
+        .toml_str(
+            "t.toml",
+            "[[upstream]]\nname = \"u\"\nurl = \"udp://127.0.0.1:9\"\n[[upstream_group]]\nname = \"default\"\nmembers = [\"u\"]\n",
+        )
+        .env(Vec::<(String, String)>::new())
+        .load()
+        .unwrap()
+        .config;
+    let n = node_with(&files, telltale_policy::LocalData::default());
+    let private = [10, 0, 0, 7];
+    cache_answer(&n, &[], private, 0, false, Duration::ZERO);
+    let served = |n: &Node| {
+        let name = NameBuf::from_presentation("app.example.org").unwrap();
+        let mut qb = [0u8; 512];
+        let len = build_query(
+            &mut qb,
+            7,
+            &name,
+            rtype::A,
+            1,
+            true,
+            Some(EdnsOut::new(1232)),
+        )
+        .unwrap();
+        let meta = RequestMeta {
+            peer: "127.0.0.1:1000".parse().unwrap(),
+            local: None,
+            transport: Transport::Udp,
+            client_id: None,
+        };
+        let mut out = [0u8; 4096];
+        let handler = crate::pipeline::Handler(std::sync::Arc::clone(&n.src.pipeline));
+        match handler.handle(&qb[..len], &meta, &mut out) {
+            Response::Ready(len) => out[..len].windows(4).any(|w| w == private),
+            _ => panic!("a cache hit is answered at once"),
+        }
+    };
+    assert!(served(&n), "no protection yet");
+    let (s, v) = n.send("GET", EXPLAIN, &n.admin, None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["records"].as_array().map(Vec::len), Some(1), "{v}");
+
+    let body = serde_json::json!({ "rebinding_protection": true });
+    let (s, v) = n.put("/api/v1/groups/default", &n.admin, false, body).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // What a reload does with the stored override.
+    super::local_access_tests::apply(&n.src);
+    let cfg = n.src.config.load_full();
+    let (router, policy) = crate::server::build_dynamic(&cfg, None).unwrap();
+    n.src.pipeline.reload(
+        router,
+        crate::pipeline::Policy {
+            allowed: crate::pipeline::Policy::open().allowed,
+            ..policy
+        },
+    );
+    cache_answer(&n, &[], private, 0, false, Duration::ZERO);
+
+    assert!(!served(&n), "refused");
+    let (s, v) = n.send("GET", EXPLAIN, &n.admin, None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["answerFilter"]["outcome"], "refused", "{v}");
+    assert_eq!(v["answerFilter"]["address"], "10.0.0.7", "{v}");
+    assert_eq!(v["answerFilter"]["rebindingProtection"], true, "{v}");
+    // What is refused is not listed as the answer.
+    assert!(v.get("records").is_none(), "{v}");
+}

@@ -139,6 +139,8 @@ mod tests {
         let keys = [[1u8; 32], [2u8; 32]];
         let derived: Vec<ClientKey> = keys.iter().map(ClientKey::derive).collect();
         let stop = std::sync::atomic::AtomicBool::new(false);
+        // Another test leaves its own key behind: a reader must not find that one.
+        set_master_key(&keys[0]);
         std::thread::scope(|s| {
             let readers: Vec<_> = (0..3)
                 .map(|_| {

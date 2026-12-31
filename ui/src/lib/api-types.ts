@@ -1370,6 +1370,11 @@ export interface paths {
          *     be edited or renamed through the API (ADR-243). The change is checked against the
          *     configuration the node applies (ADR-040, ADR-191): those files or that version, every
          *     device and setting made through the API, and the change.
+         *
+         *     The body replaces the device. With no `groups` (left out or `[]`) it has none of its own and
+         *     keeps its network's group, else `default`. Releases up to 0.14.0 stored `["default"]` for such a
+         *     change: a device saved then has it until it is saved with `[]`. A network in `match` with bits
+         *     set past its prefix is refused (422).
          *     Needs the operator role (or a `write` token).
          */
         put: operations["put_client"];
@@ -3282,6 +3287,10 @@ export interface paths {
          *     configuration source is Git the answer carries `keepInGit`. One import is checked at a time on a
          *     node (`503` with `Retry-After` for another). `Idempotency-Key` is honoured for an import. Audited
          *     as `settings.import` with the counts and the names, never the file.
+         *
+         *     A device (`[[client]]`) without `groups` is stored with none and keeps its network's group; one
+         *     stored with `["default"]` is then not the same entry. Addresses are compared as for a CSV
+         *     (below). A new device with a network that has bits set past its prefix is `refused`.
          *
          *     **Devices from a CSV** (`format=csv`, the body at most 256 KiB of UTF-8): a header row with a
          *     `name` column (or `hostname`, `device`) and at least one of `ip` (IP or CIDR), `mac` and `match`
@@ -5451,7 +5460,10 @@ export interface components {
              *     when it depends on the address it's seen at (a device known only by MAC).
              */
             effectiveGroups?: string[];
-            /** @description Highest priority first. */
+            /**
+             * @description The device's own groups, highest priority first; empty when it has none
+             *     (`effectiveGroups` then says what applies).
+             */
             groups: string[];
             /**
              * @description REQ: FLT-005, AGT-004 (ADR-220) — set when the groups that apply depend on the site of the
@@ -5503,7 +5515,11 @@ export interface components {
         };
         /** @description A device to create, rename, or change (`PUT /api/v1/clients/{name}`, API-010). */
         ClientInput: {
-            /** @description Groups, highest priority first (default `["default"]`). */
+            /**
+             * @description Groups, highest priority first. They replace the stored ones. Left out or `[]`: the device
+             *     has no group of its own and keeps its network's group, else `default` (ADR-050);
+             *     `["default"]` puts it in `default` whatever its network's group is.
+             */
             groups?: string[];
             /**
              * @description REQ: OBS-025 — what kind of device it is (`camera`, `tv`, `unknown` to stop guessing);
@@ -5512,7 +5528,9 @@ export interface components {
              */
             kind?: string | null;
             /**
-             * @description How to recognize it: IPs, CIDRs, MACs (`aa:bb:cc:dd:ee:ff`), or `id:<client-id>`.
+             * @description How to recognize it: IPs, CIDRs, MACs (`aa:bb:cc:dd:ee:ff`), or `id:<client-id>`. A
+             *     network has no bits set past its prefix (`192.168.1.5/24` is refused) and an IPv4 network
+             *     is written as one.
              * @example [
              *       "192.168.1.42"
              *     ]
@@ -6587,6 +6605,27 @@ export interface components {
              */
             name: string;
         };
+        /** @description REQ: FLT-013, FLT-015 (ADR-328) — the answer filter and an explained name. */
+        ExplainAnswerFilter: {
+            /** @description The refused address. */
+            address?: string | null;
+            /** @description `rebinding_allow` or `route`, when the name is exempt from rebinding protection. */
+            exemptBy?: string | null;
+            /**
+             * @description The domain that exempts it: the `rebinding_allow` entry, or the route's `match_suffix`.
+             *     Absent where the query-log privacy level hides the name.
+             */
+            exemptDomain?: string | null;
+            /**
+             * @description `refused` (an address of this node's cached answer is refused), `passes`, `unknown` (no
+             *     cached answer of this client's to check: the addresses are checked when it is looked up),
+             *     `paused` (blocking is paused: nothing is checked) or `not_checked` (a name the answer points
+             *     to blocks it first).
+             */
+            outcome: string;
+            /** @description The group has `rebinding_protection` (else only `block_answer_ips`). */
+            rebindingProtection: boolean;
+        };
         ExplainBlock: {
             /** Format: int32 */
             edeCode: number;
@@ -6765,6 +6804,7 @@ export interface components {
         };
         /** @description Why a name is or isn't blocked for a client, and where it would go (FLT-013). */
         Explanation: {
+            answerFilter?: components["schemas"]["ExplainAnswerFilter"] | null;
             block?: components["schemas"]["ExplainBlock"] | null;
             /**
              * @description REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — the names this name's cached answer
@@ -6772,7 +6812,8 @@ export interface components {
              *     target: quick rules first, then the lists. The first blocked name replaces the answer
              *     and later ones are not checked. Read from this node's cache, so it is empty (see
              *     `chainNote`) when the answer isn't cached here. `outcome` stays about the queried name; a
-             *     blocked name leads `summary`. The answer filter (`answers`) isn't part of it.
+             *     blocked name leads `summary`. What the answer filter does with the addresses is in
+             *     `answerFilter`.
              */
             chain?: components["schemas"]["ExplainChainHop"][];
             /**
@@ -6805,7 +6846,7 @@ export interface components {
             /**
              * @description REQ: FLT-013 (ADR-246, GitHub issue #152) — decoded answer records currently known for
              *     this name and type (from local records/zones or this node's cache; absent when blocked,
-             *     refused, or not cached).
+             *     refused, or not cached, and when `answerFilter` refuses the cached answer).
              */
             records?: components["schemas"]["AnswerRecord"][];
             route?: components["schemas"]["ExplainRoute"] | null;
@@ -7758,7 +7799,10 @@ export interface components {
                  *     when it depends on the address it's seen at (a device known only by MAC).
                  */
                 effectiveGroups?: string[];
-                /** @description Highest priority first. */
+                /**
+                 * @description The device's own groups, highest priority first; empty when it has none
+                 *     (`effectiveGroups` then says what applies).
+                 */
                 groups: string[];
                 /**
                  * @description REQ: FLT-005, AGT-004 (ADR-220) — set when the groups that apply depend on the site of the
@@ -10938,7 +10982,10 @@ export interface components {
             latency: components["schemas"]["LatencyRow"][];
             /** @description Cluster nodes that couldn't be read (CLU-002). */
             missingNodes?: string[];
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Answers with the response code NXDOMAIN, whatever their source.
+             */
             nxdomain: number;
             /** Format: int64 */
             queries: number;
@@ -10948,7 +10995,11 @@ export interface components {
              *     while it was refreshed in the background (`[cache] stale_answer_client_timeout_ms = 0`).
              */
             refreshed?: number;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Answers with the response code SERVFAIL, whatever their source: this resolver's own
+             *     failures, and an upstream's, passed on or answered from cache.
+             */
             servfail: number;
             /** Format: int64 */
             toUnixSeconds: number;
@@ -14794,7 +14845,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The resulting configuration is invalid (e.g. an unknown group, or a match key another device has: the hint names that device to whoever may read every device); nothing is stored. */
+            /** @description The resulting configuration is invalid (e.g. an unknown group, a match key another device has (the hint names that device to whoever may read every device), or a network with bits set past its prefix (the detail names the network meant)); nothing is stored. */
             422: {
                 headers: {
                     [name: string]: unknown;

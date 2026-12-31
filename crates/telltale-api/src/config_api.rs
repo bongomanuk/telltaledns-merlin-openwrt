@@ -3710,6 +3710,11 @@ fn json_of<T: serde::Serialize>(v: &T) -> String {
 /// be edited or renamed through the API (ADR-243). The change is checked against the
 /// configuration the node applies (ADR-040, ADR-191): those files or that version, every
 /// device and setting made through the API, and the change.
+///
+/// The body replaces the device. With no `groups` (left out or `[]`) it has none of its own and
+/// keeps its network's group, else `default`. Releases up to 0.14.0 stored `["default"]` for such a
+/// change: a device saved then has it until it is saved with `[]`. A network in `match` with bits
+/// set past its prefix is refused (422).
 /// Needs the operator role (or a `write` token).
 #[utoipa::path(put, path = "/api/v1/clients/{name}", tag = "config",
     params(("name" = String, Path, description = "The device's current name (or the name for a new one)."), DryRun),
@@ -3718,7 +3723,7 @@ fn json_of<T: serde::Serialize>(v: &T) -> String {
         (status = 200, body = ClientChange, description = "Applied (or, with dryRun, what would change)."),
         (status = 409, body = Problem, description = "Defined in the config files, or an Idempotency-Key reused for another request; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
         (status = 412, body = Problem, description = "If-Match: the config changed since that version."),
-        (status = 422, body = Problem, description = "The resulting configuration is invalid (e.g. an unknown group, or a match key another device has: the hint names that device to whoever may read every device); nothing is stored."),
+        (status = 422, body = Problem, description = "The resulting configuration is invalid (e.g. an unknown group, a match key another device has (the hint names that device to whoever may read every device), or a network with bits set past its prefix (the detail names the network meant)); nothing is stored."),
         (status = 503, body = Problem, description = "Too many configuration changes are running at once (`Retry-After`: retry shortly)."),
     ))]
 pub(crate) async fn put_client(

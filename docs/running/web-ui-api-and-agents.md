@@ -329,14 +329,14 @@ For agents that start their tools as a subprocess, use the stdio transport. It r
 | `health` | healthy, degraded, or severe, and why (start here when something seems wrong) |
 | `health_overview` | the [Service health overview](#service-health-overview) in brief (at most 4 KB): the level in one sentence, a problem that cleared earlier, the signals, the nodes that didn't answer and why, and the 10 newest changes |
 | `upstream_health` | upstream health (healthy, benched, probing), latency |
-| `list_effectiveness` | list sizes, updates, errors, hits, unique names, and overlap |
+| `list_effectiveness` | list sizes, updates, errors, hits, unique names, and overlap. Lists come by name, in pages when they don't fit one answer (`nextCursor`, `total`; `limit`, `cursor`); a list with more overlaps than fit counts the rest in `overlapOmitted`. `name` gives one list with every overlap and the other list's `entries`, so you can tell how much of A is mentioned in B and of B in A. An overlap counts names both lists mention at the same scope, whether the other blocks them or has an `@@` exception, and counts allow and shadow lists too: it is not what the other list blocks (each share says its `kind` and `mode`). It leaves out a name covered only by a parent domain, and regex and modifier rules. Check the groups that use a list before dropping it |
 | `find_anomalies` | device anomalies from every node with evidence (including NXDOMAIN storms and DGA-like names), optionally only the unacknowledged ones, or with `muted` also the ones a mute matched; a finding with `kindDisabled` is of a kind an administrator has since switched off |
 | `list_anomaly_mutes` | the [anomaly mutes](monitoring.md#muting-a-kind-of-finding-for-a-device): devices or groups, kinds, end time, note (needs `config:read`) |
 | `acknowledge_anomalies` | marks findings as seen on every node, or takes it back with `undo` (needs `ops:anomalies`; changes at once, audited) |
 | `new_domains` | domains devices contacted for the first time, with DGA scores |
 | `vqlog` | any count, top list, percentile, or time series over the query log, in one query (needs `querylog:read`; below) |
 | `traffic_changes` | what caused a jump: the clients and names that added the most queries in a stretch, against the four stretches before it (needs `querylog:read`; [What caused this?](monitoring.md#what-caused-this)) |
-| `cluster_status` | members, roles, sync, versions, checks, each node's maintenance window |
+| `cluster_status` | members, roles, sync, versions, checks, each node's machine now (latest sample and warnings), its maintenance window, the 20 newest events (and each node's newest `sync_failed` when older than those, at most 5; `eventsOmitted` counts the rest), and the 5 newest versions under conflicts with at most 20 changed settings each (`conflictsOmitted`, `changedOmitted`). The hour of host samples, the whole event log and every conflict are on `GET /api/v1/cluster` |
 | `list_annotations` | what changed and when: every node's [change markers](monitoring.md#change-markers), newest first (needs `analytics:read`) |
 | `annotate` | leave a note on every time chart (needs `ops:annotate`; changes at once, audited) |
 | `start_maintenance`, `end_maintenance` | put a node in [maintenance](safe-changes.md#taking-a-node-down-for-maintenance) for up to 2 hours (not ready, still answering, alerts paused), or end it (needs `ops:maintenance`; changes at once, audited) |
@@ -392,7 +392,7 @@ mcp_provider = "keycloak"            # one of your [[auth.oidc.provider]] ids
 
 | Resource | What it holds |
 |---|---|
-| `telltale://cluster/status` | members, roles, sync, versions, checks, each node's machine |
+| `telltale://cluster/status` | members, roles, sync, versions, checks, each node's machine now, the newest events and conflicts |
 | `telltale://config` | the running configuration without secrets (a header's value, a plugin's argument, and the password and query values of an address read `(hidden)`): upstreams, lists, groups (with their sources), devices, local names, forwarded domains, quick rules |
 | `telltale://reports/daily` | the last 24 hours: totals, top domains, blocked names and clients, upstream health, anomalies |
 

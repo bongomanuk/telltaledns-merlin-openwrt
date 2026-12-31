@@ -30,6 +30,15 @@ pub const MAX_ROWS: u64 = 200;
 pub const MAX_BYTES: usize = 32 * 1024;
 /// Most messages in one JSON-RPC batch: each runs in turn, with its REST calls (AGT-009).
 pub const MAX_BATCH: usize = 16;
+/// The newest cluster events `cluster_status` and its resource return (AGT-009).
+const CLUSTER_EVENTS: usize = 20;
+/// And, of the older ones, the newest `sync_failed` of this many nodes at most: what a failing
+/// sync check sends the reader to.
+const CLUSTER_SYNC_FAILURES: usize = 5;
+/// The newest versions the cluster moved on without that they return, and the changed settings
+/// named in each.
+const CLUSTER_CONFLICTS: usize = 5;
+const CLUSTER_CONFLICT_CHANGES: usize = 20;
 
 /// A tool's REST calls for its arguments: `(result key, GET path with query)`, or why the
 /// arguments are wrong.
@@ -228,7 +237,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "explain_decision",
-            description: "Read-only. Why a name is (or isn't) blocked or routed for a client: the client's identity and groups, the rules that match, which one wins, and the upstream route. Answers 'why was X blocked for Y?'. `outcome` is about the name asked. `chain` lists the names this node's cached answer points to (its CNAME records, in answer order), each decided the way a CNAME target is decided (quick rules, then lists); a blocked one replaces the answer and leads `summary`, so a name can be allowed while the name it points to is blocked. Without a cached answer on this node (not asked yet) or only a stale one, or at a query-log privacy level that hides names, `chain` is absent and `chainNote` says why; ask for the name again, then explain it. `decidedBy` says what decided the filtering step (quick_rule, schedule, list_rewrite, list, paused, none); with a quick rule, `decidingRule` says which; a list rule marked `overridden` matches but a rule before it decides (`winner` still marks the list's own first match). In a cluster `evaluatedOn` names the node and site that worked the answer out: the cache, device recognition and site groups are per node. The verdict is for now, not for when a query was logged.",
+            description: "Read-only. Why a name is (or isn't) blocked or routed for a client: the client's identity and groups, the rules that match, which one wins, and the upstream route. Answers 'why was X blocked for Y?'. `outcome` is about the name asked. `chain` lists the names this node's cached answer points to (its CNAME records, in answer order), each decided the way a CNAME target is decided (quick rules, then lists); a blocked one replaces the answer and leads `summary`, so a name can be allowed while the name it points to is blocked. Without a cached answer on this node (not asked yet) or only a stale one, or at a query-log privacy level that hides names, `chain` is absent and `chainNote` says why; ask for the name again, then explain it. `decidedBy` says what decided the filtering step (quick_rule, schedule, list_rewrite, list, paused, none); with a quick rule, `decidingRule` says which; `answerFilter` says what rebinding protection and block_answer_ips do with the answer (`outcome` refused, passes, unknown, paused, not_checked; `exemptBy` rebinding_allow or route), and a refused answer comes without `records`; a list rule marked `overridden` matches but a rule before it decides (`winner` still marks the list's own first match). In a cluster `evaluatedOn` names the node and site that worked the answer out: the cache, device recognition and site groups are per node. The verdict is for now, not for when a query was logged.",
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "name": {"type": "string", "description": "The domain name."},
@@ -429,8 +438,14 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "list_effectiveness",
-            description: "Read-only. Filter lists: size, last update, errors, hits since start, unique names (only that list has them), and which lists overlap. Find dead, failing, or redundant lists.",
-            input_schema: || json!({"type": "object", "properties": {}, "additionalProperties": false}),
+            description: "Read-only. Filter lists: size, last update, errors, hits since start, unique names (only that list has them), and which lists overlap. Find dead, failing, or redundant lists. Lists come by name, `total` of them; when an answer has `nextCursor`, call again with it as `cursor` until it has none. A list whose overlaps don't fit an answer says how many it left out (`overlapOmitted`). With `name`: that list alone with every overlap (`overlapTotal`, by the other list's name), each also with the other list's `entries`, so names / entries says how much of either is mentioned by the other; here `limit` and `cursor` page the overlaps. An overlap counts names that both lists mention at the same scope (exact, the name and its subdomains, or subdomains only), in block rules and @@ exceptions alike, whatever the lists' kind and mode: it is not what the other list blocks. Each share has the other list's `kind` and `mode`; a share with an allow or shadow list, or of names the other list excepts, is not coverage. A name the other list covers only through a parent domain isn't counted, so between block lists without exceptions it understates. Regex and modifier rules are never counted (they are in `entries`). Blocked services' own lists (svc-...) overlap too and have no row, so no `kind`, `mode` or `entries`. Which groups use a list is in get_config, so look before dropping one.",
+            input_schema: || {
+                json!({"type": "object", "properties": {
+                "name": {"type": "string", "description": "One list, with all its overlaps."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Most lists (with name: most overlaps) in one answer (default 200; fewer when they don't fit)."},
+                "cursor": {"type": "string", "description": "From the previous answer's nextCursor, with the same name."}
+            }, "additionalProperties": false})
+            },
             calls: |_| Ok(vec![("lists".into(), "/api/v1/lists".into())]),
         },
         Tool {
@@ -822,7 +837,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "cluster_status",
-            description: "Read-only. The cluster as this node sees it: members, roles, epochs, sync lag, versions, health checks, each node's machine (memory, CPU, disk, temperature, with the last hour and warnings), each node's maintenance window (until, reason, who), and recent events. On a standalone node it says so and still shows its machine.",
+            description: "Read-only. The cluster as this node sees it: members, roles, epochs, sync lag, versions, health checks, each node's machine (memory, CPU, disk, temperature: the latest sample and its warnings, not the hour of samples behind the web UI's trend lines), each node's maintenance window (until, reason, who), and the 20 newest events, plus, when older than those, a node's newest sync_failed (at most 5 such; eventsOmitted counts what is left out). Of `conflicts` (versions the cluster moved on without), the 5 newest, each naming at most 20 changed settings (conflictsOmitted, changedOmitted). On a standalone node it says so and still shows its machine.",
             input_schema: || json!({"type": "object", "properties": {}, "additionalProperties": false}),
             calls: |_| Ok(vec![("cluster".into(), "/api/v1/cluster".into())]),
         },
@@ -2371,6 +2386,245 @@ fn changes_digest(page: &Value) -> Value {
     out
 }
 
+/// A string field of a row.
+fn field<'a>(row: &'a Value, key: &str) -> &'a str {
+    row.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// The length of a value's JSON text.
+fn json_len(v: &Value) -> usize {
+    serde_json::to_string(v).map_or(0, |t| t.len())
+}
+
+/// REQ: AGT-009 — the rows after `cursor`, in `rows`' order (ascending by `key`): at most
+/// `limit`, while they and the cursor to the next page fit in `room` bytes of JSON; always at
+/// least one, so that paging moves on. With the cursor when rows remain.
+fn take_page(
+    rows: Vec<Value>,
+    key: &str,
+    cursor: Option<&str>,
+    limit: usize,
+    room: usize,
+) -> (Vec<Value>, Option<String>) {
+    let mut rest = rows
+        .into_iter()
+        .filter(|r| cursor.is_none_or(|c| field(r, key) > c))
+        .peekable();
+    let mut page: Vec<Value> = Vec::new();
+    let mut used = 0;
+    while page.len() < limit
+        && let Some(row) = rest.peek()
+    {
+        // The row and its comma, and the cursor if this row ends the page.
+        let need = used + json_len(row) + 1;
+        if !page.is_empty() && need + cursor_len(field(row, key)) > room {
+            break;
+        }
+        used = need;
+        page.extend(rest.next());
+    }
+    let next = match (rest.peek(), page.last()) {
+        (Some(_), Some(last)) => Some(field(last, key).to_owned()),
+        _ => None,
+    };
+    (page, next)
+}
+
+/// What `,"nextCursor":<name>` takes.
+fn cursor_len(name: &str) -> usize {
+    ",\"nextCursor\":".len() + json_len(&Value::from(name))
+}
+
+/// REQ: AGT-009 — a list's row that doesn't fit `room` by itself keeps the overlaps that do (most
+/// shared first, as they come) and counts the others in `overlapOmitted`.
+fn fit_row(row: &mut Value, room: usize) {
+    if json_len(row) <= room {
+        return;
+    }
+    let Some(Value::Array(all)) = row.get_mut("overlap").map(Value::take) else {
+        return;
+    };
+    let total = all.len();
+    row["overlap"] = json!([]);
+    row["overlapOmitted"] = json!(total);
+    let mut used = json_len(row);
+    let kept: Vec<Value> = all
+        .into_iter()
+        .take_while(|share| {
+            used += json_len(share) + 1;
+            used <= room
+        })
+        .collect();
+    row["overlapOmitted"] = json!(total - kept.len());
+    row["overlap"] = Value::Array(kept);
+}
+
+/// What a share says of the other list, from its row: an overlap with an allow or a shadow list is
+/// not coverage.
+fn describe_shares(shares: &mut [Value], others: &HashMap<String, Value>, keys: &[&str]) {
+    for share in shares {
+        let Some(other) = others.get(field(share, "list")) else {
+            continue;
+        };
+        for key in keys {
+            if let Some(v) = other.get(key) {
+                share[*key] = v.clone();
+            }
+        }
+    }
+}
+
+/// REQ: AGT-009, OBS-009 (GitHub issue #254) — what `list_effectiveness` answers from the read of
+/// `GET /api/v1/lists`, never cut mid-answer: a page of lists by name, or, with `name`, that list
+/// with a page of its overlaps, each with the other list's `entries`. Every share has the other
+/// list's `kind` and `mode`. A read that failed is left as it is; `Err` when there is no list of
+/// that name.
+fn page_lists(read: &mut Value, args: &Value) -> Result<(), String> {
+    let missing = read.get("missingNodes").map_or(2, json_len);
+    let Some(Value::Array(mut rows)) = read.get_mut("items").map(Value::take) else {
+        return Ok(());
+    };
+    rows.sort_by(|a, b| field(a, "name").cmp(field(b, "name")));
+    let cursor = s(args, "cursor");
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(MAX_ROWS)
+        .clamp(1, MAX_ROWS);
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let name = s(args, "name");
+    read["items"] = json!([]);
+    if name.is_none() {
+        read["total"] = json!(rows.len());
+    }
+    // What the answer holds besides the rows: the read's other fields, the `lists` key, and the
+    // `missingNodes` beside it.
+    let around = json_len(read) + missing + r#"{"lists":,"missingNodes":}"#.len();
+    let room = MAX_BYTES.saturating_sub(around);
+    let others: HashMap<String, Value> = rows
+        .iter()
+        .map(|r| {
+            let other =
+                json!({"kind": r.get("kind"), "mode": r.get("mode"), "entries": r.get("entries")});
+            (field(r, "name").to_owned(), other)
+        })
+        .collect();
+    let (page, next) = if let Some(name) = name {
+        let Some(at) = rows.iter().position(|r| field(r, "name") == name) else {
+            return Err(format!(
+                "no list `{name}`; call without `name` for the lists there are"
+            ));
+        };
+        let mut row = rows.swap_remove(at);
+        let mut shares = match row.get_mut("overlap").map(Value::take) {
+            Some(Value::Array(a)) => a,
+            _ => Vec::new(),
+        };
+        describe_shares(&mut shares, &others, &["kind", "mode", "entries"]);
+        // By name: a refresh between two pages changes the counts, not the order.
+        shares.sort_by(|a, b| field(a, "list").cmp(field(b, "list")));
+        row["overlap"] = json!([]);
+        row["overlapTotal"] = json!(shares.len());
+        let room = room.saturating_sub(json_len(&row));
+        let (shares, next) = take_page(shares, "list", cursor.as_deref(), limit, room);
+        row["overlap"] = Value::Array(shares);
+        (vec![row], next)
+    } else {
+        for row in &mut rows {
+            if let Some(Value::Array(shares)) = row.get_mut("overlap") {
+                describe_shares(shares, &others, &["kind", "mode"]);
+            }
+            let own = cursor_len(field(row, "name")) + 1;
+            fit_row(row, room.saturating_sub(own));
+        }
+        take_page(rows, "name", cursor.as_deref(), limit, room)
+    };
+    read["items"] = Value::Array(page);
+    if let Some(next) = next {
+        read["nextCursor"] = Value::String(next);
+    }
+    Ok(())
+}
+
+/// REQ: AGT-009, CLU-008 (GitHub issue #259) — the cluster view as an agent reads it: no hour of
+/// host samples (240 a node, which alone filled most of the 32 KiB; `latest` and its warnings
+/// stay), and the event log and the conflicts, which have no useful bound and sort before the
+/// nodes, cut to the newest ([`compact_events`], [`compact_conflicts`]). The REST route keeps it
+/// all: the web UI draws it.
+fn compact_cluster(view: &mut Value) {
+    fn drop_history(host: Option<&mut Value>) {
+        if let Some(h) = host.and_then(Value::as_object_mut) {
+            h.remove("history");
+        }
+    }
+    let Some(map) = view.as_object_mut() else {
+        return;
+    };
+    // A standalone node's own machine, then each member's.
+    drop_history(map.get_mut("host"));
+    if let Some(Value::Array(nodes)) = map.get_mut("nodes") {
+        for n in nodes {
+            drop_history(n.get_mut("host"));
+        }
+    }
+    compact_events(map);
+    compact_conflicts(map);
+}
+
+/// The [`CLUSTER_EVENTS`] newest events (the list is newest first), and each node's newest
+/// `sync_failed` when it is older than those ([`CLUSTER_SYNC_FAILURES`] at most); `eventsOmitted`
+/// counts the others.
+fn compact_events(map: &mut serde_json::Map<String, Value>) {
+    let Some(Value::Array(events)) = map.get_mut("events") else {
+        return;
+    };
+    let total = events.len();
+    let mut failed: Vec<String> = Vec::new();
+    let (mut at, mut older) = (0, 0);
+    events.retain(|e| {
+        let newest = at < CLUSTER_EVENTS;
+        at += 1;
+        let node = field(e, "nodeId");
+        if field(e, "kind") != "sync_failed" || failed.iter().any(|n| n == node) {
+            return newest;
+        }
+        failed.push(node.to_owned());
+        if newest {
+            return true;
+        }
+        older += 1;
+        older <= CLUSTER_SYNC_FAILURES
+    });
+    let omitted = total - events.len();
+    if omitted > 0 {
+        map.insert("eventsOmitted".into(), json!(omitted));
+    }
+}
+
+/// The [`CLUSTER_CONFLICTS`] newest conflicts (newest first too), each with its first
+/// [`CLUSTER_CONFLICT_CHANGES`] changed settings; `conflictsOmitted` and `changedOmitted` count
+/// the others.
+fn compact_conflicts(map: &mut serde_json::Map<String, Value>) {
+    let Some(Value::Array(conflicts)) = map.get_mut("conflicts") else {
+        return;
+    };
+    let omitted = conflicts.len().saturating_sub(CLUSTER_CONFLICTS);
+    conflicts.truncate(CLUSTER_CONFLICTS);
+    for c in conflicts {
+        let Some(Value::Array(changed)) = c.get_mut("changed") else {
+            continue;
+        };
+        let more = changed.len().saturating_sub(CLUSTER_CONFLICT_CHANGES);
+        changed.truncate(CLUSTER_CONFLICT_CHANGES);
+        if more > 0 {
+            c["changedOmitted"] = json!(more);
+        }
+    }
+    if omitted > 0 {
+        map.insert("conflictsOmitted".into(), json!(omitted));
+    }
+}
+
 /// Plan management tools: `(name, description, schema, readOnly, destructive, idempotent)`.
 fn plan_tools() -> Vec<(&'static str, &'static str, Value, bool, bool, bool)> {
     let id = || {
@@ -2425,7 +2679,7 @@ pub fn resources() -> Vec<Resource> {
             uri: "telltale://cluster/status",
             name: "cluster-status",
             title: "Cluster status",
-            description: "The cluster as this node sees it: members, roles, sync, versions, health checks, each node's machine, and recent events (or this node alone).",
+            description: "The cluster as this node sees it: members, roles, sync, versions, health checks, each node's machine (latest sample), the newest events, and the newest conflicts (or this node alone).",
             reads: &[
                 ("cluster", "/api/v1/cluster"),
                 ("system", "/api/v1/system/info"),
@@ -2502,7 +2756,7 @@ pub fn prompts() -> Vec<Prompt> {
             title: "Tune blocklists",
             description: "Which lists earn their place, which are dead weight, and what's blocked by mistake.",
             arguments: &[],
-            text: "Help me tune my blocklists.\n\n1. list_effectiveness: each list's size, update state, errors, and how many names it adds.\n2. top_items kind blocked (current and previous hour): what's blocked most.\n3. For blocked names that look like they break something (CDNs, login, payment, app APIs), explain_decision to see which list and rule blocks them.\n4. get_config section lists and groups: which groups use which lists.\n\nSuggest: lists to drop (dead, failing, or adding nothing), possible false positives to allow (and for whom), and gaps. Propose changes as plan_allow_domain, plan_block_domain, or plan_add_list plans with a reason; don't apply them.",
+            text: "Help me tune my blocklists.\n\n1. list_effectiveness: each list's size, update state, errors, and how many names it adds (follow nextCursor to the end; name=<list> gives everything one list overlaps).\n2. top_items kind blocked (current and previous hour): what's blocked most.\n3. For blocked names that look like they break something (CDNs, login, payment, app APIs), explain_decision to see which list and rule blocks them.\n4. get_config section lists and groups: which groups use which lists.\n\nSuggest: lists to drop (dead, failing, or adding nothing), possible false positives to allow (and for whom), and gaps. Propose changes as plan_allow_domain, plan_block_domain, or plan_add_list plans with a reason; don't apply them.",
         },
         Prompt {
             name: "upstream_health_review",
@@ -3435,6 +3689,19 @@ impl Mcp {
                 );
             }
         }
+        // REQ: AGT-009 (GitHub issue #254)
+        if name == "list_effectiveness"
+            && let Some(read) = out.get_mut("lists")
+            && let Err(e) = page_lists(read, &args)
+        {
+            return json!({"isError": true, "content": [{"type": "text", "text": format!("{name}: {e}")}]});
+        }
+        // REQ: AGT-009 (GitHub issue #259)
+        if name == "cluster_status"
+            && let Some(view) = out.get_mut("cluster")
+        {
+            compact_cluster(view);
+        }
         // REQ: OBS-033 — the overview's changes: how many, and the latest three.
         if name == "get_overview"
             && let Some(page) = out.get("changes").cloned()
@@ -3446,7 +3713,16 @@ impl Mcp {
         let (text, truncated) = capped(&structured);
         let mut content = vec![json!({"type": "text", "text": text})];
         if truncated {
-            content.push(json!({"type": "text", "text": format!("(truncated at {} KiB: narrow the filters or page with `cursor`/`limit`)", MAX_BYTES / 1024)}));
+            // REQ: AGT-009 (GitHub issue #259) — only offer arguments to a tool that has some.
+            let takes_none = (tool.input_schema)()["properties"]
+                .as_object()
+                .is_none_or(serde_json::Map::is_empty);
+            let next = if takes_none {
+                "the JSON above is incomplete, and this tool takes no arguments to narrow it"
+            } else {
+                "narrow the filters or page with `cursor`/`limit`"
+            };
+            content.push(json!({"type": "text", "text": format!("(truncated at {} KiB: {next})", MAX_BYTES / 1024)}));
         }
         let mut result = json!({"content": content, "isError": all_failed});
         if !truncated {
@@ -3477,7 +3753,11 @@ impl Mcp {
         };
         let mut doc = serde_json::Map::new();
         for (key, path) in r.reads {
-            let (ok, body) = self.get(path, headers, client).await;
+            let (ok, mut body) = self.get(path, headers, client).await;
+            // REQ: AGT-009 (GitHub issue #259) — as the `cluster_status` tool.
+            if ok && *key == "cluster" {
+                compact_cluster(&mut body);
+            }
             doc.insert(
                 (*key).to_owned(),
                 if ok { body } else { json!({"error": body}) },

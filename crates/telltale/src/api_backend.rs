@@ -1457,12 +1457,8 @@ impl ApiBackend {
         let mut looked_up = std::collections::HashMap::new();
         let mut rows = Vec::with_capacity(cfg.client.len());
         for c in &cfg.client {
-            let mut info = client_info(c, &managed, inherited);
             // ADR-050 — a device without its own groups takes its network's.
-            let (effective, from, by_site) = effective_groups(clients, c);
-            info.effective_groups = effective;
-            from.clone_into(&mut info.groups_from);
-            info.groups_by_site = by_site;
+            let mut info = applied_info(clients, c, &managed, inherited);
             // REQ: OBS-025, FLT-006 (ADR-211) — at its address keys, else (a device named only
             // by its MAC) where the MAC table recognizes it now.
             let (keys, by_address) = lookup.lookup(c);
@@ -1984,6 +1980,8 @@ impl ApiBackend {
             Some((e, _)) if e.age_secs >= e.ttl => CachedAnswer::Unavailable(
                 "the cached answer on this node is no longer fresh, and Explain reads only fresh answers (a block can still apply to a stale answer while it is being served): query the name again, then explain it".into(),
             ),
+            // REQ: FLT-015 (ADR-328) — whose answer it is matters for its addresses.
+            Some((e, wire)) if view.is_some_and(|v| e.view != v) => CachedAnswer::OtherView(wire),
             Some((_, wire)) => CachedAnswer::Wire(wire),
         }
     }
@@ -3518,8 +3516,17 @@ impl Backend for ApiBackend {
         // isn't; a MAC the caller gave is theirs and comes back.
         let hide_mac = mac.is_none() && cfg.telemetry.qlog.privacy_level >= 2;
         // REQ: FLT-013 (ADR-246, GitHub issue #152) — live answer records from local data or
-        // this node's cache.
-        let records = self.explain_records(&e.name, e.qtype, e.outcome, &e.client.groups, e.view);
+        // this node's cache. REQ: FLT-015 (ADR-328) — none when the answer filter refuses the
+        // cached answer: the client is not given them.
+        let refused = e
+            .answer_filter
+            .as_ref()
+            .is_some_and(|a| a.outcome == crate::explain::AnswerOutcome::Refused);
+        let records = if refused {
+            Vec::new()
+        } else {
+            self.explain_records(&e.name, e.qtype, e.outcome, &e.client.groups, e.view)
+        };
         // REQ: OBS-048 (ADR-308) — what decided the filtering step, and the quick rule when one did.
         let decided = e.decided_by;
         let deciding_rule = e.deciding_rule.map(|q| self.deciding_rule_info(q));
@@ -3606,6 +3613,15 @@ impl Backend for ApiBackend {
                 })
                 .collect(),
             chain_note: e.chain_note,
+            answer_filter: e
+                .answer_filter
+                .map(|a| telltale_api::model::ExplainAnswerFilter {
+                    rebinding_protection: a.rebinding_protection,
+                    outcome: a.outcome.label().to_owned(),
+                    exempt_by: a.exempt_by.map(str::to_owned),
+                    exempt_domain: a.exempt_domain,
+                    address: a.address,
+                }),
             decided_by: decided.map(|d| d.label().to_owned()),
             deciding_rule,
             evaluated_on,
@@ -6096,7 +6112,7 @@ impl Backend for ApiBackend {
                 after: plan
                     .after
                     .as_ref()
-                    .map(|c| client_info(c, &[c.name.to_string()], false)),
+                    .map(|c| change_info(&plan.candidate, c, &[c.name.to_string()], false)),
                 recent_queries: plan.recent_queries,
                 impact: plan.impact.clone(),
                 warnings: plan.warnings.clone(),
@@ -6300,6 +6316,37 @@ fn client_info(
         last_seen: None,
         last_seen_state: None,
         last_seen_since: None,
+    }
+}
+
+/// [`client_info`] with the groups that apply (ADR-050), as the device list shows them.
+fn applied_info(
+    clients: &telltale_policy::ClientTable,
+    c: &telltale_config::ClientConfig,
+    managed: &[String],
+    inherited: bool,
+) -> ClientInfo {
+    let mut info = client_info(c, managed, inherited);
+    let (effective, from, by_site) = effective_groups(clients, c);
+    info.effective_groups = effective;
+    from.clone_into(&mut info.groups_from);
+    info.groups_by_site = by_site;
+    info
+}
+
+/// A device as a change shows it, before or after: one with no group of its own with the groups
+/// that apply to it under `cfg` (ADR-050).
+fn change_info(
+    cfg: &telltale_config::Config,
+    c: &telltale_config::ClientConfig,
+    managed: &[String],
+    inherited: bool,
+) -> ClientInfo {
+    if c.groups.is_empty() {
+        let clients = telltale_policy::ClientTable::from_config(cfg);
+        applied_info(&clients, c, managed, inherited)
+    } else {
+        client_info(c, managed, inherited)
     }
 }
 
@@ -7022,30 +7069,52 @@ fn unused_device_impact(
     })
 }
 
+/// REQ: FLT-006, API-010 (ADR-324, ADR-329) — the first address of the written device `c` that
+/// another device of `cfg` already has, compared as the CSV import compares them.
+fn address_taken(
+    cfg: &telltale_config::Config,
+    c: &telltale_config::ClientConfig,
+) -> Option<Problem> {
+    use telltale_config::devices_csv::compared_text;
+    let mine: std::collections::HashMap<String, &str> = c
+        .match_keys
+        .iter()
+        .map(|k| (compared_text(k), k.as_str()))
+        .collect();
+    let (key, held, holder) = cfg
+        .client
+        .iter()
+        .filter(|o| o.name != c.name)
+        .find_map(|o| {
+            o.match_keys.iter().find_map(|k| {
+                mine.get(&compared_text(k))
+                    .map(|m| (*m, k.as_str(), o.name.as_str()))
+            })
+        })?;
+    // REQ: AGT-004 (ADR-191) — the other device is named in the fuller hint only; the node that
+    // answers a caller who may not read every device replaces the detail too.
+    Some(
+        Problem::new(
+            Code::InvalidConfig,
+            format!("`{key}` already identifies another device (`{held}`)"),
+        )
+        .hint("An address identifies one device: give this one an address the other device doesn't use.")
+        .fuller_hint(format!(
+            "`{held}` identifies `{holder}`. An address identifies one device: give this one an address `{holder}` doesn't use, or change `{holder}` first."
+        )),
+    )
+}
+
 /// Checks a device write against the merge a reload applies (ADR-040, ADR-051, ADR-243): on a
 /// node's own files, files win; on a primary promoted from replica, inherited devices from the
 /// cluster version may be edited, renamed, or deleted via `state.db` overrides/tombstones. Names
 /// are unique, and the base plus every stored entry with this change must validate. While the
 /// files couldn't be read at start-up (ADR-179), the running configuration stands in for them.
+#[allow(clippy::too_many_lines)] // handles both file-owned and inherited device rules
 fn plan_client(
     src: &Sources,
     state: &telltale_store::state::State,
     w: &ClientWrite,
-) -> Result<ClientPlan, Problem> {
-    plan_client_as(src, state, w, false)
-}
-
-/// [`plan_client`]. `keep_no_groups`: a device given no group is stored with none and keeps its
-/// network's group (ADR-050), as a `[[client]]` of a config file does; else it is given `default`,
-/// which is what `PUT /api/v1/clients/{name}` documents.
-///
-/// REQ: API-018 (ADR-324) — only the import of a CSV of devices asks for that.
-#[allow(clippy::too_many_lines)] // handles both file-owned and inherited device rules
-fn plan_client_as(
-    src: &Sources,
-    state: &telltale_store::state::State,
-    w: &ClientWrite,
-    keep_no_groups: bool,
 ) -> Result<ClientPlan, Problem> {
     let rows = state
         .managed(crate::managed::CLIENT)
@@ -7095,7 +7164,7 @@ fn plan_client_as(
         rows.iter()
             .find(|m| m.name == w.name && !is_hidden_body(&m.body))
             .and_then(|m| serde_json::from_str::<telltale_config::ClientConfig>(&m.body).ok())
-            .map(|c| client_info(&c, &managed, inherited))
+            .map(|c| change_info(&cfg, &c, &managed, inherited))
     };
     let before = if !inherited && removes_a_row && in_base(&w.name) {
         stored_row()
@@ -7103,12 +7172,12 @@ fn plan_client_as(
         cfg.client
             .iter()
             .find(|c| c.name.as_str() == w.name)
-            .map(|c| client_info(c, &managed, inherited))
+            .map(|c| change_info(&cfg, c, &managed, inherited))
             .or_else(|| {
                 if inherited && !is_hidden(&w.name) {
                     base.as_deref()
                         .and_then(|b| b.client.iter().find(|c| c.name.as_str() == w.name))
-                        .map(|c| client_info(c, &managed, true))
+                        .map(|c| change_info(&cfg, c, &managed, true))
                 } else {
                     None
                 }
@@ -7134,15 +7203,20 @@ fn plan_client_as(
                     format!("there is already a device named `{name}`"),
                 ));
             }
-            let groups = if input.groups.is_empty() && !keep_no_groups {
-                vec!["default".to_owned()]
-            } else {
-                input.groups.clone()
-            };
             // REQ: OBS-025 — `kind` overrides identification (a class name, or `unknown`).
-            let json = serde_json::json!({ "name": name, "match": input.matches, "groups": groups, "kind": input.kind });
+            // REQ: FLT-005, API-010 (ADR-050, ADR-329) — no group is stored as none: the device
+            // keeps its network's group.
+            let json = serde_json::json!({ "name": name, "match": input.matches, "groups": input.groups, "kind": input.kind });
             let c: telltale_config::ClientConfig = serde_json::from_value(json)
                 .map_err(|e| Problem::new(Code::InvalidConfig, format!("device: {e}")))?;
+            // REQ: FLT-006 (ADR-329) — a new write says the network it means.
+            if let Some(why) = c
+                .match_keys
+                .iter()
+                .find_map(|k| telltale_config::devices_csv::refused_network(k))
+            {
+                return Err(Problem::new(Code::InvalidConfig, format!("device: {why}")));
+            }
             let hide = inherited && name != w.name && in_base(&w.name);
             (Some(c), hide)
         }
@@ -7157,6 +7231,12 @@ fn plan_client_as(
         after.as_ref(),
         hide_from,
     )?;
+    if let Some(refusal) = after
+        .as_ref()
+        .and_then(|c| address_taken(&planned.config, c))
+    {
+        return Err(refusal);
+    }
     let (mut recent_queries, mut impact) =
         client_impact(src, &w.name, before.as_ref(), after.as_ref());
     // REQ: AGT-002, API-010 (ADR-191; GitHub issue #113) — a stored device that isn't in effect

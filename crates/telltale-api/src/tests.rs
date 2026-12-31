@@ -43,6 +43,13 @@ struct Fake {
     /// how many times that was asked.
     activity: Mutex<Option<crate::model::DeviceActivity>>,
     activity_reads: std::sync::atomic::AtomicUsize,
+    /// REQ: API-001 (GitHub issue #260) — the series also holds SERVFAIL answers: some the node
+    /// made itself, more passed on from an upstream or the cache.
+    servfails: std::sync::atomic::AtomicBool,
+    /// REQ: AGT-009 (GitHub issue #259) — the cluster view (`None`: a standalone node).
+    cluster: Mutex<Option<ClusterView>>,
+    /// REQ: AGT-009 (GitHub issue #254) — the lists (`None`: the two small ones).
+    lists_now: Mutex<Option<Vec<ListInfo>>>,
 }
 
 /// The one finding the fake reports.
@@ -227,6 +234,11 @@ impl Backend for Fake {
         by_status.insert("forwarded".to_owned(), 25);
         let mut by_rcode = BTreeMap::new();
         by_rcode.insert("NXDOMAIN".to_owned(), 3);
+        if self.servfails.load(std::sync::atomic::Ordering::SeqCst) {
+            // 2 made here (status `servfail`); 7 answered SERVFAIL in all.
+            by_status.insert("servfail".to_owned(), 2);
+            by_rcode.insert("SERVFAIL".to_owned(), 7);
+        }
         vec![
             TimeBucket {
                 start_unix_seconds: from_s,
@@ -411,6 +423,7 @@ impl Backend for Fake {
             records: Vec::new(),
             chain: Vec::new(),
             chain_note: None,
+            answer_filter: None,
             decided_by: None,
             deciding_rule: None,
             evaluated_on: None,
@@ -422,6 +435,9 @@ impl Backend for Fake {
             !self.lists_down.load(std::sync::atomic::Ordering::SeqCst),
             "a test read of the lists that fails"
         );
+        if let Some(lists) = self.lists_now.lock().unwrap().clone() {
+            return lists;
+        }
         // This node's own hits: 1 (the cluster's, from `list_hits`, are what the API shows).
         let list = |name: &str| ListInfo {
             name: name.into(),
@@ -444,6 +460,29 @@ impl Backend for Fake {
             stale_days: None,
         };
         vec![list("ads"), list("quiet")]
+    }
+    fn cluster(&self) -> ClusterView {
+        self.cluster
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| ClusterView {
+                enabled: false,
+                cluster_id: None,
+                name: None,
+                this_node: None,
+                newest_config_seq: 0,
+                healthy: true,
+                checks: Vec::new(),
+                nodes: Vec::new(),
+                events: Vec::new(),
+                authority: None,
+                conflicts: Vec::new(),
+                failover: None,
+                source: None,
+                host: None,
+                rollout: None,
+            })
     }
     fn list_hits(&self) -> BTreeMap<String, u64> {
         BTreeMap::from([("ads".to_owned(), 42)])
@@ -2080,6 +2119,38 @@ async fn api_001_summary_is_derived_from_the_series() {
     assert_eq!(v["activeClients"], 1);
     assert_eq!(v["latency"][0]["p50Ms"], 0.03);
     assert!(fake.seen.lock().unwrap()[0].starts_with(&format!("timeseries Minute {}", NOW - 3600)));
+}
+
+// REQ: API-001, OBS-004 (GitHub issue #260) — SERVFAIL is counted by the response code, as
+// NXDOMAIN is: an upstream's SERVFAIL passed on (`forwarded`) or from the cache (`cached`) is one
+// too, not only those the node made itself (status `servfail`). Both series steps, and the MCP
+// overview that reads the route.
+#[tokio::test]
+async fn api_001_summary_counts_every_servfail_answer() {
+    let (app, fake) = app();
+    fake.servfails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for (from, step) in [("-1h", "Minute"), ("-72h", "Hour")] {
+        fake.seen.lock().unwrap().clear();
+        let (status, _, v) = get(&app, &format!("/api/v1/stats/summary?from={from}")).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert!(
+            fake.seen.lock().unwrap()[0].starts_with(&format!("timeseries {step} ")),
+            "{from}"
+        );
+        assert_eq!(v["servfail"], 14, "{from}: {v}");
+    }
+    let v = mcp_call(
+        &app,
+        &app.bearer,
+        "get_overview",
+        serde_json::json!({"window": "-1h"}),
+    )
+    .await;
+    assert_eq!(
+        v["result"]["structuredContent"]["overview"]["servfail"], 14,
+        "{v}"
+    );
 }
 
 #[tokio::test]
@@ -6514,6 +6585,16 @@ mod health_overview_tests;
 #[cfg(test)]
 #[path = "token_scopes_tests.rs"]
 mod token_scopes_tests;
+
+// REQ: AGT-009 (GitHub issue #259) — `cluster_status` within the answer's cap, in its own file.
+#[cfg(test)]
+#[path = "mcp_cluster_tests.rs"]
+mod mcp_cluster_tests;
+
+// REQ: AGT-009 (GitHub issue #254) — `list_effectiveness` in pages, in its own file.
+#[cfg(test)]
+#[path = "mcp_lists_tests.rs"]
+mod mcp_lists_tests;
 
 fn device(
     name: &str,

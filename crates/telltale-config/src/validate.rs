@@ -3169,6 +3169,13 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
         }
         client_id_name(&p, c, &all_ids, r);
     }
+    // REQ: FLT-006 (ADR-329) — said when config files are loaded: a change through the API or an
+    // import refuses these, and the node logs the stored devices' own when it merges them.
+    if r.files {
+        for (i, j, w) in crate::devices_csv::address_warnings(&cfg.client) {
+            r.warn(format!("client[{i}].match[{j}]: {w}"));
+        }
+    }
     for (i, route) in cfg.route.iter().enumerate() {
         for g in &route.match_group {
             if !groups.contains(g.as_str()) {

@@ -111,7 +111,14 @@ fn check(file: &Config, text: &str) -> Result<(), String> {
             .join("; ")
     })?;
     telltale_config::validate_config(&merged)
-        .map(|_| ())
+        .map(|_| {
+            // REQ: FLT-006 (ADR-329) — a commit with such an address is accepted, and said.
+            for (i, _, w) in telltale_config::devices_csv::address_warnings(&merged.client) {
+                if let Some(c) = merged.client.get(i) {
+                    warn!("cluster.git: device `{}`: {w}", c.name);
+                }
+            }
+        })
         .map_err(|errs| {
             errs.iter()
                 .map(ToString::to_string)
@@ -908,6 +915,21 @@ mod tests {
     // before the calendar was checked: it is read as the shared settings it was, not refused (that
     // would drop the Git primary's whole source and leave the cluster on its own files), and the
     // rule counts as ended.
+    /// REQ: CLU-003, FLT-006 (ADR-329) — a commit whose device names a network with host bits set
+    /// is accepted, and the log says so.
+    #[test]
+    fn flt_006_a_commit_with_a_cidr_with_host_bits_is_accepted_and_said() {
+        let text = "[[client]]\nname = \"lan\"\nmatch = [\"10.9.0.7/16\"]\n";
+        let (checked, said) = crate::test_log::said(|| check(&Config::default(), text));
+        checked.unwrap();
+        assert!(
+            said.iter()
+                .any(|(level, line)| *level == tracing::Level::WARN
+                    && line.contains("device `lan`: `10.9.0.7/16` has bits set past /16")),
+            "{said:?}"
+        );
+    }
+
     #[test]
     fn clu_003_a_stored_commit_with_an_expiry_that_does_not_exist_is_still_the_source() {
         let rule = |at: &str| {

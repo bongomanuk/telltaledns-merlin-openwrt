@@ -116,6 +116,8 @@
   let groups = $state<S['GroupInfo'][]>([]);
   let newName = $state('');
   let chosen = $state<string[]>([]);
+  /** "Add to group…": the groups this address has now, as `/explain` says. */
+  let addressGroups = $state<string[]>([]);
   // REQ: OBS-025 — what it looks like (pre-fills the name, pre-selects a suggested group) and
   // what it was set to be ('' = let TelltaleDNS guess).
   let identity = $state<S['DeviceIdentity'] | null>(null);
@@ -246,14 +248,17 @@
     void refreshGitops();
     try {
       // REQ: API-010 (T8.6) — suggest the name the device gave DHCP, the router, or mDNS.
-      const [c, g, leases, id] = await Promise.all([
+      // REQ: FLT-005 (ADR-050, ADR-329) — "Add to group…" also asks which groups this address has now.
+      const [c, g, leases, id, now] = await Promise.all([
         api.clients(false),
         api.groups(),
         api.dhcpLeases().catch(() => null),
         api.identity(ip).catch(() => null),
+        mode === 'groups' ? api.explain({ name: 'example.com', client: ip }) : null,
       ]);
       groups = g.items;
       devices = c.items;
+      addressGroups = now?.client.groups ?? [];
       identity = id;
       recognition = id?.recognition ?? null;
       // The device this address is recognized as (by its address or by a MAC), else the one that lists the address.
@@ -262,12 +267,14 @@
         named && ['ip', 'neighbor_mac', 'router_mac', 'edns_mac'].includes(recognition?.identifiedBy ?? '')
           ? c.items.find((x) => x.name.toLowerCase() === named)
           : undefined;
-      existing = byRecognition ?? c.items.find((x) => x.match.includes(ip)) ?? null;
+      // Compared as addresses, as `matchFor` compares them below.
+      existing = byRecognition ?? c.items.find((x) => x.match.some((k) => sameIp(k, ip))) ?? null;
       const suggested = leases?.items.find((l) => l.ip === ip)?.hostname;
       // A guess only pre-fills the form (owner, 2026-10-09): it never becomes a name by itself.
       const guess = id?.available && id.level !== 'unknown' ? (id.product ?? undefined) : undefined;
       newName = existing?.name ?? name ?? suggested ?? guess ?? '';
-      chosen = existing ? [...existing.groups] : ['default'];
+      // REQ: FLT-005 (ADR-050, ADR-329) — a new device has no group of its own: its network's applies.
+      chosen = startingGroups(existing?.groups ?? [], existing?.effectiveGroups);
       if (mode === 'groups' && id?.suggestedGroup && !chosen.includes(id.suggestedGroup)) {
         chosen = [id.suggestedGroup, ...chosen.filter((x) => x !== 'default')];
       }
@@ -294,12 +301,23 @@
     void edit('name');
   }
 
+  /**
+   * The groups ticked when the form opens. "Add to group…" adds to what applies, so a device with no
+   * group of its own starts with those ticked (REQ: FLT-005, ADR-329). The device list says `[]`
+   * where it can't tell (a device known only by its MAC, groups that differ by site): then the
+   * address's own groups are the ones.
+   */
+  function startingGroups(own: string[], effective: string[] | undefined): string[] {
+    if (editing !== 'groups' || own.length) return [...own];
+    return [...(effective?.length ? effective : addressGroups)];
+  }
+
   /** The form's fields from the device edited (the one that has the MAC, when the MAC is chosen), or what it started with. */
   function fill() {
     const t = target;
     if (t) {
       newName = t.name;
-      chosen = [...t.groups];
+      chosen = startingGroups(t.groups, t.effectiveGroups);
       kind = t.kind ?? '';
     } else if (first) {
       newName = first.name;
@@ -334,7 +352,7 @@
     const n = newName.trim();
     const r = await api.putClient(
       target?.name ?? n,
-      { name: n, match: matchFor(), groups: chosen.length ? chosen : ['default'] },
+      { name: n, match: matchFor(), groups: chosen },
       true,
       'true',
     );
@@ -354,7 +372,7 @@
       const r = await api.putClient(target?.name ?? n, {
         name: n,
         match: matchFor(),
-        groups: chosen.length ? chosen : ['default'],
+        groups: chosen,
         kind: kind || undefined,
       });
       keepInGit = (r as S['ClientChange'] & { keepInGit?: string | null }).keepInGit ?? '';
@@ -510,6 +528,7 @@
           {#each groups as g (g.name)}
             <label class="check" translate="no"><input type="checkbox" checked={chosen.includes(g.name)} onchange={() => toggle(g.name)} /> {g.name}</label>
           {/each}
+          <span class="muted small">{t("Leave unticked to use the device's network or default group.")}</span>
         </fieldset>
         {#if offerMac}
           <!-- REQ: FLT-006, API-010 (ADR-183) — a MAC address follows the device when its address changes. -->
@@ -562,11 +581,16 @@
             highlight="blocked"
             device={newName.trim()}
             name={t('any site')}
-            sentence={t('Queries from {who} will show “{name}”, past ones included, and get the lists of {groups}.', {
-              who,
-              name: newName.trim(),
-              groups: chosen.length ? chosen.join(', ') : 'default',
-            })}
+            sentence={chosen.length
+              ? t('Queries from {who} will show “{name}”, past ones included, and get the lists of {groups}.', {
+                  who,
+                  name: newName.trim(),
+                  groups: chosen.join(', '),
+                })
+              : t("Queries from {who} will show “{name}”, past ones included, and get the lists of its network's group, or of the default group.", {
+                  who,
+                  name: newName.trim(),
+                })}
             simulate={simulateChange}
           />
         {/if}

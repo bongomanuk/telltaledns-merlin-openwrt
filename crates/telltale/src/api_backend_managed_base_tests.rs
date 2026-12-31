@@ -1252,13 +1252,9 @@ match = ["192.168.1.10"]
             let plan = super::plan_client(&n.src, n.auth.state(), &w);
             let after = w.input.as_ref().map(|i| {
                 let name = i.name.clone().unwrap_or_else(|| w.name.clone());
-                let groups = if i.groups.is_empty() {
-                    vec!["default".to_owned()]
-                } else {
-                    i.groups.clone()
-                };
+                // REQ: ADR-329 — no group is stored as none.
                 serde_json::from_value::<telltale_config::ClientConfig>(
-                    json!({ "name": name, "match": i.matches, "groups": groups }),
+                    json!({ "name": name, "match": i.matches, "groups": i.groups }),
                 )
                 .unwrap()
             });

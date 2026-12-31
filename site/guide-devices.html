@@ -147,9 +147,11 @@ match = ["10.0.5.0/24"]       # no groups: its network's group, else "default"</
     <div class="panel" id="name-api"><h3>API</h3>
 <pre><code>curl -X PUT 'https://dns.example.com/api/v1/clients/Living%20room%20TV?dryRun=true' \
   -H "authorization: Bearer $TOKEN" -H "content-type: application/json" \
-  -d '{"match": ["192.168.1.42"], "groups": ["default"]}'</code></pre>
+  -d '{"match": ["192.168.1.42"]}'</code></pre>
       <ul>
         <li>Without <code>dryRun</code> the change is saved, applied, and audited.</li>
+        <li>With no <code>groups</code> the device keeps its network's group, else <code>default</code> (releases up to 0.14.0 stored <code>default</code>). The body replaces the device.</li>
+        <li>A network is written with no host bits set (<code>192.168.1.5/24</code> is refused). An address identifies one device.</li>
         <li>Send <code>GET /api/v1/clients</code>'s <code>ETag</code> back as <code>If-Match</code> to refuse the write if the config changed meanwhile (412). An <code>Idempotency-Key</code> header makes retries safe.</li>
         <li>Send a new <code>name</code> in the body to rename; <code>DELETE /api/v1/clients/{name}</code> forgets a device.</li>
       </ul>
@@ -165,7 +167,7 @@ Living room TV,192.168.1.42,,kids,tv
 nas,192.168.1.10,aa:bb:cc:dd:ee:10,,</code></pre>
 <pre><code>telltale ctl import-devices devices.csv          # preview: changes nothing
 telltale ctl import-devices devices.csv --apply  # asks, then adds in one change</code></pre>
-  <p>A group must exist already. A row with no group keeps the device in its network's group (saving it in the web UI later puts it in <code>default</code>). A new entry that would take an address out of a network device's groups is skipped as a conflict. MAC addresses are checked only against what the server sees at that moment.</p>
+  <p>A group must exist already. A row with no group keeps the device in its network's group. A new entry that would take an address out of a network device's groups is skipped as a conflict. MAC addresses are checked only against what the server sees at that moment.</p>
   <p class="muted">Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/install-and-operate.md#adding-devices-from-a-csv">Adding devices from a CSV</a>.</p>
 </section>
 
@@ -381,7 +383,7 @@ value = "10.10.0.5"</code></pre>
       <tr><td><a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/devices-and-groups.md#rewrites"><code>[[group.rewrite]]</code></a></td><td>Answers a name differently for the group (an address, or a CNAME to another name), such as a split-horizon name or a test server. Blocks still win; for a name everyone should get, use a local record.</td></tr>
       <tr><td><a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/devices-and-groups.md#dns64"><code>dns64 = true</code></a></td><td>For IPv6-only devices behind NAT64: names without an IPv6 address get one made from their IPv4 address (prefix <code>64:ff9b::/96</code> by default).</td></tr>
       <tr><td><a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/devices-and-groups.md#no-ipv6-addresses-for-a-group"><code>filter_aaaa = true</code></a> (<b>No IPv6 addresses</b>)</td><td>For a network whose IPv6 is broken: AAAA questions get an empty answer, so devices use IPv4 at once. Your local records still answer AAAA. Not with <code>dns64</code>.</td></tr>
-      <tr><td><a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/devices-and-groups.md#rebinding-protection"><code>rebinding_protection = true</code></a></td><td>Blocks public names that answer with private, loopback, link-local, or CGNAT addresses (DNS rebinding). <code>rebinding_allow</code> lists names that may (<code>plex.direct</code>); <code>block_answer_ips</code> refuses answers in networks you list, for any name. Local records and routed domains are never affected.</td></tr>
+      <tr><td><a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/devices-and-groups.md#rebinding-protection"><code>rebinding_protection = true</code></a></td><td>Blocks public names that answer with private, loopback, link-local, or CGNAT addresses (DNS rebinding). It also checks the address hints of HTTPS and SVCB answers, and IPv6 addresses that carry a private IPv4 one. <code>rebinding_allow</code> lists names that may (<code>plex.direct</code>), judged by the name asked (for a local CNAME or a rewrite, by its target); names under a domain that a <code>[[route]]</code> forwards may too, for the devices and query types the route takes (a route for <code>.</code> does not count). <code>block_answer_ips</code> refuses answers in networks you list, for any name, also when an IPv6 address carries the listed IPv4 one. Local records are never filtered. Explain says whether a name is exempt, and by what.</td></tr>
     </tbody>
   </table></div>
 <pre><code>[[group]]
@@ -435,7 +437,7 @@ exempt = ["127.0.0.0/8", "::1/128"]</code></pre>
       <tr><td>Router or mDNS names don't appear</td><td>A router whose row says <b>key missing</b> needs its key pasted again (on the node that takes configuration changes); one that says <b>key file missing</b> needs its key file put back where the configuration names it; one that says <b>key not used</b> has a key file this node doesn't send for it (the log says why). On a replica, the page shows the primary's status: the replica's log says what it does. <code>[[router]]</code> changes in the file apply on reload (<code>SIGHUP</code>); <code>mdns</code> needs a restart and host networking. For a self-signed UniFi console, set <code>tls_ca</code> and <code>tls_server_name</code>.</td></tr>
       <tr><td>A phone shows no maker</td><td>Phones use private Wi-Fi addresses, so the maker is unknown; the domains and name decide the guess.</td></tr>
       <tr><td>Queries through your router are refused</td><td>It's over the rate limit as one address: add it to <code>[ratelimit] exempt</code> or raise <code>queries</code>.</td></tr>
-      <tr><td>Rebinding protection blocks a service you use</td><td>Add its domain to the group's <code>rebinding_allow</code>.</td></tr>
+      <tr><td>Rebinding protection blocks a service you use</td><td>Add the name you ask for, or its domain, to the group's <code>rebinding_allow</code>. For a local CNAME record or a rewrite to a name, add the target instead: that is the name that is looked up. Explain says whether a name is exempt, and by what.</td></tr>
     </tbody>
   </table></div>
 </section>

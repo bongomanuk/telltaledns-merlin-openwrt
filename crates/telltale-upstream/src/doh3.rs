@@ -2,8 +2,8 @@
 //! `https://` upstream with `http_version = "3"`.
 //!
 //! One QUIC connection per upstream with an HTTP/3 session on it, opened on first use and again
-//! after it closes; every query is its own request (`POST application/dns-message`, ID 0), so
-//! they run side by side.
+//! after it closes; every query is its own request (`POST application/dns-message`, or `GET`
+//! with `?dns=` for `doh_method = "get"`, ID 0), so they run side by side.
 //!
 //! REQ: UPS-002 (ADR-213) — a request that finds the connection it reused gone (closed or reset
 //! by the server, timed out) or closing (GOAWAY) is sent once more on a new connection, within
@@ -19,6 +19,7 @@ use quinn::crypto::rustls::QuicClientConfig;
 use rustls::pki_types::ServerName;
 use tokio::sync::Mutex;
 
+use crate::doh::{StatusLog, b64url};
 use crate::doq::{Endpoints, Resolve};
 use crate::upstream::ExchangeError;
 
@@ -33,8 +34,12 @@ pub(crate) struct Doh3 {
     name: String,
     uri: String,
     headers: Vec<(http::HeaderName, http::HeaderValue)>,
+    /// REQ: UPS-011 — GET with `?dns=` instead of POST.
+    get: bool,
     endpoints: Endpoints,
     session: Mutex<Option<(quinn::Connection, Sender)>>,
+    /// `None`: a status isn't logged.
+    status_log: Option<StatusLog>,
 }
 
 impl std::fmt::Debug for Doh3 {
@@ -114,9 +119,23 @@ impl Doh3 {
             name: name.to_str().into_owned(),
             uri: format!("https://{authority}{path}"),
             headers,
+            get: false,
             endpoints: Endpoints::default(),
             session: Mutex::new(None),
+            status_log: None,
         })
+    }
+
+    /// REQ: UPS-011 — sends queries as GET (`doh_method = "get"`).
+    pub(crate) fn with_get(mut self, get: bool) -> Self {
+        self.get = get;
+        self
+    }
+
+    /// The upstream's name, for [`StatusLog`]; `None` logs no status.
+    pub(crate) fn logged_as(mut self, upstream: Option<&str>) -> Self {
+        self.status_log = upstream.map(StatusLog::new);
+        self
     }
 
     /// REQ: API-002, UPS-011 (ADR-261) — the address as a log line or a `Debug` print says it: the
@@ -191,21 +210,43 @@ impl Doh3 {
     /// One request on `send`'s connection. The body is copied here, per attempt, so a query that
     /// isn't retried makes one copy, as before the retry existed.
     async fn request(&self, mut send: Sender, query: &[u8]) -> Result<Vec<u8>, Failed> {
-        let mut req = http::Request::post(&self.uri)
-            .header(http::header::CONTENT_TYPE, DNS_MESSAGE)
-            .header(http::header::ACCEPT, DNS_MESSAGE);
+        let mut req = if self.get {
+            // RFC 8484 §4.1: base64url without padding, in `dns=`.
+            let sep = if self.uri.contains('?') { '&' } else { '?' };
+            http::Request::get(format!("{}{sep}dns={}", self.uri, b64url(query)))
+        } else {
+            http::Request::post(&self.uri).header(http::header::CONTENT_TYPE, DNS_MESSAGE)
+        }
+        .header(http::header::ACCEPT, DNS_MESSAGE);
         for (k, v) in &self.headers {
             req = req.header(k, v);
         }
-        let req = req.body(()).map_err(|e| Failed::Other(io(&e)))?;
+        let mut req = req.body(()).map_err(|e| Failed::Other(io(&e)))?;
+        // REQ: UPS-002 — a POST says its body's length (RFC 9110 §8.6; some servers answer 400
+        // without it, and `h3` doesn't add it). Set after the configured headers, replacing
+        // them: a configured value can't be sent beside this one, or be wrong. A GET has no
+        // body, so it has none.
+        if self.get {
+            req.headers_mut().remove(http::header::CONTENT_LENGTH);
+        } else {
+            req.headers_mut().insert(
+                http::header::CONTENT_LENGTH,
+                http::HeaderValue::from(query.len()),
+            );
+        }
         let mut stream = send.send_request(req).await.map_err(|e| failed(&e))?;
-        stream
-            .send_data(Bytes::copy_from_slice(query))
-            .await
-            .map_err(|e| failed(&e))?;
+        if !self.get {
+            stream
+                .send_data(Bytes::copy_from_slice(query))
+                .await
+                .map_err(|e| failed(&e))?;
+        }
         stream.finish().await.map_err(|e| failed(&e))?;
         let resp = stream.recv_response().await.map_err(|e| failed(&e))?;
         if resp.status() != http::StatusCode::OK {
+            if let Some(log) = &self.status_log {
+                log.not_ok(resp.status());
+            }
             return Err(Failed::Other(ExchangeError::BadResponse));
         }
         let mut out = Vec::new();

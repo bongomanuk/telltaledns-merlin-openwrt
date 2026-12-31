@@ -773,3 +773,129 @@ fn dns_011_a_one_label_soa_owner_is_no_hint() {
         "two labels"
     );
 }
+
+/// REQ: DNS-011 (ADR-330) — a name without an SOA is a delegation without a DS only by the
+/// parent's secure record at the name, in a NOERROR answer with no records.
+#[test]
+fn dns_011_cut_without_ds_needs_the_parents_record_at_the_name() {
+    use RecordType::{DS, NSEC};
+    let apex = "www.org.";
+    let nsec = |types: &[RecordType], proof: Proof| {
+        let data = hickory_net::proto::dnssec::rdata::NSEC::new(name("x.org."), types.to_vec());
+        let mut r = Record::from_rdata(name(apex), 300, RData::DNSSEC(DNSSECRData::NSEC(data)));
+        r.proof = proof;
+        r
+    };
+    let takes = |authorities: Vec<Record>| proves_cut_without_ds(&nodata(authorities), &name(apex));
+    let cut: &[RecordType] = &[NS, RRSIG, NSEC];
+    let at_cut = vec![soa("org.", Proof::Secure), nsec(cut, Proof::Secure)];
+    assert!(takes(at_cut.clone()), "NSEC");
+    assert!(takes(vec![matching("org.", apex, &[NS])]), "NSEC3");
+
+    for (what, records) in [
+        ("nothing", vec![]),
+        ("the SOA alone", vec![soa("org.", Proof::Secure)]),
+        ("no NS", vec![nsec(&[A, RRSIG, NSEC], Proof::Secure)]),
+        ("SOA set", vec![nsec(&[NS, SOA, RRSIG], Proof::Secure)]),
+        ("DS set", vec![nsec(&[NS, DS, RRSIG], Proof::Secure)]),
+        (
+            "NSEC3 without NS",
+            vec![matching("org.", apex, &[A, RRSIG])],
+        ),
+        ("NSEC3 with DS", vec![matching("org.", apex, &[NS, DS])]),
+        ("an insecure record", vec![nsec(cut, Proof::Insecure)]),
+        ("a bogus record", vec![nsec(cut, Proof::Bogus)]),
+        ("an unproven record", vec![nsec(cut, Proof::Indeterminate)]),
+        (
+            "an unsigned SOA beside it",
+            vec![soa("org.", Proof::Insecure), nsec(cut, Proof::Secure)],
+        ),
+        (
+            "an Opt-Out span",
+            vec![
+                soa("org.", Proof::Secure),
+                matching("org.", "org.", APEX),
+                span("org.", apex),
+            ],
+        ),
+        (
+            "an unsigned top-level domain",
+            vec![soa("org.", Proof::Insecure)],
+        ),
+    ] {
+        assert!(!takes(records), "{what}");
+    }
+    // The Opt-Out span and the unsigned top-level domain do count for a name that showed an SOA.
+    let opt_out = vec![matching("org.", "org.", APEX), span("org.", apex)];
+    assert_eq!(proves(opt_out, apex), Some(false));
+    let mut tld = nodata(vec![soa("org.", Proof::Insecure)]);
+    assert_eq!(
+        ds_denial_verdict(DsAnswer::Response(&tld), &name(apex)),
+        Some(false)
+    );
+    assert!(!proves_cut_without_ds(&tld, &name(apex)));
+
+    tld = nodata(at_cut.clone());
+    tld.metadata.response_code = ResponseCode::NXDomain;
+    assert!(!proves_cut_without_ds(&tld, &name(apex)), "NXDOMAIN");
+    let mut answered = nodata(at_cut);
+    answered.answers = vec![soa(apex, Proof::Secure)];
+    assert!(!proves_cut_without_ds(&answered, &name(apex)), "an answer");
+}
+
+/// REQ: DNS-011, NFR-004 (ADR-330) — which SOA answers are a signed zone's, so that no DS is
+/// asked: a signature at the name, or a signed SOA from above in an answer with no record of the
+/// name. An unsigned CNAME at the name isn't, whatever signs what it points to.
+#[test]
+fn dns_011_an_soa_answer_is_told_from_a_signed_name() {
+    use RecordType::{CNAME, SOA};
+    let apex = "www.org.";
+    let rrsig = |owner: &str, covered: RecordType| {
+        let input = hickory_net::proto::dnssec::rdata::SigInput {
+            type_covered: covered,
+            algorithm: hickory_net::proto::dnssec::Algorithm::ED25519,
+            num_labels: 2,
+            original_ttl: 300,
+            sig_expiration: 0.into(),
+            sig_inception: 0.into(),
+            key_tag: 1,
+            signer_name: name("org."),
+        };
+        let sig = hickory_net::proto::dnssec::rdata::RRSIG::from_sig(input, vec![0; 64]);
+        Record::from_rdata(name(owner), 300, RData::DNSSEC(DNSSECRData::RRSIG(sig)))
+    };
+    let cname = || {
+        let target = hickory_net::proto::rr::rdata::CNAME(name("t.org."));
+        Record::from_rdata(name(apex), 300, RData::CNAME(target))
+    };
+    let unsigned = |owner: &str| soa(owner, Proof::Indeterminate);
+    let shows = |answers: Vec<Record>, authorities: Vec<Record>| {
+        let mut m = nodata(authorities);
+        m.answers = answers;
+        soa_answer_shows(&m, &name(apex))
+    };
+    assert_eq!(shows(vec![unsigned(apex)], vec![]), SoaShows::Apex);
+    // A signed zone: its NODATA or NXDOMAIN, or a signed CNAME at the name.
+    let signed_soa = vec![unsigned("org."), rrsig("org.", SOA)];
+    assert_eq!(shows(vec![], signed_soa.clone()), SoaShows::SignedName);
+    let signed_cname = vec![cname(), rrsig(apex, CNAME)];
+    assert_eq!(shows(signed_cname, vec![]), SoaShows::SignedName);
+    // No signature of the name's: asked about.
+    for (what, answers, authorities) in [
+        ("nothing", vec![], vec![]),
+        ("the parent's unsigned SOA", vec![], vec![unsigned("org.")]),
+        ("an unsigned CNAME", vec![cname()], vec![]),
+        (
+            "an unsigned CNAME to a signed name",
+            vec![cname(), rrsig("t.org.", CNAME)],
+            signed_soa,
+        ),
+        (
+            "another zone's signed SOA",
+            vec![],
+            vec![unsigned("net."), rrsig("net.", SOA)],
+        ),
+    ] {
+        assert_eq!(shows(answers, authorities), SoaShows::NoApex, "{what}");
+    }
+}

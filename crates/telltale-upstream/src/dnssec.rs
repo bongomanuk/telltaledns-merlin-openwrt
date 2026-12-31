@@ -2464,7 +2464,9 @@ impl Validator {
     /// ([`ds_denial_verdict`]: its NSEC or NSEC3 at the name, or an NSEC3 Opt-Out span below
     /// a closest encloser that isn't a delegation), is unsigned, and so is everything below
     /// it. Whether a name is an apex (it has its own SOA) comes from an ordinary query, only
-    /// to skip names that aren't: the DS denial is what's trusted. Anything that can't be
+    /// to choose what its DS answer may prove: the DS denial is what's trusted. A name that
+    /// shows no SOA counts only through the parent's NSEC or NSEC3 at the name itself (ADR-330,
+    /// [`proves_cut_without_ds`]), asked unless the SOA answer is signed. Anything that can't be
     /// proven: `false`.
     ///
     /// REQ: NFR-004 (review 03-05) — bounded by `deadline` (what is left of the validation's
@@ -2605,9 +2607,27 @@ impl Validator {
             if step.is_zero() {
                 return false;
             }
-            if !is_apex(&plain, &apex, step).await {
-                tracing::debug!(%zone, "DNSSEC: unsigned-zone proof: not an apex");
-                continue;
+            let shows = soa_shows(&plain, &apex, step).await;
+            if shows != SoaShows::Apex {
+                tracing::debug!(%zone, ?shows, "DNSSEC: unsigned-zone proof: not an apex");
+            }
+            match shows {
+                SoaShows::Apex => {}
+                // A name of a signed zone: nothing more is asked about it.
+                SoaShows::SignedName => continue,
+                // REQ: DNS-011 (ADR-330; GitHub issue #265) — a delegation whose servers serve no
+                // zone of that name shows no SOA there. The parent's signed denial of its DS says
+                // it is unsigned whatever those servers answer; nothing less is taken here.
+                SoaShows::NoApex => {
+                    let step = budget.min(left(deadline));
+                    if let Some(ttl) = cut_without_ds(handle, &apex, step).await {
+                        tracing::debug!(%zone, "DNSSEC: unsigned-zone proof: a delegation without a DS");
+                        let ttl = ds_kept_for(handle, &apex, ttl);
+                        self.remember_insecure(Arc::as_ptr(group) as usize, zone, ttl);
+                        return true;
+                    }
+                    continue;
+                }
             }
             let ds = ds_signed(handle, &apex, budget.min(left(deadline))).await;
             tracing::debug!(%zone, ?ds, "DNSSEC: unsigned-zone proof: DS");
@@ -3070,20 +3090,53 @@ fn is_denial(r: &Record) -> bool {
         || rrsig_covers(r, RecordType::NSEC3)
 }
 
-/// `apex` has its own SOA (an unvalidated query).
-async fn is_apex(plain: &GroupHandle, apex: &Name, budget: Duration) -> bool {
+/// What the unvalidated answer to the SOA question at a name shows the unsigned-zone proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SoaShows {
+    /// The name has its own SOA.
+    Apex,
+    /// No SOA, and the answer is signed: a name of a signed zone.
+    SignedName,
+    /// Neither, or no answer at all.
+    NoApex,
+}
+
+/// What `apex`'s SOA question (an unvalidated query) shows.
+async fn soa_shows(plain: &GroupHandle, apex: &Name, budget: Duration) -> SoaShows {
     let mut s = plain.send(request(apex, RecordType::SOA));
     match tokio::time::timeout(budget, s.next()).await {
         Ok(Some(Ok(r))) => {
             tracing::debug!(%apex, answers = ?r.answers.iter().map(|a| (a.name.to_ascii(), a.record_type())).collect::<Vec<_>>(), rcode = ?r.metadata.response_code, "DNSSEC: unsigned-zone proof: SOA response");
-            r.answers
-                .iter()
-                .any(|a| a.record_type() == RecordType::SOA && a.name == *apex)
+            soa_answer_shows(&r, apex)
         }
         other => {
             tracing::debug!(%apex, ?other, "DNSSEC: unsigned-zone proof: no SOA answer");
-            false
+            SoaShows::NoApex
         }
+    }
+}
+
+/// REQ: DNS-011, NFR-004 (ADR-330) — reads signatures' presence only, nothing is verified:
+/// [`SoaShows::SignedName`] spares a DS question and never makes anything insecure. Signed is a
+/// signature owned by `apex` in the answer section; or, with no record of `apex` there, a
+/// signed SOA of a zone above it in the authority section (a signed NODATA or NXDOMAIN). A
+/// CNAME at `apex` without a signature isn't, whatever signs its target.
+fn soa_answer_shows(r: &Message, apex: &Name) -> SoaShows {
+    let at_apex = || r.answers.iter().filter(|a| a.name == *apex);
+    if at_apex().any(|a| a.record_type() == RecordType::SOA) {
+        return SoaShows::Apex;
+    }
+    let signed = if at_apex().next().is_some() {
+        at_apex().any(|a| a.record_type() == RecordType::RRSIG)
+    } else {
+        r.authorities
+            .iter()
+            .any(|a| a.name != *apex && a.name.zone_of(apex) && rrsig_covers(a, RecordType::SOA))
+    };
+    if signed {
+        SoaShows::SignedName
+    } else {
+        SoaShows::NoApex
     }
 }
 
@@ -3118,6 +3171,33 @@ async fn ds_signed(
             None
         }
     }
+}
+
+/// REQ: DNS-011 (ADR-330) — for a name that shows no SOA and no signature: how long the
+/// parent's proof that it is a delegation without a DS holds, when the DS answer carries that
+/// proof ([`proves_cut_without_ds`]); `None` for everything else.
+async fn cut_without_ds(
+    handle: &DnssecDnsHandle<GroupHandle>,
+    apex: &Name,
+    budget: Duration,
+) -> Option<Duration> {
+    let mut s = handle.send(request(apex, RecordType::DS));
+    let Ok(Some(Ok(r))) = tokio::time::timeout(budget, s.next()).await else {
+        return None;
+    };
+    proves_cut_without_ds(&r, apex).then(|| proof_ttl(&r))
+}
+
+/// REQ: DNS-011 (ADR-330) — the DS answer is a secure NODATA whose NSEC or NSEC3 *at `apex`* lists
+/// NS and neither SOA nor DS ([`denies_ds_at_cut`]; RFC 4035 §5.2, RFC 5155 §8.9, RFC 6840 §4.4).
+/// Stricter than [`ds_denial_verdict`], which is for a name that showed an SOA: an Opt-Out span
+/// says nothing about whether `apex` exists, and an unsigned top-level domain is left to the
+/// library, so neither counts.
+fn proves_cut_without_ds(r: &Message, apex: &Name) -> bool {
+    r.metadata.response_code == ResponseCode::NoError
+        && r.answers.is_empty()
+        && verdict(r) == Verdict::Secure
+        && denies_ds_at_cut(&r.authorities, apex)
 }
 
 /// REQ: DNS-011 (ADR-217, ADR-184) — `ttl`, how long a DS denial for `apex` holds as the validation

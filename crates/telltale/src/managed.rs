@@ -1595,7 +1595,10 @@ pub(crate) fn effective_checked(file: &Config, override_base: bool) -> (Config, 
     left.extend(unused_saved_proxy(file, &stored));
     warn_left_out(file, &left);
     match merge_with(file, &stored, override_base) {
-        Ok(c) => (c, None),
+        Ok(c) => {
+            warn_stored_addresses(&c, &stored);
+            (c, None)
+        }
         Err(errs) => {
             crate::server::log_config_errors("config made in the UI/API: ", &errs);
             error!(
@@ -1603,6 +1606,18 @@ pub(crate) fn effective_checked(file: &Config, override_base: bool) -> (Config, 
                 fallback_line_with(file, &stored, &errs, override_base)
             );
             (file.clone(), Some(Refused::of(&errs)))
+        }
+    }
+}
+
+/// REQ: FLT-006 (ADR-329) — what the addresses of the devices stored through the API are warned
+/// about (they load as they are). The config files' own are said when the files are loaded.
+fn warn_stored_addresses(merged: &Config, stored: &Entries) {
+    for (i, _, w) in telltale_config::devices_csv::address_warnings(&merged.client) {
+        if let Some(c) = merged.client.get(i)
+            && stored.clients.iter().any(|(n, _)| n == c.name.as_str())
+        {
+            warn!("config made in the UI/API: device `{}`: {w}", c.name);
         }
     }
 }

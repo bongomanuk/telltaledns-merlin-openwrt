@@ -219,6 +219,7 @@ The same through the API, for scripts and agents:
 ```sh
 curl -X PUT 'https://dns.example.com/api/v1/clients/Living%20room%20TV?dryRun=true' \
   -H "authorization: Bearer $TOKEN" -H "content-type: application/json" \
-  -d '{"match": ["192.168.1.42"], "groups": ["default"]}'   # what would change; nothing is saved
+  -d '{"match": ["192.168.1.42"]}'   # what would change; nothing is saved
 ```
+With no `groups` the device keeps its network's group (else `default`). The body replaces the device, so send the groups and `kind` you want it to keep.
 Without `dryRun` the change is saved, applied, and audited. `GET /api/v1/clients` returns the config version as `ETag`; send it back as `If-Match` to refuse the write if someone changed the config meanwhile (412). An `Idempotency-Key` header makes retries safe: the same key replays the first answer for 24 hours, and a retry sent while the first request is still running gets 409 with `Retry-After` (retry after it for the first answer) instead of making the change twice. A key belongs to whoever sent it: a person's sessions and API tokens share theirs, and an agent token has its own. At most 32 changes run at once; one more gets 503 with `Retry-After`. To rename, send the new `name` in the body; `DELETE /api/v1/clients/{name}` forgets a device.

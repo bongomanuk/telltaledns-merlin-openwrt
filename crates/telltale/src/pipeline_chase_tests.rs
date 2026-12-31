@@ -29,7 +29,7 @@ use super::{Handler, Pipeline, Policy, ScheduleNow, Settings};
 
 /// What a scripted upstream answers for a name.
 #[derive(Clone)]
-enum Reply {
+pub(super) enum Reply {
     /// NOERROR with these addresses.
     A(Vec<Ipv4Addr>),
     /// NOERROR with `n` addresses, 10.0.0.1 up.
@@ -53,7 +53,7 @@ enum Reply {
 }
 
 /// What an upstream was asked: the name (lower case, no final dot) and the type.
-type Asked = Arc<Mutex<Vec<(String, u16)>>>;
+pub(super) type Asked = Arc<Mutex<Vec<(String, u16)>>>;
 
 fn asked_of(a: &Asked) -> Vec<(String, u16)> {
     a.lock().unwrap().clone()
@@ -63,7 +63,7 @@ fn asked_of(a: &Asked) -> Vec<(String, u16)> {
 type Flags = Arc<Mutex<Vec<(bool, bool)>>>;
 
 /// A scripted upstream on loopback. A name that is not in the script is NXDOMAIN.
-async fn upstream(script: Vec<(&'static str, Reply)>) -> (SocketAddr, Asked) {
+pub(super) async fn upstream(script: Vec<(&'static str, Reply)>) -> (SocketAddr, Asked) {
     let (addr, asked, _) = upstream_flags(script).await;
     (addr, asked)
 }
@@ -131,7 +131,7 @@ async fn upstream_flags(script: Vec<(&'static str, Reply)>) -> (SocketAddr, Aske
 }
 
 /// A node: the pipeline and the configuration it was made from.
-struct Node {
+pub(super) struct Node {
     p: Arc<Pipeline>,
     cfg: telltale_config::Config,
     /// The one consumer of the pipeline's query log rows (a second would not see the rings the
@@ -142,7 +142,7 @@ struct Node {
 
 /// A node over a default upstream at `default` and, when given, an upstream group `vpn` at `vpn`
 /// that routes `corp.example`, with `extra` added to the configuration.
-fn node(default: Option<SocketAddr>, vpn: Option<SocketAddr>, extra: &str) -> Node {
+pub(super) fn node(default: Option<SocketAddr>, vpn: Option<SocketAddr>, extra: &str) -> Node {
     node_in(default, vpn, extra, telltale_policy::cluster_names())
 }
 
@@ -210,14 +210,14 @@ fn query(name: &str, qtype: u16, edns: bool) -> Vec<u8> {
 
 /// What one client query got: the answer (empty: none), whether it came at once, and the query
 /// log's rows (the event and the name it names).
-struct Got {
-    answer: Vec<u8>,
+pub(super) struct Got {
+    pub(super) answer: Vec<u8>,
     at_once: bool,
     rows: Vec<(QueryEvent, String)>,
 }
 
 impl Got {
-    fn row(&self) -> &QueryEvent {
+    pub(super) fn row(&self) -> &QueryEvent {
         assert_eq!(self.rows.len(), 1, "one query, one row: {:?}", self.rows);
         &self.rows[0].0
     }
@@ -262,7 +262,7 @@ async fn ask_raw(n: &Node, transport: Transport, peer: &str, req: &[u8]) -> Got 
     }
 }
 
-async fn ask(n: &Node, name: &str, qtype: u16) -> Got {
+pub(super) async fn ask(n: &Node, name: &str, qtype: u16) -> Got {
     ask_with(n, "10.0.0.5", name, qtype, true).await
 }
 
@@ -290,9 +290,12 @@ fn owners(msg: &[u8]) -> Vec<String> {
         .collect()
 }
 
-fn contains(msg: &[u8], needle: &[u8]) -> bool {
+pub(super) fn contains(msg: &[u8], needle: &[u8]) -> bool {
     msg.windows(needle.len()).any(|w| w == needle)
 }
+
+/// The `default` group with rebinding protection.
+const PROTECTED: &str = "[[group]]\nname = \"default\"\nrebinding_protection = true\n";
 
 const RECORD: &str =
     "[[record]]\nname = \"app.home.arpa\"\ntype = \"CNAME\"\nvalue = \"t.corp.example\"\n";
@@ -1253,4 +1256,36 @@ async fn dns_023_a_reload_keeps_the_last_names() {
             .rcode,
         rcode::NXDOMAIN
     );
+}
+
+/// REQ: FLT-015 (T7.20) — a forwarded answer with a private address for a public name is refused
+/// on the miss that fetches it and on the cache hit after it; a route for another domain changes
+/// nothing.
+#[tokio::test]
+async fn flt_015_a_forwarded_miss_is_refused() {
+    let private = Ipv4Addr::new(10, 0, 0, 123);
+    let (d, asked) = upstream(vec![("www.public.example", Reply::A(vec![private]))]).await;
+    let (v, _) = upstream(vec![]).await;
+    let n = node(Some(d), Some(v), PROTECTED);
+    for miss in [true, false] {
+        let r = ask(&n, "www.public.example", rtype::A).await;
+        assert!(!contains(&r.answer, &private.octets()), "miss: {miss}");
+        assert_eq!(r.row().status, Status::Blocked, "miss: {miss}");
+        assert_eq!(r.at_once, !miss);
+    }
+    assert_eq!(asked_of(&asked).len(), 1);
+}
+
+/// REQ: FLT-015 (ADR-328) — a name under a `[[route]]`'s domain (conditional forwarding) may
+/// answer private addresses, fetched and from the cache.
+#[tokio::test]
+async fn flt_015_a_routed_domain_is_exempt() {
+    let private = Ipv4Addr::new(10, 0, 0, 123);
+    let (d, _) = upstream(vec![]).await;
+    let (v, _) = upstream(vec![("printer.corp.example", Reply::A(vec![private]))]).await;
+    let n = node(Some(d), Some(v), PROTECTED);
+    for miss in [true, false] {
+        let r = ask(&n, "printer.corp.example", rtype::A).await;
+        assert!(contains(&r.answer, &private.octets()), "miss: {miss}");
+    }
 }

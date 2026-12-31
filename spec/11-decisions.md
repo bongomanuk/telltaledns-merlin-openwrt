@@ -7465,3 +7465,83 @@ REQ: NFR-001, API-012.
 - *Supersedes in part ADR-322 (Accepted):* its number. ADR-322's text stays as it was.
 
 REQ: NFR-001, OPS-001.
+
+## ADR-328 — Rebinding protection: what it reads of an answer, which names are exempt, and Explain reports it (Accepted)
+
+**Status:** Accepted (GitHub issue #261).
+
+**Context:** FLT-015 refuses answers that give public names private addresses. Explain did not report it, and said "no rule applies" of a name a query for which is refused. FLT-015 names A and AAAA answers; the rules for exempt names and for the other records that carry addresses are set here.
+
+**Decision:**
+- **Exempt names are judged by the query.** A name is exempt when the *asked* name is under a `rebinding_allow` entry, or when a `[[route]]` forwards this query by a domain the name is under: the route's `match_group` and `match_qtype` count, the root (`.`) is not a domain, and a route without `match_suffix` names none. The names an answer passes through exempt nothing. A local CNAME's or a rewrite's target is looked up, so it is judged by its own name (ADR-293).
+- **`block_answer_ips` has no exemption**, as documented: neither `rebinding_allow` nor a route lifts it.
+- **What is an address of an answer:** A and AAAA records, and the `ipv4hint` and `ipv6hint` of HTTPS and SVCB records in the answer section. A refused hint refuses the whole answer, as a refused address does. The authority and additional sections are not read.
+- **Private** also covers the deprecated site-local range `fec0::/10`, and an IPv6 address that carries an IPv4 address is judged by that one: IPv4-mapped, IPv4-compatible (`::/96`, not `::` and `::1`), IPv4-translated (`::ffff:0:0:0/96`, RFC 2765), NAT64's well-known prefix (`64:ff9b::/96`, RFC 6052) and 6to4 (`2002::/16`). Under the group's own `dns64_prefix` it is refused if the address itself or the one it carries is private.
+- **`block_answer_ips` matches the carried IPv4 address too,** in all those forms and under the group's `dns64_prefix`.
+- **DNS64 (DNS-016)** synthesizes nothing from an A answer the client's group would be refused: the AAAA query keeps its own answer (no records).
+- **A block answer that doesn't fit** the reply (very many `block_ips`) is never sent in part (the owner, 2026-12-30): over UDP the reply is truncated (TC, no records), so the client asks again over TCP and gets the configured block answer; over a stream, whose buffer holds the largest DNS message, an answer that still doesn't fit becomes SERVFAIL. Either way the query stays blocked, whatever decided the block, and an answer that is to be replaced is never sent. One function builds every block reply. A rewrite's or safe search's reply stays truncated when its target's is.
+- **Explain (FLT-013)** reports, for an address query that is looked up, what the filter does (`answerFilter`): refused (with the address, and then without the answer records), passes, unknown without a fresh cached answer of the client's upstream group, paused, or not checked; and whether the name is exempt, by `rebinding_allow` or by a route, and by which domain.
+
+The exemption is worked out only when an answer holds a private address, with the router's own selection, without allocating; an answer without one costs no more than before apart from reading HTTPS and SVCB parameters.
+
+**Alternatives:**
+- *Work out the route exemption once per group when the configuration is read:* cheaper by one route selection per answer with a private address, but it can't follow the groups a device is in besides its primary one, or the query type, as routing does.
+- *Strip refused hints and keep the HTTPS record:* needs the record rewritten on the query path; refusing matches what A and AAAA do.
+- *Answer a DNS64 AAAA query with the block answer and log it as blocked:* more visible, and a larger change in what such a client gets; the A query is blocked and logged.
+- *SERVFAIL over UDP too, for a block answer that doesn't fit:* simpler, but a client would never get the configured block answer.
+- *Count multicast and `240.0.0.0/4` as private:* not addresses of one's own network; `block_answer_ips` refuses them where wanted.
+- *Count `64:ff9b:1::/48` (RFC 8215), or a NAT64 prefix TelltaleDNS is not told of:* where the IPv4 address sits in them depends on the network; `block_answer_ips` can refuse the range.
+
+**Consequences:** the rules above are the protection; a name of one's own that they don't exempt is refused until the name that is looked up, or its domain, is in `rebinding_allow`: the name a device asks for (a public alias included), or, for a local CNAME or a rewrite to a name, the target. That is what to check after an upgrade if a service stops resolving (the query log shows the block with `answer_ip`, and Explain says whether the name is exempt). A route that sends everything to a resolver on the LAN exempts nothing by itself: list the local domains in `rebinding_allow`, or turn the protection off for the group. Explain's answer gains the `answerFilter` field.
+
+REQ: FLT-015, FLT-013, DNS-016.
+
+## ADR-329 — A written device keeps no group it wasn't given and names the network it means (Accepted)
+
+**Context:** FLT-005, FLT-006, API-010, API-014, API-018, ADR-040, ADR-050, ADR-191, ADR-324. Two things about how a `[[client]]` entry written through the web UI, the API or a settings file was stored:
+- A device saved with no group got `["default"]`, which overrides its network's group. ADR-050 and the user docs say that naming a device keeps that group.
+- A network with bits set past its prefix (`192.168.1.5/24`) was taken as the whole network, with nothing said.
+
+**Decision:**
+1. **No group is stored as none,** by `PUT /api/v1/clients/{name}`, the settings file import, the CSV import (ADR-324, unchanged) and the web editors. The name dialog ticks nothing for a device being named; its "Add to group…" starts with the group that applies today, so that it adds. `["default"]`, asked for, is stored and means `default`. A settings file without `groups` and a stored entry with `["default"]` are no longer `unchanged` but `conflict`.
+2. **Stored entries are not rewritten.** A `["default"]` stored by an earlier release can't be told from a choice, so it stays until someone saves the device with no group. The user docs say so and how.
+3. **A change replaces the device,** as before: `PUT` without `groups` removes the groups it had. The OpenAPI document says so.
+4. **A new write names the network it means.** A key with bits set past its prefix is refused (`422`; `refused` in an import), naming the network and the one address. An IPv4 network in IPv6 form, which matches no query, is refused too, as the CSV refuses it.
+5. **The other writes compare addresses as the CSV import already does** (ADR-324). A refusal names the other device only in the fuller hint (ADR-191).
+6. **What exists loads.** A config file, a Git commit or stored state with an entry that a new write would not take loads and is identified as before, with a warning in the log. No validation that a start-up runs became stricter.
+
+**Alternatives:**
+- **Turn stored `["default"]` into no group at upgrade:** not taken; it would move devices that someone put in `default` on purpose, and can change what they are filtered by.
+- **Mask host bits on a write instead of refusing it:** not taken; `192.168.1.5/24` may mean the one host.
+- **Make the validator refuse them:** a node whose files or database hold one would not start after an upgrade, or would set aside everything made in the UI.
+- **Keep `default` for API callers, and have only the UI send none:** two meanings for an empty list.
+
+**Consequences:**
+- A device saved with no group moves to its network's group on that save. Where that group filters less or more than `default`, what the device is answered changes. A script that relied on `default` sends it.
+- A token restricted to a group must name that group, as before; a device with no group of its own is not one it can change.
+- A stored device with an entry that a new write would not take can't be saved again until the entry is fixed; it can be deleted, and it identifies as before until then.
+- While a cluster runs two releases, an earlier primary still stores `["default"]` (a primary plans every change), and the name dialog served by an earlier node still sends it.
+- Not changed: how queries are identified, `[[group]] networks`, and the other network lists.
+
+REQ: FLT-005, FLT-006, API-010, API-014, API-018.
+
+## ADR-330 — A delegation that shows no SOA of its own is unsigned when the parent's signed record at the name says so (Accepted)
+
+**Context:** DNS-011; GitHub issue #265. A signed parent delegates a name without a DS to servers that serve no zone of that name: they answer every question with a CNAME (the SOA question included), or with NODATA or NXDOMAIN and the parent's SOA. The validation library finds a zone cut by NS records only, so it expects the parent's signatures on those answers and calls them bogus. The unsigned-zone proof (ADR-098, ADR-184) looked for a DS denial only at names that showed an SOA of their own, so it never saw the parent's proof, and `validate` answered SERVFAIL (EDE 10, or 6). RFC 4035 §5.2 makes the parent's authenticated statement (NS, no DS) enough, whatever the child answers. The SOA question was never evidence, only a filter (ADR-098).
+
+**Decision:**
+1. In the walk of the unsigned-zone proof, a name whose SOA answer shows no SOA of its own is asked for its DS through the validating handle. It is proven unsigned only when that answer is NOERROR with an empty answer section, secure, and its NSEC owned by the name, or its NSEC3 matching the name's hash among the parent zone's (ADR-184), lists NS and neither SOA nor DS (RFC 4035 §5.2, RFC 5155 §8.9, RFC 6840 §4.4). The proof is remembered as any other (its TTL, at most 15 minutes).
+2. Nothing else counts for such a name: not an Opt-Out span that covers it (RFC 5155 §6: a span says nothing about which names exist), not the unsigned-top-level-domain case of ADR-184, not a denial that is unsigned, forged or shows no NS.
+3. No DS is asked when the SOA answer is a signed zone's: a signature owned by the name in the answer section, or, with no record of the name there, a signed SOA of a zone above it in the authority section. Only the signature's presence is read: it saves a question and can't make anything insecure. An unsigned CNAME at the name is not such an answer, whatever signs its target.
+
+**Cost:** nothing on cache hits, secure answers, or any answer that isn't bogus, timed out or an insecure denial. In a walk, at most one DS question for each name without an SOA and without a signature (the walk has at most 6), kept by the question cache (ADR-217) and counted in the validation's 2,000 (ADR-325). The question counts of every shape in the offline budget tables are unchanged.
+
+**Alternatives considered:**
+- *Ask the DS at every name without an SOA, signed or not (rule 3 left out):* one to four more questions on the CNAME chains of the budget tables, and with a member that loses a `DNSKEY` reply the extra question used up the time the retry at another member (ADR-201) needs, so an answer that was secure before stayed bogus.
+- *Ask the DS before the SOA, at every name:* also answers one narrow case, a name asked directly through a forwarder whose delegated servers give no reply to anything but address questions. It asks more questions on every walk and changes which failure cases leave time for the retry; two of the prefetch's failure tests (same verdict with the plan on and off) no longer hold. Not taken.
+- *Accept an Opt-Out span for a name without an SOA:* RFC 5155 §8.6 allows it for a delegation, but without the SOA filter any name inside a span, existing or not, would count as an unsigned zone. A separate decision.
+- *Patch the validation library:* a fork to carry.
+
+**Consequences:** such names resolve as insecure (no AD), or as the NXDOMAIN their servers give. Still refused, with a negative trust anchor as the way out: under an NSEC3 Opt-Out parent with no record of the name; where the delegated servers answer nothing to NS and SOA questions and the validation runs out of time first; and where their SOA answer is signed (a signed copy of the parent zone). A name proven this way is remembered, and names below it aren't validated for up to 15 minutes (ADR-098's trade-off).
+
+REQ: DNS-011, NFR-004.

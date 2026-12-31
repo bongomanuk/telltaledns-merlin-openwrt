@@ -49,7 +49,7 @@ use telltale_config::{Config, FilterList, Upstream};
 use telltale_store::state::State;
 
 use super::{
-    Sources, WriteBase, kind_name, norm, plan_client_as, plan_managed, provenance, write_base,
+    Sources, WriteBase, kind_name, norm, plan_client, plan_managed, provenance, write_base,
 };
 use crate::managed::{Entries, Ovr, is_plugin_url};
 use crate::routers::pushed::hides_text_shown;
@@ -522,13 +522,16 @@ fn plain_cand<T: serde::Serialize>(
 
 fn client_cand(c: &telltale_config::ClientConfig) -> Cand {
     let name = c.name.to_string();
-    let groups = if c.groups.is_empty() {
-        vec!["default".to_owned()]
-    } else {
-        texts(&c.groups)
-    };
-    let mut matches = texts(&c.match_keys);
+    // REQ: ADR-050, ADR-329 — no group is no group, not `default`.
+    let groups = texts(&c.groups);
+    // REQ: FLT-006 (ADR-324) — addresses are compared as the CSV import compares them.
+    let mut matches: Vec<String> = c
+        .match_keys
+        .iter()
+        .map(|k| telltale_config::devices_csv::compared_text(k))
+        .collect();
     matches.sort();
+    matches.dedup();
     let kind = c.kind.map(|k| k.as_str().to_owned());
     Cand {
         kind: Kind::Client,
@@ -1061,11 +1064,11 @@ impl Run<'_> {
             groups: texts_of(&c.body["groups"]),
             kind: c.body["kind"].as_str().map(str::to_owned),
         };
-        self.plan_device(input, false)
+        self.plan_device(input)
     }
 
-    /// Plans one new device as [`Self::plan`] does; `keep_no_groups` as in [`plan_client_as`].
-    fn plan_device(&self, input: ClientInput, keep_no_groups: bool) -> Result<Planned, Problem> {
+    /// Plans one new device as [`Self::plan`] does.
+    fn plan_device(&self, input: ClientInput) -> Result<Planned, Problem> {
         let name = input.name.clone().unwrap_or_default();
         let w = ClientWrite {
             name,
@@ -1075,7 +1078,7 @@ impl Run<'_> {
             by: self.by.to_owned(),
             simulate: None,
         };
-        let plan = plan_client_as(self.src, &self.scratch, &w, keep_no_groups)?;
+        let plan = plan_client(self.src, &self.scratch, &w)?;
         let after = plan
             .after
             .ok_or_else(|| Problem::internal("the planner stored nothing for a new device"))?;
@@ -1086,7 +1089,7 @@ impl Run<'_> {
             "match": texts(&after.match_keys),
             "kind": after.kind.map(|k| k.as_str().to_owned()),
         });
-        // REQ: API-018 (ADR-324) — no `groups` line for a device that has none (ADR-050).
+        // REQ: API-018 (ADR-324, ADR-329) — no `groups` line for a device that has none (ADR-050).
         if let Some(o) = block.as_object_mut()
             && !after.groups.is_empty()
         {

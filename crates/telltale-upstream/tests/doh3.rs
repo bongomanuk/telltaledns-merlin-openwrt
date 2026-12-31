@@ -1,14 +1,15 @@
 //! UPS-002 (T7.8) — DoH over HTTP/3 upstreams (`h3://`) against TelltaleDNS's own HTTP/3
 //! listener with the test CA: answers, ID 0, custom paths, certificate checks; and (ADR-213),
 //! against a small local HTTP/3 server that closes connections on cue, a request that finds
-//! its reused connection gone is sent once more on a new one.
+//! its reused connection gone is sent once more on a new one. The small server also records
+//! each request, for the headers (`Content-Length`) and the method.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes};
@@ -79,6 +80,15 @@ async fn ups_002_doh3_upstream() {
         assert_eq!(summarize(&resp).unwrap().answers, 1);
     }
     assert_eq!(nonzero.load(Ordering::Relaxed), 0, "DoH queries carry ID 0");
+    // REQ: UPS-011 — and by GET, against the same listener.
+    let mut get = opts("dns.test");
+    get.doh_get = true;
+    let up = Upstream::build(5, "h3", ep.clone(), &get, &trusted).unwrap();
+    let resp = up
+        .exchange(&question(), Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(summarize(&resp).unwrap().answers, 1);
 
     // The wrong path is a 404: an error, not an answer.
     let wrong_path = Endpoint::parse(&format!("h3://{addr}/dns-query")).unwrap();
@@ -122,11 +132,45 @@ fn answer(req: &[u8]) -> Option<Vec<u8>> {
     Some(out[..len].to_vec())
 }
 
-/// What the closing server saw: handshakes completed, requests accepted.
+/// What the closing server saw: handshakes completed, requests accepted, and the requests it
+/// answered.
 #[derive(Debug, Default)]
 struct Seen {
     conns: AtomicU32,
     requests: AtomicU32,
+    answered: Mutex<Vec<Sent>>,
+}
+
+/// One request as the server got it.
+#[derive(Debug, Clone)]
+struct Sent {
+    method: http::Method,
+    query: Option<String>,
+    headers: http::HeaderMap,
+    body: Vec<u8>,
+}
+
+/// URL-safe base64 without padding (RFC 4648 §5), as `dns=` carries it.
+fn unb64url(s: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => panic!("not base64url: {s}"),
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((acc >> bits) & 0xff).unwrap());
+        }
+    }
+    out
 }
 
 /// What the small HTTP/3 server does to one request of each connection.
@@ -198,8 +242,9 @@ fn h3_server(on: u32, act: Act) -> (SocketAddr, Arc<Seen>, CertificateDer<'stati
                             }
                         }
                     }
+                    let counts = Arc::clone(&counts);
                     tokio::spawn(async move {
-                        let Ok((_, mut stream)) = resolver.resolve_request().await else {
+                        let Ok((req, mut stream)) = resolver.resolve_request().await else {
                             return;
                         };
                         let mut body = Vec::new();
@@ -211,7 +256,16 @@ fn h3_server(on: u32, act: Act) -> (SocketAddr, Arc<Seen>, CertificateDer<'stati
                                 chunk.advance(n);
                             }
                         }
-                        let Some(a) = answer(&body) else { return };
+                        let sent = Sent {
+                            method: req.method().clone(),
+                            query: req.uri().query().map(str::to_string),
+                            headers: req.headers().clone(),
+                            body,
+                        };
+                        let dns = sent.query.as_deref().and_then(|q| q.split("dns=").nth(1));
+                        let message = dns.map_or_else(|| sent.body.clone(), unb64url);
+                        counts.answered.lock().unwrap().push(sent);
+                        let Some(a) = answer(&message) else { return };
                         let resp = http::Response::builder()
                             .status(200)
                             .header("content-type", "application/dns-message")
@@ -230,11 +284,89 @@ fn h3_server(on: u32, act: Act) -> (SocketAddr, Arc<Seen>, CertificateDer<'stati
 }
 
 fn closing_upstream(addr: SocketAddr, der: CertificateDer<'static>) -> Upstream {
-    let ep = Endpoint::parse(&format!("h3://{addr}/dns-query")).unwrap();
+    upstream_with(addr, der, "/dns-query", &opts("dns.test"))
+}
+
+fn upstream_with(
+    addr: SocketAddr,
+    der: CertificateDer<'static>,
+    path: &str,
+    opts: &UpstreamOptions,
+) -> Upstream {
+    let ep = Endpoint::parse(&format!("h3://{addr}{path}")).unwrap();
     let trusted = TlsOptions {
         extra_roots: vec![der],
     };
-    Upstream::build(1, "h3", ep, &opts("dns.test"), &trusted).unwrap()
+    Upstream::build(1, "h3", ep, opts, &trusted).unwrap()
+}
+
+/// The one request the server got for one query sent with `options`.
+async fn request_with(path: &str, options: &UpstreamOptions) -> Sent {
+    let (addr, seen, der) = h3_server(u32::MAX, Act::Reset);
+    let up = upstream_with(addr, der, path, options);
+    let resp = up
+        .exchange(&question(), Duration::from_secs(2))
+        .await
+        .expect("answered");
+    assert_eq!(summarize(&resp).unwrap().answers, 1);
+    let answered = seen.answered.lock().unwrap();
+    assert_eq!(answered.len(), 1);
+    answered[0].clone()
+}
+
+fn values<'a>(sent: &'a Sent, name: &str) -> Vec<&'a str> {
+    sent.headers
+        .get_all(name)
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect()
+}
+
+/// REQ: UPS-002 (#264) — a POST over HTTP/3 carries one `Content-Length`, the body's length.
+#[tokio::test]
+async fn ups_002_doh3_a_post_says_its_length() {
+    let sent = request_with("/dns-query", &opts("dns.test")).await;
+    assert_eq!(sent.method, http::Method::POST);
+    assert_ne!(sent.body, [] as [u8; 0]);
+    assert_eq!(
+        values(&sent, "content-length"),
+        [sent.body.len().to_string()]
+    );
+}
+
+/// REQ: UPS-002 (#264) — a `content-length` in the upstream's `headers` (set by hand before the
+/// client sent one) isn't sent beside the real one, whatever it says; other headers are sent.
+#[tokio::test]
+async fn ups_002_doh3_a_configured_content_length_is_replaced() {
+    let mut options = opts("dns.test");
+    options.headers = vec![
+        ("Content-Length".into(), "1".into()),
+        ("content-length".into(), "4096".into()),
+        ("x-token".into(), "t".into()),
+    ];
+    let sent = request_with("/dns-query", &options).await;
+    assert_eq!(
+        values(&sent, "content-length"),
+        [sent.body.len().to_string()]
+    );
+    assert_eq!(values(&sent, "x-token"), ["t"]);
+}
+
+/// REQ: UPS-011 — `doh_method = "get"` over HTTP/3: the query in `dns=` (after the URL's own
+/// query), no body, and no length, a configured one included.
+#[tokio::test]
+async fn ups_011_doh3_get() {
+    let mut options = opts("dns.test");
+    options.doh_get = true;
+    options.headers = vec![("content-length".into(), "33".into())];
+    let sent = request_with("/dns-query?k=v", &options).await;
+    assert_eq!(sent.method, http::Method::GET);
+    let query = sent.query.as_deref().unwrap();
+    assert!(query.starts_with("k=v&dns="), "{query}");
+    assert!(!query.ends_with('='), "no padding: {query}");
+    assert_eq!(sent.body, [] as [u8; 0]);
+    assert_eq!(values(&sent, "content-length"), [] as [&str; 0]);
+    assert_eq!(values(&sent, "content-type"), [] as [&str; 0]);
 }
 
 /// REQ: UPS-002 (ADR-213) — a reused HTTP/3 connection the server closes when the request

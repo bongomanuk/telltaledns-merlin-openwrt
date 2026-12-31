@@ -2225,7 +2225,7 @@
       "type": "object",
       "properties": {
         "block_answer_ips": {
-          "description": "Answers inside these networks are blocked, whatever the name.",
+          "description": "Answers inside these networks are blocked, whatever the name. An IPv6 address that\ncarries an IPv4 one (mapped, NAT64, 6to4, the group's `dns64_prefix`) is matched by that\naddress too.",
           "type": "array",
           "items": {
             "description": "IP network, e.g. \"192.168.0.0/16\" or \"fd00::/8\" (a bare address means a single host).",
@@ -2347,7 +2347,7 @@
           "default": 0
         },
         "rebinding_allow": {
-          "description": "Domains allowed to answer with private addresses (your own domain, `plex.direct`).\nDomains with a `[[route]]` (conditional forwarding) always are.",
+          "description": "Domains allowed to answer with private addresses (your own domain, `plex.direct`). A\nname is exempt too when a `[[route]]` forwards the group's query for it by a domain in\nits `match_suffix` (not the root `.`).",
           "type": "array",
           "items": {
             "type": "string",

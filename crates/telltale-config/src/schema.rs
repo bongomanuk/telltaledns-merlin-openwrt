@@ -950,11 +950,14 @@ pub struct GroupConfig {
     /// link-local, or shared (CGNAT) ranges are blocked for names that aren't yours.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rebinding_protection: bool,
-    /// Domains allowed to answer with private addresses (your own domain, `plex.direct`).
-    /// Domains with a `[[route]]` (conditional forwarding) always are.
+    /// Domains allowed to answer with private addresses (your own domain, `plex.direct`). A
+    /// name is exempt too when a `[[route]]` forwards the group's query for it by a domain in
+    /// its `match_suffix` (not the root `.`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rebinding_allow: Vec<SafeString>,
-    /// Answers inside these networks are blocked, whatever the name.
+    /// Answers inside these networks are blocked, whatever the name. An IPv6 address that
+    /// carries an IPv4 one (mapped, NAT64, 6to4, the group's `dns64_prefix`) is matched by that
+    /// address too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub block_answer_ips: Vec<Cidr>,
     /// REQ: FLT-014 (T7.20) — rewrites: a domain answered with an address or another name.

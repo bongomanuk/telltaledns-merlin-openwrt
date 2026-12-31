@@ -67,6 +67,36 @@ fail() {
 # END failure-report
 trap 'fail "line $LINENO: \`$BASH_COMMAND\` failed"' ERR
 
+# BEGIN runner-resolver — REQ: OPS-004. Some GitHub-hosted runners run a resolver of their own,
+# `dns-resolver` on 127.0.0.100:53 (actions/runner-images#14925). The starter config listens on every
+# address, which nothing can do while another program holds port 53 on one of them, so that
+# resolver's unit is stopped for the run and started again after it. Only a process of that name in a
+# unit of that name is touched; anything else is left, and the install fails with the report above.
+# portwait-test.sh cuts this block out and runs it with fake tools.
+RUNNER_UNIT=""
+stop_runner_resolver() {
+  local pid unit
+  pid="$(timeout "$REPORT_TIMEOUT" ss -Hulpn 'sport = :53' 2>/dev/null \
+    | sed -n 's/.*(("dns-resolver",pid=\([0-9]*\),.*/\1/p' | head -n 1)" || true
+  [ -n "$pid" ] || return 0
+  unit="$(timeout "$REPORT_TIMEOUT" ps -o unit= -p "$pid" 2>/dev/null | tr -d ' ')" || true
+  case "$unit" in
+    *dns-resolver.service) ;;
+    *) echo "port 53: dns-resolver (pid $pid) is in ${unit:-no unit}: leaving it"; return 0 ;;
+  esac
+  echo "== stopping $unit, the runner's own resolver, for this run"
+  RUNNER_UNIT="$unit"
+  # ignore-dependencies: what needs the unit (the runner's agent) must not be stopped with it.
+  timeout 30 systemctl stop --job-mode=ignore-dependencies "$unit" || echo "warning: $unit didn't stop"
+}
+start_runner_resolver() {
+  [ -n "$RUNNER_UNIT" ] || return 0
+  echo "== starting $RUNNER_UNIT again"
+  timeout 30 systemctl start "$RUNNER_UNIT" || echo "warning: $RUNNER_UNIT didn't start again"
+  RUNNER_UNIT=""
+}
+# END runner-resolver
+
 command -v minisign >/dev/null || { apt-get update -qq && apt-get install -y -qq minisign dnsutils; }
 command -v dig >/dev/null || apt-get install -y -qq dnsutils
 
@@ -81,7 +111,17 @@ minisign -G -W -p "$WORK/test.pub" -s "$WORK/test.key" >/dev/null
 publish "$BIN"
 (cd "$REL" && exec python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1) &
 SERVER=$!
-trap 'kill $SERVER 2>/dev/null; rm -r "$WORK"' EXIT
+# A run that fails with the runner's resolver stopped still has the service on port 53 and the stub
+# off: uninstall first, so that the runner gets its port and its resolver back.
+at_exit() {
+  if [ -n "$RUNNER_UNIT" ]; then
+    timeout 60 sh "$HERE/install.sh" --uninstall --yes >/dev/null 2>&1 || true
+    start_runner_resolver
+  fi
+  kill $SERVER 2>/dev/null
+  rm -r "$WORK"
+}
+trap at_exit EXIT
 sleep 1
 
 export TELLTALE_RELEASE_URL=http://127.0.0.1:8765
@@ -93,6 +133,7 @@ export TELLTALE_RELEASE_PUBKEY
 echo "== port 53 before the install"
 held="$(port53_report)"
 echo "${held:-(nothing)}"
+stop_runner_resolver
 
 echo "== install"
 sh "$HERE/install.sh" --disable-resolved-stub
@@ -255,6 +296,8 @@ systemctl is-active --quiet telltale && fail "the service still runs"
 [ -e /etc/systemd/system/telltale.service ] && fail "the unit is still there"
 [ -e /usr/local/bin/telltale ] && fail "the binary is still there"
 [ -e /etc/systemd/resolved.conf.d/telltale.conf ] && fail "the resolved drop-in is still there"
+# The machine as it was before the install, its own resolver included, then: can it resolve?
+start_runner_resolver
 if [ "$was" != file ]; then
   [ "$(readlink /etc/resolv.conf)" = "$was" ] || fail "resolv.conf points at $(readlink /etc/resolv.conf), not $was"
 fi

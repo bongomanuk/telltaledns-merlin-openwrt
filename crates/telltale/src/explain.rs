@@ -61,6 +61,10 @@ pub(crate) struct Explanation {
     /// REQ: FLT-007, FLT-013 (ADR-291) — why `chain` is empty, or cut short.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) chain_note: Option<String>,
+    /// REQ: FLT-013, FLT-015 (ADR-328) — what the group's answer filter does with the answer.
+    /// `None`: the group filters no addresses, or no address answer is looked up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) answer_filter: Option<AnswerFilterInfo>,
     /// The routing view of the upstream group the query goes to: which cached entry is this
     /// client's (REQ: FLT-007, ADR-291). Not part of the explanation's text.
     #[serde(skip)]
@@ -74,6 +78,53 @@ pub(crate) struct Explanation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) deciding_rule: Option<QuickRuleRef>,
     pub(crate) notes: Vec<String>,
+}
+
+/// REQ: FLT-013, FLT-015 (ADR-328) — the answer filter (rebinding protection and
+/// `block_answer_ips`) for the name that is looked up.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct AnswerFilterInfo {
+    /// The group has `rebinding_protection`.
+    pub(crate) rebinding_protection: bool,
+    pub(crate) outcome: AnswerOutcome,
+    /// `rebinding_allow` or `route`, when the query is exempt from rebinding protection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) exempt_by: Option<&'static str>,
+    /// The domain that exempts it (absent where the query log's privacy level hides it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) exempt_domain: Option<String>,
+    /// The address of the cached answer that is refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) address: Option<String>,
+}
+
+/// REQ: FLT-015 (ADR-328) — what becomes of the answer's addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AnswerOutcome {
+    /// An address of the cached answer is refused: the answer is replaced by the block answer.
+    Refused,
+    /// No address is refused.
+    Passes,
+    /// There is no answer to read: the addresses are checked when it is looked up.
+    Unknown,
+    /// Blocking is paused for the group: nothing is checked.
+    Paused,
+    /// A name the answer points to blocks it first.
+    NotChecked,
+}
+
+impl AnswerOutcome {
+    /// The API's text for it.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Refused => "refused",
+            Self::Passes => "passes",
+            Self::Unknown => "unknown",
+            Self::Paused => "paused",
+            Self::NotChecked => "not_checked",
+        }
+    }
 }
 
 /// REQ: OBS-048 (ADR-308) — which step of the pipeline decided the filtering of the asked name.
@@ -187,6 +238,9 @@ pub(crate) enum HopOutcome {
 pub(crate) enum CachedAnswer {
     /// The wire answer this node has cached for the explained name and type.
     Wire(Vec<u8>),
+    /// REQ: FLT-015 (ADR-328) — a cached answer of another upstream group than this client's: the
+    /// names it points to are shown, but its addresses say nothing of what this client is given.
+    OtherView(Vec<u8>),
     /// Why there is none to read (said to the user in `chain_note`).
     Unavailable(String),
     /// Names are hidden at this query-log privacy level: none is read, and none is shown, here or
@@ -497,6 +551,7 @@ fn explain_steps(
         route: None,
         chain: Vec::new(),
         chain_note: None,
+        answer_filter: None,
         view: None,
         decided_by: None,
         deciding_rule: None,
@@ -560,18 +615,7 @@ fn explain_steps(
             e.summary = summary;
             // REQ: DNS-010, DNS-018 (ADR-293) — a local CNAME to a name that is not local data.
             if outcome == Outcome::Local {
-                let cx = ChainCx {
-                    policy,
-                    filter: st.filter,
-                    clients,
-                    ident,
-                    client: req.client,
-                    client_id: req.client_id,
-                    device: device.as_deref(),
-                    group,
-                    pause: st.pause,
-                    qtype: req.qtype,
-                };
+                let cx = chain_cx(policy, st, clients, ident, req, device.as_deref());
                 explain_chased(&mut e, st, &cx, &q, groups, source, cached);
             }
             return Ok(e);
@@ -637,11 +681,22 @@ fn explain_steps(
             e.notes
                 .push("quick rules decide before lists: the list matches below don't apply".into());
         }
-    } else if schedule_block(&mut e, st, clients, ident, group)
-        || list_rewrite_step(&mut e, st, &q, ident, req)
-        || decide(&mut e, winner, group, st.pause)
-    {
-        return Ok(e);
+    } else {
+        if schedule_block(&mut e, st, clients, ident, group) {
+            return Ok(e);
+        }
+        let mut rewritten_to = None;
+        if list_rewrite_step(&mut e, st, &q, ident, req, &mut rewritten_to) {
+            // REQ: FLT-015 (ADR-328) — a rewrite to a name: the answer filter meets the target's.
+            if let Some(target) = rewritten_to.filter(|_| looks_up_rewrite(q.qtype)) {
+                let cx = chain_cx(policy, st, clients, ident, req, device.as_deref());
+                target_answer_filter(&mut e, &cx, &st.dynamic.router, &target, false);
+            }
+            return Ok(e);
+        }
+        if decide(&mut e, winner, group, st.pause) {
+            return Ok(e);
+        }
     }
     // REQ: FLT-016 (T12.5) — no IPv6 addresses for the group: after blocking, before rewrites.
     if q.qtype == telltale_proto::rtype::AAAA && group.filter_aaaa {
@@ -653,7 +708,16 @@ fn explain_steps(
         return Ok(e);
     }
     // The group's rewrites and safe search come after the filter (blocks above win).
+    let rewritten = match group.rewrite_for(&q.qname) {
+        Some(RewriteTarget::Name(target)) => Some(target),
+        Some(RewriteTarget::Addr(_)) => None,
+        None => Pipeline::safe_search_target(&q, group),
+    };
     if rewrite_step(&mut e, &q, group) {
+        if let Some(target) = rewritten.filter(|_| looks_up_rewrite(q.qtype)) {
+            let cx = chain_cx(policy, st, clients, ident, req, device.as_deref());
+            target_answer_filter(&mut e, &cx, &st.dynamic.router, &target, false);
+        }
         return Ok(e);
     }
 
@@ -693,20 +757,25 @@ fn explain_steps(
     // REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — the names this node's cached answer
     // points to, each decided as the pipeline decides a CNAME target.
     if matches!(e.outcome, Outcome::Resolved | Outcome::Allowed) {
-        let cx = ChainCx {
-            policy,
-            filter: st.filter,
-            clients,
-            ident,
-            client: req.client,
-            client_id: req.client_id,
-            device: device.as_deref(),
-            group,
-            pause: st.pause,
-            qtype: req.qtype,
-        };
+        let cx = chain_cx(policy, st, clients, ident, req, device.as_deref());
         let answer = cached(e.view);
-        fill_chain(&mut e, &cx, answer, source);
+        // REQ: FLT-013, FLT-015 (ADR-328) — the addresses of this client's own cached answer.
+        let own = match &answer {
+            CachedAnswer::Wire(w) => Some(w.clone()),
+            _ => None,
+        };
+        let blocked_at = fill_chain(&mut e, &cx, answer, source);
+        if e.route.is_some() {
+            answer_filter_step(
+                &mut e,
+                &cx,
+                &st.dynamic.router,
+                &q,
+                own.as_deref(),
+                blocked_at,
+                false,
+            );
+        }
     }
     if st.filter.is_some() {
         e.notes.push(if e.chain.is_empty() {
@@ -732,6 +801,217 @@ struct ChainCx<'a> {
     qtype: u16,
 }
 
+/// The [`ChainCx`] of an explanation: its identity and its primary group.
+fn chain_cx<'a>(
+    policy: &'a crate::pipeline::Policy,
+    st: &State<'a>,
+    clients: &'a ClientTable,
+    ident: telltale_policy::Identity,
+    req: &Request<'a>,
+    device: Option<&'a str>,
+) -> ChainCx<'a> {
+    ChainCx {
+        policy,
+        filter: st.filter,
+        clients,
+        ident,
+        client: req.client,
+        client_id: req.client_id,
+        device,
+        group: clients.primary_group(ident),
+        pause: st.pause,
+        qtype: req.qtype,
+    }
+}
+
+/// The last `labels` labels of `name`, as text.
+fn parent_text(name: &NameBuf, labels: usize) -> String {
+    let skip = name.label_count().saturating_sub(labels);
+    let at: usize = name.labels().take(skip).map(|l| l.len() + 1).sum();
+    let mut parent = NameBuf::default();
+    match read_name(name.as_wire(), at, &mut parent) {
+        Ok(_) => parent.display().to_string(),
+        Err(_) => name.display().to_string(),
+    }
+}
+
+/// The first address of `wire`'s answer records that `filter` refuses: the address, why, and how
+/// many CNAME records come before it (REQ: FLT-015, ADR-328: what the pipeline's `cname_block`
+/// reads, in its order).
+fn refused_address(
+    wire: &[u8],
+    filter: &telltale_policy::AnswerFilter,
+    exempt: bool,
+) -> Result<Option<(IpAddr, &'static str, usize)>, telltale_proto::ParseError> {
+    let mut cnames = 0;
+    for r in records(wire)?.flatten() {
+        if r.section != Section::Answer {
+            continue;
+        }
+        let found = crate::pipeline::answers::find_address(wire, &r, |ip| {
+            filter.refuses(ip, || exempt).map(|why| (ip, why, cnames))
+        });
+        if found.is_some() {
+            return Ok(found);
+        }
+        if r.rtype == rtype::CNAME {
+            cnames += 1;
+        }
+    }
+    Ok(None)
+}
+
+/// REQ: FLT-013, FLT-015 (ADR-328) — what the answer filter of the client's group does with the
+/// answer to `asked`, the query that is looked up: whether it is exempt from rebinding
+/// protection and by what, and, with this node's cached answer in `answer`, which address is
+/// refused. `blocked_at` is the CNAME record that blocks the answer by name; `hidden` keeps the
+/// domain that exempts it unsaid. Only address queries have addresses to check.
+#[allow(clippy::too_many_lines)] // one report, its cases in order
+fn answer_filter_step(
+    e: &mut Explanation,
+    cx: &ChainCx<'_>,
+    router: &telltale_upstream::Router,
+    asked: &Query<'_>,
+    answer: Option<&[u8]>,
+    blocked_at: Option<usize>,
+    hidden: bool,
+) {
+    use crate::pipeline::answers::Exemption;
+    let group = cx.group;
+    let Some(filter) = &group.answers else {
+        return;
+    };
+    if !matches!(
+        asked.qtype,
+        rtype::A | rtype::AAAA | rtype::HTTPS | rtype::SVCB
+    ) {
+        return;
+    }
+    let groups = cx.clients.group_names(cx.ident);
+    let exemption = filter
+        .private
+        .then(|| crate::pipeline::answers::exemption(filter, router, asked, groups))
+        .flatten();
+    let (exempt_by, exempt_domain) = match exemption {
+        Some(Exemption::Allow(entry)) => ("rebinding_allow", entry.display().to_string()),
+        Some(Exemption::Route { labels }) => ("route", parent_text(&asked.qname, labels)),
+        None => ("", String::new()),
+    };
+    let exempt = exemption.is_some();
+    let what = if filter.private {
+        "rebinding protection"
+    } else {
+        "the group's block_answer_ips"
+    };
+    let mut info = AnswerFilterInfo {
+        rebinding_protection: filter.private,
+        outcome: AnswerOutcome::Unknown,
+        exempt_by: exempt.then_some(exempt_by),
+        exempt_domain: (exempt && !hidden).then(|| exempt_domain.clone()),
+        address: None,
+    };
+    if exempt {
+        let by = match (exempt_by, hidden) {
+            (_, true) => String::new(),
+            ("route", false) => format!(": a [[route]] for `{exempt_domain}` forwards it"),
+            _ => format!(" by rebinding_allow `{exempt_domain}`"),
+        };
+        e.summary = format!("{}; exempt from rebinding protection{by}", e.summary);
+    }
+    // With nothing but the protection, and exempt from it, no address can be refused.
+    let nothing_to_check = exempt && filter.deny.is_empty();
+    if cx.pause.is_paused(&group.name, unix_now) {
+        info.outcome = AnswerOutcome::Paused;
+        e.summary = format!(
+            "{}; the answer's addresses are not checked while blocking is paused for group {}",
+            e.summary, group.name
+        );
+    } else if let Some(Ok(found)) = answer.map(|w| refused_address(w, filter, exempt)) {
+        match found {
+            Some((_, _, cnames)) if blocked_at.is_some_and(|at| cnames > at) => {
+                info.outcome = AnswerOutcome::NotChecked;
+            }
+            // A blocked CNAME replaces the answer: nothing of it is left to pass.
+            None if blocked_at.is_some() => info.outcome = AnswerOutcome::NotChecked,
+            Some((ip, _, _)) => {
+                info.outcome = AnswerOutcome::Refused;
+                info.address = Some(ip.to_string());
+                let denied = filter.denies(ip);
+                let by = if denied {
+                    "the group's block_answer_ips"
+                } else {
+                    "rebinding protection"
+                };
+                let lead = if e.outcome == Outcome::Allowed {
+                    "the name is allowed"
+                } else {
+                    "no rule blocks the name"
+                };
+                e.summary = format!(
+                    "{lead}, but {by} refuses this node's cached answer (address {ip}) for group {}: answered {} (the name itself: {})",
+                    group.name,
+                    block_answer_text(group.block.mode),
+                    e.summary
+                );
+                if !denied {
+                    e.notes.push(
+                        "an allow rule does not exempt a name from rebinding protection: add the name to the group's rebinding_allow if it is meant to answer private addresses".into(),
+                    );
+                }
+            }
+            None => {
+                info.outcome = AnswerOutcome::Passes;
+                if !nothing_to_check {
+                    e.summary = format!("{}; {what} passes this node's cached answer", e.summary);
+                }
+            }
+        }
+    } else if nothing_to_check {
+        info.outcome = AnswerOutcome::Passes;
+    } else {
+        let what = if exempt {
+            "the group's block_answer_ips"
+        } else {
+            what
+        };
+        e.summary = format!(
+            "{}; {what} checks the addresses in the answer, which are not known before the lookup (no cached answer was checked)",
+            e.summary
+        );
+    }
+    // REQ: DNS-016 (ADR-328) — the A answer decides whether DNS64 makes one.
+    if asked.qtype == rtype::AAAA && group.dns64.is_some() {
+        e.notes.push(
+            "DNS64 makes an AAAA answer from the name's A records only if the group's answer filter passes them: explain the A query too".into(),
+        );
+    }
+    e.answer_filter = Some(info);
+}
+
+/// Whether a rewrite to a name (or safe search) looks the target up for `qtype`: HTTPS and
+/// SVCB questions get no records without a lookup (`Pipeline::safe_search`).
+fn looks_up_rewrite(qtype: u16) -> bool {
+    !matches!(qtype, rtype::HTTPS | rtype::SVCB)
+}
+
+/// [`answer_filter_step`] for a name the query is answered through (a rewrite's target), whose
+/// cached answer Explain does not read.
+fn target_answer_filter(
+    e: &mut Explanation,
+    cx: &ChainCx<'_>,
+    router: &telltale_upstream::Router,
+    target: &NameBuf,
+    hidden: bool,
+) {
+    let mut buf = [0u8; 512];
+    let tq = build_query(&mut buf, 0, target, cx.qtype, class::IN, true, None)
+        .ok()
+        .and_then(|n| parse_query(buf.get(..n)?).ok());
+    if let Some(tq) = tq {
+        answer_filter_step(e, cx, router, &tq, None, None, hidden);
+    }
+}
+
 /// What walking an answer's CNAME records found.
 #[derive(Default)]
 struct ChainWalk {
@@ -746,18 +1026,18 @@ struct ChainWalk {
 
 /// REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — fills `e.chain` (and says in the summary
 /// when a name the answer points to is blocked) from the cached answer `answer`. `e.outcome` is
-/// about the queried name and stays as it is.
+/// about the queried name and stays as it is. Returns the CNAME record that blocks, if one does.
 fn fill_chain(
     e: &mut Explanation,
     cx: &ChainCx<'_>,
     answer: CachedAnswer,
     source: &impl Fn(&str) -> Option<Vec<u8>>,
-) {
+) -> Option<usize> {
     let wire = match answer {
-        CachedAnswer::Wire(w) => w,
+        CachedAnswer::Wire(w) | CachedAnswer::OtherView(w) => w,
         CachedAnswer::Unavailable(why) | CachedAnswer::Hidden(why) => {
             e.chain_note = Some(why);
-            return;
+            return None;
         }
     };
     let walk = walk_chain(cx, &wire, source);
@@ -767,7 +1047,7 @@ fn fill_chain(
         } else {
             "the cached answer has no CNAME records, so it points to no other names".into()
         });
-        return;
+        return None;
     }
     if let Some((i, what)) = &walk.blocked
         && let Some(hop) = walk.hops.get(*i)
@@ -836,6 +1116,7 @@ fn fill_chain(
     if !notes.is_empty() {
         e.chain_note = Some(notes.join("; "));
     }
+    blocked_at
 }
 
 /// REQ: FLT-007 (ADR-291) — decides each CNAME target of `wire`, as `Pipeline::cname_block` does
@@ -1228,6 +1509,8 @@ fn explain_chased(
                     source: route_source(&sel),
                 });
             }
+            // REQ: FLT-015 (ADR-328) — the filter meets the target's answer, by the target's name.
+            target_answer_filter(e, cx, router, &target, hidden.is_some());
         }
         None => {
             e.summary = format!("{head}: no upstream group serves it, so the CNAME alone answers");
@@ -1271,13 +1554,14 @@ fn schedule_block(
 
 /// REQ: FLT-014 (T9.20), FLT-013 — a list's `$dnsrewrite` answer for this client wins over
 /// blocking (the pipeline's `list_rewrite`: one function, `FilterState::list_rewrite`). True
-/// if the query is answered by it.
+/// if the query is answered by it; `to` is then the name it is rewritten to, when it is a CNAME.
 fn list_rewrite_step(
     e: &mut Explanation,
     st: &State<'_>,
     q: &Query<'_>,
     ident: telltale_policy::Identity,
     req: &Request<'_>,
+    to: &mut Option<NameBuf>,
 ) -> bool {
     use telltale_filter::rewrite::ListRewrite;
     let Some(f) = st.filter else { return false };
@@ -1305,6 +1589,7 @@ fn list_rewrite_step(
             e.summary = format!("answered {} {by}", rcode_text(rc));
         }
         ListRewrite::Cname(target) => {
+            *to = NameBuf::from_presentation(&target).ok();
             e.outcome = Outcome::Resolved;
             e.summary =
                 format!("rewritten to CNAME {target} {by}; the target is resolved like any name");

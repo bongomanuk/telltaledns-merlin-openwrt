@@ -3,7 +3,7 @@
 Where each recovery step is written down, and a checklist for going back to an earlier version. The commands live on the pages linked here, which own them; this page does not repeat them. It says plainly what is not yet written up. Nothing here has been run as a single drill with DNS stopped.
 
 ## Keep a second resolver
-Give your clients a second DNS server in your router's DHCP settings, so a stopped node does not stop name lookups on the network.
+Give your clients a second DNS server in your router's DHCP settings, so a stopped node does not stop name lookups on the network. Make it a second TelltaleDNS node ([a cluster](running/cluster.md)). Any other server there, such as a public resolver or the router, gets some lookups even while the first node is running, and those skip your blocking ([Leak tests and a second DNS server](running/install-and-operate.md#leak-tests-and-a-second-dns-server)). With only one node, leaving the second field empty keeps every lookup filtered; lookups then stop while the node is down.
 
 ## Before an upgrade
 1. Note the version (`telltale --version`) and make a backup: `telltale backup create -o before-upgrade.ttbk` ([Backups and moving to a new machine](running/install-and-operate.md#backups-and-moving-to-a-new-machine)).

@@ -270,6 +270,7 @@ strategy = "fastest"</code></pre>
       <h2>Point your network at it</h2>
       <ol class="guide">
         <li>In your router's DHCP (LAN) settings, set the <b>DNS server</b> to TelltaleDNS's address (the Pi, or the LoadBalancer IP). If there's a second field, use a second TelltaleDNS, or leave it empty: a public resolver there lets devices skip your blocking.</li>
+        <li>Check the router's IPv6 settings too: DNS servers handed out over IPv6 are often set separately. Use TelltaleDNS's unique local address (<code>fd…</code>) there, or hand out none. By default it refuses clients that come from a global IPv6 address.</li>
         <li>Renew leases: reconnect Wi-Fi, or wait for leases to expire (often a day).</li>
         <li>Open the dashboard: devices appear under <b>Clients</b> with their own addresses. Give them names and groups there.</li>
       </ol>
@@ -337,6 +338,8 @@ strategy = "fastest"</code></pre>
     <dd>Find it in the <b>Query log</b> and press <b>Why?</b>: it names the list and line that blocked it. Then allow it with a quick rule, or add an allow line (<code>@@||name^</code>) to a list.</dd>
     <dt>Every query shows the same address</dt>
     <dd>Something in between rewrites addresses: a router forwarding DNS, Docker without host networking, or Kubernetes with <code>externalTrafficPolicy: Cluster</code>. The UI's banner says which address; the <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/install-and-operate.md#seeing-real-client-ips">client IP guide</a> has the fixes.</dd>
+    <dt>A DNS leak test shows your provider's servers</dt>
+    <dd>Your upstreams in the result are expected. Another resolver usually means a device has a second DNS server, often one the router hands out over IPv6, or uses a browser's own secure DNS or a VPN, and so goes around TelltaleDNS. <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/install-and-operate.md#leak-tests-and-a-second-dns-server">How to check</a>.</dd>
     <dt>Lost the setup token</dt>
     <dd><code>telltale auth setup-token</code> prints it again until the first admin exists.</dd>
   </dl>

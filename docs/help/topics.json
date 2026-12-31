@@ -243,7 +243,7 @@
       "summary": "A device gets every blocklist of every group it's in; other settings (like how blocks are answered) come from its first group.",
       "when": "Some devices need stricter or looser rules than the rest.",
       "example": "Kids' tablets in a kids group with an extra adult-content list; a work laptop in an allowlist-heavy group.",
-      "caution": "Devices in no group use the default group.",
+      "caution": "A device with no group of its own uses its network's group, or else the default group.",
       "diagram": "blocked",
       "docs": "devices-and-groups#groups-and-devices"
     },
@@ -838,7 +838,7 @@
       "summary": "Refuses private-network addresses in answers for public names, so websites can't use DNS to reach devices on your network.",
       "when": "On networks with browsers and devices that have web interfaces (routers, cameras, printers).",
       "example": "attacker.example answering 192.168.1.1 is blocked; nas.home.example (allowed) still answers.",
-      "caution": "Services that hand out private addresses on purpose (plex.direct) need rebinding_allow. Your local records and routed domains are always allowed.",
+      "caution": "Services that hand out private addresses on purpose (plex.direct) need rebinding_allow. Your local records are never filtered, and names under a domain that a route forwards may answer private addresses (for the devices and query types the route takes; a route for everything does not count). Explain says whether a name is exempt, and by what.",
       "docs": "devices-and-groups#rebinding-protection"
     },
     {

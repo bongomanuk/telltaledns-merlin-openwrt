@@ -765,3 +765,88 @@ async fn flt_004_an_agents_view_of_a_lists_health_reason_and_alert_carries_no_li
         );
     }
 }
+
+/// REQ: AGT-009, OBS-009 (GitHub issue #254) — what an overlap counts, from a real compile: a
+/// name both lists mention, whether the other blocks it, only excepts it, is an allow list, or is
+/// a shadow list that never blocks. So a share isn't coverage by itself, and each one over MCP
+/// says the other list's `kind` and `mode`.
+#[tokio::test]
+async fn agt_009_an_overlap_counts_exceptions_allow_and_shadow_lists_and_says_which() {
+    let n = Node::new(telltale_config::Config::default());
+    let (fetcher, _changed) = with_lists(
+        &n,
+        r#"
+[[list]]
+name = "ads"
+rules = ["||cdn.example^"]
+[[list]]
+name = "excepts"
+rules = ["@@||cdn.example^"]
+[[list]]
+name = "permit"
+kind = "allow"
+rules = ["||cdn.example^"]
+[[list]]
+name = "trial"
+mode = "shadow"
+rules = ["||cdn.example^"]
+"#,
+    );
+    let cfg = n.src.config.load_full();
+    for spec in telltale_filter::fetch::ListSpec::from_config(&cfg) {
+        fetcher.refresh_one(&spec).await;
+    }
+    crate::lists::compile_now(&cfg, Some(1), &mut Vec::new()).unwrap();
+    let dir = std::path::Path::new(&n.data()).join("snapshots").join("1");
+    let manifest = telltale_filter::snapshot::Snapshot::open(&dir)
+        .unwrap()
+        .manifest;
+    *n.src.lists.load_full().unwrap().compiled.lock().unwrap() = Some(crate::lists::Compiled {
+        manifest,
+        seconds: 0.0,
+    });
+
+    let reader = n.agent("config:read", None);
+    let (s, v) = n
+        .send(
+            "POST",
+            "/mcp",
+            &reader,
+            Some(
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "list_effectiveness", "arguments": {"name": "ads"}}}),
+            ),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let row = &v["result"]["structuredContent"]["lists"]["items"][0];
+    assert_eq!(
+        (&row["entries"], &row["unique"]),
+        (&1.into(), &0.into()),
+        "{v}"
+    );
+    let shares = row["overlap"].as_array().unwrap();
+    let got: Vec<(&str, u64)> = shares
+        .iter()
+        .map(|s| (s["list"].as_str().unwrap(), s["names"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(got, [("excepts", 1), ("permit", 1), ("trial", 1)], "{v}");
+    let which: Vec<(&str, &str)> = shares
+        .iter()
+        .map(|s| {
+            (
+                s["kind"].as_str().unwrap_or_default(),
+                s["mode"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        which,
+        [
+            ("block", "enforce"),
+            ("allow", "enforce"),
+            ("block", "shadow")
+        ],
+        "{v}"
+    );
+}

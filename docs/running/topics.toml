@@ -31,6 +31,10 @@ text = "Port 53 is already in use"
 heading = "Raspberry Pi and Linux"
 
 [[trouble]]
+text = "A DNS leak test shows a resolver you didn't configure"
+heading = "Leak tests and a second DNS server"
+
+[[trouble]]
 text = "A node stops answering"
 heading = "When a node stops answering (the watchdog)"
 
@@ -54,6 +58,7 @@ sections = [
   "Unraid",
   "OpenWrt",
   "Seeing real client IPs",
+  "Leak tests and a second DNS server",
   "Moving from Pi-hole",
   "Moving from Technitium",
   "Versions and updates",

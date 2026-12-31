@@ -87,7 +87,7 @@
 {#snippet strong(s: string)}<strong translate="no">{s}</strong>{/snippet}
 
 <div class="explain">
-  <div class="notice {x.outcome === 'blocked' || x.outcome === 'refused' || chainBlocked ? 'bad' : 'ok'}">
+  <div class="notice {x.outcome === 'blocked' || x.outcome === 'refused' || chainBlocked || x.answerFilter?.outcome === 'refused' ? 'bad' : 'ok'}">
     <div class="row">
       <StatusBadge value={x.outcome} />
       <strong>{x.summary}</strong>

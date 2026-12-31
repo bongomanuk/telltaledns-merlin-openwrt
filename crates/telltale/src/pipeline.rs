@@ -33,6 +33,9 @@ use telltale_telemetry::{Hub, Metrics, Proto, QueryEvent, Rule, RuleKind, Status
 use telltale_upstream::{Question, Router};
 use tokio::sync::Semaphore;
 
+/// REQ: FLT-015 (ADR-328) — what the answer filter reads of an answer.
+#[path = "pipeline_answers.rs"]
+pub(crate) mod answers;
 /// REQ: DNS-010, DNS-018, FLT-014 (ADR-293, GitHub issue #231) — a local CNAME to a name that is
 /// not local data: the chain, and what its target resolves to.
 #[path = "pipeline_chase.rs"]
@@ -1393,8 +1396,9 @@ impl Pipeline {
                     out,
                     st.policy.clients.primary_group(ident),
                     "quick rule",
+                    meta.transport,
                 );
-                return ready(len.map(|l| self.finish(&q, out, l, meta.transport)));
+                return Response::Ready(self.finish(&q, out, len, meta.transport));
             }
             // REQ: FLT-003 — the filter decision (`spec/03` §3 step 6), before the cache.
             None => {
@@ -1403,7 +1407,9 @@ impl Pipeline {
                     return ready(Some(self.finish(&q, out, len, meta.transport)));
                 }
                 // REQ: FLT-010 (T7.10) — a schedule blocking everything for the group (bedtime).
-                if let Some(len) = self.schedule_block(&q, out, &st.policy, ident, oc) {
+                if let Some(len) =
+                    self.schedule_block(&q, out, &st.policy, ident, oc, meta.transport)
+                {
                     return ready(Some(self.finish(&q, out, len, meta.transport)));
                 }
                 // REQ: FLT-014 (T9.20) — list rewrites (`$dnsrewrite`) win over blocking.
@@ -1586,7 +1592,7 @@ impl Pipeline {
     ) -> Option<Vec<u8>> {
         let a = self.lookup_internal(Self::a_query(req)?, &d.groups).await?;
         let mut out = vec![0u8; MAX_RESPONSE];
-        let len = self.synthesize_aaaa(req, &a, d.prefix, &d.exclude, &mut out)?;
+        let len = self.synthesize_aaaa(req, &a, d, &mut out)?;
         let q = parse_query(req).ok()?;
         let len = self.finish(&q, &mut out, len, transport);
         out.truncate(len);
@@ -1595,15 +1601,20 @@ impl Pipeline {
 
     /// RFC 6147 §5.1.7: the CNAMEs and A records of `a` (the A answer) as an answer to `req`
     /// (the AAAA query), each A turned into `prefix` + the IPv4 address. `None` if there's no
-    /// A record to use.
+    /// A record to use, or the group's answer filter refuses the A answer.
     fn synthesize_aaaa(
         &self,
         req: &[u8],
         a: &[u8],
-        prefix: std::net::Ipv6Addr,
-        exclude: &[Cidr],
+        dns64: &Dns64,
         out: &mut [u8],
     ) -> Option<usize> {
+        // REQ: DNS-016, FLT-015 (ADR-328) — nothing is made from an A answer that the client's
+        // group would be refused: the AAAA query keeps its own answer.
+        if self.refuses_a_answer(req, a, dns64.who) {
+            return None;
+        }
+        let (prefix, exclude) = (dns64.prefix, dns64.exclude.as_slice());
         let q = parse_query(req).ok()?;
         let recs: Vec<telltale_proto::Record> = records(a)
             .ok()?
@@ -1705,7 +1716,7 @@ impl Pipeline {
             .and_then(|r| self.cached_internal(r, &d.groups))
         {
             let mut tmp = vec![0u8; MAX_RESPONSE];
-            if let Some(n) = self.synthesize_aaaa(req, &a, d.prefix, &d.exclude, &mut tmp)
+            if let Some(n) = self.synthesize_aaaa(req, &a, &d, &mut tmp)
                 && n <= out.len()
             {
                 out[..n].copy_from_slice(&tmp[..n]);
@@ -1980,8 +1991,11 @@ impl Pipeline {
     ) -> Option<usize> {
         let oq = parse_query(orig).ok()?;
         let rc = u16::from(resp.get(3)? & 0x0F);
+        // REQ: DNS-005 (ADR-328) — a truncated target answer stays truncated, as a chased one
+        // does: it has no records to copy, and the client asks again over a stream.
+        let truncated = telltale_proto::header::flags(resp).tc();
         let mut b = ResponseBuilder::new(&oq, out, rc).ok()?;
-        if rc == rcode::NOERROR {
+        if rc == rcode::NOERROR && !truncated {
             b.answer_rdata(None, rtype::CNAME, 300, target.as_wire())
                 .ok()?;
             // REQ: DNS-010, FLT-014 (ADR-293) — correct names in copied records: a name in the data
@@ -1994,8 +2008,13 @@ impl Pipeline {
                 }
             }
         }
-        b.finish(response_edns(&oq, self.settings.edns_payload, None))
-            .ok()
+        let len = b
+            .finish(response_edns(&oq, self.settings.edns_payload, None))
+            .ok()?;
+        if truncated {
+            set_truncated(out);
+        }
+        Some(len)
     }
 
     /// `spec/03` §3 steps 2–4: access, rate limit, loop tag, ANY, special names. Returns the
@@ -2178,6 +2197,7 @@ impl Pipeline {
                     prefix,
                     exclude,
                     groups: groups.to_vec(),
+                    who,
                 });
         match self.cache.get(&key, &q.qname, &client, start, out) {
             Lookup::Hit { len, prefetch } => {
@@ -2185,7 +2205,7 @@ impl Pipeline {
                     self.prefetch(req, key, sel.view);
                 }
                 oc.status = Status::Cached;
-                let len = match self.cname_block(&q, who, out, len) {
+                let len = match self.cname_block(&q, who, out, len, meta.transport) {
                     Some((blocked, rule)) => {
                         oc.status = Status::Blocked;
                         oc.rule = Some(rule);
@@ -2244,7 +2264,7 @@ impl Pipeline {
                 } else {
                     Status::Stale
                 };
-                let len = match self.cname_block(&q, who, out, len) {
+                let len = match self.cname_block(&q, who, out, len, meta.transport) {
                     Some((blocked, rule)) => {
                         oc.status = Status::Blocked;
                         oc.rule = Some(rule);
@@ -2325,9 +2345,49 @@ impl Pipeline {
         Some((ident, decision))
     }
 
+    /// REQ: FLT-008, DNS-005 (ADR-328) — the reply to a blocked query, whatever decided the
+    /// block: the client's group's block answer. If that doesn't fit in `out` (more `block_ips`
+    /// than it holds), a UDP client gets a truncated reply (TC, no records) and asks again over
+    /// a stream, where the buffer holds the largest message; if it doesn't fit there either,
+    /// SERVFAIL. The query stays blocked, and an answer that was to be replaced never goes out.
+    fn block_answer(
+        &self,
+        q: &Query<'_>,
+        out: &mut [u8],
+        group: &Group,
+        reason: &str,
+        transport: Transport,
+    ) -> usize {
+        if let Some(len) = self.configured_block_answer(q, out, group, reason) {
+            return len;
+        }
+        let truncate = transport == Transport::Udp;
+        let rc = if truncate {
+            rcode::NOERROR
+        } else {
+            rcode::SERVFAIL
+        };
+        let edns = response_edns(
+            q,
+            self.settings.edns_payload,
+            Some((group.block.ede_code, "")),
+        );
+        let len = ResponseBuilder::new(q, out, rc)
+            .ok()
+            .and_then(|mut b| {
+                b.authoritative(truncate);
+                b.finish(edns).ok()
+            })
+            .unwrap_or(0);
+        if truncate && len > 0 {
+            set_truncated(out);
+        }
+        len
+    }
+
     /// Builds the block answer for the client's group (FLT-008): null IP, NXDOMAIN, NODATA,
     /// REFUSED, or custom IPs, always with EDE 15/17 and (unless turned off) the list.
-    fn block_answer(
+    fn configured_block_answer(
         &self,
         q: &Query<'_>,
         out: &mut [u8],
@@ -2406,6 +2466,7 @@ impl Pipeline {
         policy: &Policy,
         ident: Identity,
         oc: &mut Outcome,
+        transport: Transport,
     ) -> Option<usize> {
         let now = self.schedules.load();
         if now.block_all.is_empty() {
@@ -2423,7 +2484,7 @@ impl Pipeline {
             kind: RuleKind::Schedule,
             allow: false,
         });
-        self.block_answer(q, out, group, reason)
+        Some(self.block_answer(q, out, group, reason, transport))
     }
 
     /// REQ: FLT-003, FLT-008 — answers a blocked query, or returns `None` to resolve normally.
@@ -2454,8 +2515,9 @@ impl Pipeline {
             .reasons
             .get(usize::from(a.list))
             .map_or("blocked", String::as_str);
-        let len = self.block_answer(q, out, f.clients.primary_group(ident), reason);
-        Some(ready(len.map(|l| self.finish(q, out, l, meta.transport))))
+        let group = f.clients.primary_group(ident);
+        let len = self.block_answer(q, out, group, reason, meta.transport);
+        Some(Response::Ready(self.finish(q, out, len, meta.transport)))
     }
 
     /// REQ: FLT-007 — CNAME deep inspection: if any CNAME target in the answer is blocked for
@@ -2467,6 +2529,7 @@ impl Pipeline {
         who: Who,
         out: &mut [u8],
         len: usize,
+        transport: Transport,
     ) -> Option<(usize, Rule)> {
         let st = self.state.load();
         let guard = self.filter.load();
@@ -2479,33 +2542,29 @@ impl Pipeline {
         let answer_filter = answers_on
             .then(|| {
                 let ident = who.identify(&st.policy.clients, &self.neighbors, &self.workloads);
-                st.policy.clients.primary_group(ident)
+                (ident, st.policy.clients.primary_group(ident))
             })
-            .filter(|g| g.answers.is_some());
+            .filter(|(_, g)| g.answers.is_some());
+        // Whether this query is exempt from rebinding protection: worked out once, and only if
+        // the answer holds a private address.
+        let mut exempt = None;
         let mut target = telltale_proto::NameBuf::default();
         for r in telltale_proto::records(out.get(..len)?).ok()?.flatten() {
             if r.section != telltale_proto::Section::Answer {
                 continue;
             }
-            if let Some(group) = answer_filter
-                && let Some(af) = &group.answers
-                && let Some(ip) = answer_ip(r.rtype, r.rdata(&out[..len]))
-                && !self.paused_for(group)
+            if let Some((ident, group)) = answer_filter
+                && let Some(why) = self.refusal(&st, q, ident, group, &out[..len], &r, &mut exempt)
             {
-                let mut owner = telltale_proto::NameBuf::default();
-                let _ = telltale_proto::read_name(&out[..len], r.name_off, &mut owner);
-                let allowed = af.allow.iter().any(|a| q.qname.is_subdomain_of(a));
-                if let Some(why) = af.refuses(&owner, ip).filter(|_| !allowed) {
-                    let len = self.block_answer(q, out, group, why)?;
-                    return Some((
-                        len,
-                        Rule {
-                            list: 0,
-                            kind: RuleKind::AnswerIp,
-                            allow: false,
-                        },
-                    ));
-                }
+                let len = self.block_answer(q, out, group, why, transport);
+                return Some((
+                    len,
+                    Rule {
+                        list: 0,
+                        kind: RuleKind::AnswerIp,
+                        allow: false,
+                    },
+                ));
             }
             if r.rtype != telltale_proto::rtype::CNAME {
                 continue;
@@ -2517,12 +2576,66 @@ impl Pipeline {
                 TargetBlock::Pass => {}
                 TargetBlock::Paused => return None, // paused: nothing to inspect
                 TargetBlock::Block(rule, reason, group) => {
-                    let len = self.block_answer(q, out, group, reason)?;
+                    let len = self.block_answer(q, out, group, reason, transport);
                     return Some((len, rule));
                 }
             }
         }
         None
+    }
+
+    /// REQ: FLT-015 (T7.20, ADR-328) — why `group`'s answer filter refuses an address of record
+    /// `r` of the answer `msg` to `q`, if it does. `exempt` keeps the query's exemption from
+    /// rebinding protection across the records of one answer.
+    #[allow(clippy::too_many_arguments)] // the query, who asked, and the record
+    fn refusal(
+        &self,
+        st: &Dynamic,
+        q: &Query<'_>,
+        ident: Identity,
+        group: &Group,
+        msg: &[u8],
+        r: &telltale_proto::Record,
+        exempt: &mut Option<bool>,
+    ) -> Option<&'static str> {
+        let filter = group.answers.as_ref()?;
+        answers::find_address(msg, r, |ip| {
+            filter.refuses(ip, || {
+                *exempt.get_or_insert_with(|| {
+                    let groups = st.policy.clients.group_names(ident);
+                    answers::exemption(filter, &st.router, q, groups).is_some()
+                })
+            })
+        })
+        .filter(|_| !self.paused_for(group))
+    }
+
+    /// REQ: DNS-016, FLT-015 (ADR-328) — whether the answer filter refuses `a`, the A answer
+    /// looked up for the AAAA query `req` of `who`.
+    fn refuses_a_answer(&self, req: &[u8], a: &[u8], who: Who) -> bool {
+        let st = self.state.load();
+        if !st.policy.clients.any_answers() {
+            return false;
+        }
+        let ident = who.identify(&st.policy.clients, &self.neighbors, &self.workloads);
+        let group = st.policy.clients.primary_group(ident);
+        if group.answers.is_none() {
+            return false;
+        }
+        // Judged as the A query it answers: a route for A queries exempts it, or does not.
+        let Some(areq) = Self::a_query(req) else {
+            return true;
+        };
+        let (Ok(q), Ok(recs)) = (parse_query(&areq), records(a)) else {
+            return true;
+        };
+        let mut exempt = None;
+        recs.flatten()
+            .filter(|r| r.section == Section::Answer)
+            .any(|r| {
+                self.refusal(&st, &q, ident, group, a, &r, &mut exempt)
+                    .is_some()
+            })
     }
 
     /// REQ: FLT-007, FLT-005 (ADR-067) — what a name that an answer points to (a CNAME target)
@@ -2618,7 +2731,7 @@ impl Pipeline {
         };
         let len = bytes.len();
         bytes.resize(MAX_RESPONSE.max(len), 0);
-        if let Some((l, rule)) = self.cname_block(&q, who, &mut bytes, len) {
+        if let Some((l, rule)) = self.cname_block(&q, who, &mut bytes, len, transport) {
             let l = self.finish(&q, &mut bytes, l, transport);
             bytes.truncate(l);
             (bytes, Status::Blocked, Some(rule))
@@ -3395,6 +3508,14 @@ pub(crate) struct Dns64 {
     /// REQ: DNS-016 (T9.10) — the exclusion set.
     exclude: Vec<Cidr>,
     groups: Vec<Box<str>>,
+    /// REQ: FLT-015 (ADR-328) — who asked, for the answer filter on the A lookup.
+    who: Who,
+}
+
+/// Sets TC in the reply at the start of `out`.
+fn set_truncated(out: &mut [u8]) {
+    let flags = telltale_proto::header::flags(out).with(telltale_proto::FlagBit::Tc, true);
+    telltale_proto::header::set_flags(out, flags);
 }
 
 /// An internal lookup's cache result: the answer, or where to resolve it.

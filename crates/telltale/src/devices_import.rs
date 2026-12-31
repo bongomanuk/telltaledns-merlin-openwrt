@@ -733,7 +733,7 @@ pub(super) fn plan(
                 groups: d.groups.clone(),
                 kind: d.kind.map(|k| k.as_str().to_owned()),
             };
-            match run.plan_device(input, true) {
+            match run.plan_device(input) {
                 Ok(p) => {
                     let body = p.rows.first().map(|r| r.2.as_str()).unwrap_or_default();
                     let after: ClientConfig = serde_json::from_str(body)

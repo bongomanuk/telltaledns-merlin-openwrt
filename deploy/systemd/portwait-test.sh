@@ -761,6 +761,51 @@ run_report "$T/rnotools"
   || fail "ops_004_e2e_failure_report_without_tools: rc=$RC: $OUT"
 ok ops_004_e2e_failure_report_without_tools
 
+# ---- 10b. a resolver the runner brings with it --------------------------------------------------
+# Some CI runners run their own resolver on one loopback address of port 53, where the starter
+# config's listener on every address can't bind beside it. e2e.sh stops that one unit for the run.
+# The block runs here against fake tools: nothing on this machine is stopped.
+sed -n '/^# BEGIN runner-resolver/,/^# END runner-resolver/p' "$E2E" > "$T/runner.sh"
+[ -s "$T/runner.sh" ] || fail "ops_004_e2e_runner_resolver: $E2E has no runner-resolver block"
+grep -q '^# END runner-resolver' "$T/runner.sh" || fail "ops_004_e2e_runner_resolver: the runner-resolver block in $E2E has no END marker"
+bash -n "$T/runner.sh" || fail "ops_004_e2e_runner_resolver: the block isn't valid bash"
+VFAKE="$T/vfake"
+VBIN="$T/vbin"
+mkdir -p "$VFAKE" "$VBIN"
+cat > "$VBIN/ss" <<'EOF'
+#!/bin/sh
+cat "$VFAKE/holders"
+EOF
+cat > "$VBIN/ps" <<'EOF'
+#!/bin/sh
+[ "$*" = "-o unit= -p 2228" ] && cat "$VFAKE/unit"
+EOF
+cat > "$VBIN/systemctl" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$VFAKE/calls"
+EOF
+chmod +x "$VBIN"/*
+# run_runner HOLDER_NAME UNIT: stop, then start twice (the end of a run calls it again).
+run_runner() {
+  printf 'UNCONN 0 0 127.0.0.54:53 0.0.0.0:* users:(("systemd-resolve",pid=612,fd=19))\n' > "$VFAKE/holders"
+  printf 'UNCONN 0 0 127.0.0.100:53 0.0.0.0:* users:(("%s",pid=2228,fd=4))\n' "$1" >> "$VFAKE/holders"
+  echo "$2" > "$VFAKE/unit"
+  : > "$VFAKE/calls"
+  OUT=$(PATH="$VBIN:$PATH" VFAKE="$VFAKE" "$TIMEOUT" 60 bash -c 'set -euo pipefail; REPORT_TIMEOUT=8; . "$1"
+    stop_runner_resolver; start_runner_resolver; start_runner_resolver' bash "$T/runner.sh" 2>&1) \
+    || fail "ops_004_e2e_runner_resolver: the block failed: $OUT"
+}
+run_runner dns-resolver egress-dns-resolver.service
+[ "$(cat "$VFAKE/calls")" = "$(printf '%s\n' 'stop --job-mode=ignore-dependencies egress-dns-resolver.service' 'start egress-dns-resolver.service')" ] \
+  || fail "ops_004_e2e_runner_resolver_is_stopped_and_started_again: $(cat "$VFAKE/calls"): $OUT"
+ok ops_004_e2e_runner_resolver_is_stopped_and_started_again
+# Anything else on port 53 is left alone: another program, or that name in another unit.
+for case in 'dnsmasq dnsmasq.service' 'dns-resolver hosted-compute-agent.service' 'dns-resolver -'; do
+  run_runner "${case% *}" "${case#* }"
+  [ ! -s "$VFAKE/calls" ] || fail "ops_004_e2e_runner_resolver_leaves_others: '$case': $(cat "$VFAKE/calls")"
+done
+ok ops_004_e2e_runner_resolver_leaves_others
+
 # ---- 11. the GitOps takeover step reads epochs without ending silently --------------------------
 # REQ: CLU-005 — deploy/cluster/gitops-failover-e2e.sh runs under `set -euo pipefail` and `metric`
 # returns curl's status, so an epoch read while a node's metrics are unreachable used to end the

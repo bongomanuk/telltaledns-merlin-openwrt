@@ -57,6 +57,7 @@ Each topic listed here has a page of its own. The headings of a topic that moved
 
 **In trouble?**
 - Port 53 is already in use: [Raspberry Pi and Linux](running/install-and-operate.md#raspberry-pi-and-linux)
+- A DNS leak test shows a resolver you didn't configure: [Leak tests and a second DNS server](running/install-and-operate.md#leak-tests-and-a-second-dns-server)
 - A node stops answering: [When a node stops answering (the watchdog)](running/install-and-operate.md#when-a-node-stops-answering-the-watchdog)
 - You want to ask for help: [Support package](running/install-and-operate.md#support-package)
 - What a client gets when a query can't be answered: [Error responses](running/how-queries-are-answered.md#error-responses)
@@ -145,6 +146,11 @@ Moved to [Running on Kubernetes](running/kubernetes.md#names-from-gateway-api-ro
 ## Seeing real client IPs
 Moved to [Installing and operating](running/install-and-operate.md#seeing-real-client-ips).
 <!-- stubs:end Seeing real client IPs -->
+
+<!-- stubs:begin Leak tests and a second DNS server -->
+## Leak tests and a second DNS server
+Moved to [Installing and operating](running/install-and-operate.md#leak-tests-and-a-second-dns-server).
+<!-- stubs:end Leak tests and a second DNS server -->
 
 <!-- stubs:begin Upstream presets -->
 ## Upstream presets

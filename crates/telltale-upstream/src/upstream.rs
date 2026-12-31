@@ -629,13 +629,16 @@ impl Upstream {
                     ),
                     Arc::clone(&conns),
                 );
-                Transport::Https(Doh::new(
-                    conn,
-                    &authority,
-                    &endpoint.path,
-                    &opts.headers,
-                    opts.doh_get,
-                )?)
+                Transport::Https(
+                    Doh::new(
+                        conn,
+                        &authority,
+                        &endpoint.path,
+                        &opts.headers,
+                        opts.doh_get,
+                    )?
+                    .logged_as((!opts.self_probe).then_some(name.as_str())),
+                )
             }
             Protocol::H3 => {
                 let cfg = client_config(tls, &opts.tls, &[b"h3"], opts.tls_insecure_skip_verify)
@@ -654,15 +657,19 @@ impl Upstream {
                     let t = Arc::clone(&t);
                     Box::pin(async move { t.addr().await })
                 });
-                Transport::H3(Box::new(Doh3::new(
-                    resolve,
-                    cfg,
-                    &server_name(&tls_name)?,
-                    &authority,
-                    &endpoint.path,
-                    &opts.headers,
-                    opts.idle_timeout,
-                )?))
+                Transport::H3(Box::new(
+                    Doh3::new(
+                        resolve,
+                        cfg,
+                        &server_name(&tls_name)?,
+                        &authority,
+                        &endpoint.path,
+                        &opts.headers,
+                        opts.idle_timeout,
+                    )?
+                    .with_get(opts.doh_get)
+                    .logged_as((!opts.self_probe).then_some(name.as_str())),
+                ))
             }
             Protocol::Recursive => Transport::Recursive(Box::new(
                 telltale_recursor::Recursor::new(opts.recursive.clone()),

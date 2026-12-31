@@ -1004,8 +1004,9 @@ fn ops_005_a_row_that_cannot_be_decoded_is_said() {
     assert_eq!(only.left_out.len(), 0);
 }
 
-/// REQ: OPS-005, API-010 (ADR-287, review condition 3) — the API stores `groups = ["default"]` for a
-/// device given no group, and a file leaves the field out: the same device, unless a group places
+/// REQ: OPS-005, API-010 (ADR-287, review condition 3) — a stored device can name `groups = ["default"]`
+/// (releases up to 0.14.0 wrote it for one saved with no group, ADR-329), and a file leaves the field
+/// out: the same device, unless a group places
 /// devices by their network (ADR-050), when empty and `default` are not the same.
 #[test]
 fn ops_005_a_device_with_no_group_is_in_default() {

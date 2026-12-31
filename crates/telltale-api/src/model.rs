@@ -461,7 +461,10 @@ pub struct Summary {
     /// Cache share of answered queries that weren't blocked or local, 0–100.
     pub cache_hit_percent: f64,
     pub forwarded: u64,
+    /// Answers with the response code NXDOMAIN, whatever their source.
     pub nxdomain: u64,
+    /// Answers with the response code SERVFAIL, whatever their source: this resolver's own
+    /// failures, and an upstream's, passed on or answered from cache.
     pub servfail: u64,
     /// Distinct clients seen in the hours the range overlaps (REQ: OBS-004): this hour's list,
     /// the previous hour's, and each stored hour's busiest 100, so ranges past the last two
@@ -886,7 +889,7 @@ pub struct Explanation {
     pub route: Option<ExplainRoute>,
     /// REQ: FLT-013 (ADR-246, GitHub issue #152) — decoded answer records currently known for
     /// this name and type (from local records/zones or this node's cache; absent when blocked,
-    /// refused, or not cached).
+    /// refused, or not cached, and when `answerFilter` refuses the cached answer).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub records: Vec<AnswerRecord>,
     /// REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — the names this name's cached answer
@@ -894,7 +897,8 @@ pub struct Explanation {
     /// target: quick rules first, then the lists. The first blocked name replaces the answer
     /// and later ones are not checked. Read from this node's cache, so it is empty (see
     /// `chainNote`) when the answer isn't cached here. `outcome` stays about the queried name; a
-    /// blocked name leads `summary`. The answer filter (`answers`) isn't part of it.
+    /// blocked name leads `summary`. What the answer filter does with the addresses is in
+    /// `answerFilter`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chain: Vec<ExplainChainHop>,
     /// REQ: FLT-007, FLT-013 (ADR-291) — why `chain` is empty (or cut short): no cached answer on
@@ -902,6 +906,11 @@ pub struct Explanation {
     /// isn't an upstream answer, or no CNAME in the answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_note: Option<String>,
+    /// REQ: FLT-013, FLT-015 (ADR-328) — what the group's answer filter (rebinding protection and
+    /// `block_answer_ips`) does with the answer of an address query (A, AAAA, HTTPS, SVCB) that is
+    /// looked up. Absent when the group filters no addresses, or nothing is looked up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_filter: Option<ExplainAnswerFilter>,
     /// REQ: OBS-048 (ADR-308) — what decided the filtering step for the asked name: `quick_rule`,
     /// `schedule`, `list_rewrite`, `list`, `paused` or `none`. Absent when the query is answered
     /// before filtering (refused, special, local) and for later steps (the group's AAAA filter, a
@@ -919,6 +928,29 @@ pub struct Explanation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evaluated_on: Option<ExplainNode>,
     pub notes: Vec<String>,
+}
+
+/// REQ: FLT-013, FLT-015 (ADR-328) — the answer filter and an explained name.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainAnswerFilter {
+    /// The group has `rebinding_protection` (else only `block_answer_ips`).
+    pub rebinding_protection: bool,
+    /// `refused` (an address of this node's cached answer is refused), `passes`, `unknown` (no
+    /// cached answer of this client's to check: the addresses are checked when it is looked up),
+    /// `paused` (blocking is paused: nothing is checked) or `not_checked` (a name the answer points
+    /// to blocks it first).
+    pub outcome: String,
+    /// `rebinding_allow` or `route`, when the name is exempt from rebinding protection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exempt_by: Option<String>,
+    /// The domain that exempts it: the `rebinding_allow` entry, or the route's `match_suffix`.
+    /// Absent where the query-log privacy level hides the name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exempt_domain: Option<String>,
+    /// The refused address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
 }
 
 /// REQ: OBS-048 (ADR-308) — the quick rule that decides an explained name.
@@ -1374,7 +1406,8 @@ pub struct ClientInfo {
     /// IPs, CIDRs, MACs, or `id:<client-id>` this device is recognized by.
     #[serde(rename = "match")]
     pub matches: Vec<String>,
-    /// Highest priority first.
+    /// The device's own groups, highest priority first; empty when it has none
+    /// (`effectiveGroups` then says what applies).
     pub groups: Vec<String>,
     /// `file` (defined in the config files: read-only here) or `api` (named in the UI or
     /// through the API: editable with `PUT /clients/{name}`).
@@ -1762,11 +1795,15 @@ pub struct ClientInput {
     /// The new name, to rename the device (default: the name in the path).
     #[schema(example = "Living room TV")]
     pub name: Option<String>,
-    /// How to recognize it: IPs, CIDRs, MACs (`aa:bb:cc:dd:ee:ff`), or `id:<client-id>`.
+    /// How to recognize it: IPs, CIDRs, MACs (`aa:bb:cc:dd:ee:ff`), or `id:<client-id>`. A
+    /// network has no bits set past its prefix (`192.168.1.5/24` is refused) and an IPv4 network
+    /// is written as one.
     #[serde(rename = "match")]
     #[schema(example = json!(["192.168.1.42"]))]
     pub matches: Vec<String>,
-    /// Groups, highest priority first (default `["default"]`).
+    /// Groups, highest priority first. They replace the stored ones. Left out or `[]`: the device
+    /// has no group of its own and keeps its network's group, else `default` (ADR-050);
+    /// `["default"]` puts it in `default` whatever its network's group is.
     #[serde(default)]
     pub groups: Vec<String>,
     /// REQ: OBS-025 — what kind of device it is (`camera`, `tv`, `unknown` to stop guessing);

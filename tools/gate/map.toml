@@ -1030,6 +1030,7 @@ tests = [
   { crate = "telltale", filter = "server" },
   { crate = "telltale", test = "post_quantum_switch" },
   { crate = "telltale-upstream", test = "doh3" },
+  { crate = "telltale-upstream", test = "doh_status_log" },
 ]
 
 # Cargo.toml and Cargo.lock are read by telltale-config's profile test and by the unsafe guard; any

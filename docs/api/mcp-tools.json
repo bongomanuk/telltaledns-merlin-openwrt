@@ -185,7 +185,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Read-only. Why a name is (or isn't) blocked or routed for a client: the client's identity and groups, the rules that match, which one wins, and the upstream route. Answers 'why was X blocked for Y?'. `outcome` is about the name asked. `chain` lists the names this node's cached answer points to (its CNAME records, in answer order), each decided the way a CNAME target is decided (quick rules, then lists); a blocked one replaces the answer and leads `summary`, so a name can be allowed while the name it points to is blocked. Without a cached answer on this node (not asked yet) or only a stale one, or at a query-log privacy level that hides names, `chain` is absent and `chainNote` says why; ask for the name again, then explain it. `decidedBy` says what decided the filtering step (quick_rule, schedule, list_rewrite, list, paused, none); with a quick rule, `decidingRule` says which; a list rule marked `overridden` matches but a rule before it decides (`winner` still marks the list's own first match). In a cluster `evaluatedOn` names the node and site that worked the answer out: the cache, device recognition and site groups are per node. The verdict is for now, not for when a query was logged.",
+    "description": "Read-only. Why a name is (or isn't) blocked or routed for a client: the client's identity and groups, the rules that match, which one wins, and the upstream route. Answers 'why was X blocked for Y?'. `outcome` is about the name asked. `chain` lists the names this node's cached answer points to (its CNAME records, in answer order), each decided the way a CNAME target is decided (quick rules, then lists); a blocked one replaces the answer and leads `summary`, so a name can be allowed while the name it points to is blocked. Without a cached answer on this node (not asked yet) or only a stale one, or at a query-log privacy level that hides names, `chain` is absent and `chainNote` says why; ask for the name again, then explain it. `decidedBy` says what decided the filtering step (quick_rule, schedule, list_rewrite, list, paused, none); with a quick rule, `decidingRule` says which; `answerFilter` says what rebinding protection and block_answer_ips do with the answer (`outcome` refused, passes, unknown, paused, not_checked; `exemptBy` rebinding_allow or route), and a refused answer comes without `records`; a list rule marked `overridden` matches but a rule before it decides (`winner` still marks the list's own first match). In a cluster `evaluatedOn` names the node and site that worked the answer out: the cache, device recognition and site groups are per node. The verdict is for now, not for when a query was logged.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -449,10 +449,25 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Read-only. Filter lists: size, last update, errors, hits since start, unique names (only that list has them), and which lists overlap. Find dead, failing, or redundant lists.",
+    "description": "Read-only. Filter lists: size, last update, errors, hits since start, unique names (only that list has them), and which lists overlap. Find dead, failing, or redundant lists. Lists come by name, `total` of them; when an answer has `nextCursor`, call again with it as `cursor` until it has none. A list whose overlaps don't fit an answer says how many it left out (`overlapOmitted`). With `name`: that list alone with every overlap (`overlapTotal`, by the other list's name), each also with the other list's `entries`, so names / entries says how much of either is mentioned by the other; here `limit` and `cursor` page the overlaps. An overlap counts names that both lists mention at the same scope (exact, the name and its subdomains, or subdomains only), in block rules and @@ exceptions alike, whatever the lists' kind and mode: it is not what the other list blocks. Each share has the other list's `kind` and `mode`; a share with an allow or shadow list, or of names the other list excepts, is not coverage. A name the other list covers only through a parent domain isn't counted, so between block lists without exceptions it understates. Regex and modifier rules are never counted (they are in `entries`). Blocked services' own lists (svc-...) overlap too and have no row, so no `kind`, `mode` or `entries`. Which groups use a list is in get_config, so look before dropping one.",
     "inputSchema": {
       "additionalProperties": false,
-      "properties": {},
+      "properties": {
+        "cursor": {
+          "description": "From the previous answer's nextCursor, with the same name.",
+          "type": "string"
+        },
+        "limit": {
+          "description": "Most lists (with name: most overlaps) in one answer (default 200; fewer when they don't fit).",
+          "maximum": 200,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "name": {
+          "description": "One list, with all its overlaps.",
+          "type": "string"
+        }
+      },
       "type": "object"
     },
     "name": "list_effectiveness"
@@ -1026,7 +1041,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Read-only. The cluster as this node sees it: members, roles, epochs, sync lag, versions, health checks, each node's machine (memory, CPU, disk, temperature, with the last hour and warnings), each node's maintenance window (until, reason, who), and recent events. On a standalone node it says so and still shows its machine.",
+    "description": "Read-only. The cluster as this node sees it: members, roles, epochs, sync lag, versions, health checks, each node's machine (memory, CPU, disk, temperature: the latest sample and its warnings, not the hour of samples behind the web UI's trend lines), each node's maintenance window (until, reason, who), and the 20 newest events, plus, when older than those, a node's newest sync_failed (at most 5 such; eventsOmitted counts what is left out). Of `conflicts` (versions the cluster moved on without), the 5 newest, each naming at most 20 changed settings (conflictsOmitted, changedOmitted). On a standalone node it says so and still shows its machine.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {},

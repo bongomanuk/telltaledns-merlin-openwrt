@@ -11,7 +11,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::{Cidr, DeviceClass, MatchKey};
+use crate::{Cidr, ClientConfig, DeviceClass, MatchKey};
 
 /// The largest CSV, checked before it is read.
 pub const MAX_BYTES: usize = 256 << 10;
@@ -146,6 +146,112 @@ pub fn key_text(key: &MatchKey) -> String {
             .join(":"),
         MatchKey::ClientId(id) => format!("id:{id}"),
     }
+}
+
+/// A device's `match` text as the CSV import compares it ([`normalized`], ADR-324). A text that
+/// is no key, or a network that matches nothing (IPv4 in IPv6 form), stays as it is.
+#[must_use]
+pub fn compared_text(text: &str) -> String {
+    match MatchKey::parse(text) {
+        Ok(k) if !matches!(miswritten(&k), Some(Miswritten::Mapped(_))) => key_text(&normalized(k)),
+        _ => text.to_owned(),
+    }
+}
+
+/// A network key that doesn't say what it is taken for.
+enum Miswritten {
+    /// Bits are set past the prefix: it names one address and stands for the whole network.
+    HostBits(Cidr, IpAddr),
+    /// An IPv4 network written in IPv6 form, which no query matches: the IPv4 one meant.
+    Mapped(Option<String>),
+}
+
+fn miswritten(key: &MatchKey) -> Option<Miswritten> {
+    let MatchKey::Cidr(net) = key else {
+        return None;
+    };
+    if matches!(net.addr, IpAddr::V6(a) if a.to_ipv4_mapped().is_some()) {
+        let meant = normalized(key.clone());
+        let ipv4 = match &meant {
+            MatchKey::Ip(ip) => ip.is_ipv4(),
+            MatchKey::Cidr(n) => n.addr.is_ipv4(),
+            MatchKey::Mac(_) | MatchKey::ClientId(_) => false,
+        };
+        return Some(Miswritten::Mapped(ipv4.then(|| key_text(&meant))));
+    }
+    let network = masked(net.addr, net.prefix);
+    (network != net.addr).then_some(Miswritten::HostBits(
+        Cidr {
+            addr: network,
+            prefix: net.prefix,
+        },
+        net.addr,
+    ))
+}
+
+/// REQ: FLT-006, API-010 (ADR-329) — why a new write does not take the key `text`, naming what to
+/// write instead. `None`: it takes it. A config file or stored state that already holds such a key
+/// still loads, with [`address_warnings`].
+#[must_use]
+pub fn refused_network(text: &str) -> Option<String> {
+    Some(match miswritten(&MatchKey::parse(text).ok()?)? {
+        Miswritten::HostBits(network, address) => format!(
+            "`{text}` has bits set past /{}: write `{network}` for the network, or `{address}` for that one address",
+            network.prefix
+        ),
+        Miswritten::Mapped(meant) => format!(
+            "`{text}` is an IPv4 network written in IPv6 form, which matches no query: write {}",
+            meant.map_or_else(|| "the IPv4 network".to_owned(), |m| format!("`{m}`"))
+        ),
+    })
+}
+
+/// REQ: FLT-006 (ADR-329) — what loading a list of devices says of its addresses, each with the
+/// places of its device and key: a network a new write would not take, and an address that two
+/// devices have, compared as the CSV import does (ADR-324). Warnings only: the list loads and
+/// identifies as before.
+#[must_use]
+pub fn address_warnings(clients: &[ClientConfig]) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    let mut first: HashMap<MatchKey, (usize, MatchKey)> = HashMap::new();
+    for (i, c) in clients.iter().enumerate() {
+        for (j, text) in c.match_keys.iter().enumerate() {
+            let Ok(key) = MatchKey::parse(text) else {
+                continue;
+            };
+            match miswritten(&key) {
+                Some(Miswritten::HostBits(network, address)) => out.push((
+                    i,
+                    j,
+                    format!(
+                        "`{text}` has bits set past /{}: it is taken as the whole network `{network}` (write that, or `{address}` for one address; the API and an import refuse it as it is)",
+                        network.prefix
+                    ),
+                )),
+                Some(Miswritten::Mapped(_)) => {
+                    out.extend(refused_network(text).map(|w| (i, j, w)));
+                    // It matches nothing, so no other device has its address through it.
+                    continue;
+                }
+                None => {}
+            }
+            // What the validator refuses itself isn't said again.
+            let (other, as_written) = first
+                .entry(normalized(key.clone()))
+                .or_insert_with(|| (i, key.clone()));
+            if *other != i && *as_written != key {
+                let name = clients.get(*other).map_or("", |o| o.name.as_str());
+                out.push((
+                    i,
+                    j,
+                    format!(
+                        "`{text}` is also an address of device `{name}`: an address identifies one device, leave it on one"
+                    ),
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// A name as two rows (and a stored device) are compared: without case, spaces at its ends or a

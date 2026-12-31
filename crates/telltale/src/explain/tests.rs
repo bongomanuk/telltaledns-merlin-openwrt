@@ -2198,3 +2198,316 @@ note = "tablet game"
         "no star on a list rule: {text}"
     );
 }
+
+// ---- REQ: FLT-013, FLT-015 (ADR-328) — Explain and the answer filter.
+
+/// `CONFIG` with rebinding protection, one allowed domain and one blocked range for `default`, and a
+/// route for `lan.example`.
+fn filtered_config(extra: &str) -> String {
+    let group = "name = \"default\"\nlists = [\"ads\", \"ok\"]\n";
+    assert!(CONFIG.contains(group));
+    let with = format!(
+        "{group}rebinding_protection = true\nrebinding_allow = [\"home.example\"]\nblock_answer_ips = [\"203.0.113.0/24\"]\n"
+    );
+    format!(
+        "{}[[route]]\nmatch_suffix = [\"lan.example\"]\nupstream_group = \"lan\"\n{extra}",
+        CONFIG.replace(group, &with)
+    )
+}
+
+/// The answer to `name` (type `qtype`) put in `cache` as the upstream group that client `default`
+/// is routed to gave it: one address.
+fn cache_address(p: &Pipeline, cache: &Cache, name: &str, ip: std::net::IpAddr) {
+    let qtype = if ip.is_ipv4() { rtype::A } else { rtype::AAAA };
+    let qn = NameBuf::from_presentation(name).unwrap();
+    let mut qb = [0u8; 512];
+    let qlen = build_query(&mut qb, 7, &qn, qtype, 1, true, Some(EdnsOut::new(1232))).unwrap();
+    let q = parse_query(&qb[..qlen]).unwrap();
+    let mut out = [0u8; 512];
+    let mut b = telltale_proto::ResponseBuilder::new(&q, &mut out, rcode::NOERROR).unwrap();
+    let data = match ip {
+        std::net::IpAddr::V4(a) => a.octets().to_vec(),
+        std::net::IpAddr::V6(a) => a.octets().to_vec(),
+    };
+    b.answer_rdata(None, qtype, 300, &data).unwrap();
+    let len = b.finish(None).unwrap();
+    let view = p
+        .current()
+        .router
+        .select(&Question::from_query(&q), &["default"])
+        .unwrap()
+        .view;
+    let key = telltale_cache::CacheKey::new(&q, p.name_hash(qn.as_wire()).unwrap(), view);
+    cache
+        .insert(&key, &q, &out[..len], std::time::Instant::now())
+        .unwrap();
+}
+
+/// A device of the `default` group of [`filtered_config`].
+const DEFAULT_DEVICE: &str = "10.0.0.9";
+
+fn filtered(e: &Explanation) -> &AnswerFilterInfo {
+    e.answer_filter
+        .as_ref()
+        .unwrap_or_else(|| panic!("no answer filter: {e:?}"))
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one node, each case of the report
+fn flt_013_explain_names_the_answer_filter() {
+    let (p, sources, cache) = setup_cached(&filtered_config(
+        "[[rule]]\nid = \"qa\"\naction = \"allow\"\ndomain = \"allowed.example.org\"\n",
+    ));
+    let explain = |name: &str| ask_chain(&p, &sources, &cache, name, rtype::A, DEFAULT_DEVICE);
+    for (name, ip) in [
+        ("evil.example.org", [10, 0, 0, 1]),
+        ("allowed.example.org", [10, 0, 0, 2]),
+        ("nas.home.example", [192, 168, 1, 2]),
+        ("printer.lan.example", [192, 168, 1, 3]),
+        ("www.example.org", [198, 51, 100, 1]),
+        ("far.example.org", [203, 0, 113, 5]),
+    ] {
+        cache_address(&p, &cache, name, ip.into());
+    }
+
+    // A private answer for a public name: refused, and which address.
+    let e = explain("evil.example.org");
+    let f = filtered(&e);
+    assert_eq!(f.outcome, AnswerOutcome::Refused, "{}", e.summary);
+    assert_eq!(f.address.as_deref(), Some("10.0.0.1"));
+    assert!(f.exempt_by.is_none() && f.rebinding_protection);
+    assert!(
+        e.summary
+            .starts_with("no rule blocks the name, but rebinding protection refuses"),
+        "{}",
+        e.summary
+    );
+    assert_eq!(e.outcome, Outcome::Resolved, "the name's own outcome");
+
+    // An allow rule says nothing of the answer.
+    let e = explain("allowed.example.org");
+    assert_eq!(
+        filtered(&e).outcome,
+        AnswerOutcome::Refused,
+        "{}",
+        e.summary
+    );
+    assert!(
+        e.summary.starts_with("the name is allowed, but"),
+        "{}",
+        e.summary
+    );
+
+    // Exempt, and by what.
+    let e = explain("nas.home.example");
+    let f = filtered(&e);
+    assert_eq!(
+        (f.outcome, f.exempt_by, f.exempt_domain.as_deref()),
+        (
+            AnswerOutcome::Passes,
+            Some("rebinding_allow"),
+            Some("home.example")
+        ),
+        "{}",
+        e.summary
+    );
+    assert!(
+        e.summary.contains("rebinding_allow `home.example`"),
+        "{}",
+        e.summary
+    );
+    let e = explain("printer.lan.example");
+    let f = filtered(&e);
+    assert_eq!(
+        (f.outcome, f.exempt_by, f.exempt_domain.as_deref()),
+        (AnswerOutcome::Passes, Some("route"), Some("lan.example")),
+        "{}",
+        e.summary
+    );
+    assert!(
+        e.summary.contains("a [[route]] for `lan.example`"),
+        "{}",
+        e.summary
+    );
+
+    // Neither refused nor exempt, and a blocked range.
+    let e = explain("www.example.org");
+    assert_eq!(filtered(&e).outcome, AnswerOutcome::Passes, "{}", e.summary);
+    let e = explain("far.example.org");
+    assert_eq!(
+        filtered(&e).outcome,
+        AnswerOutcome::Refused,
+        "{}",
+        e.summary
+    );
+    assert!(
+        e.summary.contains("block_answer_ips refuses"),
+        "{}",
+        e.summary
+    );
+
+    // No cached answer: the addresses are not known yet, and the summary says so.
+    let e = explain("new.example.org");
+    assert_eq!(filtered(&e).outcome, AnswerOutcome::Unknown);
+    assert!(
+        e.summary
+            .contains("rebinding protection checks the addresses")
+            && e.summary.contains("not known before the lookup"),
+        "{}",
+        e.summary
+    );
+
+    // A group that filters no addresses, and a type that carries none.
+    assert!(
+        ask_chain(
+            &p,
+            &sources,
+            &cache,
+            "evil.example.org",
+            rtype::A,
+            "10.0.0.5"
+        )
+        .answer_filter
+        .is_none()
+    );
+    assert!(
+        ask_chain(
+            &p,
+            &sources,
+            &cache,
+            "evil.example.org",
+            rtype::TXT,
+            DEFAULT_DEVICE
+        )
+        .answer_filter
+        .is_none()
+    );
+
+    // Paused: nothing is checked.
+    p.pause.pause_group("default", unix_now() + 600);
+    let e = explain("evil.example.org");
+    assert_eq!(filtered(&e).outcome, AnswerOutcome::Paused, "{}", e.summary);
+}
+
+#[test]
+fn flt_013_explain_reads_no_address_from_another_views_answer() {
+    let (p, sources, cache) = setup_cached(&filtered_config(""));
+    cache_address(&p, &cache, "evil.example.org", [10, 0, 0, 1].into());
+    let req = Request {
+        name: "evil.example.org",
+        qtype: rtype::A,
+        client: DEFAULT_DEVICE.parse().unwrap(),
+        mac: None,
+        client_id: None,
+        site: None,
+    };
+    let CachedAnswer::Wire(wire) = cached_wire(&cache, "evil.example.org", rtype::A) else {
+        panic!("cached");
+    };
+    let e = explain_pipeline(&p, &req, |n| sources.get(n).cloned(), &|_| {
+        CachedAnswer::OtherView(wire.clone())
+    })
+    .unwrap();
+    assert_eq!(
+        filtered(&e).outcome,
+        AnswerOutcome::Unknown,
+        "{}",
+        e.summary
+    );
+}
+
+// REQ: FLT-013, FLT-015 (ADR-328) — a local CNAME's target is looked up, and filtered, by its own
+// name.
+#[test]
+fn flt_013_explain_names_the_answer_filter_of_a_chased_target() {
+    let (p, sources) = {
+        let (p, sources, _) = setup_cached(&filtered_config(
+            "[[record]]\nname = \"app.home.arpa\"\ntype = \"CNAME\"\nvalue = \"t.home.example\"\n",
+        ));
+        (p, sources)
+    };
+    let e = ask(&p, &sources, "app.home.arpa", DEFAULT_DEVICE);
+    let f = filtered(&e);
+    assert_eq!(
+        (f.exempt_by, f.exempt_domain.as_deref()),
+        (Some("rebinding_allow"), Some("home.example")),
+        "{}",
+        e.summary
+    );
+}
+
+// REQ: FLT-013, FLT-015 (ADR-328) — Explain and the pipeline give one verdict on a cached answer.
+#[test]
+fn flt_015_explain_agrees_with_the_answer_filter() {
+    let cases: [(&str, std::net::IpAddr, bool); 8] = [
+        ("evil.example.org", [10, 0, 0, 1].into(), true),
+        ("evil.example.org", [127, 0, 0, 1].into(), true),
+        ("evil.example.org", "fd00::1".parse().unwrap(), true),
+        ("evil.example.org", [198, 51, 100, 1].into(), false),
+        ("evil.example.org", [203, 0, 113, 5].into(), true),
+        ("nas.home.example", [192, 168, 1, 2].into(), false),
+        ("printer.lan.example", [192, 168, 1, 3].into(), false),
+        ("lan.example.org", [192, 168, 1, 3].into(), true),
+    ];
+    for (name, ip, refused) in cases {
+        let (p, sources, cache) = setup_cached(&filtered_config(""));
+        cache_address(&p, &cache, name, ip);
+        let qtype = if ip.is_ipv4() { rtype::A } else { rtype::AAAA };
+        let answer = served_type(&p, name, qtype, DEFAULT_DEVICE).expect("a cache hit");
+        let octets = match ip {
+            std::net::IpAddr::V4(a) => a.octets().to_vec(),
+            std::net::IpAddr::V6(a) => a.octets().to_vec(),
+        };
+        assert_eq!(
+            !contains(&answer, &octets),
+            refused,
+            "pipeline: {name} {ip}"
+        );
+        let e = ask_chain(&p, &sources, &cache, name, qtype, DEFAULT_DEVICE);
+        assert_eq!(
+            filtered(&e).outcome == AnswerOutcome::Refused,
+            refused,
+            "explain: {name} {ip}: {}",
+            e.summary
+        );
+    }
+}
+
+// REQ: FLT-013, FLT-015 (ADR-328) — Explain claims no address check where the query path makes
+// none: a name the answer points to blocks it first, or a rewritten name's HTTPS question is not
+// looked up.
+#[test]
+fn flt_013_explain_claims_no_address_check_that_is_not_made() {
+    let rewriting = "[[group]]\nname = \"rw\"\nnetworks = [\"10.0.7.0/24\"]\nrebinding_protection = true\nrewrite = [{ domain = \"printer.example\", answer = \"t.example.org\" }]\n";
+    let (p, sources, cache) = setup_cached(&filtered_config(rewriting));
+    cache_chain(
+        &p,
+        &cache,
+        "www.example.org",
+        rtype::A,
+        &["ads.example.com"],
+    );
+    let e = ask_chain(
+        &p,
+        &sources,
+        &cache,
+        "www.example.org",
+        rtype::A,
+        DEFAULT_DEVICE,
+    );
+    assert_eq!(
+        filtered(&e).outcome,
+        AnswerOutcome::NotChecked,
+        "{}",
+        e.summary
+    );
+    assert!(!e.summary.contains("passes"), "{}", e.summary);
+
+    let rewritten = |qtype| ask_chain(&p, &sources, &cache, "printer.example", qtype, "10.0.7.5");
+    assert!(rewritten(rtype::A).answer_filter.is_some());
+    for qtype in [rtype::HTTPS, rtype::SVCB] {
+        let e = rewritten(qtype);
+        assert!(e.answer_filter.is_none(), "{}", e.summary);
+        assert!(!e.summary.contains("checks the addresses"), "{}", e.summary);
+    }
+}

@@ -2686,3 +2686,7 @@ async fn api_014_import_refuses_a_file_of_what_differs() {
 // REQ: API-018 (ADR-324) — the same node, reading a CSV of devices.
 #[path = "api_backend_devices_import_tests.rs"]
 mod devices_import_tests;
+
+// REQ: FLT-005, FLT-006 (ADR-329) — the same node, writing devices.
+#[path = "api_backend_device_entries_tests.rs"]
+mod device_entries_tests;

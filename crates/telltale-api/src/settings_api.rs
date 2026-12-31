@@ -390,6 +390,10 @@ const MAX_PLAN_HASH: usize = 128;
 /// node (`503` with `Retry-After` for another). `Idempotency-Key` is honoured for an import. Audited
 /// as `settings.import` with the counts and the names, never the file.
 ///
+/// A device (`[[client]]`) without `groups` is stored with none and keeps its network's group; one
+/// stored with `["default"]` is then not the same entry. Addresses are compared as for a CSV
+/// (below). A new device with a network that has bits set past its prefix is `refused`.
+///
 /// **Devices from a CSV** (`format=csv`, the body at most 256 KiB of UTF-8): a header row with a
 /// `name` column (or `hostname`, `device`) and at least one of `ip` (IP or CIDR), `mac` and `match`
 /// (any match key, `id:<client-id>` too), and optionally `group` and `kind`; comma, semicolon or

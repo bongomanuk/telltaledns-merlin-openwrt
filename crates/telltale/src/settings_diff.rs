@@ -858,9 +858,10 @@ fn compare(
                         prepare(kind, &mut b, i.admin);
                         if kind == "client" && !i.base.group.iter().any(|g| !g.networks.is_empty())
                         {
-                            // The API stores `["default"]` for a device given no group; a file leaves
-                            // the field empty, which also means `default` when no group places a
-                            // device by its network (ADR-050): the same device.
+                            // A stored device can name `default` (releases up to 0.14.0 wrote it for
+                            // a device saved with no group, ADR-329); an empty field also means
+                            // `default` while no group places a device by its network (ADR-050):
+                            // the same device.
                             fold_default_group(&mut a);
                             fold_default_group(&mut b);
                         }
