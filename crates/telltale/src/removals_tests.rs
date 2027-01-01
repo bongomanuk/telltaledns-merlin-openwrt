@@ -67,6 +67,23 @@ impl NodeA {
         app.oneshot(req).await.unwrap().status()
     }
 
+    /// Makes the node a replica whose last applied version is another primary's and carries
+    /// `doc`, without taking it in.
+    fn holds_as_follower(&self, doc: &Identities) {
+        let dir = self.dir.path();
+        let bytes = serde_json::to_vec(doc).unwrap();
+        let blob = blob_ref("identities.json", &bytes);
+        BlobStore::open(dir).unwrap().put(&blob, &bytes).unwrap();
+        set_role(dir, Role::Replica, 3);
+        write_applied_at(dir, &cluster_id(dir), &Config::default(), (3, 50));
+        let path = node::dir_of(dir).join("applied.json");
+        let mut applied: ClusterManifest =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        applied.identities = Some(blob);
+        applied.primary = "the-other-primary".into();
+        std::fs::write(&path, serde_json::to_vec(&applied).unwrap()).unwrap();
+    }
+
     /// Follows another primary's version that carries `doc`.
     async fn follows(&self, doc: &Identities, version: (u64, u64)) {
         let bytes = serde_json::to_vec(doc).unwrap();
@@ -181,25 +198,7 @@ async fn clu_003_a_follower_start_takes_the_applied_users_in_again() {
         .import_identities(&b.export_identities().unwrap())
         .unwrap();
     let (_, old) = a.token(root.id);
-    let bytes = serde_json::to_vec(&b.export_identities().unwrap()).unwrap();
-    let blob = blob_ref("identities.json", &bytes);
-    BlobStore::open(a.dir.path())
-        .unwrap()
-        .put(&blob, &bytes)
-        .unwrap();
-    set_role(a.dir.path(), Role::Replica, 3);
-    write_applied_at(
-        a.dir.path(),
-        &cluster_id(a.dir.path()),
-        &Config::default(),
-        (3, 50),
-    );
-    let path = node::dir_of(a.dir.path()).join("applied.json");
-    let mut applied: ClusterManifest =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    applied.identities = Some(blob);
-    applied.primary = "the-other-primary".into();
-    std::fs::write(&path, serde_json::to_vec(&applied).unwrap()).unwrap();
+    a.holds_as_follower(&b.export_identities().unwrap());
     let cluster = Cluster::new(
         node::Identity::load(a.dir.path()).unwrap().unwrap(),
         "0.1.0",
@@ -208,4 +207,67 @@ async fn clu_003_a_follower_start_takes_the_applied_users_in_again() {
         .await
         .unwrap();
     assert_eq!(a.status(&old).await, StatusCode::UNAUTHORIZED);
+}
+
+// REQ: CLU-003 (ADR-339) — a follower that already has another primary's version leaves changes
+// to users and tokens to the primary from its start; a primary doesn't.
+#[tokio::test]
+async fn clu_003_a_follower_start_leaves_accounts_to_the_primary() {
+    let a = NodeA::new();
+    a.auth
+        .create_user("root", "a long enough password", UserRole::Admin, true, 10)
+        .unwrap();
+    let doc = a.auth.state().export_identities().unwrap();
+    a.holds_as_follower(&doc);
+    assert!(a.auth.identity_writable().is_ok(), "nothing has run yet");
+    let cluster = Cluster::new(
+        node::Identity::load(a.dir.path()).unwrap().unwrap(),
+        "0.1.0",
+    );
+    crate::superseded::at_follower_start(&cluster, &a.files, &a.src)
+        .await
+        .unwrap();
+    assert!(a.auth.identity_writable().is_err());
+
+    a.auth.set_identity_primary(None);
+    set_role(a.dir.path(), Role::Primary, 4);
+    let cluster = Cluster::new(
+        node::Identity::load(a.dir.path()).unwrap().unwrap(),
+        "0.1.0",
+    );
+    mark_identity_primary(&a.src, &cluster);
+    assert!(a.auth.identity_writable().is_ok());
+}
+
+// REQ: CLU-003 (ADR-339) — `telltale cluster promote` on a node that never ran as a follower with
+// its last version takes that version's users and tokens in before the role changes.
+#[tokio::test]
+async fn clu_003_an_offline_promotion_takes_the_applied_users_in() {
+    let a = NodeA::new();
+    let user = |name: &str| {
+        a.auth
+            .create_user(name, "a long enough password", UserRole::Admin, true, 10)
+            .unwrap()
+    };
+    user("root");
+    let ana = user("ana");
+    let (_, anas) = a.token(ana.id);
+    let b = State::in_memory().unwrap();
+    b.import_identities(&a.auth.state().export_identities().unwrap())
+        .unwrap();
+    let on_b = b.user_by_name("ana").unwrap().unwrap().id;
+    assert!(b.delete_user(on_b, 20).unwrap());
+    a.holds_as_follower(&b.export_identities().unwrap());
+
+    let own = own_config(a.dir.path(), "");
+    let mut out = Vec::new();
+    let code = crate::cluster::promote_offline(&own, &mut out, false);
+    assert_eq!(
+        format!("{code:?}"),
+        format!("{:?}", std::process::ExitCode::SUCCESS),
+        "{}",
+        String::from_utf8_lossy(&out)
+    );
+    assert!(a.auth.state().user_by_name("ana").unwrap().is_none());
+    assert_eq!(a.status(&anas).await, StatusCode::UNAUTHORIZED);
 }

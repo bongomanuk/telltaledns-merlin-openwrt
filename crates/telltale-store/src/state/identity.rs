@@ -353,6 +353,14 @@ impl State {
         Ok(rep)
     }
 
+    /// REQ: CLU-003 (ADR-339) — drops the records of removals: a node that joins a cluster starts
+    /// with none.
+    pub fn forget_identity_removals(&self) -> Result<()> {
+        self.lock()
+            .execute("DELETE FROM meta WHERE key = ?1", [REMOVED])?;
+        Ok(())
+    }
+
     /// REQ: CLU-003 (T10.7, ADR-143) — drops every user and token a primary sent this node (a
     /// resolver pod, which serves no API); its own stay. Returns the users dropped.
     pub fn drop_cluster_identities(&self) -> Result<usize> {
@@ -973,5 +981,26 @@ mod tests {
         takes(&r, &primary());
         assert_eq!(r.drop_cluster_identities().unwrap(), 2);
         assert_eq!(r.user_count().unwrap(), 0);
+    }
+
+    /// REQ: CLU-003 (ADR-339) — a node that joins a cluster starts with no removal records: a
+    /// sign-on account removed there before doesn't keep the cluster's one of that identity out.
+    #[test]
+    fn clu_003_joining_starts_without_removal_records() {
+        let p = primary();
+        p.create_oidc_user("bo", "viewer", "corp", "s-1", 20)
+            .unwrap();
+        // A node of its own, where the same identity signed in and was removed later.
+        let n = State::in_memory().unwrap();
+        let bo = n
+            .create_oidc_user("bo", "viewer", "corp", "s-1", 50)
+            .unwrap()
+            .id;
+        n.delete_user(bo, 100).unwrap();
+        takes(&n, &p);
+        assert!(n.user_by_name("bo").unwrap().is_none(), "while recorded");
+        n.forget_identity_removals().unwrap();
+        takes(&n, &p);
+        assert!(n.user_by_name("bo").unwrap().is_some());
     }
 }

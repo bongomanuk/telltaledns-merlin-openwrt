@@ -340,22 +340,37 @@ pub(crate) fn report(done: &Cleared, cluster: &Cluster) {
     );
 }
 
-/// [`clean_up`] off the async workers, one change to the stored settings at a time.
-pub(crate) async fn clean_up_locked(
-    sources: &Sources,
+/// REQ: CLU-005, CLU-003 (ADR-338, ADR-339) — what a follower does over the version it last
+/// applied: what that version replaces is set aside and, from a later term, its users and tokens
+/// are taken in. `sources` is the running server, `None` without one. `true` with it: admin
+/// accounts were left as they are. Nothing on a node that is primary. Blocking; a running server
+/// holds `config_writes`.
+pub(crate) fn catch_up(
     file: &Config,
-    m: &ClusterManifest,
-    own_term: u64,
-) -> Result<Cleared, String> {
-    let _one_at_a_time = sources.config_writes.lock().await;
-    let (file, m) = (file.clone(), m.clone());
-    tokio::task::spawn_blocking(move || clean_up(&file, &m, own_term))
-        .await
-        .map_err(|e| e.to_string())?
+    sources: Option<&Sources>,
+    ephemeral: bool,
+) -> Result<(Cleared, bool), String> {
+    let Some(m) = crate::replication::last_applied(file) else {
+        return Ok((Cleared::default(), false));
+    };
+    let data_dir = PathBuf::from(file.node.data_dir.as_str());
+    let Some(id) = node::Identity::load(&data_dir)? else {
+        return Ok((Cleared::default(), false));
+    };
+    if id.is_primary() {
+        return Ok((Cleared::default(), false));
+    }
+    let term = own_term(&data_dir, &id.meta.cluster_id)?;
+    let done = clean_up(file, &m, term)?;
+    let mut admins_kept = false;
+    if !ephemeral && from_later_term(&m, &id.meta.node_id, term) {
+        admins_kept = crate::replication::import_applied_identities(sources, file, &m)?;
+    }
+    Ok((done, admins_kept))
 }
 
-/// REQ: CLU-005, CLU-003 (ADR-338) — what a follower does when it starts, over the version it last
-/// applied: it covers an upgrade, and a stop between applying a version and clearing up after it.
+/// REQ: CLU-005, CLU-003 (ADR-338) — what a follower does when it starts: it covers an upgrade,
+/// and a stop between applying a version and clearing up after it.
 pub(crate) async fn at_follower_start(
     cluster: &Arc<Cluster>,
     files: &[PathBuf],
@@ -363,28 +378,14 @@ pub(crate) async fn at_follower_start(
 ) -> Result<(), String> {
     let file = crate::server::load_files_quiet(files)
         .ok_or("this node's own configuration files are invalid")?;
-    let data_dir = PathBuf::from(file.node.data_dir.as_str());
-    let done = {
+    let (done, _) = {
         let _one_at_a_time = sources.config_writes.lock().await;
-        let cluster = Arc::clone(cluster);
-        let sources = Arc::clone(sources);
-        tokio::task::spawn_blocking(move || {
-            let Some(m) = crate::replication::last_applied(&file) else {
-                return Ok(Cleared::default());
-            };
-            let me = &cluster.identity.meta;
-            let term = own_term(&data_dir, &me.cluster_id)?;
-            let done = clean_up(&file, &m, term)?;
-            // REQ: CLU-003 (ADR-339) — and that version's users and tokens, on a follower.
-            let follows = node::Identity::load(&data_dir)?
-                .is_some_and(|id| !matches!(id.meta.role, Some(Role::Primary | Role::Emergency)));
-            if follows && !cluster.is_ephemeral() && from_later_term(&m, &me.node_id, term) {
-                crate::replication::import_applied_identities(&sources, &file, &m)?;
-            }
-            Ok::<_, String>(done)
-        })
-        .await
-        .map_err(|e| e.to_string())??
+        // REQ: CLU-003 (ADR-339) — changes to users and tokens are the primary's from the start.
+        crate::replication::mark_identity_primary(sources, cluster);
+        let (sources, ephemeral) = (Arc::clone(sources), cluster.is_ephemeral());
+        tokio::task::spawn_blocking(move || catch_up(&file, Some(&sources), ephemeral))
+            .await
+            .map_err(|e| e.to_string())??
     };
     report(&done, cluster);
     Ok(())

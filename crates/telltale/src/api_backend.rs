@@ -2605,7 +2605,7 @@ impl Backend for ApiBackend {
             .ok_or_else(|| Problem::unavailable("this node isn't in a cluster"))?;
         let cfg = self.src.config.load_full();
         let gitops_source = crate::replication::gitops_capable(&cfg);
-        crate::cluster::promote(c, gitops_source, req.emergency)
+        crate::cluster::promote(c, &self.src, gitops_source, req.emergency)
             .map_err(|e| Problem::new(telltale_api::problem::Code::Conflict, e))?;
         tracing::info!(by = %by, "promoted to cluster primary through the API");
         Ok(self.cluster())

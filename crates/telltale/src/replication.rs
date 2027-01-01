@@ -845,6 +845,14 @@ pub(crate) fn start(
         Arc::clone(sources),
         stop.clone(),
     ));
+    // REQ: CLU-005 (ADR-048, review 05 q2) — a Git-managed node takes over from an emergency
+    // primary by itself once it's back.
+    tokio::spawn(crate::cluster::takeover(
+        Arc::clone(cluster),
+        Arc::clone(sources),
+        gitops_capable(&sources.config.load()),
+        stop.clone(),
+    ));
     tokio::spawn(supervise(
         Arc::clone(cluster),
         files,
@@ -1082,6 +1090,10 @@ async fn apply(
         .map(|s| s.commit.clone())
         .unwrap_or_default();
     cluster.set_local(|l| l.source_commit = commit);
+    // REQ: CLU-005 (ADR-338) — from here to `applied.json`, one change to the stored settings at a
+    // time: a promotion through the API waits, and one by election is looked for before writing.
+    let writes = sources.config_writes.lock().await;
+    stop_if_primary(cluster, sources)?;
     // REQ: CLU-003 (T9.1, ADR-045) — the primary's users and tokens; not on a resolver pod,
     // which serves no API and isn't sent them (T10.7, ADR-143).
     if cluster.is_ephemeral() {
@@ -1090,7 +1102,6 @@ async fn apply(
         let later_term = own_term.as_ref().is_ok_and(|term| {
             crate::superseded::from_later_term(&m, &cluster.identity.meta.node_id, *term)
         });
-        let _one_at_a_time = sources.config_writes.lock().await;
         import_identities(sources, store, b, &primary_label(&m), later_term).await?;
     }
     // REQ: OBS-014 (ADR-103) — the primary's acknowledged anomalies. Best effort: a failure
@@ -1100,8 +1111,25 @@ async fn apply(
     {
         warn!("cluster: acknowledged anomalies not taken in: {e}");
     }
+    // REQ: CLU-005, CLU-003, CLU-013 (ADR-338; GitHub issue #271) — what this node stored while it
+    // was primary, and this version replaces, is set aside **before** the version counts as the
+    // one to carry on from. A failure is returned after the reload, so the version takes effect
+    // and the follow loop tries again.
+    let cleared = match own_term {
+        Ok(term) => {
+            let (cfg, version) = (file.clone(), m.clone());
+            tokio::task::spawn_blocking(move || crate::superseded::clean_up(&cfg, &version, term))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|done| done)
+        }
+        Err(e) => Err(e),
+    }
+    .map(|done| crate::superseded::report(&done, cluster));
+    stop_if_primary(cluster, sources)?;
     let json = serde_json::to_vec_pretty(&m).map_err(|e| e.to_string())?;
     write_atomic(&cdir.join(APPLIED), &json).map_err(|e| e.to_string())?;
+    drop(writes);
     // REQ: OBS-033 — the marker: a replica knows the version and whether Git made it, not who.
     if let Some(a) = crate::annotations::get() {
         a.set_provenance(crate::annotations::Provenance {
@@ -1116,14 +1144,6 @@ async fn apply(
             filter_version: m.filter.as_ref().map(|f| f.version),
         });
     }
-    // REQ: CLU-005, CLU-003, CLU-013 (ADR-338; GitHub issue #271) — what this node stored while it
-    // was primary, and this version replaces, is set aside. A failure is returned after the
-    // reload, so the version takes effect and the follow loop tries again.
-    let cleared = match own_term {
-        Ok(term) => crate::superseded::clean_up_locked(sources, &file, &m, term).await,
-        Err(e) => Err(e),
-    }
-    .map(|done| crate::superseded::report(&done, cluster));
     // The normal reload path: validate, swap, audit-free (the primary audited the change).
     let (tx, rx) = oneshot::channel();
     reload
@@ -1138,9 +1158,44 @@ async fn apply(
     }
     cleared.map_err(|e| {
         format!(
-            "the new version is in use, but settings saved on this node couldn't be set aside: {e}"
+            "{}settings saved on this node couldn't be set aside: {e}",
+            telltale_cluster::net::IN_USE_BUT
         )
     })
+}
+
+/// REQ: CLU-005 (ADR-338) — a node that has become primary while a version was being taken in
+/// leaves it: the version isn't written as the one to carry on from.
+fn stop_if_primary(cluster: &Cluster, sources: &Sources) -> Result<(), String> {
+    if !cluster.is_primary() {
+        return Ok(());
+    }
+    if let Some(auth) = sources.auth.get() {
+        auth.set_identity_primary(None);
+    }
+    Err("this node became the primary while taking it in: left as it is".into())
+}
+
+/// REQ: CLU-003 (T9.1, ADR-339) — a follower that already has another primary's users and tokens
+/// refuses changes to them from the start, not only once the next version arrives.
+pub(crate) fn mark_identity_primary(sources: &Sources, cluster: &Cluster) {
+    let Some(auth) = sources.auth.get() else {
+        return;
+    };
+    if cluster.is_primary() {
+        return;
+    }
+    let Some(m) = last_applied(&sources.config.load()) else {
+        return;
+    };
+    if m.identities.is_none() || m.primary == cluster.identity.meta.node_id {
+        return;
+    }
+    auth.set_identity_primary(Some(primary_label(&m)));
+    // Promoted meanwhile.
+    if cluster.is_primary() {
+        auth.set_identity_primary(None);
+    }
 }
 
 /// The primary's identities as published (T9.1), or `None` before the API opened `state.db`.
@@ -1260,42 +1315,44 @@ async fn drop_identities(sources: &Sources) -> Result<(), String> {
     Ok(())
 }
 
-/// REQ: CLU-003, API-003 (ADR-339) — takes in the users and tokens of the version a follower
-/// last applied, from a later term, when it starts: that version may have arrived while this
-/// node ran an earlier build. Nothing once this process has taken in a document. Blocking.
+/// REQ: CLU-003, API-003 (ADR-339) — takes in the users and tokens of `m`, the version this
+/// node last applied, from a later term: at a follower's start (that version may have arrived
+/// while this node ran an earlier build) and before a promotion. Without `sources` (no server
+/// running) `state.db` is opened by path. Nothing once this process has taken in a document.
+/// `true`: admin accounts were left as they are. Blocking.
 pub(crate) fn import_applied_identities(
-    sources: &Sources,
+    sources: Option<&Sources>,
     file: &Config,
     m: &ClusterManifest,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let Some(b) = &m.identities else {
-        return Ok(());
+        return Ok(false);
     };
-    if !sources
-        .identities_applied
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_empty()
-    {
-        return Ok(());
+    if sources.is_some_and(|s| {
+        !s.identities_applied
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }) {
+        return Ok(false);
     }
-    let bytes = BlobStore::open(data_dir(file))
-        .map_err(|e| e.to_string())?
-        .read(b)?;
-    let doc: telltale_store::state::Identities =
-        serde_json::from_slice(&bytes).map_err(|e| format!("identities: {e}"))?;
-    let auth = sources.auth.get();
+    let auth = sources.and_then(|s| s.auth.get());
     let opened;
     let state: &telltale_store::state::State = if let Some(a) = auth {
         a.state()
     } else {
         let path = crate::managed::state_path(file);
         if !path.exists() {
-            return Ok(());
+            return Ok(false);
         }
         opened = telltale_store::state::State::open(&path).map_err(|e| e.to_string())?;
         &opened
     };
+    let bytes = BlobStore::open(data_dir(file))
+        .map_err(|e| e.to_string())?
+        .read(b)?;
+    let doc: telltale_store::state::Identities =
+        serde_json::from_slice(&bytes).map_err(|e| format!("identities: {e}"))?;
     let rep = state
         .import_identities_from(&doc, true)
         .map_err(|e| format!("identities: {e}"))?;
@@ -1304,7 +1361,15 @@ pub(crate) fn import_applied_identities(
             a.forget_basic(*id);
         }
     }
-    Ok(())
+    say_admins_kept(&rep.admins_kept);
+    Ok(!rep.admins_kept.is_empty())
+}
+
+/// REQ: CLU-003, API-003 (ADR-339) — says that admin accounts were left as they are.
+fn say_admins_kept(admins: &[String]) {
+    if !admins.is_empty() {
+        warn!(users = ?admins, "cluster: these admin accounts are left as they are here: the primary's users would have left this node without an admin. Make an admin on the primary");
+    }
 }
 
 /// Takes in the primary's identities on a replica (T9.1), skipping an unchanged document.
@@ -1351,9 +1416,7 @@ async fn import_identities(
     for id in &rep.signed_out {
         auth.forget_basic(*id);
     }
-    if !rep.admins_kept.is_empty() {
-        warn!(users = ?rep.admins_kept, "cluster: these admin accounts are left as they are here: the primary's users would have left this node without an admin. Make an admin on the primary");
-    }
+    say_admins_kept(&rep.admins_kept);
     if !rep.replaced_local.is_empty() {
         warn!(users = ?rep.replaced_local, "cluster: users made on this node now use the primary's account of the same name");
     }
@@ -4063,8 +4126,16 @@ pub(crate) mod tests {
         });
         let applied = apply(m, &cluster, &store, files, &reload, &publisher, false, src).await;
         drop(reload);
-        // The version takes effect whatever the clean-up after it finds (DNS never waits on it).
-        assert_eq!(reloaded.await.unwrap(), 1, "one reload: {applied:?}");
+        // The version takes effect whatever the clean-up finds (DNS never waits on it), unless
+        // the node became primary meanwhile.
+        let left = applied
+            .as_ref()
+            .is_err_and(|e| e.contains("became the primary"));
+        assert_eq!(
+            reloaded.await.unwrap(),
+            i32::from(!left),
+            "reloads: {applied:?}"
+        );
         applied
     }
 

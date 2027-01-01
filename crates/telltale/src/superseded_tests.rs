@@ -613,6 +613,7 @@ async fn clu_005_a_failure_to_set_aside_is_reported_and_tried_again() {
     let e = follow(dir.path(), &files, &nothing(), (3, 50), |_| {})
         .await
         .unwrap_err();
+    assert!(e.starts_with(telltale_cluster::net::IN_USE_BUT), "{e}");
     assert!(e.contains("couldn't be set aside"), "{e}");
     std::fs::remove_dir(&db).unwrap();
     std::fs::rename(&aside, &db).unwrap();
@@ -860,4 +861,83 @@ async fn clu_005_an_entry_that_agrees_at_first_is_set_aside_once_a_later_version
             ("moved.lab.test".to_owned(), "10.0.0.4".to_owned()),
         ]
     );
+}
+
+// REQ: CLU-005, CLU-010 (ADR-338) — keys of `telemetry` and `cluster` that a newer primary added
+// don't stop the comparison, as they don't stop the version being applied.
+#[tokio::test]
+async fn clu_005_keys_a_newer_primary_added_dont_stop_the_comparison() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, files, sent) = primary_with_a_name(dir.path()).await;
+    let mut newer: Value = serde_json::from_slice(&sent).unwrap();
+    newer["telemetry"] = serde_json::json!({ "added_later": 1, "anomaly": { "added_later": 2 } });
+    newer["cluster"] = serde_json::json!({ "added_later": true });
+    let bytes = serde_json::to_vec(&newer).unwrap();
+    follow(dir.path(), &files, &bytes, (3, 50), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(set_aside(dir.path()), Vec::<String>::new());
+    follow(dir.path(), &files, &nothing(), (3, 51), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(set_aside(dir.path()), ["record app.lab.test"]);
+}
+
+// REQ: CLU-005 (ADR-338) — a node that has become primary while a version arrived leaves it: the
+// version isn't written as the one to carry on from, and nothing stored is set aside.
+#[tokio::test]
+async fn clu_005_a_node_that_became_primary_leaves_the_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, files, _) = primary_with_a_name(dir.path()).await;
+    let e = follow(dir.path(), &files, &nothing(), (3, 50), |_| {
+        set_role(dir.path(), Role::Primary, 4);
+    })
+    .await
+    .unwrap_err();
+    assert!(e.contains("became the primary"), "{e}");
+    assert!(!node::dir_of(dir.path()).join("applied.json").exists());
+    assert_eq!(set_aside(dir.path()), Vec::<String>::new());
+}
+
+/// A replica at `dir` that stored a name as primary, and applied a later version without it.
+fn replica_with_a_replaced_name(dir: &Path) -> (Vec<PathBuf>, Sources, Arc<Cluster>) {
+    let (_, files) = first_primary(dir);
+    save(
+        dir,
+        managed::RECORD,
+        "app.lab.test",
+        r#"[{"type":"A","value":"10.0.0.1"}]"#,
+    );
+    set_role(dir, Role::Replica, 3);
+    write_applied_at(dir, &cluster_id(dir), &Config::default(), (3, 50));
+    let mut src = crate::http::tests::sources_in(dir);
+    src.config_files.clone_from(&files);
+    let cluster = Cluster::new(node::Identity::load(dir).unwrap().unwrap(), "0.1.0");
+    (files, src, cluster)
+}
+
+// REQ: CLU-005 (ADR-338) — promoting a running node (API, takeover) sets aside before the role
+// changes.
+#[test]
+fn clu_005_a_promotion_sets_aside_before_the_role_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, src, cluster) = replica_with_a_replaced_name(dir.path());
+    crate::cluster::promote(&cluster, &src, false, false).unwrap();
+    assert!(cluster.is_primary());
+    assert_eq!(set_aside(dir.path()), ["record app.lab.test"]);
+}
+
+// REQ: CLU-005 (ADR-338) — when what is stored can't be checked, the promotion is refused, the
+// role stays, and the refusal says what to do.
+#[test]
+fn clu_005_a_refused_promotion_says_what_to_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, src, cluster) = replica_with_a_replaced_name(dir.path());
+    let db = dir.path().join("state.db");
+    std::fs::rename(&db, dir.path().join("state.real")).unwrap();
+    std::fs::create_dir(&db).unwrap();
+    let e = crate::cluster::promote(&cluster, &src, false, false).unwrap_err();
+    assert!(e.starts_with("not promoted:"), "{e}");
+    assert!(e.contains("telltale backup restore"), "{e}");
+    assert!(!cluster.is_primary());
 }

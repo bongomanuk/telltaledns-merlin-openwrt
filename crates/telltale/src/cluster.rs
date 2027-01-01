@@ -115,13 +115,6 @@ pub(crate) fn start(
             }
         }
     });
-    // REQ: CLU-005 (ADR-048, review 05 q2) — a Git-managed node takes over from an emergency
-    // primary by itself once it's back.
-    tokio::spawn(takeover(
-        Arc::clone(&cluster),
-        crate::replication::gitops_capable(cfg),
-        stop.clone(),
-    ));
     // REQ: CLU-009 — ephemeral members that went away leave the registry.
     let ttl = Duration::from_secs(u64::from(cfg.cluster.ephemeral_ttl_secs));
     // Sweep at a quarter of the TTL (5-60 s), so a gone member leaves within ~1.25 × TTL.
@@ -232,14 +225,30 @@ async fn bootstrap_join(
         version: VERSION.to_owned(),
     };
     let resp = net::join(&token, &req).await?;
-    Identity::save_joined(
+    let id = Identity::save_joined(
         data_dir(cfg),
         &key.key_pem,
         &resp,
         c.site.as_str(),
         eligible,
         Vec::new(),
-    )
+    )?;
+    if let Err(e) = forget_removals(data_dir(cfg)) {
+        warn!("cluster: {e}");
+    }
+    Ok(id)
+}
+
+/// REQ: CLU-003 (ADR-339) — what a node that has just joined a cluster starts with: no record of
+/// removals. Ones made before say nothing about this cluster's accounts.
+pub(crate) fn forget_removals(data_dir: &std::path::Path) -> Result<(), String> {
+    let path = data_dir.join("state.db");
+    if !path.exists() {
+        return Ok(());
+    }
+    telltale_store::state::State::open(&path)
+        .and_then(|s| s.forget_identity_removals())
+        .map_err(|e| format!("removals recorded before joining couldn't be cleared: {e}"))
 }
 
 /// The API's view of the cluster.
@@ -993,7 +1002,12 @@ fn can_stand_to_take_over(
 
 /// Takes over from an emergency primary once [`takeover_due`] has held for
 /// [`TAKEOVER_AFTER`]. Checks every 10 s, off the DNS path (CLU-004).
-async fn takeover(c: Arc<Cluster>, gitops_source: bool, mut stop: watch::Receiver<bool>) {
+pub(crate) async fn takeover(
+    c: Arc<Cluster>,
+    sources: Arc<crate::http::Sources>,
+    gitops_source: bool,
+    mut stop: watch::Receiver<bool>,
+) {
     if !gitops_source {
         return;
     }
@@ -1041,8 +1055,8 @@ async fn takeover(c: Arc<Cluster>, gitops_source: bool, mut stop: watch::Receive
             }
             continue;
         }
-        let c2 = Arc::clone(&c);
-        match tokio::task::spawn_blocking(move || promote(&c2, true, false)).await {
+        let (c2, sources) = (Arc::clone(&c), Arc::clone(&sources));
+        match tokio::task::spawn_blocking(move || promote(&c2, &sources, true, false)).await {
             Ok(Ok(epoch)) => {
                 warn!(epoch, from = %from, "cluster: took over from the emergency primary (ADR-048)");
                 c.event(
@@ -1074,10 +1088,36 @@ fn takeover_allowed(
     would_publish && applied.is_some_and(|m| m.emergency && m.primary == primary_up)
 }
 
-/// Promotes this node to primary (ADR-051) after the checks in [`promote_plan`].
-pub(crate) fn promote(c: &Cluster, gitops_source: bool, emergency: bool) -> Result<u64, String> {
+/// What a refused promotion says: what failed, and what to do.
+fn promotion_refused(e: &str) -> String {
+    format!(
+        "not promoted: what this node stored couldn't be checked against the version it last applied ({e}). Make sure there is free disk space and that telltale can read and write its data directory and state.db (a damaged one is restored with `telltale backup restore`), then promote again, or promote another eligible node"
+    )
+}
+
+/// Promotes this node to primary (ADR-051) after the checks in [`promote_plan`]. Blocking: not
+/// for an async worker.
+pub(crate) fn promote(
+    c: &Cluster,
+    sources: &crate::http::Sources,
+    gitops_source: bool,
+    emergency: bool,
+) -> Result<u64, String> {
     use telltale_cluster::node::Role;
+    // REQ: CLU-005 (ADR-338) — no version is taken in and no setting changes from here to the new
+    // role.
+    let _writes = sources.config_writes.blocking_lock();
     let (epoch, frozen) = promote_plan(c, gitops_source, emergency)?;
+    // REQ: CLU-005, CLU-003 (ADR-338, ADR-339) — what the version this node builds on replaces is
+    // set aside, and its users and tokens are in, before the role changes.
+    let file = match crate::server::load_files_quiet(&sources.config_files) {
+        Some(f) => f,
+        // Invalid files on disk don't stop a promotion: the ones the server runs with.
+        None => (*sources.file_config.load_full()).clone(),
+    };
+    let (done, _) = crate::superseded::catch_up(&file, Some(sources), c.is_ephemeral())
+        .map_err(|e| promotion_refused(&e))?;
+    crate::superseded::report(&done, c);
     let id = c.identity.reload();
     let role = if frozen {
         Role::Emergency
@@ -1288,6 +1328,9 @@ pub(crate) fn join(
                 "Joined cluster `{}` as node {} (site {site}).",
                 id.meta.cluster_name, id.meta.node_id
             );
+            if let Err(e) = forget_removals(dir) {
+                let _ = writeln!(out, "Warning: {e}");
+            }
             let _ = writeln!(out, "Restart telltale to connect.");
             ExitCode::SUCCESS
         }
@@ -1454,28 +1497,25 @@ pub(crate) fn promote_offline(
     } else {
         Role::Primary
     };
-    // REQ: CLU-005, CLU-003 (ADR-338; GitHub issue #271) — a node that never ran as a follower with
-    // this version still holds the entries it replaced: set them aside before the role changes.
-    let data_dir = data_dir(cfg);
-    if let Some(m) = crate::replication::last_applied(cfg) {
-        match crate::superseded::own_term(data_dir, &id.meta.cluster_id)
-            .and_then(|term| crate::superseded::clean_up(cfg, &m, term))
-        {
-            Ok(done) => {
-                for (kind, name) in &done.rows {
-                    let _ = writeln!(
-                        out,
-                        "Set aside {kind} `{name}`, saved on this node and replaced by version {}.{} (see `telltale cluster set-aside`).",
-                        done.at.0, done.at.1
-                    );
-                }
+    // REQ: CLU-005, CLU-003 (ADR-338, ADR-339; GitHub issue #271) — a node that never ran as a
+    // follower with this version still holds what it replaced: dealt with before the role changes.
+    match crate::superseded::catch_up(cfg, None, false) {
+        Ok((done, admins_kept)) => {
+            for (kind, name) in &done.rows {
+                let _ = writeln!(
+                    out,
+                    "Set aside {kind} `{name}`, saved on this node and replaced by version {}.{} (see `telltale cluster set-aside`).",
+                    done.at.0, done.at.1
+                );
             }
-            Err(e) => {
-                return fail(&format!(
-                    "settings saved on this node couldn't be checked against the cluster's version: {e}"
-                ));
+            if admins_kept {
+                let _ = writeln!(
+                    out,
+                    "This node's admin accounts are left as they are: the version's users would have left it without one."
+                );
             }
         }
+        Err(e) => return fail(&promotion_refused(&e)),
     }
     let epoch = id.meta.epoch + 1;
     if let Err(e) = id.save_role(role, epoch) {
@@ -1934,8 +1974,9 @@ mod tests {
         )
         .unwrap();
         let p = Cluster::new(primary.clone(), "0.1.0");
+        let sp = crate::http::tests::sources_in(a.path());
         assert!(
-            promote(&p, true, false)
+            promote(&p, &sp, true, false)
                 .unwrap_err()
                 .contains("already the primary")
         );
@@ -1965,16 +2006,21 @@ mod tests {
             Identity::save_joined(b.path(), &key.key_pem, &resp, "pi", true, vec![]).unwrap();
         replica.save_authority("gitops").unwrap();
         let r = Cluster::new(replica.clone(), "0.1.0");
+        let sr = crate::http::tests::sources_in(b.path());
         assert!(
-            promote(&r, false, false)
+            promote(&r, &sr, false, false)
                 .unwrap_err()
                 .contains("cluster key")
         );
         let ca_key = std::fs::read_to_string(a.path().join("cluster/ca.key")).unwrap();
         assert!(replica.store_ca_key(&ca_key).unwrap());
         // Configuration from Git, and this node isn't Git-managed: only an emergency promotion.
-        assert!(promote(&r, false, false).unwrap_err().contains("emergency"));
-        assert_eq!(promote(&r, false, true).unwrap(), 2);
+        assert!(
+            promote(&r, &sr, false, false)
+                .unwrap_err()
+                .contains("emergency")
+        );
+        assert_eq!(promote(&r, &sr, false, true).unwrap(), 2);
         assert_eq!(r.role(), (Role::Emergency, 2));
         assert_eq!(replica.reload().meta.role, Some(Role::Emergency));
         assert_eq!(replica.reload().meta.config_authority, "gitops");
