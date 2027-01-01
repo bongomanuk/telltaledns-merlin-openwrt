@@ -473,6 +473,9 @@ Moved to [Monitoring and alerts](running/monitoring.md#who-spent-it).
 ### Listener checks
 Moved to [Monitoring and alerts](running/monitoring.md#listener-checks).
 
+#### Short-lived certificates
+Moved to [Monitoring and alerts](running/monitoring.md#short-lived-certificates).
+
 ### Upstream truth checks
 Moved to [Monitoring and alerts](running/monitoring.md#upstream-truth-checks).
 

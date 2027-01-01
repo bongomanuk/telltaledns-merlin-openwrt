@@ -182,6 +182,32 @@ tests:
             exp_annotations:
               summary: "The certificate of tls://127.0.0.1:853 on pi expires in under 14 days; DoT/DoH/DoQ clients stop connecting when it does."
 
+  # REQ: OBS-005 (GitHub issue #273) — the default threshold, 14 days, for both certificate
+  # alerts: 13 days left fires, 15 days left doesn't. (Times count from the test's start, 0.)
+  - interval: 1m
+    input_series:
+      - series: 'telltale_listener_cert_expiry_timestamp_seconds{job="telltale-metrics",instance="soon",target="tls://127.0.0.1:853",proto="dot"}'
+        values: "1123200x90"
+      - series: 'telltale_listener_cert_expiry_timestamp_seconds{job="telltale-metrics",instance="later",target="tls://127.0.0.1:853",proto="dot"}'
+        values: "1296000x90"
+      - series: 'telltale_cluster_cert_expiry_timestamp_seconds{job="telltale-metrics",instance="soon"}'
+        values: "1123200x90"
+      - series: 'telltale_cluster_cert_expiry_timestamp_seconds{job="telltale-metrics",instance="later"}'
+        values: "1296000x90"
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: TelltaleDNSListenerCertExpiring
+        exp_alerts:
+          - exp_labels: { severity: warning, job: telltale-metrics, instance: soon, target: "tls://127.0.0.1:853", proto: dot }
+            exp_annotations:
+              summary: "The certificate of tls://127.0.0.1:853 on soon expires in under 14 days; DoT/DoH/DoQ clients stop connecting when it does."
+      - eval_time: 70m
+        alertname: TelltaleDNSClusterCertExpiring
+        exp_alerts:
+          - exp_labels: { severity: warning, job: telltale-metrics, instance: soon }
+            exp_annotations:
+              summary: "The cluster certificate on soon expires in under 14 days."
+
   # REQ: CLU-013 (T13.2) — a failed rollout alerts once (for 15 minutes after the failure); a
   # pin alerts after an hour and stops when unpinned.
   - interval: 1m

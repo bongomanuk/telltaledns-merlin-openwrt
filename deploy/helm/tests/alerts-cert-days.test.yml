@@ -1,0 +1,30 @@
+# REQ: OBS-005 (GitHub issue #273) — prometheusRule.certExpiryDays, run by
+# deploy/helm/alerts-test.sh against the rules rendered with certExpiryDays=2: a 160-hour
+# certificate with 5 days left stays quiet on both alerts, and one with 1.5 days left fires.
+rule_files: [rules-cert-days.yml]
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'telltale_listener_cert_expiry_timestamp_seconds{job="telltale-metrics",instance="renewed",target="tls://127.0.0.1:853",proto="dot"}'
+        values: "432000x90"
+      - series: 'telltale_listener_cert_expiry_timestamp_seconds{job="telltale-metrics",instance="stuck",target="tls://127.0.0.1:853",proto="dot"}'
+        values: "129600x90"
+      - series: 'telltale_cluster_cert_expiry_timestamp_seconds{job="telltale-metrics",instance="renewed"}'
+        values: "432000x90"
+      - series: 'telltale_cluster_cert_expiry_timestamp_seconds{job="telltale-metrics",instance="stuck"}'
+        values: "129600x90"
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: TelltaleDNSListenerCertExpiring
+        exp_alerts:
+          - exp_labels: { severity: warning, job: telltale-metrics, instance: stuck, target: "tls://127.0.0.1:853", proto: dot }
+            exp_annotations:
+              summary: "The certificate of tls://127.0.0.1:853 on stuck expires in under 2 days; DoT/DoH/DoQ clients stop connecting when it does."
+      - eval_time: 70m
+        alertname: TelltaleDNSClusterCertExpiring
+        exp_alerts:
+          - exp_labels: { severity: warning, job: telltale-metrics, instance: stuck }
+            exp_annotations:
+              summary: "The cluster certificate on stuck expires in under 2 days."

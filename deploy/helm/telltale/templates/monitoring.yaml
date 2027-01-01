@@ -40,6 +40,11 @@ spec:
         {{- /* REQ: OBS-005, CLU-009 — every node's metrics: the controller's job and, in scaled mode,
         the resolver pods' (`<release>-resolver-metrics`), which answer most of the queries. */}}
         {{- $maint := printf "unless on(instance) (last_over_time(telltale_node_maintenance_until_seconds{job=~\"%s(-resolver)?-metrics\"}[1d]) > time())" (include "telltale.fullname" .) }}
+        {{- /* REQ: OBS-005 (GitHub issue #273) — days before expiry at which both certificate
+        rules fire. `default` covers an upgrade with --reuse-values from a release without the
+        value, which would otherwise render 0 and never warn. */}}
+        {{- $certDays := .Values.prometheusRule.certExpiryDays | default 14 | int }}
+        {{- $certUnder := printf "under %d %s" $certDays (ternary "day" "days" (eq $certDays 1)) }}
         - alert: TelltaleDNSDown
           expr: up{job=~"{{ include "telltale.fullname" . }}(-resolver)?-metrics"} == 0 {{ $maint }}
           for: 2m
@@ -160,11 +165,11 @@ spec:
           annotations:
             summary: "The cluster has been pinned to an older version for over an hour, so configuration changes wait. The Cluster page says why and what the pin holds back."
         - alert: TelltaleDNSClusterCertExpiring
-          expr: telltale_cluster_cert_expiry_timestamp_seconds{job=~"{{ include "telltale.fullname" . }}(-resolver)?-metrics"} - time() < 14 * 86400
+          expr: telltale_cluster_cert_expiry_timestamp_seconds{job=~"{{ include "telltale.fullname" . }}(-resolver)?-metrics"} - time() < {{ $certDays }} * 86400
           for: 1h
           labels: { severity: warning }
           annotations:
-            summary: The cluster certificate on {{ "{{" }} $labels.instance {{ "}}" }} expires in under 14 days.
+            summary: The cluster certificate on {{ "{{" }} $labels.instance {{ "}}" }} expires in {{ $certUnder }}.
         # REQ: OBS-020 (ADR-107) — the nodes' probes of their own listeners.
         - alert: TelltaleDNSListenerNotAnswering
           expr: telltale_probe_success{job=~"{{ include "telltale.fullname" . }}(-resolver)?-metrics"} == 0 {{ $maint }}
@@ -173,11 +178,11 @@ spec:
           annotations:
             summary: "{{ "{{" }} $labels.instance {{ "}}" }} can't get an answer from {{ "{{" }} $labels.target {{ "}}" }} ({{ "{{" }} $labels.proto {{ "}}" }}) through its own probe; see Settings → System → Listener checks."
         - alert: TelltaleDNSListenerCertExpiring
-          expr: telltale_listener_cert_expiry_timestamp_seconds{job=~"{{ include "telltale.fullname" . }}(-resolver)?-metrics"} - time() < 14 * 86400 {{ $maint }}
+          expr: telltale_listener_cert_expiry_timestamp_seconds{job=~"{{ include "telltale.fullname" . }}(-resolver)?-metrics"} - time() < {{ $certDays }} * 86400 {{ $maint }}
           for: 1h
           labels: { severity: warning }
           annotations:
-            summary: "The certificate of {{ "{{" }} $labels.target {{ "}}" }} on {{ "{{" }} $labels.instance {{ "}}" }} expires in under 14 days; DoT/DoH/DoQ clients stop connecting when it does."
+            summary: "The certificate of {{ "{{" }} $labels.target {{ "}}" }} on {{ "{{" }} $labels.instance {{ "}}" }} expires in {{ $certUnder }}; DoT/DoH/DoQ clients stop connecting when it does."
         # REQ: CLU-003 (ADR-049) — the Git configuration source.
         - alert: TelltaleDNSGitCommitRefused
           expr: telltale_cluster_git_refused{job=~"{{ include "telltale.fullname" . }}(-resolver)?-metrics"} == 1
