@@ -124,3 +124,88 @@ async fn clu_003_a_removal_made_on_another_primary_takes_effect_here() {
     assert!(mine.tokens.iter().all(|t| t.id != revoked));
     assert_eq!(mine.removed, b.export_identities().unwrap().removed);
 }
+
+// REQ: CLU-003, API-003 (ADR-339) — a token the later primary's document lacks goes, with no
+// record of a removal; an emergency copy of this node's own term changes nothing.
+#[tokio::test]
+async fn clu_003_the_later_primarys_document_decides_the_tokens() {
+    let a = NodeA::new();
+    let root = a
+        .auth
+        .create_user("root", "a long enough password", UserRole::Admin, true, 10)
+        .unwrap();
+    // This node led in epoch 2.
+    a.auth
+        .state()
+        .record_cluster_term(&cluster_id(a.dir.path()), 2)
+        .unwrap();
+    // What the next primary took in, before this token was made here.
+    let b = State::in_memory().unwrap();
+    b.import_identities(&a.auth.state().export_identities().unwrap())
+        .unwrap();
+    let (_, later) = a.token(root.id);
+    let doc = b.export_identities().unwrap();
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    let blob = blob_ref("identities.json", &bytes);
+    BlobStore::open(a.dir.path())
+        .unwrap()
+        .put(&blob, &bytes)
+        .unwrap();
+    follow_as(a.dir.path(), &a.files, &a.src, b"{}", (3, 50), |m| {
+        m.emergency = true;
+        m.base = Some((2, 1));
+        m.identities = Some(blob.clone());
+    })
+    .await
+    .unwrap();
+    assert_eq!(a.status(&later).await, StatusCode::OK);
+    a.follows(&doc, (4, 60)).await;
+    assert_eq!(a.status(&later).await, StatusCode::UNAUTHORIZED);
+}
+
+// REQ: CLU-003 (ADR-339) — a follower takes in the users and tokens of the version it already
+// has when it starts.
+#[tokio::test]
+async fn clu_003_a_follower_start_takes_the_applied_users_in_again() {
+    let a = NodeA::new();
+    let root = a
+        .auth
+        .create_user("root", "a long enough password", UserRole::Admin, true, 10)
+        .unwrap();
+    let b = State::in_memory().unwrap();
+    b.import_identities(&a.auth.state().export_identities().unwrap())
+        .unwrap();
+    // The account came from the cluster; the token was made on this node.
+    a.auth
+        .state()
+        .import_identities(&b.export_identities().unwrap())
+        .unwrap();
+    let (_, old) = a.token(root.id);
+    let bytes = serde_json::to_vec(&b.export_identities().unwrap()).unwrap();
+    let blob = blob_ref("identities.json", &bytes);
+    BlobStore::open(a.dir.path())
+        .unwrap()
+        .put(&blob, &bytes)
+        .unwrap();
+    set_role(a.dir.path(), Role::Replica, 3);
+    write_applied_at(
+        a.dir.path(),
+        &cluster_id(a.dir.path()),
+        &Config::default(),
+        (3, 50),
+    );
+    let path = node::dir_of(a.dir.path()).join("applied.json");
+    let mut applied: ClusterManifest =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    applied.identities = Some(blob);
+    applied.primary = "the-other-primary".into();
+    std::fs::write(&path, serde_json::to_vec(&applied).unwrap()).unwrap();
+    let cluster = Cluster::new(
+        node::Identity::load(a.dir.path()).unwrap().unwrap(),
+        "0.1.0",
+    );
+    crate::superseded::at_follower_start(&cluster, &a.files, &a.src)
+        .await
+        .unwrap();
+    assert_eq!(a.status(&old).await, StatusCode::UNAUTHORIZED);
+}

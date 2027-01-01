@@ -359,20 +359,29 @@ pub(crate) async fn clean_up_locked(
 pub(crate) async fn at_follower_start(
     cluster: &Arc<Cluster>,
     files: &[PathBuf],
-    sources: &Sources,
+    sources: &Arc<Sources>,
 ) -> Result<(), String> {
     let file = crate::server::load_files_quiet(files)
         .ok_or("this node's own configuration files are invalid")?;
     let data_dir = PathBuf::from(file.node.data_dir.as_str());
     let done = {
         let _one_at_a_time = sources.config_writes.lock().await;
-        let cluster_id = cluster.identity.meta.cluster_id.clone();
+        let cluster = Arc::clone(cluster);
+        let sources = Arc::clone(sources);
         tokio::task::spawn_blocking(move || {
             let Some(m) = crate::replication::last_applied(&file) else {
                 return Ok(Cleared::default());
             };
-            let term = own_term(&data_dir, &cluster_id)?;
-            clean_up(&file, &m, term)
+            let me = &cluster.identity.meta;
+            let term = own_term(&data_dir, &me.cluster_id)?;
+            let done = clean_up(&file, &m, term)?;
+            // REQ: CLU-003 (ADR-339) — and that version's users and tokens, on a follower.
+            let follows = node::Identity::load(&data_dir)?
+                .is_some_and(|id| !matches!(id.meta.role, Some(Role::Primary | Role::Emergency)));
+            if follows && !cluster.is_ephemeral() && from_later_term(&m, &me.node_id, term) {
+                crate::replication::import_applied_identities(&sources, &file, &m)?;
+            }
+            Ok::<_, String>(done)
         })
         .await
         .map_err(|e| e.to_string())??

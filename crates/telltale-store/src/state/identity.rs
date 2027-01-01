@@ -19,7 +19,8 @@
 //! A removal of a user or a token is also recorded ([`Removed`], ADR-339) and travels with the
 //! document: every node that takes it in removes those rows, however they got there, keeps the
 //! record, and doesn't take them in again. A document never leaves a node without an enabled
-//! admin.
+//! admin. Under a later primary's document, a token of one of the cluster's accounts that the
+//! document doesn't have is removed, wherever it was made.
 
 use std::collections::BTreeSet;
 
@@ -325,16 +326,26 @@ impl State {
     /// Takes in the primary's identities (a replica); see the module docs. One transaction:
     /// a bad document changes nothing.
     pub fn import_identities(&self, ids: &Identities) -> Result<ImportReport> {
+        self.import_identities_from(ids, false)
+    }
+
+    /// [`State::import_identities`]; `later_term`: the document is from a primary of a later
+    /// term than any this node led, so it has the last word on the cluster accounts' tokens.
+    pub fn import_identities_from(
+        &self,
+        ids: &Identities,
+        later_term: bool,
+    ) -> Result<ImportReport> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         let had_admin = enabled_admins(&tx)? > 0;
-        let rep = import_into(&tx, ids, false)?;
+        let rep = import_into(&tx, ids, later_term, false)?;
         // REQ: CLU-003, API-003 (ADR-339) — never without an admin: take it in again, leaving
         // the admins as they are.
         if had_admin && enabled_admins(&tx)? == 0 {
             drop(tx);
             let tx = conn.transaction()?;
-            let rep = import_into(&tx, ids, true)?;
+            let rep = import_into(&tx, ids, later_term, true)?;
             tx.commit()?;
             return Ok(rep);
         }
@@ -401,12 +412,13 @@ impl Row {
     }
 }
 
-/// [`State::import_identities`] inside `tx`. With `spare_admins`, no enabled admin of this node
+/// [`State::import_identities_from`] inside `tx`. With `spare_admins`, no enabled admin of this node
 /// is removed, demoted, or disabled.
 #[allow(clippy::too_many_lines)] // users, then codes, then tokens
 fn import_into(
     tx: &Transaction<'_>,
     ids: &Identities,
+    later_term: bool,
     spare_admins: bool,
 ) -> rusqlite::Result<ImportReport> {
     let mut rep = ImportReport::default();
@@ -629,6 +641,15 @@ fn import_into(
     for id in stale.iter().chain(&removed.tokens) {
         tx.execute("DELETE FROM tokens WHERE id = ?1", [id])?;
     }
+    // REQ: CLU-003, API-003 (ADR-339) — the document's tokens are the cluster's by now, so
+    // what is still this node's own under a cluster account is one the document lacks.
+    if later_term {
+        tx.execute(
+            "DELETE FROM tokens WHERE origin = 'local'
+                   AND user_id IN (SELECT id FROM users WHERE origin = 'cluster')",
+            [],
+        )?;
+    }
     rep.tokens = ids_seen.len();
     Ok(rep)
 }
@@ -806,6 +827,31 @@ mod tests {
             a.export_identities().unwrap().removed,
             b.export_identities().unwrap().removed
         );
+    }
+
+    /// REQ: CLU-003, API-003 (ADR-339) — a later primary's document has the last word on the
+    /// tokens of the cluster's accounts; tokens of this node's own accounts stay.
+    #[test]
+    fn clu_003_a_later_primary_decides_the_cluster_accounts_tokens() {
+        let p = primary();
+        let r = State::in_memory().unwrap();
+        takes(&r, &p);
+        let admin = r.user_by_name("admin").unwrap().unwrap().id;
+        let own = r
+            .create_user("pi-admin", "$argon2id$pi", "admin", false, 5)
+            .unwrap()
+            .id;
+        r.create_token("here-cluster", admin, "x", &[1; 32], "read", None, 30)
+            .unwrap();
+        r.create_token("here-own", own, "y", &[2; 32], "read", None, 30)
+            .unwrap();
+        let doc = p.export_identities().unwrap();
+        r.import_identities_from(&doc, false).unwrap();
+        assert!(r.token("here-cluster").unwrap().is_some());
+        r.import_identities_from(&doc, true).unwrap();
+        assert!(r.token("here-cluster").unwrap().is_none());
+        assert!(r.token("here-own").unwrap().is_some());
+        assert!(r.token("tok1").unwrap().is_some());
     }
 
     /// REQ: CLU-003 (ADR-339) — an account made on a node before it joined is never removed

@@ -518,7 +518,7 @@ async fn clu_005_a_change_no_other_node_saw_is_set_aside_and_readable() {
 /// [`at_follower_start`](crate::superseded::at_follower_start) on the node at `dir`.
 async fn start_as_follower(dir: &Path, files: &[PathBuf]) {
     let cluster = Cluster::new(node::Identity::load(dir).unwrap().unwrap(), "0.1.0");
-    let src = crate::http::tests::sources_in(dir);
+    let src = Arc::new(crate::http::tests::sources_in(dir));
     crate::superseded::at_follower_start(&cluster, files, &src)
         .await
         .unwrap();

@@ -872,6 +872,12 @@ async fn supervise(
                 if let Some(a) = sources.auth.get() {
                     a.set_identity_primary(None);
                 }
+                // What is taken in next is taken in whole, whatever was before.
+                sources
+                    .identities_applied
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
                 info!(
                     epoch,
                     emergency = role == Role::Emergency,
@@ -1081,7 +1087,11 @@ async fn apply(
     if cluster.is_ephemeral() {
         drop_identities(sources).await?;
     } else if let Some(b) = &m.identities {
-        import_identities(sources, store, b, &primary_label(&m)).await?;
+        let later_term = own_term.as_ref().is_ok_and(|term| {
+            crate::superseded::from_later_term(&m, &cluster.identity.meta.node_id, *term)
+        });
+        let _one_at_a_time = sources.config_writes.lock().await;
+        import_identities(sources, store, b, &primary_label(&m), later_term).await?;
     }
     // REQ: OBS-014 (ADR-103) — the primary's acknowledged anomalies. Best effort: a failure
     // costs only the badge's accuracy, never the version.
@@ -1250,12 +1260,60 @@ async fn drop_identities(sources: &Sources) -> Result<(), String> {
     Ok(())
 }
 
+/// REQ: CLU-003, API-003 (ADR-339) — takes in the users and tokens of the version a follower
+/// last applied, from a later term, when it starts: that version may have arrived while this
+/// node ran an earlier build. Nothing once this process has taken in a document. Blocking.
+pub(crate) fn import_applied_identities(
+    sources: &Sources,
+    file: &Config,
+    m: &ClusterManifest,
+) -> Result<(), String> {
+    let Some(b) = &m.identities else {
+        return Ok(());
+    };
+    if !sources
+        .identities_applied
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_empty()
+    {
+        return Ok(());
+    }
+    let bytes = BlobStore::open(data_dir(file))
+        .map_err(|e| e.to_string())?
+        .read(b)?;
+    let doc: telltale_store::state::Identities =
+        serde_json::from_slice(&bytes).map_err(|e| format!("identities: {e}"))?;
+    let auth = sources.auth.get();
+    let opened;
+    let state: &telltale_store::state::State = if let Some(a) = auth {
+        a.state()
+    } else {
+        let path = crate::managed::state_path(file);
+        if !path.exists() {
+            return Ok(());
+        }
+        opened = telltale_store::state::State::open(&path).map_err(|e| e.to_string())?;
+        &opened
+    };
+    let rep = state
+        .import_identities_from(&doc, true)
+        .map_err(|e| format!("identities: {e}"))?;
+    if let Some(a) = auth {
+        for id in &rep.signed_out {
+            a.forget_basic(*id);
+        }
+    }
+    Ok(())
+}
+
 /// Takes in the primary's identities on a replica (T9.1), skipping an unchanged document.
 async fn import_identities(
     sources: &Sources,
     store: &BlobStore,
     b: &BlobRef,
     primary: &str,
+    later_term: bool,
 ) -> Result<(), String> {
     let Some(auth) = sources.auth.get().cloned() else {
         return Ok(()); // the API isn't up yet: the next version brings them again
@@ -1268,14 +1326,16 @@ async fn import_identities(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     };
-    if applied() == b.hash {
+    // The same document counts for more once it is a later term's.
+    let key = format!("{}{}", b.hash, if later_term { "+" } else { "" });
+    if applied() == key {
         return Ok(());
     }
     let bytes = store.read(b)?;
     let doc: telltale_store::state::Identities =
         serde_json::from_slice(&bytes).map_err(|e| format!("identities: {e}"))?;
     let state = Arc::clone(auth.state());
-    let rep = tokio::task::spawn_blocking(move || state.import_identities(&doc))
+    let rep = tokio::task::spawn_blocking(move || state.import_identities_from(&doc, later_term))
         .await
         .map_err(|e| format!("identities: {e}"))?
         .map_err(|e| format!("identities: {e}"))?;
@@ -1300,7 +1360,7 @@ async fn import_identities(
     if !rep.local_kept.is_empty() {
         info!(users = ?rep.local_kept, "cluster: users only on this node are kept (manage them on the primary to share them)");
     }
-    b.hash.clone_into(
+    key.clone_into(
         &mut sources
             .identities_applied
             .lock()
