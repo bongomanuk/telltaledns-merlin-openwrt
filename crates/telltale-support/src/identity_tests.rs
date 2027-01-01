@@ -629,3 +629,21 @@ fn ops_011_a_wording_takes_no_part_of_a_shape() {
         assert!(!out.contains(gone), "{out}");
     }
 }
+
+// REQ: OPS-011 (ADR-341) — a replaced name leaves the rest of the text as it was.
+#[test]
+fn ops_011_a_replaced_name_leaves_the_rest_as_it_was() {
+    for (line, name, never) in [
+        (
+            "aa:bb:cc:dd:ee:aa'files.corp-eta.com.: github.com",
+            "eta.com",
+            ".com.:",
+        ),
+        ("NASgithub.com ssh://_.:'kappa, ", "com", ".:'kap"),
+    ] {
+        for level in [Level::Strict, Level::Standard] {
+            let out = with_names(level, Category::Device, &[name], line);
+            assert!(!out.contains(never), "{level:?}: {out}");
+        }
+    }
+}

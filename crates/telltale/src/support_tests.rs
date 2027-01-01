@@ -966,8 +966,10 @@ schedules = ["night"]
             .unwrap()
             .into_iter()
             .find(|e| e.path == path)
-            .map(|e| String::from_utf8_lossy(&e.data).into_owned())
-            .unwrap_or_else(|| panic!("no {path}"))
+            .map_or_else(
+                || panic!("no {path}"),
+                |e| String::from_utf8_lossy(&e.data).into_owned(),
+            )
     }
 
     fn names_of(json: &str, pointer: &str) -> Vec<String> {

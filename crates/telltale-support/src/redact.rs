@@ -179,13 +179,6 @@ struct Cut {
     name: Option<(Category, Range<usize>)>,
 }
 
-/// A shape in the text, which the second pass gets whole.
-struct Shape {
-    at: Range<usize>,
-    /// A known name is inside it: its readable parts are searched for names.
-    named: bool,
-}
-
 /// The redactor and the pseudonyms it uses, for one package.
 #[derive(Debug)]
 pub struct Redactor {
@@ -202,8 +195,6 @@ pub struct Redactor {
     names: HashSet<String>,
     short_ids: HashMap<String, String>,
     left_out: usize,
-    /// The shape being redacted holds a known name.
-    named: bool,
 }
 
 /// `s` as a pattern that matches it literally.
@@ -515,7 +506,7 @@ fn pem_extent(block: &str) -> usize {
 }
 
 /// The shapes among the tokens of `text[within]`.
-fn token_shapes(text: &str, within: Range<usize>, out: &mut Vec<Shape>) {
+fn token_shapes(text: &str, within: Range<usize>, out: &mut Vec<Range<usize>>) {
     let mut at = within.start;
     while at < within.end {
         let rest = &text[at..within.end];
@@ -526,50 +517,39 @@ fn token_shapes(text: &str, within: Range<usize>, out: &mut Vec<Shape>) {
         }
         let (core, _) = split_tail(&rest[..len]);
         if shaped(core) {
-            out.push(Shape {
-                at: at..at + core.len(),
-                named: false,
-            });
+            out.push(at..at + core.len());
         }
         at += len;
     }
 }
 
 /// Every shape in `text`, in order.
-fn shapes_in(text: &str) -> Vec<Shape> {
+pub(crate) fn shape_ranges(text: &str) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     let mut at = 0;
     while let Some(i) = text[at..].find("-----BEGIN ") {
         let start = at + i;
         token_shapes(text, at..start, &mut out);
         at = start + pem_extent(&text[start..]);
-        out.push(Shape {
-            at: start..at,
-            named: false,
-        });
+        out.push(start..at);
     }
     token_shapes(text, at..text.len(), &mut out);
     out
 }
 
-/// Where every shape in `text` is.
-pub(crate) fn shape_ranges(text: &str) -> Vec<Range<usize>> {
-    shapes_in(text).into_iter().map(|s| s.at).collect()
-}
-
 /// The shapes (in order, none overlapping) that `at` overlaps, by index.
-fn reaching(shapes: &[Shape], at: &Range<usize>) -> Range<usize> {
-    let from = shapes.partition_point(|x| x.at.end <= at.start);
-    let to = shapes.partition_point(|x| x.at.start < at.end);
+fn reaching(shapes: &[Range<usize>], at: &Range<usize>) -> Range<usize> {
+    let from = shapes.partition_point(|x| x.end <= at.start);
+    let to = shapes.partition_point(|x| x.start < at.end);
     from..to.max(from)
 }
 
 /// What the secrets take: each with the whole of any shape it is in.
-fn secret_ranges(secrets: Vec<Range<usize>>, shapes: &[Shape]) -> Vec<Range<usize>> {
+fn secret_ranges(secrets: Vec<Range<usize>>, shapes: &[Range<usize>]) -> Vec<Range<usize>> {
     let mut hidden: Vec<Range<usize>> = Vec::new();
     for mut s in secrets {
         for x in &shapes[reaching(shapes, &s)] {
-            s = s.start.min(x.at.start)..s.end.max(x.at.end);
+            s = s.start.min(x.start)..s.end.max(x.end);
         }
         match hidden.last_mut() {
             Some(last) if s.start < last.end => last.end = last.end.max(s.end),
@@ -580,24 +560,23 @@ fn secret_ranges(secrets: Vec<Range<usize>>, shapes: &[Shape]) -> Vec<Range<usiz
 }
 
 /// The parts of the name at `hit` to replace: all of it, unless it reaches into a shape or a
-/// secret that it doesn't hold all of. Those are left to their own pass, and the shapes are
-/// marked as holding a name. `hidden` starts at the first secret that ends after `hit` begins.
+/// secret that it doesn't hold all of. Those are left to their own pass. `hidden` starts at the
+/// first secret that ends after `hit` begins.
 fn outside(
     text: &str,
     hit: &Range<usize>,
     hidden: &[Range<usize>],
-    shapes: &mut [Shape],
+    shapes: &[Range<usize>],
     gone: &[bool],
 ) -> Vec<Range<usize>> {
     let mut blocked: Vec<Range<usize>> = Vec::new();
     for i in reaching(shapes, hit) {
-        let x = &mut shapes[i];
+        let x = &shapes[i];
         // `nas.lan:53`: a name that is all of it but the port takes the host.
-        let all = contains(hit, &x.at)
-            || x.at.start == hit.start && x.at.end > hit.end && all_but_port(text, hit, &x.at);
+        let all = contains(hit, x)
+            || x.start == hit.start && x.end > hit.end && all_but_port(text, hit, x);
         if !gone[i] && !all {
-            x.named = true;
-            blocked.push(x.at.clone());
+            blocked.push(x.clone());
         }
     }
     blocked.extend(
@@ -646,7 +625,6 @@ impl Redactor {
             names: HashSet::new(),
             short_ids: HashMap::new(),
             left_out: 0,
-            named: false,
         }
     }
 
@@ -788,44 +766,25 @@ impl Redactor {
     /// `text` redacted at this package's level.
     pub fn text(&mut self, text: &str) -> String {
         let mut out = String::with_capacity(text.len());
-        let (cuts, shapes) = self.plan(text);
-        let mut cuts = cuts.into_iter().peekable();
-        let mut shapes = shapes.into_iter().peekable();
         let mut at = 0;
-        loop {
-            let cut_next = match (cuts.peek(), shapes.peek()) {
-                (Some(c), Some(s)) => c.at.start <= s.at.start,
-                (Some(_), None) => true,
-                (None, Some(_)) => false,
-                (None, None) => break,
-            };
-            if cut_next {
-                let Some(c) = cuts.next() else { break };
-                self.shapes(&text[at..c.at.start], &mut out);
-                if let Some((cat, found)) = c.name {
-                    let shown = self.name(cat, &text[found]);
-                    out.push_str(&shown);
-                } else {
-                    self.counts.bump("secret");
-                    out.push_str("<secret>");
-                }
-                at = c.at.end;
+        for c in self.plan(text) {
+            self.shapes(&text[at..c.at.start], &mut out);
+            if let Some((cat, found)) = c.name {
+                let shown = self.name(cat, &text[found]);
+                out.push_str(&shown);
             } else {
-                let Some(shape) = shapes.next() else { break };
-                self.shapes(&text[at..shape.at.start], &mut out);
-                self.named = shape.named;
-                self.shapes(&text[shape.at.clone()], &mut out);
-                self.named = false;
-                at = shape.at.end;
+                self.counts.bump("secret");
+                out.push_str("<secret>");
             }
+            at = c.at.end;
         }
         self.shapes(&text[at..], &mut out);
         out
     }
 
-    /// What the first pass replaces, and the shapes it must leave whole: both in order, and
-    /// none overlapping another.
-    fn plan(&self, text: &str) -> (Vec<Cut>, Vec<Shape>) {
+    /// What the first pass replaces, in order and without overlaps. It takes a whole shape or
+    /// none of it.
+    fn plan(&self, text: &str) -> Vec<Cut> {
         let secrets: Vec<Range<usize>> = self
             .secrets
             .as_ref()
@@ -845,12 +804,12 @@ impl Redactor {
             })
             .unwrap_or_default();
         if secrets.is_empty() && names.is_empty() {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         }
-        let mut shapes = if self.level == Level::Off {
+        let shapes = if self.level == Level::Off {
             Vec::new()
         } else {
-            shapes_in(text)
+            shape_ranges(text)
         };
 
         let hidden = secret_ranges(secrets, &shapes);
@@ -868,7 +827,7 @@ impl Redactor {
             if hidden.get(h0).is_some_and(|x| contains(x, &hit)) {
                 continue;
             }
-            for piece in outside(text, &hit, &hidden[h0..], &mut shapes, &gone) {
+            for piece in outside(text, &hit, &hidden[h0..], &shapes, &gone) {
                 for i in reaching(&shapes, &piece) {
                     gone[i] = true;
                 }
@@ -892,23 +851,17 @@ impl Redactor {
                 .map(|(at, _)| Cut { at, name: None }),
         );
         cuts.sort_by_key(|c| c.at.start);
-        let shapes = shapes
-            .into_iter()
-            .zip(gone)
-            .filter(|(_, g)| !g)
-            .map(|(s, _)| s)
-            .collect();
-        (cuts, shapes)
+        cuts
     }
 
     /// `s`, a part of a shape that stays readable, with its known names replaced.
     fn readable(&mut self, s: &str) -> String {
         let found: Vec<(usize, usize, Category)> = match &self.matcher {
-            Some(m) if self.named => find_all(&m.re, s, true)
+            Some(m) => find_all(&m.re, s, true)
                 .into_iter()
                 .filter_map(|(a, b, which)| Some((a, b, *m.targets.get(which)?)))
                 .collect(),
-            _ => return s.to_owned(),
+            None => return s.to_owned(),
         };
         let mut out = String::with_capacity(s.len());
         let mut at = 0;
