@@ -383,6 +383,12 @@ When that node later follows a newer primary's version, it compares what it stor
 - An emergency primary's version counts only if the version it keeps is newer than what this
   node published, so a node doesn't lose changes to a copy of its own.
 
+A node also does this just before it is promoted. If what it stored can't be checked then (the
+disk is full, or `state.db` can't be read or written), it isn't promoted, and the message says
+what to do. While a follower can't finish it, the version is in use but doesn't count as applied:
+the log and the node's sync error say why, and it tries again after 2 seconds, doubling to 5
+minutes.
+
 After an upgrade, a node that is a replica does this when it starts. Upgrade every node that can
 become primary, replicas first, and check the current primary once for entries that had already
 come back.
