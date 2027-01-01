@@ -495,8 +495,24 @@ async fn clu_005_a_change_no_other_node_saw_is_set_aside_and_readable() {
         .await
         .unwrap();
     assert_eq!(set_aside(dir.path()), ["record late.lab.test"]);
-    let kept = state(dir.path()).set_aside_rows().unwrap();
-    assert!(kept[0].entry.body.contains("10.0.0.9"), "{kept:?}");
+    let mut own = Config::default();
+    own.node.data_dir = telltale_config::SafeString::new(dir.path().to_str().unwrap()).unwrap();
+    let list = |json: bool| {
+        let mut out = Vec::new();
+        crate::cluster::set_aside(&own, &mut out, json);
+        String::from_utf8(out).unwrap()
+    };
+    let table = list(false);
+    assert!(
+        table.contains("3.50  record  late.lab.test  admin"),
+        "{table}"
+    );
+    assert!(
+        !table.contains("10.0.0.9"),
+        "no contents in the table: {table}"
+    );
+    let full: Value = serde_json::from_str(&list(true)).unwrap();
+    assert_eq!(full[0]["body"][0]["value"], "10.0.0.9", "{full}");
 }
 
 /// [`at_follower_start`](crate::superseded::at_follower_start) on the node at `dir`.

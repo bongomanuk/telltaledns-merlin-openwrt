@@ -1346,6 +1346,68 @@ pub(crate) fn status(cfg: &telltale_config::Config, out: &mut impl Write) -> Exi
     ExitCode::SUCCESS
 }
 
+/// `telltale cluster set-aside [--json]`.
+// REQ: CLU-005 (ADR-338) — what a newer primary's version replaced is kept and can be read. The
+// table names entries; only `--json` prints their contents.
+pub(crate) fn set_aside(
+    cfg: &telltale_config::Config,
+    out: &mut impl Write,
+    json: bool,
+) -> ExitCode {
+    let path = crate::managed::state_path(cfg);
+    // None is made: a node without one stored nothing.
+    let rows = if path.exists() {
+        match telltale_store::state::State::open(&path).and_then(|s| s.set_aside_rows()) {
+            Ok(rows) => rows,
+            Err(e) => return fail(&format!("{}: {e}", path.display())),
+        }
+    } else {
+        Vec::new()
+    };
+    let saved = |secs: u64| format_us(secs.saturating_mul(1_000_000));
+    if json {
+        let list: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "version": format!("{}.{}", r.epoch, r.seq),
+                    "kind": r.entry.kind,
+                    "name": r.entry.name,
+                    "saved_by": r.entry.updated_by,
+                    "saved_at": saved(r.entry.updated),
+                    "body": serde_json::from_str::<serde_json::Value>(&r.entry.body)
+                        .unwrap_or_else(|_| r.entry.body.clone().into()),
+                })
+            })
+            .collect();
+        return match serde_json::to_string_pretty(&list) {
+            Ok(text) => {
+                let _ = writeln!(out, "{text}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(&e.to_string()),
+        };
+    }
+    if rows.is_empty() {
+        let _ = writeln!(out, "No settings are set aside on this node.");
+        return ExitCode::SUCCESS;
+    }
+    let _ = writeln!(out, "replaced by  kind  name  saved by  saved at");
+    for r in &rows {
+        let _ = writeln!(
+            out,
+            "{}.{}  {}  {}  {}  {}",
+            r.epoch,
+            r.seq,
+            r.entry.kind,
+            r.entry.name,
+            r.entry.updated_by,
+            saved(r.entry.updated)
+        );
+    }
+    ExitCode::SUCCESS
+}
+
 /// When this node's cluster certificate expires (Unix seconds).
 pub(crate) fn cert_expiry_unix(c: &Cluster) -> u64 {
     expiry_unix(&c.identity.reload().cert_pem)

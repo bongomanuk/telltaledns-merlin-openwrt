@@ -417,6 +417,14 @@ enum ClusterCommand {
     },
     /// Show this node's cluster identity (offline; live peers are in the API and UI).
     Status,
+    // REQ: CLU-005 (ADR-338)
+    /// List the settings saved on this node while it was primary that a newer primary's version
+    /// replaced (offline). They aren't in use.
+    SetAside {
+        /// Print them as JSON with their contents, which can include passwords and keys.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -988,6 +996,9 @@ fn run_cluster(command: ClusterCommand, config: Vec<PathBuf>) -> ExitCode {
             witness,
         ),
         ClusterCommand::Status => cluster::status(&cfg, &mut io::stdout().lock()),
+        ClusterCommand::SetAside { json } => {
+            cluster::set_aside(&cfg, &mut io::stdout().lock(), json)
+        }
     }
 }
 
