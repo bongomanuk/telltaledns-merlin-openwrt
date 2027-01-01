@@ -1231,15 +1231,13 @@ async fn drop_identities(sources: &Sources) -> Result<(), String> {
         return Ok(());
     }
     let state = Arc::clone(auth.state());
-    let rep = tokio::task::spawn_blocking(move || {
-        state.import_identities(&telltale_store::state::Identities::default())
-    })
-    .await
-    .map_err(|e| format!("identities: {e}"))?
-    .map_err(|e| format!("identities: {e}"))?;
-    if rep.users_removed > 0 {
+    let dropped = tokio::task::spawn_blocking(move || state.drop_cluster_identities())
+        .await
+        .map_err(|e| format!("identities: {e}"))?
+        .map_err(|e| format!("identities: {e}"))?;
+    if dropped > 0 {
         info!(
-            removed = rep.users_removed,
+            removed = dropped,
             "cluster: dropped the users and tokens synced to this resolver pod"
         );
     }
@@ -1292,6 +1290,9 @@ async fn import_identities(
     // ends its sessions here too (the import did) and drops cached Basic results.
     for id in &rep.signed_out {
         auth.forget_basic(*id);
+    }
+    if !rep.admins_kept.is_empty() {
+        warn!(users = ?rep.admins_kept, "cluster: these admin accounts are left as they are here: the primary's users would have left this node without an admin. Make an admin on the primary");
     }
     if !rep.replaced_local.is_empty() {
         warn!(users = ?rep.replaced_local, "cluster: users made on this node now use the primary's account of the same name");
@@ -3958,6 +3959,19 @@ pub(crate) mod tests {
         dir: &Path,
         files: &[PathBuf],
         shared: &[u8],
+        version: (u64, u64),
+        edit: impl FnOnce(&mut ClusterManifest),
+    ) -> Result<(), String> {
+        let src = crate::http::tests::sources_in(dir);
+        follow_as(dir, files, &src, shared, version, edit).await
+    }
+
+    /// [`follow`] on a node with the sources `src`.
+    pub(super) async fn follow_as(
+        dir: &Path,
+        files: &[PathBuf],
+        src: &Sources,
+        shared: &[u8],
         (epoch, seq): (u64, u64),
         edit: impl FnOnce(&mut ClusterManifest),
     ) -> Result<(), String> {
@@ -3976,7 +3990,6 @@ pub(crate) mod tests {
             ..ClusterManifest::default()
         };
         edit(&mut m);
-        let src = crate::http::tests::sources_in(dir);
         let cluster = Cluster::new(node::Identity::load(dir).unwrap().unwrap(), "0.1.0");
         let publisher = Publisher::new(Arc::clone(&src.pipeline));
         let (reload, mut reloads) = mpsc::channel::<oneshot::Sender<bool>>(1);
@@ -3988,7 +4001,7 @@ pub(crate) mod tests {
             }
             n
         });
-        let applied = apply(m, &cluster, &store, files, &reload, &publisher, false, &src).await;
+        let applied = apply(m, &cluster, &store, files, &reload, &publisher, false, src).await;
         drop(reload);
         // The version takes effect whatever the clean-up after it finds (DNS never waits on it).
         assert_eq!(reloaded.await.unwrap(), 1, "one reload: {applied:?}");
@@ -4098,3 +4111,7 @@ pub(crate) mod tests {
 #[cfg(test)]
 #[path = "superseded_tests.rs"]
 mod superseded_tests;
+
+#[cfg(test)]
+#[path = "removals_tests.rs"]
+mod removals_tests;

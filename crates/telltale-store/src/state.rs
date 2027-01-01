@@ -140,7 +140,7 @@ pub mod identity;
 pub mod managed;
 pub use acks::AnomalyAck;
 pub use audit::{AuditEntry, NewAudit, Verify};
-pub use identity::{IdRecovery, IdToken, IdUser, Identities, ImportReport};
+pub use identity::{IdRecovery, IdToken, IdUser, Identities, ImportReport, Removed, RemovedUser};
 pub use managed::{Managed, ManagedError, Replay, SetAside};
 
 /// A user row.
@@ -399,14 +399,20 @@ impl State {
         allow_basic_api: bool,
         now: u64,
     ) -> Result<User> {
-        let id = self.with(|c| {
-            c.execute(
+        let insert = || -> Result<i64> {
+            let mut conn = self.lock();
+            let tx = conn.transaction()?;
+            tx.execute(
                 "INSERT INTO users (username, password_hash, role, allow_basic_api, created, password_changed)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
                 params![username, password_hash, role, allow_basic_api, i(now)],
-            )
-            .map(|_| c.last_insert_rowid())
-        });
+            )?;
+            let id = tx.last_insert_rowid();
+            identity::forget_removal(&tx, username, now)?;
+            tx.commit()?;
+            Ok(id)
+        };
+        let id = insert();
         match id {
             Ok(id) => self
                 .user(id)?
@@ -575,11 +581,42 @@ impl State {
         })
     }
 
-    pub fn delete_user(&self, id: i64) -> Result<bool> {
-        self.with(|c| {
-            c.execute("DELETE FROM users WHERE id = ?1", [id])
-                .map(|n| n == 1)
-        })
+    /// Removes a user and their tokens, and records the removal (ADR-339) made at `now`.
+    pub fn delete_user(&self, id: i64, now: u64) -> Result<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let user = tx
+            .query_row(
+                "SELECT username, created, oidc_provider, oidc_subject FROM users WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok(RemovedUser {
+                        name: r.get::<_, String>(0)?.to_ascii_lowercase(),
+                        created: u(r.get(1)?),
+                        at: now,
+                        oidc_provider: r.get(2)?,
+                        oidc_subject: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(user) = user else {
+            return Ok(false);
+        };
+        let tokens = tx
+            .prepare("SELECT id FROM tokens WHERE user_id = ?1")?
+            .query_map([id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        tx.execute("DELETE FROM users WHERE id = ?1", [id])?;
+        identity::record_removed(
+            &tx,
+            &Removed {
+                users: [user].into(),
+                tokens,
+            },
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     // ---- recovery codes
@@ -810,13 +847,30 @@ impl State {
 
     /// REQ: OBS-035 (T14.13) — revokes a display token, whoever made it.
     pub fn delete_display_token(&self, id: &str) -> Result<bool> {
-        self.with(|c| {
-            c.execute(
-                "DELETE FROM tokens WHERE id = ?1 AND agent_scopes = ?2",
-                params![id, DISPLAY_SCOPE],
-            )
-            .map(|n| n == 1)
-        })
+        self.delete_one_token(
+            "DELETE FROM tokens WHERE id = ?1 AND agent_scopes = ?2",
+            id,
+            &DISPLAY_SCOPE,
+        )
+    }
+
+    /// Runs `sql`, which removes the token `id` if it also matches `other`, and records the
+    /// removal (ADR-339).
+    fn delete_one_token(&self, sql: &str, id: &str, other: &dyn rusqlite::ToSql) -> Result<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        if tx.execute(sql, params![id, other])? != 1 {
+            return Ok(false);
+        }
+        identity::record_removed(
+            &tx,
+            &Removed {
+                tokens: [id.to_owned()].into(),
+                ..Removed::default()
+            },
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Makes a token an agent token (AGT-004). Called right after `create_token`.
@@ -872,13 +926,11 @@ impl State {
     }
 
     pub fn delete_token(&self, id: &str, user_id: i64) -> Result<bool> {
-        self.with(|c| {
-            c.execute(
-                "DELETE FROM tokens WHERE id = ?1 AND user_id = ?2",
-                params![id, user_id],
-            )
-            .map(|n| n == 1)
-        })
+        self.delete_one_token(
+            "DELETE FROM tokens WHERE id = ?1 AND user_id = ?2",
+            id,
+            &user_id,
+        )
     }
 }
 
@@ -1156,7 +1208,7 @@ mod tests {
         assert_eq!(s.tokens_for(v.id).unwrap().len(), 1);
         assert!(!s.delete_token("t1", a.id).unwrap(), "only the owner's");
         // Deleting a user cascades to its tokens and sessions.
-        assert!(s.delete_user(v.id).unwrap());
+        assert!(s.delete_user(v.id, 101).unwrap());
         assert!(s.token("t1").unwrap().is_none());
         drop(s);
         // Reopening keeps data and doesn't re-run migrations.

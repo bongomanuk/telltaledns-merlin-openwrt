@@ -2539,7 +2539,7 @@ pub(crate) async fn delete_user(
             return Err(Problem::new(Code::Conflict, "this is the last admin")
                 .hint("Make another user an admin first."));
         }
-        st.delete_user(id).map_err(Problem::from)?;
+        st.delete_user(id, now()).map_err(Problem::from)?;
         auth.forget_basic(id);
         auth.record(
             &auth.actor(&p, ip, why),

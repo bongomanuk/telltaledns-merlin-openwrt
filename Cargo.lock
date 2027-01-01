@@ -3778,6 +3778,7 @@ dependencies = [
  "regex-automata",
  "rusqlite",
  "serde",
+ "serde_json",
  "telltale-telemetry",
  "tempfile",
  "thiserror 2.0.24",
