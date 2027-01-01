@@ -73,6 +73,7 @@ mod simulate;
 mod sinks;
 mod site_scope;
 mod smtp;
+mod superseded;
 mod support;
 mod support_cli;
 mod support_log;

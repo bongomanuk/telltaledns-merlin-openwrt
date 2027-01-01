@@ -141,7 +141,7 @@ pub mod managed;
 pub use acks::AnomalyAck;
 pub use audit::{AuditEntry, NewAudit, Verify};
 pub use identity::{IdRecovery, IdToken, IdUser, Identities, ImportReport};
-pub use managed::{Managed, ManagedError, Replay};
+pub use managed::{Managed, ManagedError, Replay, SetAside};
 
 /// A user row.
 #[derive(Debug, Clone, PartialEq, Eq)]

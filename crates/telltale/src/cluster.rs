@@ -1392,6 +1392,29 @@ pub(crate) fn promote_offline(
     } else {
         Role::Primary
     };
+    // REQ: CLU-005, CLU-003 (ADR-338; GitHub issue #271) — a node that never ran as a follower with
+    // this version still holds the entries it replaced: set them aside before the role changes.
+    let data_dir = data_dir(cfg);
+    if let Some(m) = crate::replication::last_applied(cfg) {
+        match crate::superseded::own_term(data_dir, &id.meta.cluster_id)
+            .and_then(|term| crate::superseded::clean_up(cfg, &m, term))
+        {
+            Ok(done) => {
+                for (kind, name) in &done.rows {
+                    let _ = writeln!(
+                        out,
+                        "Set aside {kind} `{name}`, saved on this node and replaced by version {}.{} (see `telltale cluster set-aside`).",
+                        done.at.0, done.at.1
+                    );
+                }
+            }
+            Err(e) => {
+                return fail(&format!(
+                    "settings saved on this node couldn't be checked against the cluster's version: {e}"
+                ));
+            }
+        }
+    }
     let epoch = id.meta.epoch + 1;
     if let Err(e) = id.save_role(role, epoch) {
         return fail(&e);

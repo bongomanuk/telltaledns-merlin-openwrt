@@ -33,6 +33,8 @@ use crate::rollout;
 
 /// How often the primary looks for a changed configuration or snapshot.
 const PUBLISH_EVERY: Duration = Duration::from_millis(500);
+/// How long a follower waits to check its stored settings again after a failure (ADR-338).
+const CLEAN_UP_RETRY: Duration = Duration::from_secs(5);
 const APPLIED: &str = "applied.json";
 const PUBLISHED: &str = "published.json";
 
@@ -554,7 +556,7 @@ fn note_carried_on_once(dir: &Path, version: (u64, u64), ignored: &[String]) {
 
 /// REQ: CLU-003 — `m`'s shared configuration merged with this node's own, as received (the plugin
 /// upstreams in it included: what a node runs of it is [`withhold`]).
-fn merged(file: &Config, m: &ClusterManifest) -> Result<Config, String> {
+pub(crate) fn merged(file: &Config, m: &ClusterManifest) -> Result<Config, String> {
     let store = BlobStore::open(data_dir(file)).map_err(|e| e.to_string())?;
     let shared: serde_json::Value = serde_json::from_slice(&store.read(&m.config)?)
         .map_err(|e| format!("shared configuration: {e}"))?;
@@ -932,6 +934,25 @@ fn start_follower(
             publisher.publish(dir);
         }
     }
+    // REQ: CLU-005, CLU-003 (ADR-338; GitHub issue #271) — settings saved here while this node was
+    // primary, that the version it last applied replaced: an upgrade, or a stop in between.
+    {
+        let (cluster, files, sources) = (Arc::clone(cluster), files.clone(), Arc::clone(sources));
+        let mut stop = stop.clone();
+        tokio::spawn(async move {
+            while let Err(e) =
+                crate::superseded::at_follower_start(&cluster, &files, &sources).await
+            {
+                warn!(
+                    "cluster: settings saved on this node couldn't be checked against the version it follows (will retry): {e}"
+                );
+                tokio::select! {
+                    _ = stop.changed() => return,
+                    () = tokio::time::sleep(CLEAN_UP_RETRY) => {}
+                }
+            }
+        });
+    }
     let at = last.as_ref().map_or((0, 0), |m| (m.epoch, m.seq));
     let last_filter = Arc::new(std::sync::Mutex::new(
         last.and_then(|m| m.filter).map(|f| f.blobs),
@@ -974,7 +995,7 @@ fn start_follower(
 }
 
 /// Applies one replicated manifest on a replica.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn apply(
     m: ClusterManifest,
     cluster: &Cluster,
@@ -1017,9 +1038,18 @@ async fn apply(
         crate::privacy::adopt(data_dir(&file), k);
     }
     let cdir = node::dir_of(data_dir(&file));
+    // REQ: CLU-005 (ADR-338) — the term this node led, read and recorded before `record_orphans`
+    // deletes `published.json`.
+    let own_term = {
+        let _one_at_a_time = sources.config_writes.lock().await;
+        crate::superseded::own_term(data_dir(&file), &cluster.identity.meta.cluster_id)
+    };
     // ADR-051 — versions this node published as primary after the new primary's base are
-    // orphaned: keep them for the Conflicts list, never apply them.
-    if let Err(e) = record_orphans(&cdir, store, &m) {
+    // orphaned: keep them for the Conflicts list, never apply them. (Not while the term can't be
+    // recorded: the next try does both.)
+    if own_term.is_ok()
+        && let Err(e) = record_orphans(&cdir, store, &m)
+    {
         warn!("cluster: can't record orphaned versions: {e}");
     }
     // The registry and the cluster's authority travel in the manifest.
@@ -1076,6 +1106,14 @@ async fn apply(
             filter_version: m.filter.as_ref().map(|f| f.version),
         });
     }
+    // REQ: CLU-005, CLU-003, CLU-013 (ADR-338; GitHub issue #271) — what this node stored while it
+    // was primary, and this version replaces, is set aside. A failure is returned after the
+    // reload, so the version takes effect and the follow loop tries again.
+    let cleared = match own_term {
+        Ok(term) => crate::superseded::clean_up_locked(sources, &file, &m, term).await,
+        Err(e) => Err(e),
+    }
+    .map(|done| crate::superseded::report(&done, cluster));
     // The normal reload path: validate, swap, audit-free (the primary audited the change).
     let (tx, rx) = oneshot::channel();
     reload
@@ -1088,7 +1126,11 @@ async fn apply(
     if filter_changed && let Some(dir) = dir {
         publisher.publish(dir);
     }
-    Ok(())
+    cleared.map_err(|e| {
+        format!(
+            "the new version is in use, but settings saved on this node couldn't be set aside: {e}"
+        )
+    })
 }
 
 /// The primary's identities as published (T9.1), or `None` before the API opened `state.db`.
@@ -1508,6 +1550,8 @@ struct Primary {
     last_failure: Option<rollout::Failure>,
     counts: std::collections::BTreeMap<String, u64>,
     canaries_offline_since: Option<u64>,
+    /// REQ: CLU-005 (ADR-338) — the epoch last recorded in `state.db` as a term this node led.
+    term_recorded: u64,
 }
 
 impl Primary {
@@ -1582,6 +1626,7 @@ impl Primary {
             last_failure: None,
             counts: std::collections::BTreeMap::new(),
             canaries_offline_since: None,
+            term_recorded: 0,
         })
     }
 
@@ -1901,6 +1946,19 @@ impl Primary {
             && let Err(e) = write_atomic(&self.state_path, &b)
         {
             warn!("cluster: can't record the published version: {e}");
+        }
+        // REQ: CLU-005 (ADR-338) — the term also in `state.db`, beside the settings it is about.
+        if !self.emergency && self.term_recorded < self.last.epoch {
+            let cfg = self.sources.config.load();
+            match crate::superseded::record_term(
+                data_dir(&cfg),
+                &self.cluster.identity.meta.cluster_id,
+                self.last.epoch,
+            ) {
+                Ok(true) => self.term_recorded = self.last.epoch,
+                Ok(false) => {}
+                Err(e) => warn!("cluster: can't record the term this node leads: {e}"),
+            }
         }
         let keep =
             usize::try_from(self.sources.config.load().cluster.rollout.history).unwrap_or(20);
