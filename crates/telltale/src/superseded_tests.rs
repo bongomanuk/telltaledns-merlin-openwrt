@@ -458,6 +458,27 @@ async fn clu_013_a_pin_carried_over_keeps_stored_entries_until_it_is_removed() {
     assert!(!cdir.join(rollout::PINNED).exists());
 }
 
+// REQ: CLU-013 (ADR-338) — a newer primary pinned to something else replaces this node's pin.
+#[tokio::test]
+async fn clu_013_another_pin_replaces_this_nodes_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, files, _) = primary_with_a_name(dir.path()).await;
+    let mine = pin(dir.path());
+    let cdir = node::dir_of(dir.path());
+    follow(dir.path(), &files, &nothing(), (3, 50), |m| {
+        m.pinned = Some(telltale_cluster::sync::PinInfo {
+            to: (3, 40),
+            since_ms: 9,
+            ..mine.clone()
+        });
+    })
+    .await
+    .unwrap();
+    assert_eq!(rollout::State::load(&cdir).pinned, None);
+    assert!(!cdir.join(rollout::PINNED).exists());
+    assert_eq!(set_aside(dir.path()), ["record app.lab.test"]);
+}
+
 // REQ: CLU-005 (ADR-338, ADR-051) — a change made here that was never published is set aside and
 // can be read; what was published and is unchanged stays.
 #[tokio::test]

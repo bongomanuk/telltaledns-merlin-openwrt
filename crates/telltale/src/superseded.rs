@@ -169,20 +169,18 @@ pub(crate) fn clean_up(
         at: (m.epoch, m.seq),
         ..Cleared::default()
     };
-    // REQ: CLU-013 — a pin this node made doesn't outlive a later primary that has none. The rest
-    // of `rollout.json` stays.
-    if m.pinned.is_none() {
-        if rollout_state.pinned.take().is_some() {
-            rollout_state
-                .save(&cdir)
-                .map_err(|e| format!("rollout state: {e}"))?;
-            done.pin = true;
-        }
-        match std::fs::remove_file(cdir.join(rollout::PINNED)) {
-            Ok(()) => done.pin = true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", rollout::PINNED)),
-        }
+    // REQ: CLU-013 — a pin this node made doesn't outlive a later primary that has none, or has
+    // another (the one to take over would keep ours). The rest of `rollout.json` stays.
+    if rollout_state.pinned.take().is_some() {
+        rollout_state
+            .save(&cdir)
+            .map_err(|e| format!("rollout state: {e}"))?;
+        done.pin = true;
+    }
+    match std::fs::remove_file(cdir.join(rollout::PINNED)) {
+        Ok(()) => done.pin = true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", rollout::PINNED)),
     }
     let path = managed::state_path(file);
     if !path.exists() {
