@@ -1127,6 +1127,30 @@ async fn api_002_orphaned_router_key_files_removed() {
     assert!(Path::new(&format!("{d}/outside-file")).exists());
 }
 
+/// REQ: CLU-005, API-002 (ADR-338) — an entry set aside by a newer primary's version is kept to be
+/// read, and so is the key file it names.
+#[tokio::test]
+async fn clu_005_the_key_file_of_a_set_aside_router_is_kept() {
+    let n = Node::new(Reload::Applies);
+    let (s, v) = n.put("udm", &n.admin, false, unifi(HERE, "key")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let file = n.key_file("udm").unwrap();
+    assert_eq!(
+        n.auth
+            .state()
+            .set_aside(&[(crate::managed::ROUTER, "udm")], (3, 50))
+            .unwrap(),
+        1
+    );
+    // The followed version has no such router.
+    let mut cfg = (*n.src.config.load_full()).clone();
+    cfg.router.clear();
+    n.src.config.store(Arc::new(cfg));
+    let gone = crate::router_secrets::sweep_now(&n.src).unwrap();
+    assert!(gone.is_empty(), "{gone:?}");
+    assert!(Path::new(&file).exists());
+}
+
 /// REQ: API-002, T8.2 (ADR-181) — the sweep keeps a file the API wrote while this node's own stored
 /// entry still names it, though the configuration in effect doesn't (a reload that fell back to
 /// the config files, a pinned version, a primary that was demoted and may be promoted again).

@@ -243,6 +243,13 @@ pub fn replaced_local_anomaly(local: &Config, shared: &Value) -> Vec<&'static st
     out
 }
 
+/// REQ: CLU-005 (ADR-338) — `shared`, a version's shared sections, on their own over the
+/// defaults: nothing of this node's files. Here, not at the caller, so the release binary holds
+/// one copy of the configuration's decoder (generics aren't shared between crates).
+pub fn alone(shared: Value) -> Result<Config, serde_json::Error> {
+    serde_json::from_value(shared)
+}
+
 /// `local` with every shared section replaced by the primary's `shared`, validated as a
 /// whole. Unknown sections in `shared` (a newer primary) are an error, so a replica never
 /// silently drops settings it doesn't understand.

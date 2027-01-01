@@ -2902,7 +2902,7 @@ fn hit_permille(hits: u64, misses: u64) -> Option<u32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// REQ: CLU-008 (T6.14) — node and pod names from the chart's variables, the pod name from
@@ -3125,7 +3125,7 @@ mod tests {
     }
 
     /// This node's own configuration, with its data directory at `dir`.
-    fn own_config(dir: &Path, toml: &str) -> Config {
+    pub(super) fn own_config(dir: &Path, toml: &str) -> Config {
         let mut c = telltale_config::Loader::new()
             .toml_str("t.toml", toml)
             .env(Vec::<(String, String)>::new())
@@ -3158,7 +3158,12 @@ mod tests {
         write_applied_at(dir, cluster_id, shared, (1, seq));
     }
 
-    fn write_applied_at(dir: &Path, cluster_id: &str, shared: &Config, (epoch, seq): (u64, u64)) {
+    pub(super) fn write_applied_at(
+        dir: &Path,
+        cluster_id: &str,
+        shared: &Config,
+        (epoch, seq): (u64, u64),
+    ) {
         let bytes = serde_json::to_vec(&shared_part(shared)).unwrap();
         let blob = blob_ref("config.json", &bytes);
         BlobStore::open(dir).unwrap().put(&blob, &bytes).unwrap();
@@ -3270,14 +3275,14 @@ mod tests {
 
     /// The publisher of the node at `dir` (a member that is primary), on `src`, as the primary's
     /// loop opens it.
-    fn publisher(dir: &Path, src: &Arc<Sources>) -> Primary {
+    pub(super) fn publisher(dir: &Path, src: &Arc<Sources>) -> Primary {
         let id = node::Identity::load(dir).unwrap().unwrap();
         Primary::open(Cluster::new(id, "0.1.0"), Arc::clone(src), false).unwrap()
     }
 
     /// What `p` publishes now: the shared configuration of its next version, from the real
     /// `gather`.
-    async fn gathered_shared(p: &mut Primary) -> Vec<u8> {
+    pub(super) async fn gathered_shared(p: &mut Primary) -> Vec<u8> {
         match p.gather().await {
             Gather::Ready(g) => g.shared,
             _ => panic!("nothing to publish"),
@@ -3397,7 +3402,7 @@ mod tests {
 
     /// What the node at `dir` with the files `own` runs and publishes as primary, loaded as a
     /// start loads it (a new state from the same data directory), by the real `gather`.
-    async fn run_and_publish(dir: &Path, own: &Config) -> (Config, serde_json::Value) {
+    pub(super) async fn run_and_publish(dir: &Path, own: &Config) -> (Config, serde_json::Value) {
         let (run, received) = effective_and_received(own);
         let src = Arc::new(crate::http::tests::sources_in(dir));
         src.set_running(Arc::new(run.clone()), received);
@@ -3406,7 +3411,7 @@ mod tests {
         (run, sent)
     }
 
-    fn set_role(dir: &Path, role: Role, epoch: u64) {
+    pub(super) fn set_role(dir: &Path, role: Role, epoch: u64) {
         let mut id = node::Identity::load(dir).unwrap().unwrap();
         id.save_role(role, epoch).unwrap();
     }
@@ -3726,13 +3731,13 @@ mod tests {
         assert_eq!(said(&["disabled_kinds", "volume_floor"]).len(), 1);
     }
 
-    fn cluster_id(dir: &Path) -> String {
+    pub(super) fn cluster_id(dir: &Path) -> String {
         node::Identity::load(dir).unwrap().unwrap().meta.cluster_id
     }
 
     /// Loads the node at `dir` with the files `own` and publishes it as the primary of epoch 2,
     /// by the real `gather` and `publish`. Returns what it sent.
-    async fn publish_as_primary(dir: &Path, own: &Config) -> serde_json::Value {
+    pub(super) async fn publish_as_primary(dir: &Path, own: &Config) -> serde_json::Value {
         let (run, received) = effective_and_received(own);
         let src = Arc::new(crate::http::tests::sources_in(dir));
         src.set_running(Arc::new(run), received);
@@ -3902,7 +3907,7 @@ mod tests {
     // ---- GitHub issue #271: what a node stored while it was primary before ----
 
     /// `app.lab.test`'s addresses in `c`.
-    fn app_addresses(c: &Config) -> Vec<String> {
+    pub(super) fn app_addresses(c: &Config) -> Vec<String> {
         c.record
             .iter()
             .filter(|r| r.name.as_str() == "app.lab.test")
@@ -3911,7 +3916,7 @@ mod tests {
     }
 
     /// Saves `body` in the node's own store, as a change made through the API on a primary is.
-    fn save(dir: &Path, kind: &str, name: &str, body: &str) {
+    pub(super) fn save(dir: &Path, kind: &str, name: &str, body: &str) {
         telltale_store::state::State::open(&dir.join("state.db"))
             .unwrap()
             .put_managed(kind, name, body, None, None, 1, "admin")
@@ -3919,7 +3924,7 @@ mod tests {
     }
 
     /// A first primary at `dir` and its own files (written too, for the real `apply` to read).
-    fn first_primary(dir: &Path) -> (Config, Vec<PathBuf>) {
+    pub(super) fn first_primary(dir: &Path) -> (Config, Vec<PathBuf>) {
         node::Identity::init(
             dir,
             "home",
@@ -3937,18 +3942,30 @@ mod tests {
 
     /// Another node took over in `epoch` and published `shared`'s shared sections: the node at
     /// `dir` steps down and takes that version with the real [`apply`].
-    async fn follow_a_newer_primary(
+    pub(super) async fn follow_a_newer_primary(
         dir: &Path,
         files: &[PathBuf],
         shared: &Config,
-        (epoch, seq): (u64, u64),
+        version: (u64, u64),
     ) {
-        set_role(dir, Role::Replica, epoch);
         let bytes = serde_json::to_vec(&shared_part(shared)).unwrap();
-        let blob = blob_ref("config.json", &bytes);
+        follow(dir, files, &bytes, version, |_| {}).await.unwrap();
+    }
+
+    /// [`follow_a_newer_primary`] with the shared configuration as bytes, the manifest as `edit`
+    /// leaves it, and what [`apply`] answered.
+    pub(super) async fn follow(
+        dir: &Path,
+        files: &[PathBuf],
+        shared: &[u8],
+        (epoch, seq): (u64, u64),
+        edit: impl FnOnce(&mut ClusterManifest),
+    ) -> Result<(), String> {
+        set_role(dir, Role::Replica, epoch);
+        let blob = blob_ref("config.json", shared);
         let store = BlobStore::open(dir).unwrap();
-        store.put(&blob, &bytes).unwrap();
-        let m = ClusterManifest {
+        store.put(&blob, shared).unwrap();
+        let mut m = ClusterManifest {
             cluster_id: cluster_id(dir),
             epoch,
             seq,
@@ -3958,18 +3975,24 @@ mod tests {
             schema: telltale_cluster::sync::SCHEMA,
             ..ClusterManifest::default()
         };
+        edit(&mut m);
         let src = crate::http::tests::sources_in(dir);
         let cluster = Cluster::new(node::Identity::load(dir).unwrap().unwrap(), "0.1.0");
         let publisher = Publisher::new(Arc::clone(&src.pipeline));
         let (reload, mut reloads) = mpsc::channel::<oneshot::Sender<bool>>(1);
-        tokio::spawn(async move {
+        let reloaded = tokio::spawn(async move {
+            let mut n = 0;
             while let Some(done) = reloads.recv().await {
+                n += 1;
                 let _ = done.send(true);
             }
+            n
         });
-        apply(m, &cluster, &store, files, &reload, &publisher, false, &src)
-            .await
-            .unwrap();
+        let applied = apply(m, &cluster, &store, files, &reload, &publisher, false, &src).await;
+        drop(reload);
+        // The version takes effect whatever the clean-up after it finds (DNS never waits on it).
+        assert_eq!(reloaded.await.unwrap(), 1, "one reload: {applied:?}");
+        applied
     }
 
     // REQ: CLU-005, CLU-003 (ADR-051; GitHub issue #271) — a node that is primary again builds on
@@ -4071,3 +4094,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "superseded_tests.rs"]
+mod superseded_tests;

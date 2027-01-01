@@ -7,6 +7,8 @@
 //! later term sets its rows aside (kept, never deleted) and drops its own pin. It never does so
 //! while it is primary.
 
+mod rows;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -218,19 +220,31 @@ fn is_node_only(row: &Managed) -> bool {
 }
 
 /// Whether this version knows `kind` as shared settings. A kind it doesn't know is left alone.
-fn shared_kind(kind: &str) -> bool {
+pub(crate) fn shared_kind(kind: &str) -> bool {
     NAMED_KINDS.contains(&kind) || ONE_OF_KINDS.contains(&kind)
 }
 
-/// The entries of `rows` that version `m` replaces.
+/// The entries of `rows` that version `m` replaces: the ones that differ from it.
 fn to_set_aside<'r>(
     file: &Config,
     m: &ClusterManifest,
     rows: &'r [Managed],
 ) -> Result<Vec<&'r Managed>, String> {
+    if rows
+        .iter()
+        .all(|r| !shared_kind(&r.kind) || node_local(file, r))
+    {
+        return Ok(Vec::new());
+    }
+    let one_of: Vec<&Managed> = rows
+        .iter()
+        .filter(|r| ONE_OF_KINDS.contains(&r.kind.as_str()))
+        .collect();
+    let shared = rows::shared_of(file, m)?;
+    let followed = rows::Followed::new(&shared, managed::entries(&scratch(&one_of)?));
     let (kept, mut aside): (Vec<&Managed>, Vec<&Managed>) = rows
         .iter()
-        .partition(|r| !shared_kind(&r.kind) || node_local(file, r));
+        .partition(|r| !shared_kind(&r.kind) || node_local(file, r) || followed.agrees(r));
     aside.extend(refused_node_only(file, m, &kept)?);
     Ok(aside)
 }
