@@ -1,0 +1,715 @@
+{
+  "$comment": "Write French in the second place of each pair. Leave \"\" if unsure: English is shown. Keep addresses, domain names, numbers, times, [sections], setting_names and `commands` as they are. A \" inside a text is written \\\". Guide: https://paimonsoror.github.io/telltaledns/dev-languages.html#help",
+  "how-it-works": {
+    "title": ["How TelltaleDNS answers a question", ""],
+    "term": ["DNS resolution", ""],
+    "summary": ["Every device asks TelltaleDNS where a name (like youtube.com) lives; it answers from memory, from your own names, with a block, or by asking a public DNS server.", ""],
+    "when": ["Read this first: every other setting changes one step of this path.", ""],
+    "example": ["Your TV asks for ads.example.com: it's on a blocklist, so TelltaleDNS answers \"nowhere\" and the ad never loads.", ""],
+    "caution": ["Devices only use TelltaleDNS if your router hands out its address as the DNS server.", ""]
+  },
+  "query-log": {
+    "title": ["See every question your devices ask", ""],
+    "term": ["Query log", ""],
+    "summary": ["A searchable history of each lookup: which device asked, for what, and what happened (answered, blocked, from memory).", ""],
+    "when": ["A site or app is broken, or you want to know what a device talks to.", ""],
+    "example": ["Filter by the smart plug's address to see it contacting a dozen servers every hour.", ""],
+    "caution": ["The log shows names, not page contents. How long it's kept is set by [telemetry.qlog] retention_days.", ""]
+  },
+  "traffic-map": {
+    "title": ["See what your network is reaching", ""],
+    "term": ["Traffic map", ""],
+    "summary": ["One tile per service, site, or name, sized by how often it was looked up this hour: blue tiles were answered, red ones were blocked.", ""],
+    "when": ["You want one picture of what people on the network are using right now, for example on a wall screen.", ""],
+    "example": ["A big blue YouTube tile with a pulsing ring means streaming is the busiest thing on the network and still growing.", ""],
+    "caution": ["It shows the busiest 100 names and 100 blocked names, with approximate counts. Phones and apps look up many background names, so busy isn't always the same as used by a person.", ""]
+  },
+  "latency-heatmap": {
+    "title": ["Answer time over time", ""],
+    "term": ["Latency heatmap with exemplars", ""],
+    "summary": ["Each column is a minute (or an hour), each row a band of answer time from 50 µs to over 5 s, and the colour how many answers landed there. Dots are real queries from those bands: select one to open it in the query log. The dashed line is the latency objective.", ""],
+    "when": ["A percentile says answers got slower; the heatmap shows whether it's a few slow ones (a tail), everything slower, or a stripe that starts at a moment (a change, an upstream).", ""],
+    "example": ["A stripe of upstream answers at 250–500 ms from 07:00 to 07:05 after a restart, while the cache stays at the bottom: the encrypted connections were warming up.", ""],
+    "caution": ["Bands are the Prometheus histogram's buckets, so a band is a range, not an exact time. Dots are a sample (at most one per band and path a second, the last 512 per node), kept in memory only.", ""]
+  },
+  "heatmap": {
+    "title": ["When things happen", ""],
+    "term": ["Rhythm heatmap", ""],
+    "summary": ["A grid of days (or a typical week) by time of day, each cell coloured by how many queries were asked then: for the whole network, one device, or one name.", ""],
+    "when": ["You want to see a pattern over time: a burst in the morning, a device that never sleeps, a tablet's bedtime, or when a name is asked for.", ""],
+    "example": ["A bright band from 10:00 to 14:00 on Thursday only, from one device asking pool.ntp.org every couple of seconds.", ""],
+    "caution": ["A device or a name is counted from each hour's top 100: hatched hours had it below the list (unknown, not zero). 15-minute and minute slots reach back 7 days; hours back 400.", ""]
+  },
+  "flow": {
+    "title": ["Where queries go", ""],
+    "term": ["Query flow (Sankey diagram)", ""],
+    "summary": ["One diagram from groups through the decision (cached, forwarded, blocked, …) and the upstream to the response code, each band as wide as its number of answers.", ""],
+    "when": ["You want proportions at a glance: how much of the kids' traffic is blocked, which upstream gives the SERVFAILs, or how one device's queries are answered.", ""],
+    "example": ["A thin red band from quad9-1 to SERVFAIL: 40 of the hour's 1,000 answers, every one from that upstream.", ""],
+    "caution": ["Each band is counted for exactly its pair, never split in proportion. A device's flow comes from the query log (the last 24 hours at most). Minutes from before 0.5 have no flow counts.", ""]
+  },
+  "slo-attribution": {
+    "title": ["Who spent the error budget?", ""],
+    "term": ["Error-budget attribution", ""],
+    "summary": ["For each service-level objective, the bad answers of its window broken down: which devices and names got them, from which upstream, with which status and response code, on which node, and when, as a burn-down of the budget left.", ""],
+    "when": ["The Service level card says the budget is running out and you want to know why before changing anything.", ""],
+    "example": ["Ten of 15 bad answers were one reverse-lookup name from one laptop, answered from the cache with SERVFAIL; the rest came before a fix two weeks ago.", ""],
+    "caution": ["Devices and names are approximate top lists (each count may be up to its ± over); the other lists are exact. Links open the query log, which keeps fewer days than the budget's window. Older nodes and resolver pods that are gone count in the totals but have no device or name lists.", ""]
+  },
+  "change-markers": {
+    "title": ["What changed, on every chart", ""],
+    "term": ["Change markers (annotations)", ""],
+    "summary": ["Thin vertical lines on the time charts for what was done to a node or what it did to itself: a configuration change (and whether it came from the web UI, the API, an agent, Git, or the config files), a new build, a restart, a list refresh that changed the rules, a rollout, maintenance, a pause, a cache flush, an upstream being benched or recovering. Hover one to see what and who; Note… adds your own.", ""],
+    "when": ["A graph changed and you want to know why: line the change up with the moment it happened instead of reading logs. Leave a note for what the network can't see itself, like a new access point or an ISP outage.", ""],
+    "example": ["SERVFAILs stop right after a diamond that says configuration 313 applied (gitops, 1 section changed): the commit fixed it. A dot at 10:05 reads moved the AP to the hallway (admin).", ""],
+    "caution": ["Each node keeps its last 20,000 markers and 90 days. A replica knows a change's version and whether Git made it, but not who: the primary's marker says who. Notes can't be edited or deleted; add a correcting one.", ""]
+  },
+  "live-view": {
+    "title": ["Watch questions as they happen", ""],
+    "term": ["Live tail", ""],
+    "summary": ["New queries appear here the moment they're answered, with the same filters as the log.", ""],
+    "when": ["Reproducing a problem: open the app on the device and watch what it asks for.", ""],
+    "example": ["Start the live view filtered to your phone, open an app, and see each name it looks up.", ""],
+    "caution": ["Very busy networks show a sample (it says how many it skipped) so the page keeps up.", ""]
+  },
+  "explain": {
+    "title": ["Why was this blocked (or not)?", ""],
+    "term": ["Explain", ""],
+    "summary": ["Shows the exact path a question would take for one device: which group it's in, every rule that matches with its list and line, and where the answer comes from.", ""],
+    "when": ["Something is blocked that shouldn't be, or the other way round.", ""],
+    "example": ["Explain ads.example.com for 192.168.1.20: blocked by hagezi-pro line 7102, because the device is in the kids group.", ""],
+    "caution": ["The log row shows what was recorded; Decision now is how the query would be handled today, so lists may have changed since. A quick rule that decides is the starred row. It also lists the names the answer points to (CNAME), from the answer this server still has cached.", ""]
+  },
+  "device-timeline": {
+    "title": ["A device's day", ""],
+    "term": ["Device timeline (swimlanes)", ""],
+    "summary": ["One device over a window as lanes, one per domain it talks to, with a cell per few minutes: darker for more queries, red underline for blocked, amber tick for slow; its answer time below and what happened (first contacts, anomalies, blocked bursts, changes) above.", ""],
+    "when": ["You want to know when something on a device started and what else it was doing at the time.", ""],
+    "example": ["The ntp.org lane is empty until 14:00, then dark every 5 minutes until 18:30, with a hollow dot at 14:00: its first query to ntp.org.", ""],
+    "caution": ["It reads the query log, so it reaches back only as far as the log keeps (the rest is grey), and only the rows that reached the node you're on.", ""]
+  },
+  "wall-display": {
+    "title": ["A screen that stays on the wall", ""],
+    "term": ["Wall display", ""],
+    "summary": ["A link for an unattended screen: opened once on its browser, it stays signed in and shows only the wall (the traffic map, the flow, the service level, the heatmaps, and the live queries). It can't open other pages or change anything.", ""],
+    "when": ["You want the wall on a monitor in the hallway or a tablet on a shelf without leaving an account signed in there.", ""],
+    "example": ["hallway, only from 192.168.2.40: open the link on the hallway monitor; revoke it here and the monitor shows the sign-in page.", ""],
+    "caution": ["It shows the live queries (device and name), like a viewer sees them. Limit it to the screen's address, and revoke it when the screen goes.", ""]
+  },
+  "rhythm": {
+    "title": ["How regularly does it ask?", ""],
+    "term": ["Rhythm strip (inter-arrival histogram)", ""],
+    "summary": ["For each domain a device talks to most, how its queries are spaced: one column per gap between two queries, on a log scale from under a second to two hours, darker where more of the gaps fall.", ""],
+    "when": ["A device is chattier than it should be and you want to know whether it's a timer (one dark cell) or a person (a smear).", ""],
+    "example": ["A thermostat asks ntp.org every 2.5 s: one dark cell in the 2.2–3.3 s column, about 1,400 an hour, all answered from the cache.", ""],
+    "caution": ["It shows the rhythm; it doesn't judge it. Only a new regular rhythm between 30 s and an hour, for 4 hours, becomes a beacon finding. It needs the anomaly engine (privacy level 0).", ""]
+  },
+  "kubernetes-workloads": {
+    "title": ["Pods named by what they run", ""],
+    "term": ["Kubernetes workloads as devices", ""],
+    "summary": ["TelltaleDNS watches your cluster's pods and names each pod address by its workload (media/deploy/jellyfin): a Deployment's replicas are one device, so its queries, anomalies, rhythm, and timeline survive every rollout.", ""],
+    "when": ["You run apps in Kubernetes and want to see which workload asked for which domain, or give a namespace its own lists.", ""],
+    "example": ["media/deploy/jellyfin talks to api.themoviedb.org every 15 minutes; label the media namespace telltaledns.io/group=media and every pod in it gets the media group's lists.", ""],
+    "caution": ["Pods show up as themselves only when they ask TelltaleDNS directly (the cluster's DNS pointed at it, or a workload's dnsConfig); through CoreDNS they all look like CoreDNS, unless it sends each pod's address and you trust it (clients.trust_edns_ecs_from).", ""]
+  },
+  "workload": {
+    "title": ["What runs your pods", ""],
+    "term": ["Workload", ""],
+    "summary": ["The Kubernetes object that runs a set of pods: a Deployment, StatefulSet, DaemonSet, Job, or CronJob. TelltaleDNS names it namespace/kind/name and treats it as one device, whichever pods it runs.", ""],
+    "when": ["You see a name like kube-system/ds/cilium where you'd expect an address.", ""],
+    "example": ["db/sts/postgres is the StatefulSet postgres in the db namespace; its pod postgres-0 asks from 10.42.0.21.", ""],
+    "caution": ["A pod address is reused when pods come and go: TelltaleDNS names each logged query by the workload that held the address at the time.", ""]
+  },
+  "failover-drill": {
+    "title": ["Does the second DNS server work?", ""],
+    "term": ["Failover drill", ""],
+    "summary": ["One node stops answering chosen devices (or a group, or everyone) for 15 seconds to 5 minutes while the other nodes keep serving. Devices with a working second DNS server switch to it within a few seconds; a report then says, per device, who followed, how fast, who was stuck, and who came back afterwards.", ""],
+    "when": ["You hand out two DNS servers (say the Pi and a second machine) and want to know they both work for every device, before the day one of them breaks. On a healthy network a device never touches its second server, so nothing else can tell you.", ""],
+    "example": ["A 30-second drill on the Pi for your laptop: the laptop asks the other node after about a second and is listed as followed in 1.1 s; the TV, drilled next, is stuck: it only has the Pi as its DNS server.", ""],
+    "caution": ["Devices without a working second server lose DNS for the drill's length. Start with one device for 30 seconds, then a group, then everyone. A drill is a maintenance window too: the node reports not ready and its alerts pause until it ends; a restart cancels it.", ""]
+  },
+  "drill": {
+    "title": ["A planned, short outage on one node", ""],
+    "term": ["Drill", ""],
+    "summary": ["A failover drill: one node deliberately leaves some devices unanswered for a short time, to see whether they switch to another node.", ""],
+    "when": ["You see the status drilled in the query log, or a drill marker on a chart.", ""],
+    "example": ["drilled: the node didn't answer this query because a drill targeted the device.", ""],
+    "caution": ["Queries marked drilled got no answer from that node; if the device has another DNS server, it asked that one.", ""]
+  },
+  "affinity": {
+    "title": ["Which server each device uses", ""],
+    "term": ["Server affinity", ""],
+    "summary": ["Per device, its queries on each node over the last week, and the share on the node it uses most: mostly pi, both, or several.", ""],
+    "when": ["You want to see which devices lean on one server, for example before taking that server down.", ""],
+    "example": ["The TV: mostly pi (100 %); the laptop: both. That doesn't mean the TV has no second server.", ""],
+    "caution": ["A device that has only used one server may still have a second one configured; most systems use their first server until it stops answering. Run a drill to find out.", ""]
+  },
+  "anomalies": {
+    "title": ["When a device behaves differently", ""],
+    "term": ["Anomaly detection", ""],
+    "summary": ["TelltaleDNS learns each device's usual behavior over its first week, then points out spikes in queries, heavy traffic to one domain, a burst of brand-new domains, a regular phone-home, a burst of failed lookups, or a sweep of local addresses (a device looking up the names of many addresses on your network), with the numbers behind each. A chatty loop (a domain asked every few seconds) is shown for your information and not counted. An administrator can switch a kind off for every device, or set a floor for rate and volume findings, in the configuration.", ""],
+    "when": ["A smart plug, TV, or camera starts acting oddly, or you want to know what changed on your network.", ""],
+    "example": ["Living room TV → vendor.example: 4,100 queries in an hour; usually 119 ± 30.", ""],
+    "caution": ["Findings never block anything. Some are harmless (an app update, a new streaming service); open the device's queries before acting. If a device's traffic changed for good, relearn the device; acknowledging does not change its usual.", ""]
+  },
+  "anomaly-mutes": {
+    "title": ["Muting a finding that is harmless", ""],
+    "term": ["Anomaly mute", ""],
+    "summary": ["A mute stops one kind of finding from counting for one device or group: the finding is still recorded and listed (turn on Show muted), but the sidebar badge, the anomaly alert, the health level and the totals skip it. Every other device is still checked. Give it an end date or a note so it doesn't outlive its reason.", ""],
+    "when": ["A device does something harmless over and over: a TV that looks up every address on your network once an hour, a backup job that is busy every night.", ""],
+    "example": ["Living room TV, Sweep of local addresses, for a week: its hourly reverse-DNS sweep stops raising an alert, and a real burst of failed lookups from it still does.", ""],
+    "caution": ["A mute can also hide a real problem on that device for as long as it lasts. Mute the narrowest kind, for the shortest time you are comfortable with, and say why.", ""]
+  },
+  "devices": {
+    "title": ["Name your devices", ""],
+    "term": ["Clients", ""],
+    "summary": ["Give an address (or a MAC, or a client ID) a name so every view shows \"Living room TV\" instead of 192.168.1.42, and put it in groups.", ""],
+    "when": ["You see an address you don't recognize, or want different rules for one device.", ""],
+    "example": ["Name 192.168.1.42 \"Living room TV\" and add it to the kids group: its history relabels at once.", ""],
+    "caution": ["Addresses can change when a device reconnects. Name a device by its MAC address and it is followed to its new address wherever your router or this server's neighbor table reports the MAC (a DHCP reservation also works).", ""]
+  },
+  "device-name": {
+    "title": ["The device's name", ""],
+    "term": ["Client name", ""],
+    "summary": ["Shown everywhere instead of the address, including on past queries, and usable in rules ($client='Kids tablet').", ""],
+    "when": ["Always: a name you'll recognize in a month.", ""],
+    "example": ["\"Kids tablet\", \"Office printer\", \"Ring doorbell\".", ""],
+    "caution": ["Names must be unique; renaming keeps the device's groups.", ""]
+  },
+  "device-mac": {
+    "title": ["Recognize a device by its MAC address", ""],
+    "term": ["MAC address", ""],
+    "summary": ["A MAC address is the number a device's network card goes by. Naming a device by it keeps the name, its groups and the rules that name it when the device gets another address, for as long as your router (or this server's own neighbor table) keeps reporting that MAC at one address; naming it by its address doesn't. A router's MAC is followed for IPv4 addresses only, and offered here only while the router has been read within the last 15 minutes (before any device is named by a MAC, with a long read interval, the first naming may have to wait for a fresh read).", ""],
+    "when": ["The device's address can change (it isn't reserved in your router) and you want its name and rules to follow it.", ""],
+    "example": ["Your kids' tablet is named by 02:00:00:00:00:41; it moves from 192.168.1.20 to 192.168.1.35 and is still the tablet, in the kids group.", ""],
+    "caution": ["A phone or laptop's \"private\" Wi-Fi address is made up by the device and can change (per network, or when the network is forgotten): name the device again if it does. A range extender or bridge can show one MAC address for several devices, and a device can copy another's MAC address, so don't name a device by a MAC address for an allowance worth protecting: use a client ID (DoT or DoH), which a MAC address isn't. A block on a device named by its MAC stops applying whenever the MAC isn't vouched for (a private address that changes, an extender, 15 minutes of router silence, a restart): a restriction you must enforce belongs on its network's group, not on a MAC alone.", ""]
+  },
+  "device-groups": {
+    "title": ["Which rules this device gets", ""],
+    "term": ["Group membership", ""],
+    "summary": ["A device gets every blocklist of every group it's in; other settings (like how blocks are answered) come from its first group.", ""],
+    "when": ["Some devices need stricter or looser rules than the rest.", ""],
+    "example": ["Kids' tablets in a kids group with an extra adult-content list; a work laptop in an allowlist-heavy group.", ""],
+    "caution": ["A device with no group of its own uses its network's group, or else the default group.", ""]
+  },
+  "groups": {
+    "title": ["Sets of rules for sets of devices", ""],
+    "term": ["Groups", ""],
+    "summary": ["A group picks which block and allow lists apply, and can send its devices to their own DNS servers.", ""],
+    "when": ["Different people in the house need different filtering.", ""],
+    "example": ["default: ads and trackers; kids: also adult content and gambling, with safe search.", ""],
+    "caution": ["The highest-priority group's settings win when a device is in several.", ""]
+  },
+  "lists": {
+    "title": ["Block or allow whole categories of sites", ""],
+    "term": ["Filter lists (blocklists and allowlists)", ""],
+    "summary": ["Lists of names, maintained by others or by you, that TelltaleDNS blocks (or always allows), refreshed automatically.", ""],
+    "when": ["You want ads, trackers, malware, or adult sites blocked for every device at once.", ""],
+    "example": ["HaGeZi Pro blocks about 150,000 ad and tracker names; an allowlist keeps your bank's analytics working.", ""],
+    "caution": ["Bigger isn't better: very aggressive lists break sites. Start with one balanced list.", ""]
+  },
+  "list-kind": {
+    "title": ["Block list or allow list", ""],
+    "term": ["List kind", ""],
+    "summary": ["A block list stops names from resolving; an allow list makes names always work, even if a block list has them.", ""],
+    "when": ["Use an allow list to fix a site a block list breaks.", ""],
+    "example": ["Allow cdn.example.com when a block list's rule for example.com breaks your streaming app.", ""],
+    "caution": ["Allow lists beat block lists, so an overly broad allow rule lets ads back in.", ""]
+  },
+  "list-refresh": {
+    "title": ["How lists stay current", ""],
+    "term": ["List refresh", ""],
+    "summary": ["Lists are downloaded again on a schedule (daily by default); a failed download keeps the last good copy. Check now tests a list's download without changing anything; Refresh now gets that one list again at once.", ""],
+    "when": ["A list shows an error or an old update time, or is held after shrinking: Check now says whether it downloads now, Refresh now takes it.", ""],
+    "example": ["A list maintainer's site is down: TelltaleDNS keeps blocking with yesterday's copy and retries later. When the site is back, Refresh now clears the error without waiting for the retry.", ""],
+    "caution": ["Each list is stored compressed in the data directory; very large lists take memory while compiling.", ""]
+  },
+  "upstreams": {
+    "title": ["Where answers come from", ""],
+    "term": ["Upstreams (forwarders)", ""],
+    "summary": ["The public DNS servers TelltaleDNS asks for names it doesn't know yet, ideally encrypted so your ISP can't read them.", ""],
+    "when": ["Choosing privacy (Quad9, Cloudflare) or filtering (family resolvers) at the source.", ""],
+    "example": ["DNS over TLS to Cloudflare and Quad9, using whichever answers faster.", ""],
+    "caution": ["Every upstream you add sees the names you look up. A failing server is benched automatically. A failover test (the Test failover button on this page in Advanced view, for admins, or `telltale ctl failover-test`) shows that a group's backups answer while the group asks them first; it does not show how quickly the group notices a real failure, or how soon it goes back after the regular upstream returns. The panel lists the checks before you start, and a bar at the top of the page shows the running test and ends it. Names already in this node's cache never reach the backups, and a regular upstream still answers when a backup is slow or fails; the result counts both.", ""]
+  },
+  "upstream-health": {
+    "title": ["Is each server healthy?", ""],
+    "term": ["Upstream health (circuit breaker)", ""],
+    "summary": ["Healthy means the server is answering. Benched means TelltaleDNS stopped asking it after failures and will test it again soon; Probing is that test. (In the circuit breaker's words: closed, open, half-open.)", ""],
+    "when": ["Lookups are slow or failing.", ""],
+    "example": ["An ISP outage benches one server; the others keep answering.", ""],
+    "caution": ["If every server is benched, only cached and local answers work.", ""]
+  },
+  "suggested-upstreams": {
+    "title": ["Pick ready-made upstream servers", ""],
+    "term": ["Upstream presets", ""],
+    "summary": ["The choices the guided installer offers, and the public resolvers of the built-in catalog, saved as ordinary upstream servers in one step, and put in the default group if you want.", ""],
+    "when": ["You want encrypted upstreams without typing their addresses, or you set this node up by hand and want what the installer would have chosen.", ""],
+    "example": ["Choose the installer's Cloudflare and Quad9 over TLS, read the preview and press Add: two upstream servers are saved and become members of the default group.", ""],
+    "caution": ["Changes: a server of that name has another address, and saving replaces the whole server, so it keeps none of its other settings. Servers are saved one after another, then the group; if one fails, the earlier ones stay saved and you press Add again. Plain DNS is not encrypted. NextDNS and Control D need an ID of your own: add them by hand. On a cluster whose configuration comes from Git the tab only lists the choices; add them in your Git repository.", ""]
+  },
+  "routes": {
+    "title": ["Send a domain to another server", ""],
+    "term": ["Conditional forwarding (routes)", ""],
+    "summary": ["Questions for one domain go to a specific server instead of the public ones, such as your work network's or your router's.", ""],
+    "when": ["Names like nas.home or corp.example only exist on another server.", ""],
+    "example": ["Send everything under corp.example to 10.0.0.53 so work names resolve at home over the VPN.", ""],
+    "caution": ["That server sees those questions; private reverse lookups never leave your network by default. If that server only knows this domain (it refuses other questions and hands sub-domains to other servers), tick the stub zone box.", ""]
+  },
+  "config-sources": {
+    "title": ["Change upstreams, lists, and groups here", ""],
+    "term": ["Configuration overrides", ""],
+    "summary": ["Entries made here are stored on the server and shared with the cluster; the config files are never rewritten, so a file's entry can be overridden, hidden, or brought back.", ""],
+    "when": ["You want to add a list or switch an upstream without editing files or redeploying.", ""],
+    "example": ["Edit the file's upstream 'quad9' to use DNS over TLS: the row shows 'overrides the file' until you revert it. Under that badge the row says: \"The config file's entry is not used while this is set here; a change to it in the file has no effect until it is reverted to the file.\" Under 'hidden' it says: \"The config file's entry is not used while it is hidden.\"", ""],
+    "caution": ["On a node configured from Git, also add the change to Git (the UI shows what to add), or a rebuild won't have it. In a cluster whose configuration comes from Git, these editors are read-only: change the Git repository. While Health lists that the settings saved from the web UI or API are not applied, the node runs the file's entries, and the badges still show what is saved. To see every saved row against the files at once, run 'telltale ctl config-diff'.", ""]
+  },
+  "local-dns": {
+    "title": ["Names on my network", ""],
+    "term": ["Local records (zone)", ""],
+    "summary": ["Names TelltaleDNS answers itself, like nas.home.arpa → 192.168.1.10, so you type a name instead of an address.", ""],
+    "when": ["You run a NAS, printer, or server at home and want a name for it.", ""],
+    "example": ["nas.home.arpa → 192.168.1.10, and a wildcard *.dev.home.arpa → 192.168.1.20.", ""],
+    "caution": ["Use home.arpa (made for this) or a domain you own, not an invented .local or .lan name that might clash. A name that points to a name outside your list is looked up for the device.", ""]
+  },
+  "cache": {
+    "title": ["Answers from memory", ""],
+    "term": ["Cache", ""],
+    "summary": ["Recent answers are kept for as long as the name's owner allows (its TTL), so repeat questions are answered in microseconds.", ""],
+    "when": ["Always on; it's why most lookups never leave your network.", ""],
+    "example": ["The tenth device asking for youtube.com gets the answer from memory.", ""],
+    "caution": ["Changing a name's address elsewhere takes up to its TTL to show here (flush the cache to force it).", ""]
+  },
+  "access": {
+    "title": ["Who may ask", ""],
+    "term": ["Access control", ""],
+    "summary": ["Only private networks may query TelltaleDNS by default; everyone else is refused.", ""],
+    "when": ["Exposing TelltaleDNS beyond your home network.", ""],
+    "example": ["Add your VPN's range so phones on the VPN can use it.", ""],
+    "caution": ["Never allow the whole internet: open resolvers are abused for attacks.", ""]
+  },
+  "account": {
+    "title": ["Your sign-in", ""],
+    "term": ["Account and password", ""],
+    "summary": ["Change your password; at least 10 characters, and a passphrase is easiest.", ""],
+    "when": ["First sign-in, or if a password may have leaked.", ""],
+    "example": ["correct-horse-battery-staple style passphrases are long and memorable.", ""],
+    "caution": ["Changing it signs out your other sessions. An account that signs in with a provider has no password here: the provider manages it.", ""]
+  },
+  "domain-icons": {
+    "title": ["Icons beside domain names", ""],
+    "term": ["Domain icons", ""],
+    "summary": ["A small mark left of a name in the dashboard's lists and the query log: a brand's colour and glyph when TelltaleDNS knows the brand, otherwise a letter in a colour that is always the same for that owner. It is drawn here; nothing is fetched.", ""],
+    "when": ["Pick Monogram only if you'd rather not see brand marks, Small for denser lists, or Off for plain names.", ""],
+    "example": ["netflix.com shows Netflix's red tile, cdn.example.org a letter C, and nas.home.arpa, a name of your own network, a house.", ""],
+    "caution": ["The choice is kept per user in this browser, not on the server. When a privacy level hides names, there are no icons.", ""]
+  },
+  "two-factor": {
+    "title": ["A second step when signing in", ""],
+    "term": ["Two-factor authentication (TOTP)", ""],
+    "summary": ["After your password, a 6-digit code from an authenticator app; recovery codes get you in if the phone is lost.", ""],
+    "when": ["Anyone who can change settings should turn it on.", ""],
+    "example": ["Scan the QR code with any authenticator app, enter the code, and keep the recovery codes somewhere safe.", ""],
+    "caution": ["Lose both the phone and the recovery codes and an admin must reset it for you. An account that signs in with a provider has no two-factor setup here: the provider manages it.", ""]
+  },
+  "api-tokens": {
+    "title": ["Keys for scripts and dashboards", ""],
+    "term": ["API tokens", ""],
+    "summary": ["A secret for Homepage, Grafana, scripts, or AI agents to use the API without your password; revoke it any time.", ""],
+    "when": ["Connecting another tool to TelltaleDNS.", ""],
+    "example": ["A read API token for a Homepage widget, valid for a year.", ""],
+    "caution": ["Give each tool its own API token with only what it needs; an API token is shown once.", ""]
+  },
+  "api-explorer": {
+    "title": ["Try API endpoints from the browser", ""],
+    "term": ["API explorer", ""],
+    "summary": ["Browse endpoints from this node's OpenAPI 3.1 spec, test calls with your session or a pasted API token, and copy curl commands.", ""],
+    "when": ["Building a script, checking an endpoint's response shape, or verifying what a newly scoped token can access.", ""],
+    "example": ["Paste a read-only token, run GET /api/v1/system/info (200), then confirm a write route returns 403.", ""],
+    "caution": ["Tokens pasted here stay in memory only and omit your browser cookie. Mutating routes default to dryRun=true when supported; live changes ask for confirmation first.", ""]
+  },
+  "token-scope": {
+    "title": ["What an API token may do", ""],
+    "term": ["API token role", ""],
+    "summary": ["A role API token acts as read (can look), write (can also change settings like device names) or admin (can change nearly everything except accounts), never more than its owner's role; with chosen permissions it holds only the ones you tick.", ""],
+    "when": ["Making an API token.", ""],
+    "example": ["Dashboards need read; a script that names devices needs write; an assistant that may only run the failover test gets chosen permissions.", ""],
+    "caution": ["An admin API token can change nearly everything except accounts: keep those rare and short-lived.", ""]
+  },
+  "agent-tokens": {
+    "title": ["Let an AI assistant help, safely", ""],
+    "term": ["Agent tokens", ""],
+    "summary": ["An API token for an AI assistant or automation that can do only the permissions you tick, must say why it changes anything, and can be switched off for the whole cluster at once.", ""],
+    "when": ["You want an assistant to answer \"why is the TV slow?\" or tidy up device names, without giving it your account.", ""],
+    "example": ["A read-only API token for an assistant with statistics and device names; a second one, restricted to the kids group, that can rename those devices; a third that may only run the failover test.", ""],
+    "caution": ["analytics:read shows statistics and top lists, health, the cluster, the cache (and what it holds for any named domain), the node's network interfaces and addresses, and for each device the names it asks most, how its queries are spaced, which nodes it asks and the domains it looked up; querylog:read shows the query log: who asked for what, when, and the answer. The guide's table lists every area of each permission. Revoke an API token here, or switch every agent token off with [agents] enabled = false.", ""]
+  },
+  "users": {
+    "title": ["Who can sign in", ""],
+    "term": ["Users and roles", ""],
+    "summary": ["viewer can look, operator can also change everyday settings (devices, pauses), admin can manage users and security.", ""],
+    "when": ["Giving family members or colleagues access.", ""],
+    "example": ["A teenager as viewer to see what's blocked; a partner as operator to name new devices.", ""],
+    "caution": ["Keep at least two admins, or set up break-glass access, so you can't lock yourself out.", ""]
+  },
+  "http-basic": {
+    "title": ["Username and password for tools", ""],
+    "term": ["HTTP Basic authentication", ""],
+    "summary": ["Lets tools like Prometheus send a username and password with each request instead of a token.", ""],
+    "when": ["A tool can't send a bearer token.", ""],
+    "example": ["A Prometheus scrape job with basic_auth.", ""],
+    "caution": ["Only over HTTPS: on plain HTTP anyone on the network path can read the password. An account that signs in with a provider has no password here, so HTTP Basic is not available for it.", ""]
+  },
+  "audit-log": {
+    "title": ["Who changed what, when", ""],
+    "term": ["Audit log", ""],
+    "summary": ["Every change (users, tokens, sign-ins, device names, reloads) with who made it, from where, and why; chained so tampering shows.", ""],
+    "when": ["Something changed and you want to know who did it.", ""],
+    "example": ["client.put Living room TV by alex from 192.168.1.20.", ""],
+    "caution": ["\"Verify chain\" proves nothing was edited or removed since it was written.", ""]
+  },
+  "backup": {
+    "title": ["Keep a copy of your setup", ""],
+    "term": ["Backup and restore", ""],
+    "summary": ["One file with your settings, users, API tokens, the devices and names you added, the audit log, and statistics history.", ""],
+    "when": ["Before an upgrade, before moving to new hardware, or just to have a copy.", ""],
+    "example": ["Download a backup on the old Pi, then run telltale backup restore on the new one.", ""],
+    "caution": ["The file holds password hashes: keep it private. Downloading one needs you to be signed in (an API token can't); scripts and cron use telltale backup create. The query log is only included from the command line (--include-qlog).", ""]
+  },
+  "settings-transfer": {
+    "title": ["Move your settings to another install", ""],
+    "term": ["Settings export and import", ""],
+    "summary": ["Export writes the settings you made by hand (devices, local names, forwarded domains, quick rules, upstreams, lists, groups, schedules) to one file. Import reads such a file into another install, after a preview of what it would do.", ""],
+    "when": ["To set up a second install, or a new one, with what you made on this one, without the users, tokens and history a backup carries.", ""],
+    "example": ["Export on the old install, choose the file here on the new one, read the preview, then import. Something that already exists there is left alone, never replaced.", ""],
+    "caution": ["The file names your devices with their MAC addresses: keep it private, like a backup. Logins, query values and header values are taken out of it, so an upstream that needed one comes in without it and says so: put the value back. An import can't be undone through the API: download a backup first.", ""]
+  },
+  "support-package": {
+    "title": ["Share what's wrong without sharing yourself", ""],
+    "term": ["Support package", ""],
+    "summary": ["One file for a bug report: build facts, your settings without secrets, cluster and health, upstreams, a metrics snapshot, and this node's recent log. At the default level, addresses and names become pseudonyms (device-1, 10.4.7.9) that stay consistent inside the file, and nothing is uploaded: you look it over and attach it yourself.", ""],
+    "when": ["Something broke and a maintainer asks for logs and settings.", ""],
+    "example": ["A node won't talk to its upstream: the package shows the upstream's state, the warnings from the log, and the settings, with your addresses replaced.", ""],
+    "caution": ["Log lines are redacted by pattern, which is best effort: read the file before you attach it. The pseudonym map holds your real names; keep it to yourself.", ""]
+  },
+  "system": {
+    "title": ["This server", ""],
+    "term": ["System information", ""],
+    "summary": ["Version, uptime, the addresses TelltaleDNS listens on, and whether the blocklists are loaded.", ""],
+    "when": ["Checking an upgrade, or why something isn't listening.", ""],
+    "example": ["udp://0.0.0.0:53 and dot://0.0.0.0:853 listeners, filter snapshot 12 with 2.7 million names.", ""],
+    "caution": ["Changes to listeners take effect on reload without dropping queries.", ""]
+  },
+  "masked-clients": {
+    "title": ["Seeing real devices", ""],
+    "term": ["Client IP preservation", ""],
+    "summary": ["TelltaleDNS needs each query's real sender to tell devices apart; a router, Docker bridge, or Kubernetes setting can hide them behind one address.", ""],
+    "when": ["The banner says client IPs appear masked, or every query shows the same address.", ""],
+    "example": ["Hand out TelltaleDNS's address in DHCP instead of the router's, or use host networking for Docker.", ""],
+    "caution": ["Until it's fixed, per-device rules and statistics see only the one address.", ""]
+  },
+  "simple-advanced": {
+    "title": ["Simple or Advanced view", ""],
+    "term": ["Detail level", ""],
+    "summary": ["Simple shows what most homes need; Advanced adds the technical detail (raw rules, record types, protocol specifics; on the dashboard, service levels, traffic by group, where time goes, and the upstreams). Your choice is remembered for you.", ""],
+    "when": ["Switch to Advanced when you're troubleshooting or know DNS well.", ""],
+    "example": ["Simple shows each list's name and size; Advanced adds its URL, format, and rule counts.", ""],
+    "caution": ["Simple only hides detail; it never hides something that changes how queries are answered.", ""]
+  },
+  "cluster": {
+    "title": ["Several nodes, one configuration", ""],
+    "term": ["Cluster", ""],
+    "summary": ["A cluster keeps TelltaleDNS nodes on the same configuration. The primary's settings and blocklists reach every node within seconds, and each node keeps answering from its last copy if the others are down. This page shows every node's link, configuration version, and whether it's serving DNS.", ""],
+    "when": ["You run TelltaleDNS on more than one machine (a Pi and Kubernetes, say) and hand out both as DNS servers.", ""],
+    "example": ["Two nodes: the k8s pod is the primary (config from GitOps), the Pi follows it; both show version 12, in sync, ready.", ""],
+    "caution": ["Change configuration on the primary. Each node keeps its own listeners, sign-in, query-log retention, and cache size.", ""]
+  },
+  "cache-page": {
+    "title": ["The Cache page", ""],
+    "term": ["DNS cache", ""],
+    "summary": ["Each node (each Kubernetes pod) keeps its own cache of upstream answers. Here you see, per node: its hit rate over the last hour, how full it is, what it holds (answers, names that don't exist, no data, SERVFAIL, stale answers kept for emergencies), its busiest, largest, or soonest-expiring entries, the settings in effect, and whether it started warm from its saved cache.", ""],
+    "when": ["To check the cache is doing its job: a home network usually answers well over half its queries from the cache. A low hit rate on one pod usually means it just started. The Size line says whether a bigger cache would really help (estimated from names asked again after they were evicted) or a smaller one would do.", ""],
+    "example": ["pi: 72% hits in the last hour, 4,210 answers, 2.1 MiB of 32 MiB, started warm with 3,900 answers. Its most-hit entry: connectivity-check.ubuntu.com, 1,204 hits.", ""],
+    "caution": ["The top entries walk the whole cache, so they load when you open the page or press Refresh, not every few seconds. Changing the settings is done under [cache] in the configuration.", ""]
+  },
+  "cache-tools": {
+    "title": ["What's in the cache, and flushing it", ""],
+    "term": ["DNS cache", ""],
+    "summary": ["TelltaleDNS keeps upstream answers until their time to live runs out, so repeat questions are answered in microseconds. Here you can see each node's hit rate, look up what's cached for a name (and how long it stays fresh), and flush a name, everything under it, or the whole cache, on every node or one.", ""],
+    "when": ["A site moved to a new address and you don't want to wait for the old answer to expire, or you're checking whether an answer came from the cache.", ""],
+    "example": ["Look up www.example.com: A, NOERROR, 1 answer, validated, 212 s left, on both nodes. Flush it, and the next query asks the upstreams again.", ""],
+    "caution": ["Flushing doesn't clear devices' own caches (a phone or browser may keep the old answer for a few minutes). Blocked answers are never cached, so unblocking needs no flush. To change what a name resolves to, use Names on my network instead. Each node in a cluster has its own cache.", ""]
+  },
+  "quick-rules": {
+    "title": ["Allow or block a site for one device or group", ""],
+    "term": ["Quick rules", ""],
+    "summary": ["A quick rule allows or blocks a site (and everything under it) for one device, a group, or everyone, for 5 minutes or more, or until you remove it. It decides before any list: a device's rule beats its group's, which beats everyone's. Allow… on a blocked query opens this form for that device, for an hour; nothing is saved until Save, and End now ends a rule that has an end. A rule names a device you've named, an IP address, a network, or a group.", ""],
+    "when": ["Unblock a game's server on one phone for an evening; block a site on the kids' tablets until tomorrow; allow something a list blocks by mistake while you report it.", ""],
+    "example": ["Allow game.example.com for Mom's phone for 2 hours. Block videos.example.com for the kids group until midnight.", ""],
+    "caution": ["DNS sees whole sites, not pages, and an app often uses many sites. A rule for an address stops matching when the address changes: reserve the address in your router, or name the device so you change one place, not every rule. A rule follows a device only as well as TelltaleDNS recognizes it (a private Wi-Fi address changes; turn it off for your network). Devices may keep an old answer for a few minutes, and mobile data, a VPN, or a hard-coded DNS server get around it.", ""]
+  },
+  "cluster-compare": {
+    "title": ["Is something odd with that node?", ""],
+    "term": ["Node comparison", ""],
+    "summary": ["Every node side by side over the same window: queries per second, SERVFAIL, slow, from-cache and upstream-failure shares, p50 and p99, each with a sparkline on a shared scale. A node that deviates from the others is outlined, with when it started. With two nodes, a difference by more than chance is marked as differing (a dashed outline), not odd: it usually follows which clients each node serves.", ""],
+    "when": ["One node looks worse on the dashboard and you want to know whether it really is, or only has less traffic.", ""],
+    "example": ["The Pi has 15 SERVFAILs and the pods 14, but the Pi answered a tenth as much: a grey note says it's a smaller base, not more failures.", ""],
+    "caution": ["Nodes only look alike when clients are split evenly between them, which a resolver can't control: a different mix of clients (a test page, one busy app) changes a node's shares while nothing is wrong with it. Each finding links to that node's queries in the query log, and for SERVFAIL and slow answers to who is behind them. Shares on few answers swing a lot; the table's 95 % intervals show how much. It's a lens, not an alarm: nothing alerts on it.", ""]
+  },
+  "cluster-topology": {
+    "title": ["The cluster at a glance", ""],
+    "term": ["Topology", ""],
+    "summary": ["Each site is a box. Inside it are its nodes and, for Kubernetes, its resolver pods grouped by the Kubernetes node they run on (more than six fold into +N). A line runs from the primary to every other node or pod group: as thick as its share of the queries, labelled with the round-trip time when this node measured it.", ""],
+    "when": ["To see where queries go and what's unhealthy: green is serving and in sync, amber is not ready or behind on configuration, red and dashed is down. A witness only votes: it shows as votes only, green while it's up and never amber, and red when it's down. Select a node or pod to jump to its row and its machine.", ""],
+    "example": ["home: the Pi (replica, 30% of queries, 4 ms). k8s: the controller (primary) and node k3s-1 with 3 pods, one amber because it's still loading the configuration.", ""],
+    "caution": ["Each pod has its own cache and rate limits, so a new pod starts cold. Uneven line thickness between a site's pods means the load balancer isn't spreading queries; the Load balance check explains what to do.", ""]
+  },
+  "host-resources": {
+    "title": ["The machines your nodes run on", ""],
+    "term": ["Host resources", ""],
+    "summary": ["Each node reports its machine every 15 seconds: memory (and its container's limit), CPU and load, free space where its data lives, temperature, and its process limits. Bars turn amber, then red, as a resource runs low, and the line under each bar shows the last hour.", ""],
+    "when": ["A node feels slow, restarts, or stops answering: check here first for a full disk, memory pressure, a CPU limit that throttles it, or a hot Pi.", ""],
+    "example": ["pi: data disk 93% full (query log 6.1 GB), 58 °C. Fix: shorten the query log's retention_days, or move the data to a bigger disk.", ""],
+    "caution": ["A container sees its own limits: 'container limit' is what can kill TelltaleDNS, not the host's total. Values a node can't read (a minimal image has no OS name; many machines have no temperature sensor) are left out, not shown as zero.", ""]
+  },
+  "updates": {
+    "title": ["Which version am I running?", ""],
+    "term": ["Version and update status", ""],
+    "summary": ["The exact build (version, commit, channel), and whether a newer one exists on your channel, checked once a day against a signed release list.", ""],
+    "when": ["Before reporting a problem, or to know when to update.", ""],
+    "example": ["0.1.0-edge.60 · commit abc1234 · edge: Update available 0.1.0-edge.64.", ""],
+    "caution": ["The node never replaces its own binary. Follow the step shown for your install (self-update, a new image, or a chart upgrade), replicas first in a cluster; on a standalone native node whose update service is on (install.sh --cluster-updates, run as root), an administrator can also press Update to, which restarts the node and interrupts DNS on it for a moment. Behind an egress proxy, [outbound] proxy (HTTP CONNECT or SOCKS5) carries the check and URL blocklist downloads. Turn the check off with [updates] check = false.", ""]
+  },
+  "agent-changes": {
+    "title": ["Review what AI agents want to change", ""],
+    "term": ["Plans and approval (MCP)", ""],
+    "summary": ["An AI agent connected over MCP proposes a change as a plan: what it does, why, and who asked. It changes nothing until the agent applies it, and with approval turned on, only after an operator approves it here.", ""],
+    "when": ["You let an assistant manage your DNS but want the final say on changes.", ""],
+    "example": ["An agent plans to block ads.example for the kids group; you see the plan, approve it, and the agent applies it.", ""],
+    "caution": ["Turn approval on with [agents] require_approval = true. A plan expires after 10 minutes, and goes stale if the configuration changes before it's applied.", ""]
+  },
+  "blocked-services": {
+    "title": ["Block a whole service", ""],
+    "term": ["Blocked services", ""],
+    "summary": ["One switch blocks every domain of a service (TikTok, Roblox, Netflix, ...) for a group, without hunting down its domains.", ""],
+    "when": ["A group (kids, guests) shouldn't reach a particular app or game at all.", ""],
+    "example": ["The kids group blocks TikTok and Fortnite; the rest of the house is unaffected.", ""],
+    "caution": ["Apps change domains over time; the catalog is updated with TelltaleDNS. Add what it misses to the service, or make a service of your own, in Blocked services on the Groups page.", ""]
+  },
+  "schedules": {
+    "title": ["Filter by the time of day", ""],
+    "term": ["Schedules", ""],
+    "summary": ["A schedule changes a group's filtering during weekly windows: block everything (bedtime), or add lists or blocked services only at certain times.", ""],
+    "when": ["Devices should be offline at night, or a game blocked during school hours.", ""],
+    "example": ["The kids group blocks everything from 21:00 to 07:00 on school nights; a quick allow keeps the homework site reachable.", ""],
+    "caution": ["Windows use the schedule's time zone (tz), else the server's. Changes take effect within 15 seconds of the window's time.", ""]
+  },
+  "safe-search": {
+    "title": ["Safe search for a group", ""],
+    "term": ["Safe search enforcement", ""],
+    "summary": ["Google, Bing, DuckDuckGo, Yandex, and Pixabay only show safe results, and YouTube uses Restricted Mode, for the group's devices, whatever their settings.", ""],
+    "when": ["Children's devices, or a classroom network.", ""],
+    "example": ["The kids group searches on Google and gets safe results; adults on the same network don't.", ""],
+    "caution": ["A browser using its own encrypted DNS bypasses it, like all filtering. YouTube's strict mode hides many videos; moderate is gentler.", ""]
+  },
+  "alerts": {
+    "title": ["Alerts", ""],
+    "term": ["Alert rules and destinations", ""],
+    "summary": ["Messages to ntfy, Gotify, Telegram, Slack-compatible channels, or a webhook when an upstream is down, a node drops out, a list fails, SERVFAILs climb, a device behaves oddly, or an update is out.", ""],
+    "when": ["You want to hear about problems without watching the dashboard.", ""],
+    "example": ["An ntfy push to your phone when Quad9 has been unreachable for a minute, and another when it's back.", ""],
+    "caution": ["Set for_secs long enough that short blips stay quiet. Keep tokens in token_file (bot_token_file for Telegram), not in the config; in the UI an administrator sets which file a destination reads, under /run/secrets, /etc/telltale-secrets or the data directory's secrets folder.", ""]
+  },
+  "shadow-lists": {
+    "title": ["Would have blocked", ""],
+    "term": ["Shadow lists", ""],
+    "summary": ["A list in shadow mode is downloaded and checked like any other but never blocks. Every question your devices ask that it would have blocked is counted here: how many, from how many devices, and which names most often.", ""],
+    "when": ["Before turning on a new or aggressive list: run it in shadow mode for a week, look at what it would have blocked, then switch it to enforce (or don't).", ""],
+    "example": ["hagezi-ultimate in shadow mode: 4,210 queries from 9 devices this week; the top names are telemetry and ad hosts, plus one banking app's login server. Add that one to an allowlist, then enforce.", ""],
+    "caution": ["Counts start over when TelltaleDNS restarts. A shadow list is checked off the query path, so a very busy server may skip some (counted as dropped events), never slow down.", ""]
+  },
+  "overblocking": {
+    "title": ["Likely over-blocking", ""],
+    "term": ["Over-blocking suspects", ""],
+    "summary": ["Blocked names that someone seems to want: a device got the name answered within 10 minutes of a block (you paused blocking or allowed it), or an app kept retrying it 10 or more times a minute.", ""],
+    "when": ["Something broke on a device and you suspect a blocklist; or you want allowlist candidates.", ""],
+    "example": ["login.bank.example: blocked by oisd, then answered 3 minutes later on the same phone after a pause, twice this week. A good candidate for the allowlist.", ""],
+    "caution": ["Ad libraries retry blocked names too, so retry bursts alone are weak evidence; 'allowed soon after' is the stronger sign.", ""]
+  },
+  "filter-aaaa": {
+    "title": ["No IPv6 addresses", ""],
+    "term": ["AAAA filtering", ""],
+    "summary": ["The group's devices get no IPv6 (AAAA) answers, so they connect over IPv4. Your own names (local records and zones) still answer, and blocked names stay blocked.", ""],
+    "when": ["A network whose IPv6 is broken or half set up: pages hang for a while before falling back to IPv4.", ""],
+    "example": ["The guest Wi-Fi gets IPv6 from the ISP but its firewall drops it: turn this on for the guest group and pages load at once.", ""],
+    "caution": ["HTTPS records can still carry IPv6 hints some browsers use. Not with DNS64, which makes IPv6 answers on purpose.", ""]
+  },
+  "exclusions": {
+    "title": ["Kept out of the log", ""],
+    "term": ["Exclusions", ""],
+    "summary": ["Names and devices whose queries are still answered, but left out of the query log, the live view, the dashboard and top lists, anomalies, and exports. Prometheus metrics still count them.", ""],
+    "when": ["Noise drowns out what matters: phones' connectivity checks, time servers, a monitoring probe that asks every few seconds, or a device you don't care to watch.", ""],
+    "example": ["Add connectivitycheck.gstatic.com and ntp.org, and the monitoring host 192.168.1.10: the top domains show what people use, and the probe's queries no longer fill the log.", ""],
+    "caution": ["Excluded queries can't be searched later, and the dashboard's totals leave them out (Prometheus doesn't). Queries logged before stay. Under a Git-managed configuration, change [exclusions] in Git.", ""]
+  },
+  "reverse-dns": {
+    "title": ["Device names from reverse DNS", ""],
+    "term": ["Reverse DNS (PTR) names", ""],
+    "summary": ["A device without another name is named by the PTR record of its address, asked like any other question.", ""],
+    "when": ["Your network already has PTR records for its devices.", ""],
+    "example": ["10.20.0.0/16 with a stub zone for 20.10.in-addr.arpa: 10.20.4.12 shows as pc12.corp.example.", ""],
+    "caution": ["Only listed networks are looked up (0.0.0.0/0 and ::/0: all). An address outside your own reverse zones goes to the upstreams. A name with characters other than letters, digits, dot, underscore and hyphen (a non-ASCII name; its xn-- form is fine) is not used: the device keeps its address, and the lookup counts as unnamed.", ""]
+  },
+  "exemplars": {
+    "title": ["Trace IDs", ""],
+    "term": ["Exemplars and traces", ""],
+    "summary": ["Each latency bucket on /metrics carries an exemplar: a recent query that landed in it, named by a trace ID. The same ID is on the query's trace when traces are exported. Opening the query log with ?trace=<ID> shows that one query.", ""],
+    "when": ["A latency graph spikes and you want a concrete slow query behind it: click the exemplar dot in Grafana, then open its trace ID here.", ""],
+    "example": ["The p99 for upstream answers jumps to 800 ms; the exemplar in that bucket is 00065d61…, which turns out to be a TXT lookup that waited on a slow upstream.", ""],
+    "caution": ["An exemplar is replaced at most once a second, so it's a recent example, not the slowest query. Prometheus keeps exemplars only with --enable-feature=exemplar-storage.", ""]
+  },
+  "upstream-checks": {
+    "title": ["Answer quality", ""],
+    "term": ["Upstream truth checks (second opinions, DNSSEC, EDE)", ""],
+    "summary": ["Whether each upstream's answers can be trusted: the DNSSEC verdicts on them, the error codes it attaches (EDE 15 Blocked, 16 Censored, 17 Filtered mean it filters names itself), and, if you turn them on, second opinions: a small sample of questions asked again of another upstream, with the two answers compared.", ""],
+    "when": ["A site works on one network but not yours, an upstream seems to block things you didn't, or you want to know whether an upstream rewrites answers (an ISP's resolver, a 'family' filter).", ""],
+    "example": ["family-dns answered NXDOMAIN for casino.example.org while quad9 had an address: a 'filtered' disagreement, and family-dns's answers carry EDE 17 (Filtered).", ""],
+    "caution": ["Different addresses are normal for big sites (CDNs answer per resolver). Second opinions are off by default because the second upstream sees the sampled names; one in 1,000 is a good start.", ""]
+  },
+  "probes": {
+    "title": ["Listener checks", ""],
+    "term": ["Synthetic probes", ""],
+    "summary": ["Every 30 seconds each node asks each of its own DNS listeners a question the way a device would: over UDP, TCP, DNS over TLS, DNS over HTTPS (HTTP/2 or HTTP/3), or DNS over QUIC. It also reads when each encrypted listener's certificate expires, and with HTTPS on the web UI ([api] tls) checks the web UI and its certificate too, showing the SHA-256 fingerprint to compare with your browser's.", ""],
+    "when": ["Devices say DNS is broken but the dashboard looks fine: a listener can be bound and still not answer (a stuck TLS handshake, a firewall, a load balancer in front). Add the load balancer's address under [probe] targets to check the path devices really use.", ""],
+    "example": ["tls://127.0.0.1:853 answers in 1.8 ms, certificate expires in 9 days: the health icon turns amber so you renew it before Android's Private DNS stops working.", ""],
+    "caution": ["Probes connect by IP, so they don't check the certificate's name; the expiry is read from the certificate file. A listener with PROXY protocol on is skipped (probes don't send the header).", ""]
+  },
+  "maintenance": {
+    "title": ["Maintenance mode", ""],
+    "term": ["Node maintenance", ""],
+    "summary": ["A timeboxed flag on one node (an hour by default, a day at most) for planned work: it reports not ready, so load balancers and Kubernetes stop sending it new queries, but every listener keeps answering whatever still arrives. Alerts and the health level leave it out, and it isn't elected primary, until the window ends or someone ends it. The window survives a restart.", ""],
+    "when": ["Before swapping a Pi's SD card, moving a box, or upgrading a node by hand: start maintenance with a reason, do the work, end it (or let it run out).", ""],
+    "example": ["Maintenance on the Pi for 30 minutes, \"SD card swap\": the router's secondary DNS entry still gets answers, no node_down alert fires while it's off, and the health icon stays green with \"1 node in maintenance\".", ""],
+    "caution": ["In Kubernetes one readiness probe serves every Service that selects the pod, so a controller pod in maintenance also leaves the API Service (use another node's UI or a port-forward), and a StatefulSet rollout waits for it. On the primary under automatic failover, maintenance hands the primary role to another node first (about 30 s without configuration changes); in manual mode it stays the primary, so promote another node first if you're taking it offline. A node that's really failing during its window stays quiet until the window ends.", ""]
+  },
+  "simulate": {
+    "title": ["What would this have done?", ""],
+    "term": ["Change simulation", ""],
+    "summary": ["Before you save a change, replay the query log with it: every query logged in the last day (or the window you pick) is decided again with and without the change, and only the differences are shown. Newly blocked, newly allowed, a different upstream group, or a different answer (a local record, a rewrite, no IPv6 addresses), with the names, the list or rule that decided, the devices, and the groups. In a cluster every node replays its own log and the counts are added up.", ""],
+    "when": ["Before blocking a domain for the kids, adding a big list, or moving a device to another group: see whether it would have hit something you need, using yesterday's real traffic instead of a guess.", ""],
+    "example": ["Block tiktok.com for the kids group, then \"What would this have done?\": 412 queries newly blocked from 2 devices, most of them to tiktokcdn.com, decided by the quick rule. Nothing else changes.", ""],
+    "caution": ["It's about the past and about decisions only: it can't count names nobody asked, and it doesn't predict latency, the cache, or what an upstream would answer. It takes seconds (longer on a Pi) and runs one at a time per node, at background priority; past its time or row limit the answer says partial. At query-log privacy level 1 names are hashed, so only device moves between groups with the same lists can be checked; at 2 and above nothing can. Pauses of blocking aren't replayed.", ""]
+  },
+  "identify": {
+    "title": ["What is this device?", ""],
+    "term": ["Device identification", ""],
+    "summary": ["A guess at what each address is, from three things TelltaleDNS already sees: the maker of its network card (the MAC address's registered vendor), the name it announces (to your router or over mDNS), and the domains it talks to. They're scored against a catalog of common home devices that ships with TelltaleDNS: \"Looks like a Roku player (likely)\". Likely and possibly say how sure; unknown shows the maker alone.", ""],
+    "when": ["A new address shows up and you want to name it, or put it in the right group: the guess fills in the naming form, and a group that asks for that kind of device (device_classes) is suggested.", ""],
+    "example": ["192.168.2.77 talks to ring.com and has a Ring MAC address: \"Looks like a Ring camera or doorbell (likely)\", and the IOT group, which asks for cameras, is suggested. Nothing moves until you add it.", ""],
+    "caution": ["It's a guess: it never names a device, moves it, or changes how its queries are answered. Phones use private Wi-Fi addresses, so their maker is unknown; behind a router or proxy that hides addresses, many devices look like one. Wrong? Name the device and set \"What it is\" ([[client]] kind), which wins. Off at query-log privacy level 1 and above.", ""]
+  },
+  "slo": {
+    "title": ["Service level", ""],
+    "term": ["Service-level objectives (SLOs) and error budgets", ""],
+    "summary": ["Two promises about DNS on your network: answers that work (not SERVFAIL) and answers that are quick (within 250 ms). Each allows a few bad answers a month, its error budget; the card shows how much of it is left and how fast it's going right now.", ""],
+    "when": ["You want one honest number for \"is DNS good here?\" over a month, and a warning when a problem is eating the month's allowance fast, not every time one lookup fails.", ""],
+    "example": ["Target 99.9%: of 1,000,000 answers this month, 1,000 may be SERVFAIL. If an upstream outage causes 300 in an hour, the burn rate jumps far above 1, the card says \"burning fast\", the health icon turns amber, and a slo_burn alert goes out.", ""],
+    "caution": ["A target of 100% leaves no budget, so it isn't allowed. On a quiet network a few bad answers can look like a big share: alerts wait for at least 50 answers in the short window and 10 bad ones in the long one.", ""]
+  },
+  "new-domains": {
+    "title": ["New domains", ""],
+    "term": ["First-seen domains and DGA scores", ""],
+    "summary": ["Domains a device contacted for the first time, each with a score for how machine-generated its name looks (0 to 1).", ""],
+    "when": ["Checking what a new app or device started talking to, or looking for malware that generates its domains (DGA).", ""],
+    "example": ["A laptop that suddenly looks up xjwqkzpvb.com and a8f3k2j9x1.org (scores 1.00 and 0.80) is worth a look.", ""],
+    "caution": ["Names made of real words score low even when generated, and some vendor IDs score high: treat the score as a hint. A device's first day isn't listed, while its usual domains are learned.", ""]
+  },
+  "vqlog": {
+    "title": ["vqlog", ""],
+    "term": ["Analytics in one query", ""],
+    "summary": ["A small query language over the query log: filter, group, top lists, percentiles, and time series, with the cost shown. Never SQL.", ""],
+    "when": ["Asking a question no dashboard answers, yourself or through an AI agent (the MCP tool vqlog).", ""],
+    "example": ["from -7d | where group = kids and status = blocked | top 10 domain", ""],
+    "caution": ["Long windows over busy networks read a lot: check with a dry run (dryRun=true) first. Agents need the querylog:read scope.", ""]
+  },
+  "list-overlap": {
+    "title": ["Unique names and overlap", ""],
+    "term": ["List overlap", ""],
+    "summary": ["Unique names are the ones no other list has. When almost everything in a list is also in another, the list adds little.", ""],
+    "when": ["Deciding which lists to drop to save memory and compile time.", ""],
+    "example": ["\"97% also in hagezi-pro\": removing this list would lose only its unique names.", ""],
+    "caution": ["Hits count since each node started (every node's added up), so a list with no hits after a restart may just be new.", ""]
+  },
+  "rewrites": {
+    "title": ["Rewrites", ""],
+    "term": ["DNS rewrite", ""],
+    "summary": ["Answer a name with your own address, or another name, for one group's devices.", ""],
+    "when": ["Split-horizon names, test servers, pointing a device at a different backend.", ""],
+    "example": ["nas.example.com answers 192.168.1.10 at home, while everyone else gets the public address.", ""],
+    "caution": ["Blocks still win. For a name everyone should get, use local records.", ""]
+  },
+  "rebinding": {
+    "title": ["Rebinding protection", ""],
+    "term": ["DNS rebinding", ""],
+    "summary": ["Refuses private-network addresses in answers for public names, so websites can't use DNS to reach devices on your network.", ""],
+    "when": ["On networks with browsers and devices that have web interfaces (routers, cameras, printers).", ""],
+    "example": ["attacker.example answering 192.168.1.1 is blocked; nas.home.example (allowed) still answers.", ""],
+    "caution": ["Services that hand out private addresses on purpose (plex.direct) need rebinding_allow. Your local records are never filtered, and names under a domain that a route forwards may answer private addresses (for the devices and query types the route takes; a route for everything does not count). Explain says whether a name is exempt, and by what.", ""]
+  },
+  "dns64": {
+    "title": ["DNS64", ""],
+    "term": ["DNS64 (RFC 6147)", ""],
+    "summary": ["IPv6-only devices get IPv6 addresses for IPv4-only names, made from the IPv4 address in a NAT64 prefix.", ""],
+    "when": ["A network (or group) of IPv6-only devices behind a NAT64 gateway.", ""],
+    "example": ["github.com has no IPv6 address; DNS64 answers 64:ff9b::8c52:7004 and the NAT64 gateway connects to 140.82.112.4.", ""],
+    "caution": ["Only useful with a NAT64 gateway on the path; without one, the made-up addresses go nowhere.", ""]
+  },
+  "rollouts": {
+    "title": ["Staged rollouts", ""],
+    "term": ["Staged rollout (canary)", ""],
+    "summary": ["A configuration change reaches a few canary nodes (and the primary) first. After a bake time (5 minutes by default) every other node gets it, unless a guard saw trouble: a canary that can't apply the change, isn't ready, fails its listener checks, disappears, or answers SERVFAIL clearly more often than before. Then the cluster is pinned to the version before the change and you're told why. Off until you name canaries: nodes, a site, or the Kubernetes resolver pods.", ""],
+    "when": ["When a bad change would cost the whole house its DNS: let the Kubernetes pods (or one Pi) take each change first while the others keep the version that works.", ""],
+    "example": ["Canaries: the resolver pods, bake 5 minutes. A new upstream group goes to the pods and the primary at once; the Pi in the garage keeps the old one. The pods' SERVFAIL share jumps from 1% to 30%, so after the bake the guard pins the cluster to the version before, and the Pi never saw the bad one.", ""],
+    "caution": ["The primary always runs a change at once (it's where you made it), so it's judged with the canaries. With too little traffic (under 50 answers in the bake) the guard can only check health, not answers, unless you require traffic. A newer change during a bake replaces the one baking. Nodes on older versions of TelltaleDNS are never canaries; they get each change after the bake.", ""]
+  },
+  "pins": {
+    "title": ["Pinning the cluster to a version", ""],
+    "term": ["Pin (roll back)", ""],
+    "summary": ["Every node serves an older kept version again (its configuration and filter snapshot), published as a new version number, until someone unpins. The guard pins by itself when a staged rollout fails; an admin can pin any kept version from the Cluster page. While pinned, configuration changes are refused with the list of what the pin holds back.", ""],
+    "when": ["A change went out and something broke: pin to the version before it, fix the change at your leisure, then unpin.", ""],
+    "example": ["Pin to version 3.124 with the reason \"new list blocks the bank\": all nodes serve 3.124 within seconds, the banner shows \"Held back since then: list: changed\", and the cluster_pinned alert keeps reminding you until you unpin.", ""],
+    "caution": ["A pin doesn't rewrite your files, the entries made in the UI, or Git: unpinning publishes them as they are, so undo the bad change there first (or right after unpinning, while it bakes on the canaries). The primary keeps the last 20 versions; older ones can't be pinned. A node promoted to primary keeps the pin.", ""]
+  },
+  "internal-names": {
+    "title": ["Internet and internal names", ""],
+    "term": ["Internal names", ""],
+    "summary": ["Internal names are your network talking to itself: reverse lookups of private addresses and, in Kubernetes, the cluster's own names (cluster.local). They have their own top list, so Top domains shows what your devices and workloads reach outside.", ""],
+    "when": ["Top domains is full of cluster.local or in-addr.arpa names; switch to Internal to see which Services your workloads call most, or which private addresses get looked up.", ""],
+    "example": ["A pod looking up api.github.com first tries api.github.com.argocd.svc.cluster.local and two more cluster names (its search list); those failures land under Internal, not in Top domains or the NXDOMAIN list.", ""],
+    "caution": ["Nothing is hidden: internal names stay in the query log, the live view, a device's own top domains, and the blocked list. Add your own (e.g. lan) with [telemetry] internal_names on each node.", ""]
+  },
+  "service-health": {
+    "title": ["Is the service healthy?", ""],
+    "term": ["Service health", ""],
+    "summary": ["One verdict for the whole service, then the five things it rests on: how many questions are answered without an error, how fast, which nodes answer, which upstreams serve, and, once the server records it, how many devices ask. Below them, the same over the last hour to week, what each node and upstream is doing, and what changed. It reads one answer from the server every 30 seconds while this page is open, and adds nothing to the work of answering DNS.", ""],
+    "when": ["Something feels wrong (a page loads slowly, a device can't resolve), or you want to see at a glance that everything is fine.", ""],
+    "example": ["The verdict says Degraded: upstream quad9 is benched on the Pi. The Upstreams signal reads 1 of 2, the answers chart shows the other upstream carrying the traffic, and \"What changed\" has the moment the breaker opened.", ""],
+    "caution": ["A node that no other node hears is shown as not heard from: that says nothing about whether it answers DNS", ""]
+  },
+  "health-nodes": {
+    "title": ["What a node's state says", ""],
+    "term": ["Node state", ""],
+    "summary": ["Answering: the node was heard from, says it is ready, and its own listener checks pass. Not answering: it says it can't (not ready, or a listener check fails). Not heard from: no node that could be asked hears it, so nothing says whether it answers DNS. Link problem: it is linked to the node you ask and not heard there, but another node hears it. A latency marked ≈ is an estimate: the upper edge of the band the answer fell in, so the true value is at or below it.", ""],
+    "when": ["A node shows something other than Answering, or a latency looks rounder than you expect.", ""],
+    "example": ["A Pi that lost its Wi-Fi shows as not heard from by the node in the cluster; the same Pi plugged back in shows Answering again within a minute.", ""],
+    "caution": ["Not heard from is not down: the node may be answering DNS for your devices right now.", ""]
+  },
+  "sinks": {
+    "title": ["External log shipping & SIEM", ""],
+    "term": ["External log sinks", ""],
+    "summary": ["Ships DNS queries, audit, anomalies, and annotations asynchronously to Splunk HEC, Loki, Elasticsearch/OpenSearch, OTLP/HTTP, Syslog (JSON/CEF), webhooks, stdout, or files.", ""],
+    "when": ["For centralized SIEM retention or alerting alongside the built-in query log.", ""],
+    "example": ["Splunk HEC with gzip; if down, events drop or spill to a capped disk queue without slowing DNS.", ""],
+    "caution": ["Network sinks and stdout reload live; host paths (file, unix://, tls_ca) stay in the config file. Privacy level 3 suppresses queries. HTTPS and TLS syslog sinks can present a client certificate (mTLS) and reload it when its files change.", ""]
+  }
+}

@@ -210,7 +210,8 @@ what was added in its UI or API. Each node keeps its own `[node]`, `[[listen]]`,
   - Config *files* are different: edit the primary's file. The shared sections of a
     replica's own file are ignored once it has synced.
 - **Replicas don't download lists.** The primary compiles them, and replicas fetch only the
-  parts that changed.
+  parts that changed. A node that takes over as primary downloads them then
+  ([lists after a failover](#lists-after-a-failover)).
 - **A replica keeps serving what it last received** if the primary is down, including after a
   restart (it starts answering from `<data_dir>/cluster/applied.json` in milliseconds).
 - **Every version is signed** by the cluster's key; a replica rejects anything else.
@@ -279,9 +280,14 @@ what was added in its UI or API. Each node keeps its own `[node]`, `[[listen]]`,
     never held a cluster proxy shares none, so a node without its own gets no proxy. To have the
     cluster stop using a proxy, clear it while a node without the key is primary.
   - In a cluster only the primary downloads blocklists, so a replica's own proxy serves its update
-    check and its sinks with `use_proxy` (and list downloads once it is primary). **Test it** on a
+    check and its sinks and sign-in providers with `use_proxy` (and list downloads once it is
+    primary). **Test it** on a
     list uses the proxy of the node whose UI you're on, while the download runs on the primary with
     the primary's.
+  - `telltale self-update` and the cluster's update service take `proxy` from the node's file
+    only ([behind a proxy](install-and-operate.md#versions-and-updates)): a node that needs a proxy
+    to upgrade has it in its own file, with `node_only = true` so that the running node uses the
+    same one.
   - The keys are for node files. In a Git source `node_only` only leaves that `[outbound]` out of
     what the primary reads from it.
   - **Mixed versions:** upgrade a node before you add either key to its file, and take them out
@@ -337,6 +343,60 @@ what was added in its UI or API. Each node keeps its own `[node]`, `[[listen]]`,
 - **Changes the old primary made in the meantime aren't applied anywhere.** They're listed under
   **Conflicts** on that node's Cluster page, with the settings they touched, so you can make them
   again on the current primary.
+
+#### Lists after a failover
+
+A replica has the compiled filter, not the lists it was compiled from. So a node that becomes
+primary (promoted by hand, elected, or taking a failover drill's handover) keeps the filter it
+took over, on every node, until it has a current copy of every list in that filter:
+
+- **A current copy** is the same content the filter was compiled from, or content this node has
+  confirmed with the list's source since it became primary. It asks for them at once, so with
+  every source answering this takes as long as the downloads do.
+- **A download that is much shorter doesn't count yet:** no rules where the filter has some, or,
+  for a list of 1,000 entries or more, a larger share gone than `[filter] max_shrink_percent`.
+  It counts once the source has served the same content again (the next scheduled refresh, or
+  **Refresh now**), as a list that shrank does at any other time. A node that had an older copy
+  of its own may need it served a third time.
+- **A mirror's copy doesn't stand in for a much longer or newer list:** one that is that much
+  shorter, or was published more than two days before the filter was compiled, doesn't count,
+  however often it is confirmed, **Refresh now** included. The list waits for its own address; if
+  the mirror's copy is the one you want, set `url` to the mirror's address (then, if it is much
+  shorter, it counts once served again, as above).
+- **While a source doesn't answer,** the new primary goes on serving the filter it took over, and
+  retries as for any failed list. A copy it downloaded the last time it was primary is not used
+  in its place. There is no time limit.
+- **What waits:** every change that needs a compile. A new or changed list, a newly blocked
+  service, other lists' updates, and disabling or removing a list that isn't waited for don't
+  reach the filter yet. The answer to such a change (web UI, API, agent plans) carries a warning
+  that says so. Quick rules, local records, devices, and which of the compiled lists and services
+  a group uses apply at once.
+- **What you see,** on the new primary: the health reason `filter_waiting_for_lists`
+  (degraded), naming the lists; a log line; and on the Lists page, each list's download error.
+  `telltale lists compile` refuses meanwhile.
+- **How to get out:** make the source answer, change the list's address to one that answers, or
+  disable or remove the list. For a list that really is shorter now, press **Refresh now** on the
+  Lists page (twice, if the first press only downloads it). That does nothing for a copy from a
+  mirror: set the list's `url` to the mirror's address to use it. Disabling or removing the last list
+  that is waited for compiles the filter without it.
+
+A node that follows a primary compiles nothing, `telltale lists compile` included.
+
+**Not covered:**
+
+- A node running an older version doesn't wait: upgrade every node that can become primary.
+- A list that no address of its serves any more (moved, or closed by its host) keeps the cluster
+  waiting after a failover until you change the address, or disable or remove the list. Check the
+  Lists page for failing lists before you need a failover.
+- A source that serves the same short content twice is believed. A list under 1,000 entries that
+  lost most, but not all, of its rules is taken at once. A mirror's copy of about the same size,
+  published no more than two days before the filter was compiled (or with no date), counts as
+  current.
+- A `path` list counts as the new primary's own file reads, and inline rules as configured.
+- Removing a list that is waited for and adding it under another name compiles the filter before
+  the new one has downloaded.
+- A node that was a replica once and is already primary when it is upgraded may report the wait
+  at its first start, until it has confirmed the lists that changed since its last compile.
 
 **Removing a node.** A node that is gone for good stays in the member list as a down node on the
 primary and, under automatic failover, on the other voters (any other replica forgets it within
@@ -785,6 +845,13 @@ back, run `sudo telltale self-update --to <version> --restart` on the node; to m
 edge builds, run `sudo telltale self-update --channel edge --restart`, then
 `sudo sh install.sh --edge --cluster-updates`. Without `--edge`, `install.sh` installs the newest
 **release** and sets the stable channel, so on an edge node always give it `--edge`.
+
+**Behind a proxy.** The update service downloads through `[outbound] proxy` of the node's own
+configuration file, and uses no proxy saved in the web UI or sent by the primary (it reads neither
+the database nor the cluster's settings). On a node that reaches the internet only through a proxy,
+put the key in its file, with `node_only = true`, before you ask the cluster to upgrade it; the
+details, and how the first upgrade goes, are under
+[behind a proxy](install-and-operate.md#versions-and-updates).
 
 **The health check's address.** `install.sh` writes it into the update service's unit
 (`TELLTALE_UPDATE_HEALTH_URL`) from the config's `[api]`: the `listen` address and port, with a

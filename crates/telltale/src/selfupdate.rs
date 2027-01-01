@@ -12,13 +12,19 @@
 //! release page, or an edge build while it is the newest on the edge channel (edge binaries are
 //! replaced on every build). The release's signed `releases.json` must name that version and
 //! list the same SHA-256 as `SHA256SUMS`, so a version is never installed under another's name.
+//!
+//! REQ: OPS-004 (ADR-332) — every download goes through `[outbound] proxy` when the node's
+//! configuration file sets one (`update_proxy`). The proxy carries the stream only: TLS is still
+//! end to end with GitHub, and the signature and checksum checks are the same.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use telltale_filter::fetch::{Client, Conditional, Response, SystemResolver};
+use telltale_filter::fetch::{
+    Client, Conditional, FailedAt, HttpError, Proxy, ProxyFailure, Response, SystemResolver,
+};
 
 /// The release signing key (`deploy/release/telltale-release.pub`).
 pub(crate) const RELEASE_KEY: &str = "RWQSVukPYI4mZximvuqnLSiH56cyTwz6uEWQEFyWDhqvpBHC8DdyYK5T";
@@ -80,6 +86,43 @@ pub(crate) struct Options {
     pub(crate) base_url: Option<String>,
     /// The binary to replace (default: this one).
     pub(crate) exe: Option<PathBuf>,
+    /// The way the downloads go.
+    pub(crate) route: Route,
+}
+
+/// REQ: OPS-004 (ADR-332) — how the downloads of an update reach the release.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Route {
+    /// `[outbound] proxy`, and the file it was read from. `Proxy`'s `Debug` hides credentials.
+    pub(crate) proxy: Option<(Proxy, PathBuf)>,
+    /// What is added to a failed direct connection (the root update service: where it looked for
+    /// a proxy).
+    pub(crate) direct_hint: Option<String>,
+}
+
+/// Why an update failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Failed {
+    /// For the terminal and the journal.
+    pub(crate) detail: String,
+    /// For `result.json`, which anyone on the host can read and the API serves: never the proxy's
+    /// host, its address or anything it said (ADR-332).
+    pub(crate) recorded: String,
+}
+
+impl From<String> for Failed {
+    fn from(text: String) -> Self {
+        Self {
+            recorded: text.clone(),
+            detail: text,
+        }
+    }
+}
+
+impl From<&str> for Failed {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
 }
 
 /// What happened.
@@ -178,12 +221,20 @@ fn in_container() -> bool {
         || std::env::var_os("KUBERNETES_SERVICE_HOST").is_some()
 }
 
+/// Why this binary doesn't update itself where it runs.
+pub(crate) fn container_refusal() -> Option<&'static str> {
+    in_container().then_some(
+        "running in a container: update by pulling a newer image (ghcr.io/paimonsoror/telltale) \
+         instead",
+    )
+}
+
 /// Runs the update with the built-in release key.
-pub(crate) fn run(o: &Options) -> Result<Outcome, String> {
-    if o.exe.is_none() && in_container() {
-        return Err("running in a container: update by pulling a newer image \
-                    (ghcr.io/paimonsoror/telltale) instead"
-            .into());
+pub(crate) fn run(o: &Options) -> Result<Outcome, Failed> {
+    if o.exe.is_none()
+        && let Some(why) = container_refusal()
+    {
+        return Err(why.into());
     }
     let asset = asset_name().ok_or("no release binaries for this architecture")?;
     let exe = match &o.exe {
@@ -198,7 +249,7 @@ pub(crate) fn run(o: &Options) -> Result<Outcome, String> {
         .map_err(|e| e.to_string())?;
     let outcome = rt.block_on(update(o, &exe, asset, RELEASE_KEY))?;
     if o.restart && matches!(outcome, Outcome::Updated { .. }) {
-        restart_node().map_err(|e| format!("updated, but {e}"))?;
+        restart_node().map_err(|e| Failed::from(format!("updated, but {e}")))?;
     }
     Ok(outcome)
 }
@@ -302,7 +353,7 @@ pub(crate) async fn update(
     exe: &Path,
     asset: &str,
     key: &str,
-) -> Result<Outcome, String> {
+) -> Result<Outcome, Failed> {
     update_within(o, exe, asset, key, FETCH_DEADLINE).await
 }
 
@@ -314,13 +365,16 @@ pub(crate) async fn update_within(
     asset: &str,
     key: &str,
     fetch_for: Duration,
-) -> Result<Outcome, String> {
+) -> Result<Outcome, Failed> {
     let deadline = tokio::time::Instant::now() + fetch_for;
     let base = base_url(o);
-    let client = Client::new(Arc::new(SystemResolver), &[])?;
+    // REQ: OPS-004 (ADR-332) — one client for every download, redirects included.
+    let proxy = o.route.proxy.as_ref().map(|(p, _)| p.clone());
+    let client = Client::new(Arc::new(SystemResolver), &[])?.with_proxy(proxy);
     let get = |url: String, max: u64| {
         let client = &client;
-        async move { fetch(client, &url, max, deadline, fetch_for).await }
+        let route = &o.route;
+        async move { fetch(client, route, &url, max, deadline, fetch_for).await }
     };
     let sums = get(format!("{base}/SHA256SUMS"), MAX_SUMS).await?;
     let sig = get(format!("{base}/SHA256SUMS.minisig"), MAX_SUMS).await?;
@@ -342,7 +396,7 @@ pub(crate) async fn update_within(
     }
     let new = get(format!("{base}/{asset}"), MAX_BINARY).await?;
     if sha256_hex(&new) != want {
-        return Err(format!("{asset}: checksum mismatch, not installed"));
+        return Err(format!("{asset}: checksum mismatch, not installed").into());
     }
     let previous = install(exe, &new)?;
     Ok(Outcome::Updated { previous })
@@ -350,19 +404,59 @@ pub(crate) async fn update_within(
 
 async fn fetch(
     client: &Client,
+    route: &Route,
     url: &str,
     max: u64,
     deadline: tokio::time::Instant,
     fetch_for: Duration,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, Failed> {
     match tokio::time::timeout_at(deadline, client.get(url, &Conditional::default(), max)).await {
-        Err(_) => Err(format!(
-            "{url}: the downloads didn't finish within {} s: nothing installed",
-            fetch_for.as_secs()
-        )),
-        Ok(Err(e)) => Err(format!("{url}: {}", e.message)),
+        Err(_) => {
+            let hint = route.direct_hint.as_deref().unwrap_or_default();
+            Err(format!(
+                "{url}: the downloads didn't finish within {} s: nothing installed{hint}",
+                fetch_for.as_secs()
+            )
+            .into())
+        }
+        Ok(Err(e)) => Err(failed_download(route, url, &e)),
         Ok(Ok(Response::Body { data, .. })) => Ok(data),
-        Ok(Ok(Response::NotModified)) => Err(format!("{url}: unexpected 304")),
+        Ok(Ok(Response::NotModified)) => Err(format!("{url}: unexpected 304").into()),
+    }
+}
+
+/// REQ: OPS-004, OPS-014 (ADR-332) — the two forms of a failed download.
+fn failed_download(route: &Route, url: &str, e: &HttpError) -> Failed {
+    let detail = format!("{url}: {}", e.message);
+    match (e.failed, &route.proxy) {
+        (FailedAt::Proxy(kind), Some((_, file))) => Failed {
+            detail: format!("{detail} (proxy from {})", file.display()),
+            recorded: format!("{url}: {}", proxy_sentence(kind, file)),
+        },
+        (FailedAt::Connect, None) => {
+            let hint = route.direct_hint.as_deref().unwrap_or_default();
+            format!("{detail}{hint}").into()
+        }
+        _ => detail.into(),
+    }
+}
+
+/// What is recorded for a failure at the proxy: a fixed sentence, with nothing the proxy chose.
+fn proxy_sentence(kind: ProxyFailure, file: &Path) -> String {
+    let proxy = format!("the proxy set in {}", file.display());
+    match kind {
+        ProxyFailure::Unreachable => format!("could not connect to {proxy}"),
+        ProxyFailure::Status(407) => {
+            format!("{proxy} refused the tunnel (407): check its user and password")
+        }
+        ProxyFailure::Status(code) => format!("{proxy} refused the tunnel ({code})"),
+        ProxyFailure::Unexpected => format!("{proxy} gave an unexpected answer"),
+        ProxyFailure::Credentials => format!("{proxy} refused the sign-in"),
+        ProxyFailure::Tunnel => format!("{proxy} did not open the tunnel"),
+        ProxyFailure::TimedOut => format!("{proxy} did not answer in time"),
+        ProxyFailure::Tls => {
+            format!("TLS through {proxy} failed (a proxy that intercepts TLS isn't supported)")
+        }
     }
 }
 

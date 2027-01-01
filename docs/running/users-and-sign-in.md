@@ -107,6 +107,26 @@ At the provider, create a confidential client with the redirect URI `<public_url
 - **The provider's keys are fetched at a steady pace.** Its discovery document and key set are fetched when first needed, kept for an hour, and fetched again when a token is signed with a key this node doesn't know (the provider rotated its keys). Fetches run one at a time for each provider, and a new one waits at least 30 seconds after the last one that worked, or 60 seconds after one that failed; meanwhile the document held is used. A provider that publishes a new key is followed within that time. A provider that is down is asked once a minute, not on every request, and every 10 seconds when this node holds nothing from it yet (it started while the provider was down). One try ends after 60 seconds at the latest, and counts as a failed one. While this node holds a document it keeps using it for a day past its hour (a day and an hour after it was fetched), so sign-ins go on while the provider is down and the sign-in page says nothing of it; a token signed with a key the document lacks is refused as usual. When nothing is held (the node started while the provider was down, or the document is older than that) the sign-in page says why the last try failed in a few words (such as "the provider did not answer" or "the provider's answer was not understood", never an address or the provider's own text) and when the next try is, and the log has the whole reason, once per try.
 - The provider is only contacted while signing in; sessions are local afterwards. Changes to `[auth.oidc]` need a restart. If a provider can't be set up (for example its secret file is missing), it's logged and no "Sign in with ..." button is offered. Password sign-in is then whatever `disable_local_login` and `allowed_admin_networks` say: with the flag on, the break-glass networks still decide who can use a password.
 
+### Providers behind a proxy
+By default TelltaleDNS reaches a sign-in provider directly, whatever `[outbound] proxy` says: a provider is often on the same network. A provider that can only be reached through the proxy says so:
+```toml
+[[auth.oidc.provider]]
+id = "work"
+name = "Work account"
+issuer = "https://login.example.com/"   # must be https://
+client_id = "telltale"
+client_secret_file = "/run/secrets/oidc"
+use_proxy = true
+```
+- **What goes through it:** everything asked of that provider (discovery, its keys, the token request, and the check of an MCP client's token). The browser's own visit to the provider is not TelltaleDNS's to route.
+- **Which proxy:** the one in force on this node: its file's, one saved in the web UI, or the cluster primary's. A change applies without a restart; the `use_proxy` key itself needs one, like all of `[auth.oidc]`.
+- **HTTPS only:** the `issuer` must be `https://`, and a discovery document that names an `http://` endpoint is not followed there, so the proxy sees host names and nothing else.
+- **No silent way around:** a proxy that is down or refuses fails the sign-in at that provider; it isn't reached directly. The sign-in page says the provider can't be reached, and the log says why.
+- **With no proxy set** at all, the provider is reached directly, and start-up says so (`telltale config check` warns when your files set none, although the web UI or the primary may).
+- **Each node** people sign in at needs `use_proxy` in its own file (`[auth.oidc]` isn't shared by a cluster). With the Helm chart, put it under `config:`.
+- **Upgrade first:** an older version refuses a file with `use_proxy` in it, so upgrade a node before you add the key, and take it out before you roll the node back.
+- **If a proxy locks you out** (password sign-in off, and the provider only reachable through a proxy that no longer works): sessions and API tokens keep working; to get back in, remove `use_proxy` and restart, or give the node a working proxy in its own file (`[outbound] proxy` with `node_only = true`).
+
 **Seeing the state.** With `disable_local_login = true` the setting is shown, not only logged:
 - **On the sign-in page,** a client the password form is offered to sees "or, as an admin on a trusted network, with a password" above it (when there are "Sign in with" buttons) and "Password sign-in is limited to admins on trusted networks. Use it when your sign-in provider is down." under it. A client outside the list still sees "Password sign-in is turned off on this server."
 - **In Settings, under Users (admins only),** a "Password sign-in" card lists the networks from `allowed_admin_networks`. It adds an "Includes whole networks" note when any of them is a range of more than one address (the default list is; a list of single hosts such as `192.168.1.10/32`, with or without loopback, is not), says plainly that nobody can sign in with a password when the list is empty, and, for a list that names this machine while `127.0.0.1` is not inside any `[api] trusted_proxies` network, reminds you of the proxy rule below. It describes the node you are connected to. With the flag off nothing is shown.

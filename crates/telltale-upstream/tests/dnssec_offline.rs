@@ -3032,13 +3032,12 @@ async fn dns_011_offline_wildcard_answers_in_an_nsec3_zone_are_secure() {
     assert_eq!(stats.bogus.load(Ordering::Relaxed), 0);
 }
 
-/// REQ: DNS-011 (RFC 4035 §5.3.4, RFC 6840 §5.4; ADR-188) — a wildcard's answer whose record set has
-/// a second signature that isn't verified (by another key of the zone, as during a key rollover) is
-/// judged by the signature that is: with its NSEC it is indeterminate (served without AD), as an
-/// answer with such a signature is, and not bogus. One label below the wildcard's parent
-/// (`any.w.s.t.`) and two (`a.b.w.s.t.`).
+/// REQ: DNS-011 (RFC 4035 §5.3.4, RFC 6840 §5.4; ADR-188, ADR-334) — a wildcard's answer whose record
+/// set has a second signature that isn't verified (by another key of the zone, as during a key
+/// rollover) is judged by the signature that is: with its NSEC it is secure, with AD. One label below
+/// the wildcard's parent (`any.w.s.t.`) and two (`a.b.w.s.t.`).
 #[tokio::test]
-async fn dns_011_offline_wildcard_answer_with_a_second_signature_is_indeterminate() {
+async fn dns_011_offline_wildcard_answer_with_a_second_signature_is_secure() {
     let z = Arc::new(zone());
     z.tld
         .tamper
@@ -3061,8 +3060,8 @@ async fn dns_011_offline_wildcard_answer_with_a_second_signature_is_indeterminat
         want.push((
             name,
             Some((
-                Verdict::Indeterminate,
-                Some((telltale_proto::rcode::NOERROR, false, records)),
+                Verdict::Secure,
+                Some((telltale_proto::rcode::NOERROR, true, records)),
             )),
         ));
     }
@@ -3870,9 +3869,9 @@ fn ttls(bytes: &[u8]) -> Ttls {
 /// REQ: DNS-011 (ADR-195) — an answer made indeterminate because it doesn't reach its question is
 /// kept 300 s at most: each record of its answer section with a longer TTL is served, and so
 /// cached, with 300 s; a shorter TTL, and the authority section, are left as they are. Every other
-/// answer keeps its TTLs (3600 s in the test zones): secure, insecure, bogus, and indeterminate for
-/// another reason. Also counts the upstream questions one more validation of the same answer
-/// costs, which a shorter cache lifetime repeats.
+/// answer keeps its TTLs (3600 s in the test zones): secure, insecure and bogus. Also counts the
+/// upstream questions one more validation of the same answer costs, which a shorter cache lifetime
+/// repeats.
 #[tokio::test]
 async fn dns_011_offline_answer_that_does_not_reach_its_question_is_kept_300_s_at_most() {
     use Verdict::{Bogus, Indeterminate, Insecure, Secure};
@@ -3952,12 +3951,12 @@ async fn dns_011_offline_answer_that_does_not_reach_its_question_is_kept_300_s_a
             Some(3600),
         ),
         (
-            "indeterminate for another reason: a second signature",
+            "secure: a wildcard's address beside a second signature",
             3600,
             "any.w.s.t",
             rtype::A,
             tampering::SECOND_SIGNATURE,
-            Indeterminate,
+            Secure,
             set(&[3600]),
             set(&[3600]),
             Some(3600),

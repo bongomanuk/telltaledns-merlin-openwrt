@@ -398,6 +398,13 @@
         "$ref": "#/$defs/ScheduleConfig"
       }
     },
+    "service": {
+      "description": "REQ: FLT-019 (ADR-331) — your own blocked services, and domains added to built-in ones.\nNot written while empty: a member of an earlier version refuses a key it doesn't know.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ServiceConfig"
+      }
+    },
     "simulate": {
       "description": "REQ: OBS-024 (T13.1) — change simulation over the query log.",
       "$ref": "#/$defs/SimulateConfig",
@@ -1963,6 +1970,10 @@
           "type": "boolean",
           "default": true
         },
+        "known_mirrors": {
+          "description": "REQ: FLT-020 (ADR-337) — when a list TelltaleDNS knows can't be fetched from its `url`,\nfetch it from the author's other addresses (today: `HaGeZi`'s block lists, on GitHub, GitLab\nand Codeberg). On by default; `false`: never contact a list address that isn't in the\nconfiguration. A list's own `mirrors` are used either way. Applies without a restart.",
+          "type": "boolean"
+        },
         "max_invalid_percent": {
           "description": "A download is refused, and the previous copy kept, when more than this percentage of its\nrule-bearing lines is invalid (a JSON error page, a compressed body, or a mirror that\nchanged format parses mostly to invalid lines). Cosmetic and unsupported rules don't\ncount as invalid. 50 = refuse when invalid lines outnumber rules; 0 = refuse any list\nwith an invalid line; 100 = accept anything that isn't empty or HTML.",
           "type": "integer",
@@ -2054,6 +2065,17 @@
               "type": "null"
             }
           ]
+        },
+        "mirrors": {
+          "description": "REQ: FLT-020 (ADR-337) — other `https://` addresses of the same list, tried in order when\n`url` fails (at most 4, without a user name, password or query). Left out: the built-in\nmirrors, if `url` is one TelltaleDNS knows. `[]`: no mirrors for this list.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+          }
         },
         "mode": {
           "description": "REQ: OBS-018 (T11.5) — `enforce` (the default) blocks; `shadow` compiles the list but\nnever blocks with it: what it would have blocked is counted (Lists page), so a new list\ncan be judged before it's turned on. Block lists only.",
@@ -2983,6 +3005,10 @@
             "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
           }
         },
+        "use_proxy": {
+          "description": "Reach this provider through the node's `[outbound] proxy` (the one in force on this node:\nits file's, one saved in the web UI, or the cluster primary's; a change applies without a\nrestart). The `issuer` must be `https://`, and no `http://` endpoint is asked through the\nproxy. With no proxy set the provider is reached directly. Default `false`: directly,\nwhatever the proxy is. Each node people sign in at needs its own setting.",
+          "type": "boolean"
+        },
         "username_claim": {
           "description": "Claim that becomes the TelltaleDNS username (dotted paths reach into objects).\nDefault `preferred_username`; falls back to `email`, then `sub`.",
           "type": "string",
@@ -3063,7 +3089,7 @@
       "additionalProperties": false
     },
     "OutboundConfig": {
-      "description": "`[outbound]` (REQ: OPS-004, FLT-004, ADR-240) — the connections this node makes to fetch\nthings: its channel's release index and URL blocklists. DNS upstreams have their own proxy\nsetting (`[[upstream]] proxy`).",
+      "description": "`[outbound]` (REQ: OPS-004, FLT-004, ADR-240, ADR-332) — the connections this node makes to\nfetch things: its channel's release index and URL blocklists, `telltale self-update`, and the\nsign-in providers that set `use_proxy`. DNS upstreams have their own proxy setting\n(`[[upstream]] proxy`).",
       "type": "object",
       "properties": {
         "keep_cluster_proxy": {
@@ -3078,7 +3104,7 @@
           "type": "boolean"
         },
         "proxy": {
-          "description": "Send outbound HTTP fetches through this proxy:\n`http://[user:password@]host:port` (HTTP CONNECT) or\n`socks5://[user:password@]host:port` (SOCKS5; `socks5h` is an alias). The host is an IP\naddress or a DNS name; the port is required. Credentials are sent verbatim (not\npercent-decoded) and are never logged, shown in the UI, or included in a support package.\nOmitted: a direct connection. Covers the update check (and Check now) and URL list\ndownloads, redirects included, and updates on reload without a restart. `http://` proxies\ntunnel via `CONNECT`, so `https://` list URLs are recommended (or the proxy must permit\n`CONNECT` on the target port).",
+          "description": "Send outbound HTTP fetches through this proxy:\n`http://[user:password@]host:port` (HTTP CONNECT) or\n`socks5://[user:password@]host:port` (SOCKS5; `socks5h` is an alias). The host is an IP\naddress or a DNS name; the port is required. Credentials are sent verbatim (not\npercent-decoded) and are never logged, shown in the UI, or included in a support package.\nOmitted: a direct connection. Covers the update check (and Check now) and URL list\ndownloads, redirects included, sinks and sign-in providers with `use_proxy`, and updates\non reload without a restart. `http://` proxies tunnel via `CONNECT`, so `https://` list\nURLs are recommended (or the proxy must permit `CONNECT` on the target port).\n`telltale self-update` and the cluster's update service take this key from the node's\nconfiguration file only, not a proxy saved in the web UI or sent by a cluster primary;\nrun as root, they take it only from a file, and folders above it, that root alone can\nwrite.",
           "type": [
             "string",
             "null"
@@ -3691,7 +3717,7 @@
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         },
         "services": {
-          "description": "`block_services`: these services (`telltale services list`) are blocked during the\nwindows.",
+          "description": "`block_services`: these services (`telltale services list`, or a `[[service]]`) are\nblocked during the windows.",
           "type": "array",
           "items": {
             "type": "string",
@@ -3749,6 +3775,50 @@
         "days",
         "start",
         "end"
+      ]
+    },
+    "ServiceConfig": {
+      "description": "REQ: FLT-019 (ADR-331) — a `[[service]]`: a blocked service of your own, which a group\n(`blocked_services`) or a schedule names by its ID like a built-in one. With a built-in's ID,\nits domains are added to the built-in's, or take their place with `replace = true`.",
+      "type": "object",
+      "properties": {
+        "category": {
+          "description": "Lowercase letters, digits and `-`. Default: the built-in's category, else `other`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
+        "id": {
+          "description": "1 to 32 lowercase letters, digits, `-` and `_`, starting with a letter or digit.",
+          "type": "string",
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
+        "name": {
+          "description": "The display name, 1 to 64 characters. Default: the built-in's name, else the ID.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
+        "replace": {
+          "description": "For a built-in's ID: block only these domains, not the built-in's.",
+          "type": "boolean"
+        },
+        "rules": {
+          "description": "The domains to block, one each: `example.com` or `||example.com^`, both meaning the\nname and everything under it. Nothing else is accepted.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "rules"
       ]
     },
     "ShipConfig": {

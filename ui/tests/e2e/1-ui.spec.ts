@@ -2667,6 +2667,113 @@ test('flt_010 schedules are edited from the UI', async () => {
   await expect(row).toHaveCount(0);
 });
 
+// REQ: FLT-019 (ADR-331) — services from the UI: your own, then your domains on a built-in one.
+// An edit keeps the name, "Add" never replaces a definition, and both can be picked and removed.
+test('flt_019 blocked services are edited from the UI', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto('/#/groups');
+  const card = page.getByTestId('editor-service');
+  const domains = page.getByRole('textbox', { name: 'Domains', exact: true });
+  const check = page.getByRole('button', { name: 'Check', exact: true });
+  const apply = page.getByRole('button', { name: 'Apply', exact: true });
+
+  await card.getByRole('button', { name: 'Add service' }).click();
+  await page.getByRole('textbox', { name: 'ID', exact: true }).fill('ui-games');
+  await page.getByRole('textbox', { name: 'Name', exact: true }).fill('UI games');
+  await domains.fill('games.ui.e2e.test');
+  await check.click();
+  await expect(page.getByTestId('entry-preview')).toBeVisible();
+  await apply.click();
+  const mine = card.getByTestId('entry-row').filter({ hasText: 'ui-games' });
+  await expect(mine).toContainText('UI games · your own · 1 domain');
+
+  await mine.getByRole('button', { name: 'Edit' }).click();
+  await domains.fill('games.ui.e2e.test\nmore.ui.e2e.test');
+  await check.click();
+  await apply.click();
+  await expect(mine).toContainText('UI games · your own · 2 domains');
+
+  await card.getByRole('button', { name: 'Add service' }).click();
+  await page.getByRole('textbox', { name: 'ID', exact: true }).fill('ui-games');
+  await domains.fill('other.ui.e2e.test');
+  await check.click();
+  await expect(page.getByRole('alert')).toContainText('has a definition already');
+  await expect(page.getByTestId('entry-preview')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await expect(mine).toContainText('UI games · your own · 2 domains');
+
+  // The pickers show the name, your own marked.
+  const group = page.getByTestId('editor-group').getByTestId('entry-row').filter({ hasText: 'ipv6only' });
+  await group.getByRole('button', { name: 'Edit' }).click();
+  await expect(page.getByRole('checkbox', { name: 'UI games (yours)', exact: true })).toBeVisible();
+  await page.keyboard.press('Escape');
+
+  // A definition made elsewhere since the page was opened is edited, not replaced.
+  const csrf = (await (await page.request.get('/api/v1/auth/status')).json()).csrfToken as string;
+  const headers = { 'x-csrf-token': csrf };
+  const elsewhere = await page.request.put('/api/v1/services/tiktok', { headers, data: { rules: ['else.ui.e2e.test'] } });
+  expect(elsewhere.status()).toBe(200);
+
+  await card.getByTestId('tab-builtin').click();
+  await card.getByRole('searchbox').fill('tiktok');
+  const tiktok = card.getByTestId('service-row');
+  await expect(tiktok).toHaveCount(1);
+  await tiktok.getByRole('button', { name: 'Add domains to TikTok' }).click();
+  await expect(domains).toHaveValue('else.ui.e2e.test');
+  await domains.fill('tok.ui.e2e.test');
+  await check.click();
+  await apply.click();
+  await expect(tiktok).toContainText('your domains added');
+
+  // Again: the definition that is there opens, with its domains.
+  await tiktok.getByRole('button', { name: 'Add domains to TikTok' }).click();
+  await expect(domains).toHaveValue('tok.ui.e2e.test');
+  await expect(page.getByTestId('editor-warning')).toHaveCount(0);
+  await page.getByRole('switch', { name: 'Use only these domains' }).check();
+  await expect(page.getByRole('alert')).toContainText('of TikTok will no longer be blocked');
+  await check.click();
+  await expect(page.getByTestId('entry-preview')).toContainText('no longer blocked');
+  await apply.click();
+  await expect(tiktok).toContainText('replaced by yours');
+
+  await card.getByTestId('tab-configured').click();
+  // Remove says what stops being blocked and waits for Apply.
+  for (const id of ['tiktok', 'ui-games']) {
+    const row = card.getByTestId('entry-row').filter({ hasText: id });
+    await row.getByRole('button', { name: 'Remove' }).click();
+    await expect(page.getByTestId('entry-preview')).toContainText('no longer blocked');
+    await expect(row).toHaveCount(1);
+    await apply.click();
+    await expect(row).toHaveCount(0);
+  }
+});
+
+// REQ: FLT-019, API-005 — a preview quotes the domains as they were typed, and no space breaks a long one: it wraps in the
+// drawer instead of widening it, when adding and when removing.
+test('flt_019 the previews of a service with a long domain fit 360 px', async () => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await page.goto('/#/groups');
+  const card = page.getByTestId('editor-service');
+  const preview = page.getByTestId('entry-preview');
+  const apply = page.getByRole('button', { name: 'Apply', exact: true });
+  const past = () => page.locator('.drawer .body').evaluate((e) => e.scrollWidth - e.clientWidth);
+
+  await card.getByRole('button', { name: 'Add service' }).click();
+  await page.getByRole('textbox', { name: 'ID', exact: true }).fill('ui_long_identifier_of_32_chars_x');
+  await page.getByRole('textbox', { name: 'Domains', exact: true }).fill('averyveryverylonghostnamelabelthatcannotbreak.e2e.test');
+  await page.getByRole('button', { name: 'Check', exact: true }).click();
+  await expect(preview).toContainText('cannotbreak');
+  expect(await past(), 'the preview of an addition').toBe(0);
+  await apply.click();
+  const row = card.getByTestId('entry-row').filter({ hasText: 'ui_long_identifier' });
+  await row.getByRole('button', { name: 'Remove' }).click();
+  await expect(preview).toContainText('cannotbreak');
+  expect(await past(), 'the preview of a removal').toBe(0);
+  await apply.click();
+  await expect(row).toHaveCount(0);
+  await page.setViewportSize({ width: 1280, height: 800 });
+});
+
 // REQ: DNS-014 (review 01 q1) — the per-client rate limit is adjusted from Settings → System
 // (checked first, then applied) and reverted to the config file's.
 test('dns_014 the rate limit is adjusted from the UI and reverted', async () => {

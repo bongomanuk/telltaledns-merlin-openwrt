@@ -332,6 +332,10 @@ pub fn with_shared(local: &Config, shared: &Value) -> Result<Config, Vec<ConfigE
             }
         }
     }
+    // REQ: FLT-019, CLU-010 (ADR-331) — `service` is neither sent nor written while empty, so it
+    // is not among the defaults above: without one sent, this node's own definitions go, and one
+    // sent is not a setting this version doesn't know.
+    merged.insert("service".into(), Value::Array(Vec::new()));
     for (k, v) in shared {
         if NODE_LOCAL.contains(&k.as_str()) {
             continue;

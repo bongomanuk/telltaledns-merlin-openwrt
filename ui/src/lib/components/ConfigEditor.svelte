@@ -15,10 +15,12 @@
     showIf?: (values: Record<string, unknown>) => boolean;
     /** `multi` only: an empty list is left out of the body, as for every other kind of field (UPS-013: `backup`). */
     omitEmpty?: boolean;
-    /** `multi` only: when set, offers an explicit "use default / all" toggle so `null` (omitted) and `[]` (explicit empty) are distinct. */
+    /** `multi` and `lines`: when set, offers an explicit "use default / all" toggle so `null` (omitted) and `[]` (explicit empty) are distinct. */
     nullableLabel?: string;
     /** How `select`/`multi` options read (CLU-013: node IDs by their site or pod). */
     optionLabels?: Record<string, string>;
+    /** The labels are names as written (FLT-019: services), not words for the browser to translate. */
+    verbatimLabels?: boolean;
     placeholder?: string;
     /** The label read from the draft, where it depends on another value (Alerts: the threshold is days for one condition). */
     labelFor?: (values: Record<string, unknown>) => string;
@@ -106,8 +108,13 @@
     nameHelp,
     layout = 'card',
     quiet = false,
+    keyField = 'name',
+    addOnly = false,
+    previewRemove = false,
+    configuredLabel,
+    warn,
   }: {
-    kind: 'upstream' | 'upstream_group' | 'list' | 'group' | 'alert_destination' | 'alert_rule' | 'alerts_settings' | 'schedule' | 'ratelimit' | 'exclusions' | 'simulate' | 'reverse_dns' | 'rollout' | 'router' | 'listen_interfaces' | 'outbound_proxy' | 'kubernetes_map' | 'dnssec' | 'special' | 'slo' | 'upstream_check' | 'local' | 'identify' | 'zone' | 'access' | 'agents' | 'updates' | 'probe' | 'drill' | 'clients_settings' | 'filter_settings' | 'kubernetes_settings' | 'anomaly_settings' | 'telemetry_sink';
+    kind: 'upstream' | 'upstream_group' | 'list' | 'group' | 'alert_destination' | 'alert_rule' | 'alerts_settings' | 'schedule' | 'ratelimit' | 'exclusions' | 'simulate' | 'reverse_dns' | 'rollout' | 'router' | 'listen_interfaces' | 'outbound_proxy' | 'kubernetes_map' | 'dnssec' | 'special' | 'slo' | 'upstream_check' | 'local' | 'identify' | 'zone' | 'access' | 'agents' | 'updates' | 'probe' | 'drill' | 'clients_settings' | 'filter_settings' | 'kubernetes_settings' | 'anomaly_settings' | 'telemetry_sink' | 'service';
     path: EntryPath;
     title: string;
     noun: string;
@@ -159,6 +166,16 @@
     layout?: 'card' | 'row';
     /** No Git notice in the body (REQ: OPS-005): the page draws one for several editors. The drawer's own warning stays. */
     quiet?: boolean;
+    /** The definition's field that holds the entry's identifier (FLT-019: a service's `id`; its `name` is a field). */
+    keyField?: 'name' | 'id';
+    /** Add refuses an identifier that already has a definition here, which saving would replace whole (FLT-019). */
+    addOnly?: boolean;
+    /** Remove and Revert first show what they will do, and wait for Apply (FLT-019: domains stop being blocked). */
+    previewRemove?: boolean;
+    /** The first tab's name, with `extraTab`. */
+    configuredLabel?: string;
+    /** A warning about the draft, announced when it appears (FLT-019: a list that replaces a built-in's). */
+    warn?: (values: Record<string, unknown>, name: string) => string | null;
   } = $props();
   let formOut = $state<{ ok: boolean; text: string } | null>(null);
   async function runFormAction() {
@@ -190,6 +207,8 @@
   let texts = $state<Record<string, string>>({});
   let preview = $state<S['ConfigChange'] | null>(null);
   let result = $state<S['ConfigChange'] | null>(null);
+  // REQ: CLU-005, API-002 (ADR-335) — a removal applied without a preview still shows what the answer warns about.
+  let removedWarnings = $state<string[]>([]);
   let busy = $state(false);
   let formError = $state<unknown>(null);
   let activeTab = $state('configured');
@@ -225,12 +244,14 @@
     tablist?.querySelector<HTMLButtonElement>(`#tab-${kind}-${ids[j]}`)?.focus();
   }
 
-  async function load() {
+  async function load(): Promise<boolean> {
     try {
       entries = (await api.configEntries(kind)).items;
       error = null;
+      return true;
     } catch (e) {
       error = e;
+      return false;
     }
   }
   // REQ: API-002 — the server leaves these kinds out of its answer for anyone below admin, so a card for one of them is not
@@ -328,17 +349,29 @@
     resetTexts();
   }
 
+  /** Edits the definition of `name`, or starts one when there is none (FLT-019: "Add domains").
+   *  The entries are read again first: a definition made since the page was opened is edited, not replaced. */
+  export async function openNamed(name: string) {
+    if (!(await load())) return;
+    const e = entries.find((x) => x.name === name && x.source !== 'hidden');
+    if (e) open(e);
+    else openDraft(name, {});
+  }
+
+  const taken = () =>
+    addOnly && editing!.isNew && entries.some((e) => e.name === editing!.name.trim() && e.source !== 'hidden');
+
   // The body: the fields shown, with empty ones left out (the defaults apply); other fields of
   // an existing entry are kept as they were. Supports dotted nested keys (e.g. `recursive.ipv6`).
   function body(): Record<string, unknown> {
     const v = { ...editing!.values };
-    delete v.name;
+    delete v[keyField];
     for (const k of omit) delete v[k];
     for (const f of fields) {
       if (f.fromText && (!f.showIf || f.showIf(v))) v[f.key] = f.fromText(texts[f.key] ?? '');
     }
     const isEmpty = (f: Field, x: unknown) =>
-      x === '' || x === null || x === undefined || (Array.isArray(x) && x.length === 0 && (f.type !== 'multi' || f.omitEmpty));
+      x === '' || x === null || x === undefined || (Array.isArray(x) && x.length === 0 && ((f.type !== 'multi' && !f.nullableLabel) || f.omitEmpty));
     const stored = (editing!.entry?.definition ?? {}) as Record<string, unknown>;
     for (const f of fields) {
       // A hidden type-specific field is omitted so switching types never sends stale fields.
@@ -368,9 +401,18 @@
   async function check(e: SubmitEvent) {
     e.preventDefault();
     if (!editing) return;
-    busy = true;
     formError = null;
+    busy = true;
     try {
+      // REQ: FLT-019 — "Add" looks at the definitions there are now; unread, nothing is offered to apply.
+      if (addOnly && editing.isNew && !(await load())) {
+        formError = error;
+        return;
+      }
+      if (taken()) {
+        formError = new Error(t('{id} has a definition already: edit it instead.', { id: editing.name.trim() }));
+        return;
+      }
       preview = await api.putEntry(path, editing.name.trim(), body(), true);
     } catch (err) {
       formError = err;
@@ -382,6 +424,7 @@
   async function apply() {
     if (!editing) return;
     busy = true;
+    removedWarnings = [];
     try {
       result = await api.putEntry(path, editing.name.trim(), body(), false);
       preview = null;
@@ -397,22 +440,42 @@
       busy = false;
     }
   }
+  // REQ: FLT-019 — a removal waiting for Apply, with its dry run.
+  let removing = $state<{ name: string; preview: S['ConfigChange'] } | null>(null);
   async function remove(e: S['ConfigEntry']) {
+    if (!previewRemove) return removeNow(e.name);
     busy = true;
     error = null;
+    formError = null;
     try {
-      result = await api.deleteEntry(path, e.name);
-      await load();
-      onchanged?.();
-      if (result.keepInGit) editing = { name: e.name, isNew: false, values: {} };
+      removing = { name: e.name, preview: await api.deleteEntry(path, e.name, true) };
     } catch (err) {
       error = err;
     } finally {
       busy = false;
     }
   }
+  async function removeNow(name: string) {
+    busy = true;
+    error = null;
+    formError = null;
+    try {
+      removedWarnings = [];
+      result = await api.deleteEntry(path, name);
+      if (!removing) removedWarnings = result.warnings;
+      removing = null;
+      await load();
+      onchanged?.();
+      if (result.keepInGit) editing = { name, isNew: false, values: {} };
+    } catch (err) {
+      if (removing) formError = err;
+      else error = err;
+    } finally {
+      busy = false;
+    }
+  }
   // REQ: OBS-024 — kinds whose changes move decisions can be replayed over the query log.
-  const replayable = $derived(['upstream', 'upstream_group', 'list', 'group', 'schedule'].includes(kind));
+  const replayable = $derived(['upstream', 'upstream_group', 'list', 'group', 'schedule', 'service'].includes(kind));
   async function simulateDraft(): Promise<S['Simulation'] | null | undefined> {
     if (!editing) return null;
     return (await api.putEntry(path, editing.name.trim(), body(), true, 'true')).simulation;
@@ -468,7 +531,7 @@
   </div>
   {#if extraTab}
     <div class="seg tabs" role="tablist" aria-label={title} bind:this={tablist}>
-      {#each [{ id: 'configured', label: t('Configured'), count: entries.length }, extraTab] as tab (tab.id)}
+      {#each [{ id: 'configured', label: configuredLabel ?? t('Configured'), count: entries.length }, extraTab] as tab (tab.id)}
         <button
           type="button"
           role="tab"
@@ -508,6 +571,7 @@
           </table>
         </div>
       {/if}
+      {#each removedWarnings as w, i (i)}<p class="small warn-text" role="status" translate="no" data-testid="removed-warning">{w}</p>{/each}
       {#if actionOut}
         <p class="notice small {actionOut.ok ? 'ok' : 'bad'}" role="status" data-testid="row-action-result">
           <strong translate="no">{actionOut.name}</strong>: {actionOut.text}
@@ -516,11 +580,31 @@
     </div>
   {:else if extraTab}
     <div role="tabpanel" id="tabpanel-{kind}-{extraTab.id}" aria-labelledby="tab-{kind}-{extraTab.id}" data-testid="tabpanel-{extraTab.id}">
+      {#if addOnly}<ErrorNote {error} />{/if}
       {@render extraTab.content()}
     </div>
   {/if}
   {#if caption}<p class="muted small caption">{@render caption()}</p>{/if}
 </section>
+{/if}
+
+{#snippet will(change: S['ConfigChange'])}
+  <p>
+    <T ctx="configEditor" msg={'<b>What this will do:</b> {impact}'} params={{ impact: change.impact || t('Changes the configuration as shown.') }}
+      >{#snippet b(text: string)}<b>{text}</b>{/snippet}</T
+    >
+  </p>
+  {#each change.warnings as w, i (i)}<p class="small warn-text">{w}</p>{/each}
+{/snippet}
+
+{#if removing}
+  <Drawer title={`${noun}: ${removing.name}`} onclose={() => (removing = null)}>
+    <div class="preview" data-testid="entry-preview">{@render will(removing.preview)}</div>
+    <ErrorNote error={formError} />
+    <div class="row">
+      <button type="button" class="primary" disabled={busy} onclick={() => removeNow(removing!.name)}>{t('Apply')}</button>
+    </div>
+  </Drawer>
 {/if}
 
 {#if editing}
@@ -589,7 +673,7 @@
                 <span class="multi" role="group" aria-label={label}>
                   {#each [...new Set([...(f.optionsFor?.(editing.values) ?? f.options ?? []), ...chosen])] as o (o)}
                     {@const arr = (editing.values[f.key] as string[] | undefined) ?? []}
-                    <label class="check" translate={f.optionLabels ? undefined : 'no'}
+                    <label class="check" translate={f.optionLabels && !f.verbatimLabels ? undefined : 'no'}
                       ><input
                         type="checkbox"
                         checked={arr.includes(o)}
@@ -611,14 +695,26 @@
                 bind:value={texts[f.key]}
               ></textarea>
             {:else if f.type === 'lines'}
-              <textarea
-                rows="4"
-                class="mono"
-                placeholder={f.placeholder}
-                aria-label={label}
-                value={lines(editing.values[f.key])}
-                oninput={(ev) => (editing!.values[f.key] = toLines((ev.currentTarget as HTMLTextAreaElement).value))}
-              ></textarea>
+              <!-- REQ: FLT-020 — "use the default" (omitted) and an empty list are two answers. -->
+              {#if f.nullableLabel}
+                <label class="check">
+                  <input
+                    type="checkbox"
+                    checked={editing.values[f.key] == null}
+                    onchange={(ev) => (editing!.values[f.key] = (ev.currentTarget as HTMLInputElement).checked ? null : [])}
+                  />{f.nullableLabel}
+                </label>
+              {/if}
+              {#if !f.nullableLabel || editing.values[f.key] != null}
+                <textarea
+                  rows="4"
+                  class="mono"
+                  placeholder={f.placeholder}
+                  aria-label={label}
+                  value={lines(editing.values[f.key])}
+                  oninput={(ev) => (editing!.values[f.key] = toLines((ev.currentTarget as HTMLTextAreaElement).value))}
+                ></textarea>
+              {/if}
             {:else if f.type === 'bool'}
               <input type="checkbox" role="switch" bind:checked={editing.values[f.key] as boolean} aria-label={label} />
             {:else if f.type === 'number'}
@@ -646,15 +742,14 @@
           </label>
         {/each}
         {#if note}<p class="small" data-testid="editor-note">{note(editing.values)}</p>{/if}
+        {#if warn}
+          {@const said = warn(editing.values, editing.name.trim())}
+          {#if said}<p class="notice warn small" role="alert" data-testid="editor-warning">{said}</p>{/if}
+        {/if}
         <ErrorNote error={formError} />
         {#if preview}
           <div class="preview" data-testid="entry-preview">
-            <p>
-              <T ctx="configEditor" msg={'<b>What this will do:</b> {impact}'} params={{ impact: preview.impact || t('Changes the configuration as shown.') }}
-                >{#snippet b(text: string)}<b>{text}</b>{/snippet}</T
-              >
-            </p>
-            {#each preview.warnings as w, i (i)}<p class="small warn-text">{w}</p>{/each}
+            {@render will(preview)}
             {#if replayable}<SimulationCard run={simulateDraft} />{/if}
           </div>
           <div class="row">
@@ -678,6 +773,15 @@
 {/if}
 
 <style>
+  /* REQ: API-005 — a word no space can break (a domain or an ID in a preview, a long URL, the pseudo locale's run of
+     dots) wraps: without it, that word sets the width of the card or the drawer, and at 360 px everything in it reaches
+     past the window. */
+  .caption,
+  .erow-line,
+  .form,
+  .preview {
+    overflow-wrap: anywhere;
+  }
   .caption {
     margin: 10px 0 0;
   }

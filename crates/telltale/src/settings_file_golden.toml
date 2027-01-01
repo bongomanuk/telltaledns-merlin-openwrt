@@ -7,7 +7,7 @@
 format = 1
 created = "2026-12-10T12:00:00Z"
 from = "0.0.0-test"
-kinds = ["upstream", "upstream_group", "list", "schedule", "group", "client", "record", "forward", "rule", "anomaly_mute"]
+kinds = ["upstream", "upstream_group", "list", "service", "schedule", "group", "client", "record", "forward", "rule", "anomaly_mute"]
 
 [[telltale_settings.left_out]]
 kind = "upstream"

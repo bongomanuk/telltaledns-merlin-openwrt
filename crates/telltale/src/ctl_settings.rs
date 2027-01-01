@@ -37,7 +37,7 @@ pub(crate) fn file_error(text: &str) -> String {
 /// `telltale ctl export-settings`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct ExportSettingsArgs {
-    /// A kind to include; repeat for several: `upstream`, `upstream_group`, `list`, `schedule`,
+    /// A kind to include; repeat for several: `upstream`, `upstream_group`, `list`, `service`, `schedule`,
     /// `group`, `client`, `record`, `forward`, `rule`, `anomaly_mute`. Default: every kind but
     /// `anomaly_mute` (mutes are about particular devices).
     #[arg(long = "kind", conflicts_with = "all_kinds")]
@@ -357,7 +357,7 @@ pub(crate) struct ImportSettingsArgs {
     /// nothing is changed. An import cannot be undone: run `telltale backup create` first.
     #[arg(long)]
     pub(crate) apply: bool,
-    /// A kind to read; repeat for several: `upstream`, `upstream_group`, `list`, `schedule`,
+    /// A kind to read; repeat for several: `upstream`, `upstream_group`, `list`, `service`, `schedule`,
     /// `group`, `client`, `record`, `forward`, `rule`, `anomaly_mute`. Default: every kind but
     /// `anomaly_mute`.
     #[arg(long = "kind")]
@@ -856,7 +856,7 @@ pub(crate) fn applied_text(v: &Value) -> String {
 #[derive(Debug, clap::Args)]
 pub(crate) struct ConfigDiffArgs {
     /// A kind to compare; repeat for several (`client`, `record`, `forward`, `rule`, `upstream`,
-    /// `upstream_group`, `list`, `group`, `schedule`, `anomaly_mute`, `alert_destination`,
+    /// `upstream_group`, `list`, `service`, `group`, `schedule`, `anomaly_mute`, `alert_destination`,
     /// `alert_rule`, `router`, `zone`, `kubernetes_map`, and one-section kinds such as `ratelimit`).
     /// Default: every kind.
     #[arg(long = "kind")]

@@ -110,7 +110,7 @@ test('api_012 the build admits one template on its own line and the entry holds 
   const ok = postbuild(holds, { [name]: JSON.stringify({ v: 1, contexts: {} }) }, listed);
   expect(ok.out).toMatch(/^template [\d.]+ KiB gzipped \(budget 64\.0 KiB\): assets\/locales\/template-1a2b3c4d\.json, outside the UI and the languages$/m);
   expect(ok.out).toContain('all languages 0.0 KiB gzipped');
-  expect(ok.out).toContain('each language at most 80.0 KiB gzipped: 0 file(s) in assets/locales/');
+  expect(ok.out).toContain('each language at most 96.0 KiB gzipped: 0 file(s) in assets/locales/');
   expect(ok.status, ok.out).toBe(0);
   // The entry chunk does not hold its name: the build's name would not follow the English.
   const unnamed = postbuild('const T = "elsewhere";', { [name]: '{}' }, listed);
@@ -222,7 +222,7 @@ test('api_013 the messages added for the objective sentence, the wall and the ca
     ['objectives', "answers that aren't SERVFAIL"],
     ['objectives', 'answers sent within {ms} ms'],
     ['wallFlow', 'other'],
-    ['devPackCard', "Not in this count: the in-app help, and the server's own messages. They stay in English."],
+    ['devPackCard', "Not in this count: the in-app help, and the server's own messages. Help without a translation, and those messages, stay in English."],
   ];
   for (const [ctx, english] of added) expect(tpl.entries.has(identity(ctx, english)), `${ctx}: ${english}`).toBe(true);
   // The shipped Chinese pack, as it was before them (pairs of these messages taken out, should a later pack carry them).
@@ -807,14 +807,17 @@ test('api_012 the agreement rule gives what it gave before it was made linear', 
   expect(agree(order.english, order.translation).fails.filter((f) => f.rule === 'structural')).toEqual([]);
   expect(agree(verbatim.english, verbatim.translation, verbatim.o).fails.filter((f) => f.rule === 'verbatim')).toEqual([]);
   const noAt = (v: { fails: object[]; reports: object[] }) => JSON.stringify({ fails: v.fails.map((f) => ({ ...f, at: 0 })), reports: v.reports.map((f) => ({ ...f, at: 0 })) });
+  // The rules added since (ADR-333, `strict.ts`) have their own tests: the old findings are compared without them.
+  const since = new Set(['name', 'ipv6', 'angle', 'length']);
+  const then0 = <V extends { fails: { rule: string }[] }>(v: V): V => ({ ...v, fails: v.fails.filter((f) => !since.has(f.rule)) });
   let findings = 0;
   for (const { english, translation, o } of cases) {
     const what = JSON.stringify([english.slice(0, 80), translation.slice(0, 80), o]);
-    const now = agree(english, translation, o);
+    const now = then0(agree(english, translation, o));
     const then = before.agree(english, translation, o);
     expect(JSON.stringify(now), what).toBe(JSON.stringify(then));
     // Without positions: the same findings, only placed nowhere.
-    expect(noAt(agree(english, translation, { ...o, positions: false })), what).toBe(noAt(then));
+    expect(noAt(then0(agree(english, translation, { ...o, positions: false }))), what).toBe(noAt(then));
     expect(added.addedStructural(english, translation), what).toEqual(beforeSafe.addedStructural(english, translation));
     const subset = 'placeholderSubset' in o;
     for (const built of [false, true]) expect(safe.agreesAtRuntime(english, translation, 'ltr', { built, subset, extra: added.extraAgrees }), what).toBe(beforeSafe.agreesAtRuntime(english, translation, 'ltr', { built, subset }));

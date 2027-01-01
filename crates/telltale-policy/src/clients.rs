@@ -683,6 +683,9 @@ pub struct ClientTable {
     any_answers: bool,
     /// REQ: DNS-016 — some group has DNS64.
     any_dns64: bool,
+    /// REQ: FLT-019 — the display names of the `[[service]]` definitions, by ID, for the text of
+    /// a block. Never read on the query path.
+    service_names: Arc<HashMap<Box<str>, Box<str>>>,
 }
 
 /// REQ: FLT-005 (ADR-220) — the part of the group table that depends on the site: every group
@@ -840,6 +843,16 @@ impl ClientTable {
         Self::for_site(cfg, cfg.cluster.site.as_str())
     }
 
+    /// REQ: FLT-019 — what a blocked service is called: the definition's name, else the built-in's,
+    /// else the ID (a list of a service that was just removed).
+    #[must_use]
+    pub fn service_name<'a>(&'a self, id: &'a str) -> &'a str {
+        self.service_names.get(id).map_or_else(
+            || telltale_config::services::find(id).map_or(id, |s| s.name.as_str()),
+            |n| n,
+        )
+    }
+
     /// REQ: FLT-005 (ADR-220) — [`Self::from_config`] for a node of `site`: the groups with `nodes`
     /// apply only where one of their `site:` selectors names `site`, and a group with `nodes` and no
     /// `networks` is what a device nothing else places gets. The decision is made here, once, so
@@ -900,6 +913,13 @@ impl ClientTable {
             groups: Vec::new(),
             any_answers,
             any_dns64,
+            service_names: Arc::new(
+                cfg.service
+                    .iter()
+                    .filter_map(|d| telltale_config::services::effective(cfg, d.id.as_str()))
+                    .map(|s| (s.id.into(), s.name.into()))
+                    .collect(),
+            ),
         };
         for c in &cfg.client {
             let Ok(ci) = u16::try_from(t.clients.len()) else {

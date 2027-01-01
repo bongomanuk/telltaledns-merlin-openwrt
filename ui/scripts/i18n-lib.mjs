@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { gzipSync, constants } from 'node:zlib';
 import ts from 'typescript';
 import { parse as parseSvelte } from 'svelte/compiler';
+import { checkHelp } from './help-lib.mjs';
 import { englishKey, hash, normalize } from '../src/lib/i18n/ident.ts';
 import { ownName } from '../src/lib/i18n/names.ts';
 import { CATEGORIES, LEFTOVER, LIMITS, merge, parse, serialize, shapeError, skeleton } from '../src/lib/i18n/pairs.ts';
@@ -25,7 +26,8 @@ export const DATA_FILES = ['contexts.json', 'glossary.json', 'manifest.json', 'n
 const OPTIONAL_FILES = ['baseline.json'];
 export const COMMON = 'common';
 export const COMMON_MAX = 40;
-export const LOCALE_BUDGET = 80 * 1024;
+// REQ: API-012 (ADR-333) — 96 KiB per language (80 before).
+export const LOCALE_BUDGET = 96 * 1024;
 export const LOCALES_BUDGET = 400 * 1024;
 /** REQ: API-012 (ADR-189) — an offered language under this completion (percent) is listed in the report. */
 export const OFFER_MIN = 80;
@@ -756,7 +758,9 @@ function byIdentity(cat) {
  * - findings: `{ level: 'fail'|'report', rule, file, line?, msg, values? }` (catalog text only in `values`);
  * - entries: identity -> { ctx, english, note, files } for every message in the source now;
  * - shipped: tag -> { json, dir, offered, percent }: the current pairs that agree with their English, and
- *   the language's completion (`completion`).
+ *   the language's completion (`completion`);
+ * - help: tag -> { json }: the translated in-app help (`help-lib.mjs`, ADR-333), which the completion of a
+ *   language does not count.
  * `previous`: tag -> the text of that locale file one commit back, or null when it cannot be read.
  * `readme`: the path of the README whose languages line is held to `languagesLine` (a `readme-languages` FAIL).
  */
@@ -874,6 +878,9 @@ export function check(root, { previous = null, ratchets = true, readme = null } 
   // REQ: API-012 (ADR-189) — a language offered under 80 % is reported (never failed: the release decides).
   const under = Object.entries(shipped).filter(([, s]) => s.offered && s.percent < OFFER_MIN);
   add({ level: 'report', rule: 'offered-under-80', file: 'src/locales/manifest.json', msg: `offered languages under ${OFFER_MIN} %: ${under.length ? under.map(([tag, s]) => `${tag} ${s.percent}%`).join(', ') : 'none'}` });
+  // REQ: API-012 (ADR-333) — the translated in-app help: its own files, rules and budgets.
+  const help = checkHelp(root, { manifest: data.manifest, glossary: data.glossary, completion });
+  findings.push(...help.findings);
   // REQ: API-012 — the README's languages line is the one `report --readme-line` prints.
   if (readme) {
     const f = readmeFinding(readme, languagesLine(shipped));
@@ -881,7 +888,7 @@ export function check(root, { previous = null, ratchets = true, readme = null } 
   }
 
   if (ratchets) ratchetFindings(root, files, add);
-  return { findings, entries, shipped, files, data };
+  return { findings, entries, shipped, help: help.shipped, files, data };
 }
 
 /** The ratchets: literal text, Intl outside format.ts, physical CSS. A count above zero in a file that
@@ -1084,6 +1091,7 @@ export function templateJson(result) {
 
 /** Writes the shipped catalogs, the URL table and the list of the files it wrote (all git-ignored;
  * postbuild allows exactly the listed files in `assets/locales/`: `{ file, tag }` for a catalog,
+ * `{ file, tag, help: true }` for its help translation (ADR-333),
  * `{ file, template: true }` for the build's one pair-file template, whose address the table file
  * exports as `TEMPLATE`, null without one). With no locale: an empty table and the template. */
 export function prebuild(root, result = check(root, { ratchets: false })) {
@@ -1097,7 +1105,17 @@ export function prebuild(root, result = check(root, { ratchets: false })) {
     mkdirSync(outDir, { recursive: true });
     writeFileSync(join(outDir, name), s.json);
     emitted.push({ file: name, tag });
-    rows.push(`  ${JSON.stringify(tag)}: { url: ${JSON.stringify(`/assets/locales/${name}`)}, dir: ${JSON.stringify(s.dir)}, offered: ${s.offered}, percent: ${s.percent} },`);
+    // REQ: API-012 (ADR-333) — the language's help translation, for every committed help file (`{}` when
+    // nothing of it can be shown): the page fetches it when its first "?" is drawn.
+    let help = '';
+    if (result.help[tag]) {
+      const { json } = result.help[tag];
+      const helpName = `help-${tag}-${createHash('sha256').update(json).digest('hex').slice(0, 8)}.json`;
+      writeFileSync(join(outDir, helpName), json);
+      emitted.push({ file: helpName, tag, help: true });
+      help = `, help: ${JSON.stringify(`/assets/locales/${helpName}`)}`;
+    }
+    rows.push(`  ${JSON.stringify(tag)}: { url: ${JSON.stringify(`/assets/locales/${name}`)}, dir: ${JSON.stringify(s.dir)}, offered: ${s.offered}, percent: ${s.percent}${help} },`);
   }
   // REQ: API-013 (ADR-190) — the pair-file template, always (it is how a first language is made).
   // Its address is a literal of the table file, which only the entry module imports, so the

@@ -632,12 +632,12 @@ async fn obs_005_config_drift_leaves_out_the_kinds_only_an_administrator_reads()
 }
 
 /// REQ: OBS-005 (ADR-311) — the series are bounded: a kind from the fixed list, one of five states, at most
-/// 39 x 5 = 195, whatever the names of the rows; and no name of a row, a device or a list is ever a label.
+/// 40 x 5 = 200, whatever the names of the rows; and no name of a row, a device or a list is ever a label.
 #[tokio::test]
 async fn obs_005_config_drift_series_are_bounded() {
-    // 39 kinds x 5 states = 195 is the number the docs, the spec and ADR-311 state: a new kind must change
-    // them (and this) on purpose.
-    assert_eq!(KINDS.len(), 39);
+    // 40 kinds x 5 states = 200 is the number the docs and the spec state (ADR-331 added `service` to
+    // ADR-311's 39): a new kind must change them (and this) on purpose.
+    assert_eq!(KINDS.len(), 40);
     let n = Node::standalone(OWN);
     with_one_of_each_state(&n);
     n.store(

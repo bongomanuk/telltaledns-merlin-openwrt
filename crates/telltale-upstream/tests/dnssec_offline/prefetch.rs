@@ -2175,7 +2175,12 @@ async fn dns_011_offline_prefetch_asks_no_ds_for_the_root_an_anchor_or_its_own_q
 }
 
 /// What a validation of `qname` `qtype` through two members comes to, the first holding `held` past
-/// the budget (400 ms), with the plan on or off.
+/// the budget (400 ms), with the plan on or off. The second member answers 200 ms late, so that the
+/// first one wins a question hedged to both. Answering at once, the two raced: when the second
+/// member's answer to the unsigned-zone proof's SOA question came first, and the next question was
+/// ordered before the first member's answer was recorded, the first member still counted as failing,
+/// the proof's DS question went to the second one too, and time was left for the retry (ADR-201),
+/// which ends secure.
 async fn held_row(
     prefetch: bool,
     qname: &str,
@@ -2187,7 +2192,7 @@ async fn held_row(
     let counts = Arc::default();
     let lag = recording(&counts, vec![(held.0, held.1, 1_500)]);
     let first = member_lagged(server, as_served(), lag).await;
-    let second = member(server, as_served(), 0).await;
+    let second = member(server, as_served(), 200).await;
     let (v, _stats, _dir) = validator_of(&z);
     let v = v.with_prefetch(prefetch);
     let g = group_at(&[first.addr, second.addr], Strategy::Failover);
@@ -2207,14 +2212,16 @@ async fn held_row(
 }
 
 /// REQ: DNS-011, NFR-004 (ADR-201, ADR-230) — the failure corner at the DS position: `s.t. DS` held
-/// past the budget at the first member leaves the verdict class of today's walk (the bogus answer is
-/// asked again at the second member) within two budgets.
+/// past the budget at the first member leaves the verdict class of today's walk within two budgets.
+/// That class is bogus: the unsigned-zone proof's own DS question waits out the first member too,
+/// which leaves no time to ask the bogus answer again at the second one.
 #[tokio::test]
 async fn dns_011_offline_prefetch_a_ds_held_past_the_budget_leaves_the_verdict_class() {
     let held = ("s.t.", RecordType::DS);
     let off = held_row(false, "www.s.t", rtype::A, held).await;
     let on = held_row(true, "www.s.t", rtype::A, held).await;
     eprintln!("DS held past the budget: off {off:?}, on {on:?}");
+    assert_eq!(off.0, Some(Verdict::Bogus), "today's walk");
     assert_eq!(on.0, off.0, "the same verdict class with the plan on");
     for (what, took) in [("off", off.1), ("on", on.1)] {
         assert!(

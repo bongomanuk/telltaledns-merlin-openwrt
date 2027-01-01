@@ -1136,8 +1136,28 @@ pub struct ExplainRoute {
     pub source: String,
 }
 
+/// REQ: FLT-020 — the address that supplied the copy of a list in use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ListServedFrom {
+    /// `primary` (where the list's author publishes first; also any address TelltaleDNS knows
+    /// nothing about) or `mirror`. The list's own `url` can be a mirror.
+    pub role: String,
+    /// The host of that address, never more of it.
+    pub host: String,
+    /// It isn't the list's `url`: the copy was fetched there because `url` didn't give it.
+    pub fallback: bool,
+    /// For a fallback: since when the copy has come from other addresses than `url`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since_unix_seconds: Option<u64>,
+    /// Why `url` didn't give the list, the last time another address answered. An agent gets
+    /// it without the text of any line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address_error: Option<String>,
+}
+
 /// A filter list and its download state.
-#[derive(Debug, Clone, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ListInfo {
     pub name: String,
@@ -1179,6 +1199,19 @@ pub struct ListInfo {
     /// `stale_after_days`: the source may be abandoned while still answering.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale_days: Option<u64>,
+    /// REQ: FLT-020 — the addresses tried, in order, when the list's `url` fails.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirrors: Vec<String>,
+    /// Where `mirrors` come from: `known` (the built-in table) or `configured` (the list's own
+    /// `mirrors`). Absent for a list without any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mirrors_from: Option<String>,
+    /// Which address the copy in use came from, for a list with more than one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub served_from: Option<ListServedFrom>,
+    /// When the copy in use says it was published (its header).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_unix_seconds: Option<u64>,
 }
 
 /// A client group.
@@ -1316,6 +1349,12 @@ pub struct ServiceInfo {
     pub category: String,
     /// The domains it blocks (with everything under them).
     pub domains: Vec<String>,
+    /// REQ: FLT-019 — `builtin`, `custom` (your own), `extended` (a built-in with your domains
+    /// added) or `replaced` (a built-in's ID with your domains only).
+    pub source: String,
+    /// The built-in's own domains, when a definition of yours extends or replaces them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub builtin_domains: Option<Vec<String>>,
 }
 
 /// REQ: UPS-004 (ADR-281) — the upstreams the web UI suggests: the installer's sets and the
@@ -2108,6 +2147,10 @@ pub struct ListNowResult {
     /// `pending`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// REQ: FLT-020 — Refresh, for a list with more than one address: where the stored copy
+    /// came from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub served_from: Option<ListServedFrom>,
 }
 
 /// REQ: OBS-010 (T9.6) — an alert that is firing now.
@@ -4177,7 +4220,8 @@ pub struct HealthReason {
     /// where a site is required: the node uses its `[cluster] site`), `query_log_failing` (a node's
     /// query log can't be written: degraded, never severe), `cluster_proxy_not_shared` (the
     /// primary keeps its own `[outbound]` with `keep_cluster_proxy = false` and publishes none:
-    /// degraded).
+    /// degraded), `filter_waiting_for_lists` (a node that took over as primary keeps the filter it
+    /// took over until it has a current copy of every list in it: degraded).
     #[schema(example = "upstream_down")]
     pub code: String,
     /// In words, with the numbers.

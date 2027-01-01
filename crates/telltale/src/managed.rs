@@ -36,6 +36,8 @@ pub(crate) const TELEMETRY_SINK: &str = "telemetry_sink";
 pub(crate) const ALERT_RULE: &str = "alert_rule";
 /// REQ: FLT-010 (T9.7) — schedules.
 pub(crate) const SCHEDULE: &str = "schedule";
+/// REQ: FLT-019 (ADR-331) — `[[service]]` definitions, by ID.
+pub(crate) const SERVICE: &str = "service";
 /// REQ: OBS-038 (ADR-161) — anomaly mutes.
 pub(crate) const ANOMALY_MUTE: &str = "anomaly_mute";
 /// REQ: DNS-014 (review 01 q1) — the rate limit: one entry, `default`, replacing `[ratelimit]`.
@@ -141,6 +143,12 @@ impl Named for telltale_config::AlertDestination {
 impl Named for telltale_config::ScheduleConfig {
     fn name(&self) -> &str {
         self.name.as_str()
+    }
+}
+/// REQ: FLT-019 — a service's key is its ID (`name` is what it is called).
+impl Named for telltale_config::ServiceConfig {
+    fn name(&self) -> &str {
+        self.id.as_str()
     }
 }
 impl Named for telltale_config::RouterConfig {
@@ -327,6 +335,8 @@ pub(crate) struct Entries {
     pub(crate) telemetry_sinks: Vec<(String, Ovr<telltale_config::SinkConfig>)>,
     pub(crate) alert_rules: Vec<(String, Ovr<telltale_config::AlertRule>)>,
     pub(crate) schedules: Vec<(String, Ovr<telltale_config::ScheduleConfig>)>,
+    /// REQ: FLT-019 — `[[service]]` definitions, by ID.
+    pub(crate) services: Vec<(String, Ovr<telltale_config::ServiceConfig>)>,
     /// REQ: OBS-038 — anomaly mutes.
     pub(crate) anomaly_mutes: Vec<(String, Ovr<telltale_config::AnomalyMuteConfig>)>,
     /// The `[ratelimit]` the API or UI set, replacing the files' section as a whole.
@@ -453,6 +463,7 @@ pub(crate) fn entries(state: &State) -> Entries {
         telemetry_sinks: decode_ovr(state, TELEMETRY_SINK),
         alert_rules: decode_ovr(state, ALERT_RULE),
         schedules: decode_ovr(state, SCHEDULE),
+        services: decode_ovr(state, SERVICE),
         anomaly_mutes: decode_ovr(state, ANOMALY_MUTE),
         ratelimit: decode::<telltale_config::RateLimitConfig>(state, RATELIMIT)
             .into_iter()
@@ -1251,6 +1262,9 @@ pub(crate) fn merge_unvalidated(file: &Config, e: &Entries, override_base: bool)
     apply_ovr(&mut cfg.telemetry.sink, &e.telemetry_sinks);
     apply_ovr(&mut cfg.alerts.rule, &e.alert_rules);
     apply_ovr(&mut cfg.schedule, &e.schedules);
+    // REQ: FLT-019, ADR-069 — an entry takes the place of the files' definition of that ID; the
+    // built-in under it still counts unless the entry says `replace`.
+    apply_ovr(&mut cfg.service, &e.services);
     apply_ovr(&mut cfg.anomaly_mute, &e.anomaly_mutes);
     apply_ovr(&mut cfg.router, &e.routers);
     apply_ovr(&mut cfg.zone, &e.zones);

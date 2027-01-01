@@ -90,7 +90,9 @@ dhat = { version = "0.3.3", optional = true }
 # REQ: OPS-014 (ADR-182) — the root update service opens, checks and removes a request relative
 # to its folder, never through a link and without blocking (openat, fstat, unlinkat), with no
 # unsafe code; already in the tree (telltale-cluster, tempfile).
-rustix = { version = "1.1.5", features = ["fs"] }
+# REQ: OPS-004 (ADR-332) — `process`: whether `self-update` runs as root (geteuid), and the same
+# walk for the file it takes a proxy from.
+rustix = { version = "1.1.5", features = ["fs", "process"] }
 
 [features]
 dhat-heap = ["dep:dhat"]

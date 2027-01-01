@@ -19,8 +19,9 @@ WORKDIR /ui
 COPY ui/package.json ui/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY ui/ ./
-# The help glossary (API-011) is shared with the site and imported from docs/help/.
-COPY docs/help/topics.json /docs/help/topics.json
+# The help glossary (API-011) is shared with the site and imported from docs/help/; its translations
+# (API-012, ADR-333) are beside it, and the build ships them.
+COPY docs/help/ /docs/help/
 RUN npm run build
 
 FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-slim-bookworm AS build

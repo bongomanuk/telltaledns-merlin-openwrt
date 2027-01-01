@@ -42,6 +42,10 @@ pub struct Config {
     pub list: Vec<FilterList>,
     /// Client groups (FLT-005). A `default` group (every list) exists even if not declared.
     pub group: Vec<GroupConfig>,
+    /// REQ: FLT-019 (ADR-331) — your own blocked services, and domains added to built-in ones.
+    /// Not written while empty: a member of an earlier version refuses a key it doesn't know.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub service: Vec<ServiceConfig>,
     /// REQ: FLT-010 (T7.10) — weekly schedules that groups use (`schedules` in a group).
     pub schedule: Vec<ScheduleConfig>,
     /// Instant lockdown: the groups a dashboard switch blocks, and for how long.
@@ -150,6 +154,7 @@ impl Default for Config {
             local: LocalConfig::default(),
             list: Vec::new(),
             group: Vec::new(),
+            service: Vec::new(),
             schedule: Vec::new(),
             lockdown: LockdownConfig::default(),
             anomaly_mute: Vec::new(),
@@ -1376,6 +1381,28 @@ pub struct AnomalyMuteConfig {
 /// Most anomaly mutes a configuration may hold.
 pub const MAX_ANOMALY_MUTES: usize = 200;
 
+/// REQ: FLT-019 (ADR-331) — a `[[service]]`: a blocked service of your own, which a group
+/// (`blocked_services`) or a schedule names by its ID like a built-in one. With a built-in's ID,
+/// its domains are added to the built-in's, or take their place with `replace = true`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceConfig {
+    /// 1 to 32 lowercase letters, digits, `-` and `_`, starting with a letter or digit.
+    pub id: SafeString,
+    /// The display name, 1 to 64 characters. Default: the built-in's name, else the ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<SafeString>,
+    /// Lowercase letters, digits and `-`. Default: the built-in's category, else `other`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<SafeString>,
+    /// The domains to block, one each: `example.com` or `||example.com^`, both meaning the
+    /// name and everything under it. Nothing else is accepted.
+    pub rules: Vec<SafeString>,
+    /// For a built-in's ID: block only these domains, not the built-in's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace: bool,
+}
+
 /// REQ: FLT-010 (T7.10, `spec/05` §3) — a weekly schedule: during its windows, the groups
 /// that name it block everything, or get extra lists or blocked services.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1388,8 +1415,8 @@ pub struct ScheduleConfig {
     /// `enable_lists`: these lists apply during the windows, and not outside them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lists: Vec<SafeString>,
-    /// `block_services`: these services (`telltale services list`) are blocked during the
-    /// windows.
+    /// `block_services`: these services (`telltale services list`, or a `[[service]]`) are
+    /// blocked during the windows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<SafeString>,
     /// IANA time zone, e.g. `Europe/Berlin`. Default: the system's (`TZ`, `/etc/localtime`),
@@ -1983,6 +2010,11 @@ pub struct FilterList {
     /// Local file, re-read on every refresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<SafeString>,
+    /// REQ: FLT-020 (ADR-337) — other `https://` addresses of the same list, tried in order when
+    /// `url` fails (at most 4, without a user name, password or query). Left out: the built-in
+    /// mirrors, if `url` is one TelltaleDNS knows. `[]`: no mirrors for this list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirrors: Option<Vec<SafeString>>,
     /// Inline rules, one per entry, in any supported syntax.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<SafeString>,
@@ -2082,6 +2114,12 @@ pub struct FilterConfig {
     /// "stale": its source may be abandoned while still answering (health reason `list_stale`,
     /// alert rule `list_stale`). 0 = never. Per list: `stale_after_days`.
     pub stale_after_days: u32,
+    /// REQ: FLT-020 (ADR-337) — when a list TelltaleDNS knows can't be fetched from its `url`,
+    /// fetch it from the author's other addresses (today: `HaGeZi`'s block lists, on GitHub, GitLab
+    /// and Codeberg). On by default; `false`: never contact a list address that isn't in the
+    /// configuration. A list's own `mirrors` are used either way. Applies without a restart.
+    #[serde(skip_serializing_if = "is_true")]
+    pub known_mirrors: bool,
 }
 
 impl Default for FilterConfig {
@@ -2100,6 +2138,7 @@ impl Default for FilterConfig {
             compile_memory: ByteSize::mib(128),
             fsync: true,
             stale_after_days: 30,
+            known_mirrors: true,
         }
     }
 }
@@ -2606,9 +2645,10 @@ impl Default for UpdatesConfig {
     }
 }
 
-/// `[outbound]` (REQ: OPS-004, FLT-004, ADR-240) — the connections this node makes to fetch
-/// things: its channel's release index and URL blocklists. DNS upstreams have their own proxy
-/// setting (`[[upstream]] proxy`).
+/// `[outbound]` (REQ: OPS-004, FLT-004, ADR-240, ADR-332) — the connections this node makes to
+/// fetch things: its channel's release index and URL blocklists, `telltale self-update`, and the
+/// sign-in providers that set `use_proxy`. DNS upstreams have their own proxy setting
+/// (`[[upstream]] proxy`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct OutboundConfig {
@@ -2618,9 +2658,13 @@ pub struct OutboundConfig {
     /// address or a DNS name; the port is required. Credentials are sent verbatim (not
     /// percent-decoded) and are never logged, shown in the UI, or included in a support package.
     /// Omitted: a direct connection. Covers the update check (and Check now) and URL list
-    /// downloads, redirects included, and updates on reload without a restart. `http://` proxies
-    /// tunnel via `CONNECT`, so `https://` list URLs are recommended (or the proxy must permit
-    /// `CONNECT` on the target port).
+    /// downloads, redirects included, sinks and sign-in providers with `use_proxy`, and updates
+    /// on reload without a restart. `http://` proxies tunnel via `CONNECT`, so `https://` list
+    /// URLs are recommended (or the proxy must permit `CONNECT` on the target port).
+    /// `telltale self-update` and the cluster's update service take this key from the node's
+    /// configuration file only, not a proxy saved in the web UI or sent by a cluster primary;
+    /// run as root, they take it only from a file, and folders above it, that root alone can
+    /// write.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy: Option<SafeString>,
     /// REQ: CLU-006, CLU-010 (ADR-317) — keep this `[outbound]` section on this node, like
@@ -3496,6 +3540,13 @@ pub struct OidcProvider {
     /// Refuse users whose provider says their email isn't verified.
     #[serde(default)]
     pub require_verified_email: bool,
+    /// Reach this provider through the node's `[outbound] proxy` (the one in force on this node:
+    /// its file's, one saved in the web UI, or the cluster primary's; a change applies without a
+    /// restart). The `issuer` must be `https://`, and no `http://` endpoint is asked through the
+    /// proxy. With no proxy set the provider is reached directly. Default `false`: directly,
+    /// whatever the proxy is. Each node people sign in at needs its own setting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_proxy: bool,
 }
 
 /// Users in `group` get `role`.

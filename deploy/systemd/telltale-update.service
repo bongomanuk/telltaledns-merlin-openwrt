@@ -15,6 +15,12 @@
 # TELLTALE_UPDATE_HEALTH_URL (empty: the API is off, and it installs nothing); if it isn't, it puts the previous
 # binary back and restarts once more. The outcome goes to /var/lib/telltale-update/result.json,
 # which the node reads.
+#
+# The downloads go through [outbound] proxy of the node's configuration file when it sets one
+# (ADR-332): that one key, from a file, and folders above it, that root alone can write
+# (/etc/telltale/telltale.toml is 0640 root:telltale), never the environment, the request, or a
+# proxy saved in the web UI or sent by a cluster primary. A node whose service reads another file
+# needs TELLTALE_CONFIG set here too, in a drop-in.
 [Unit]
 Description=TelltaleDNS: install a version the cluster asked for
 Documentation=https://github.com/paimonsoror/telltaledns/blob/main/docs/running/cluster.md#upgrading-from-the-cluster

@@ -54,7 +54,7 @@ pub(crate) const MAX_ROWS: usize = 500;
 /// compile until placed); the one-section kinds are placed by [`present_singles`], which is not
 /// checked by the compiler, so a test (`ops_005_every_managed_kind_is_compared`) holds the list to
 /// [`kind_name`]'s.
-pub(crate) const KINDS: [&str; 39] = [
+pub(crate) const KINDS: [&str; 40] = [
     "client",
     "record",
     "forward",
@@ -62,6 +62,7 @@ pub(crate) const KINDS: [&str; 39] = [
     "upstream",
     "upstream_group",
     "list",
+    "service",
     "group",
     "schedule",
     "anomaly_mute",
@@ -111,6 +112,7 @@ const fn kind_name(kind: ManagedKind) -> &'static str {
         ManagedKind::TelemetrySink => "telemetry_sink",
         ManagedKind::AlertRule => "alert_rule",
         ManagedKind::Schedule => "schedule",
+        ManagedKind::Service => "service",
         ManagedKind::AnomalyMute => "anomaly_mute",
         ManagedKind::RateLimit => "ratelimit",
         ManagedKind::Exclusions => "exclusions",
@@ -370,6 +372,7 @@ impl<'a> Side<'a> {
             "list" => named(items(&cfg.list, |_| true)),
             "group" => named(items(&cfg.group, |_| true)),
             "schedule" => named(items(&cfg.schedule, |_| true)),
+            "service" => named(items(&cfg.service, |_| true)),
             "anomaly_mute" => named(items(&cfg.anomaly_mute, |_| true)),
             "alert_destination" => named(items(&cfg.alerts.destination, |_| true)),
             "telemetry_sink" => named(items(&cfg.telemetry.sink, |_| true)),
@@ -592,6 +595,7 @@ fn stored_rows(e: &Entries) -> Vec<Stored> {
         telemetry_sinks,
         alert_rules,
         schedules,
+        services,
         anomaly_mutes,
         ratelimit: _,
         exclusions: _,
@@ -670,6 +674,10 @@ fn stored_rows(e: &Entries) -> Vec<Stored> {
         Stored {
             kind: "schedule",
             rows: vals(schedules),
+        },
+        Stored {
+            kind: "service",
+            rows: vals(services),
         },
         Stored {
             kind: "anomaly_mute",

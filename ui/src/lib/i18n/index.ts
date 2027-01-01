@@ -14,8 +14,9 @@ export type { Binder, Msg, Param, Params } from './message';
 /** The build's table of catalogs (`locales.gen.ts`, made by `scripts/i18n.mjs prebuild`). The same
  * file exports `TEMPLATE`, the address of the build's one pair-file template (null without one).
  * `percent`: the language's completion at this build, a whole percent rounded down (`completion` in
- * `scripts/i18n-lib.mjs`, one definition: the report and the README line carry the same figure). */
-export type LocaleTable = Readonly<Record<string, { readonly url: string; readonly dir: 'ltr' | 'rtl'; readonly offered: boolean; readonly percent: number }>>;
+ * `scripts/i18n-lib.mjs`, one definition: the report and the README line carry the same figure).
+ * `help`: the address of the language's help translation (ADR-333). */
+export type LocaleTable = Readonly<Record<string, { readonly url: string; readonly dir: 'ltr' | 'rtl'; readonly offered: boolean; readonly percent: number; readonly help?: string }>>;
 
 /** A shipped catalog: hash -> translation, or plural forms by category. Null prototype. */
 export type Table = Readonly<Record<string, string | Forms>>;

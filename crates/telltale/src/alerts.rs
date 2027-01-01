@@ -3826,6 +3826,11 @@ mod tests {
             None,
             "a choice written in the primary's file: the Health page shows it",
         ),
+        (
+            "filter_waiting_for_lists",
+            None,
+            "the lists whose download fails alert as `list_failing`",
+        ),
     ];
 
     /// REQ: OBS-010, OBS-015 (ADR-278) — every Health reason has an alert kind or a reason why it
@@ -3852,7 +3857,7 @@ mod tests {
             "every reason code is in REASON_ALERTS (an alert kind, or the reason it has none)"
         );
         let covered = REASON_ALERTS.iter().filter(|(_, k, _)| k.is_some()).count();
-        assert_eq!((covered, REASON_ALERTS.len() - covered), (14, 12));
+        assert_eq!((covered, REASON_ALERTS.len() - covered), (14, 13));
         for (code, kind, why) in REASON_ALERTS {
             match kind {
                 Some(k) if kind_code(*k) == *code => {}

@@ -17,6 +17,7 @@
 | Explain | `GET /explain?name=&client=&qtype=` |
 | Clients | `/clients` (CRUD; merge identities; each device carries `lastSeen`, `lastSeenState`, `lastSeenSince` for a caller who may read analytics, `?lastSeen=false` leaves them out: OBS-046), `/clients/{id}/profile` (analytics), `/clients/{id}/rhythm` (inter-arrival histogram per tracked domain: OBS-031), `/clients/{id}/timeline` (the device's day as lanes and events: OBS-034), `/clients/discovered` |
 | Groups | `/groups` CRUD, `/groups/{id}/pause` (POST `{minutes}`), `/groups/{id}/schedules` |
+| Services | `GET /services` (built-in and user-defined, with `source` and the domains in effect), `PUT`/`DELETE /services/{id}` (FLT-019) |
 | Lists | `/lists` CRUD, `POST /lists/refresh`, `/lists/{id}/stats`, `/lists/overlap` |
 | Rules | `/rules` (manual allow/deny, regex), bulk import/export |
 | Upstreams | `/upstreams`, `/upstream-groups`, `/routes`, `GET /presets/upstreams` (the installer's sets and the catalog's providers as the entries to create, `config:read`; not `/upstreams/presets`, which an upstream named `presets` would shadow: ADR-281), `/upstreams/{id}/health`, `POST /upstreams/test` (run a query through a candidate upstream) |
@@ -30,7 +31,7 @@
 | Ops | `/backup`, `/restore`, `/import/pihole`, `/import/technitium`, `/audit`, `/system/info`, `/system/health` (healthy, degraded, or severe, and why; OBS-015), `/healthz`, `/readyz`, `/livez`, `/metrics` |
 
 ## 3. UI scope (API-005)
-Tech: Svelte 5 + Vite + TypeScript, uPlot for charts (fast, tiny), no CSS framework (design tokens + CSS variables), embedded in the binary. Budget: the UI with English (everything outside `assets/locales/`) ≤ 440 KiB gzipped (raised from 434 KiB, ADR-326) (ADR-283, ADR-309), each further language ≤ 80 KiB gzipped and all of them together ≤ 400 KiB (API-012, ADR-189); the pair-file template for translators (`assets/locales/template-<hash>.json`, API-013, ADR-190) ≤ 64 KiB gzipped, on its own line, outside both; first paint < 1 s on a Pi-served LAN. Responsive down to 360 px (phone use is common for "pause blocking").
+Tech: Svelte 5 + Vite + TypeScript, uPlot for charts (fast, tiny), no CSS framework (design tokens + CSS variables), embedded in the binary. Budget: the UI with English (everything outside `assets/locales/`) ≤ 448 KiB gzipped (raised from 440 KiB, ADR-331) (ADR-283, ADR-309, ADR-326), each further language ≤ 96 KiB gzipped (raised from 80 KiB, ADR-333) and all of them together ≤ 400 KiB (API-012, ADR-189); the pair-file template for translators (`assets/locales/template-<hash>.json`, API-013, ADR-190) ≤ 64 KiB gzipped, on its own line, outside both; the in-app help's translation of a language (`assets/locales/help-<tag>-<hash>.json`, from `docs/help/<tag>.json`, API-012, ADR-333), fetched after the page is drawn, ≤ 40 KiB gzipped and all of them together ≤ 200 KiB, outside the budgets above; first paint < 1 s on a Pi-served LAN. Responsive down to 360 px (phone use is common for "pause blocking").
 
 | Page | Must show |
 |---|---|
@@ -42,7 +43,7 @@ Tech: Svelte 5 + Vite + TypeScript, uPlot for charts (fast, tiny), no CSS framew
 | **Heatmap** | Days (or a typical week) × time of day for the network, one device, or one name; cells link to the query log; the change markers as ticks (OBS-029) |
 | **Query log** | Virtualized table; live-tail toggle; a filter bar with chips; per-row stage-timing bar; "Why?" (explain) drawer; quick actions (allow/block domain for this client's group) |
 | **Clients** | Discovered vs. named; a Devices tab with a sortable **Last seen** column (OBS-046); merge identities (IP + MAC + client ID → one device); per-client profile page (traffic, top domains, new domains, latency, groups, protocols); device drawer with **Rhythm** (a strip per tracked domain, also inline on beacon findings: OBS-031) and **Timeline** (swimlanes per domain, latency lane, events rail with identity changes; `#/clients?device=…&view=timeline`: OBS-034) |
-| **Groups** | Lists, rules, upstream group, block mode, schedules (weekly grid editor), safe search, services, pause |
+| **Groups** | Lists, rules, upstream group, block mode, schedules (weekly grid editor), safe search, services (and a Blocked services card: your own, and your domains on a built-in), pause |
 | **Lists** | Add by URL/preset; stats, overlap, dead-list hints; refresh |
 | **Upstreams** | Presets gallery; groups + strategy; routes; live health (sparklines, breaker state); "test" button |
 | **Local DNS** | Records, zones, rewrites |

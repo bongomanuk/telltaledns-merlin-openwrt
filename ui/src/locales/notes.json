@@ -1,2 +1,5 @@
 {
+  "groups": [
+    [["{n} built-in domain of {name} will no longer be blocked, and later updates of the built-in list won't reach this service: {domains}","{n} built-in domains of {name} will no longer be blocked, and later updates of the built-in list won't reach this service: {domains}"],{"sensitive":true}]
+  ]
 }

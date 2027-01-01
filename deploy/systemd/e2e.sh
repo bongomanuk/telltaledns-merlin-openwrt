@@ -243,6 +243,38 @@ sudo -u telltale mkfifo "$UPD/request.json"
 outcome 'regular file' || { fail "a FIFO at the request wasn't refused"; }
 [ ! -e "$UPD/request.json" ] || { fail "the FIFO was left behind"; }
 settled
+
+# REQ: OPS-004, OPS-014 (ADR-332) — the downloads go through [outbound] proxy of the configuration
+# file, under the update unit's own sandbox. The proxy here is down, so nothing leaves the machine
+# and the run fails, naming the proxy and the file. A local build takes no request that far, so
+# the unit runs `self-update --check` (which downloads the checksums first) through a drop-in.
+echo "== self-update --check in the update unit's sandbox, with a proxy that is down"
+cp -p /etc/telltale/telltale.toml "$WORK/telltale.toml.before-proxy"
+printf '\n[outbound]\nproxy = "http://e2e:e2e-proxy-pass@127.0.0.1:9"\n' >> /etc/telltale/telltale.toml
+[ "$(stat -c '%U %a' /etc/telltale/telltale.toml)" = "root 640" ] \
+  || { fail "the config is $(stat -c '%U %a' /etc/telltale/telltale.toml)"; }
+mkdir -p /etc/systemd/system/telltale-update.service.d
+printf '[Service]\nExecStart=\nExecStart=/usr/local/bin/telltale self-update --check\n' \
+  > /etc/systemd/system/telltale-update.service.d/e2e.conf
+systemctl daemon-reload
+since="$(date '+%Y-%m-%d %H:%M:%S')"
+if systemctl start telltale-update.service; then fail "an update check went past a proxy that is down"; fi
+journal="$(journalctl -u telltale-update --since "$since" --no-pager)"
+grep -q 'proxy 127.0.0.1:9: .*(proxy from /etc/telltale/telltale.toml)' <<<"$journal" \
+  || { echo "$journal" | tail -10; fail "the failure doesn't name the proxy and the file"; }
+if grep -q 'e2e-proxy-pass' <<<"$journal"; then fail "the proxy's password is in the journal"; fi
+# A file that its group can write is refused before anything is fetched.
+chmod 0660 /etc/telltale/telltale.toml
+since="$(date '+%Y-%m-%d %H:%M:%S')"
+if systemctl start telltale-update.service; then fail "a proxy was taken from a file its group can write"; fi
+journal="$(journalctl -u telltale-update --since "$since" --no-pager)"
+grep -q 'proxy not used and nothing fetched: /etc/telltale/telltale.toml' <<<"$journal" \
+  || { echo "$journal" | tail -10; fail "no refusal of a group-writable file"; }
+chmod 0640 /etc/telltale/telltale.toml
+cp -p "$WORK/telltale.toml.before-proxy" /etc/telltale/telltale.toml
+rm -r /etc/systemd/system/telltale-update.service.d
+systemctl daemon-reload
+systemctl reset-failed telltale-update.service 2>/dev/null || true
 systemctl disable --now telltale-update.path
 # REQ: OPS-014 (ADR-182) — install.sh --cluster-updates turns it on only once the node answers
 # where the health check will ask, and says where that is.

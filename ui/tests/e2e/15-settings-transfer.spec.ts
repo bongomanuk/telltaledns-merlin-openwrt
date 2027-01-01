@@ -17,7 +17,7 @@ test.use({ viewport: { width: 1280, height: 900 } });
 
 const UI = resolve(import.meta.dirname, '../..');
 const ADMIN = { user: 'admin', pass: 'correct horse battery' };
-const KINDS = ['upstream', 'upstream_group', 'list', 'schedule', 'group', 'client', 'record', 'forward', 'rule', 'anomaly_mute'];
+const KINDS = ['upstream', 'upstream_group', 'list', 'service', 'schedule', 'group', 'client', 'record', 'forward', 'rule', 'anomaly_mute'];
 
 test.beforeAll(async ({ browser }) => {
   const context = await browser.newContext({ baseURL: test.info().project.use.baseURL });

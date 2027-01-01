@@ -28,6 +28,10 @@ fn list(name: &str, entries: u64, overlap: Vec<ListShare>) -> ListInfo {
         last_checked_unix_seconds: Some(NOW - 600),
         last_changed_unix_seconds: Some(NOW - 86_400),
         stale_days: None,
+        mirrors: Vec::new(),
+        mirrors_from: None,
+        served_from: None,
+        published_unix_seconds: None,
     }
 }
 

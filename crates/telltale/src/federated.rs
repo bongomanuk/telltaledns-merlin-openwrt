@@ -267,6 +267,9 @@ enum Read {
     WorkloadCounts,
     /// REQ: OBS-009 — the peer's own hits per list (older peers don't know it).
     ListHits,
+    /// REQ: FLT-020 — the peer's list rows: the download state a replica shows is the primary's
+    /// (older peers don't know it).
+    ListStates,
     /// REQ: API-005, CLU-002 — the peer's own counts per group (older peers don't know it).
     GroupCounts,
     /// REQ: OPS-011 (ADR-172) — this node's part of a cluster support package, made and redacted
@@ -376,6 +379,29 @@ fn own_read(
             to_us,
             limit,
         }
+    }
+}
+
+/// REQ: FLT-020 — puts the primary's download state (`theirs`) over this node's rows, for the
+/// lists both name with the same source. What the configuration says stays this node's.
+fn with_primary_states(own: &mut [ListInfo], theirs: Vec<ListInfo>) {
+    for p in theirs {
+        let Some(l) = own
+            .iter_mut()
+            .find(|l| l.name == p.name && l.source == p.source)
+        else {
+            continue;
+        };
+        *l = ListInfo {
+            name: std::mem::take(&mut l.name),
+            kind: std::mem::take(&mut l.kind),
+            enabled: l.enabled,
+            mode: std::mem::take(&mut l.mode),
+            source: std::mem::take(&mut l.source),
+            local: l.local,
+            hits: l.hits,
+            ..p
+        };
     }
 }
 
@@ -527,6 +553,7 @@ fn answer(b: &dyn Backend, r: Read) -> Result<Vec<u8>, String> {
         Read::Overblocking { limit } => serde_json::to_vec(&b.overblocking(limit)),
         Read::WorkloadCounts => serde_json::to_vec(&b.workload_counts()),
         Read::ListHits => serde_json::to_vec(&b.list_hits()),
+        Read::ListStates => serde_json::to_vec(&b.lists()),
         Read::GroupCounts => serde_json::to_vec(&b.group_counts()),
         // REQ: OPS-011 (ADR-172) — already compressed bytes, not a JSON value.
         Read::SupportCollect { req } => return b.support_part(&req).map_err(text),
@@ -2527,6 +2554,28 @@ impl Backend for Federated {
     fn lists(&self) -> Vec<ListInfo> {
         self.local.lists()
     }
+    // REQ: FLT-020, CLU-002 — a replica doesn't download lists: the page shows the primary's
+    // state of each, which mirror serves it included. A primary that can't be reached, or one
+    // on an earlier version, leaves this node's own rows. (`lists`, which alerts and health
+    // read, stays this node's.)
+    fn list_rows(&self) -> Vec<ListInfo> {
+        let mut own = self.local.lists();
+        if self.cluster.is_primary() {
+            return own;
+        }
+        let Some(primary) = self.cluster.reachable_primary() else {
+            return own;
+        };
+        let read = self.gather_within(vec![(primary, Read::ListStates)], DEADLINE);
+        if let Some(theirs) = read
+            .ok
+            .first()
+            .and_then(|(_, body)| serde_json::from_slice::<Vec<ListInfo>>(body).ok())
+        {
+            with_primary_states(&mut own, theirs);
+        }
+        own
+    }
     // REQ: OBS-009 (T7.14) — every node's hits, added up by list name: the node serving the
     // API may answer few queries itself (replicas at other sites do).
     fn list_hits(&self) -> std::collections::BTreeMap<String, u64> {
@@ -3984,6 +4033,52 @@ fn merged_identity(
         .map(|i| i.client.clone())
         .or_else(resolved)?;
     merged.get(&at).cloned()
+}
+
+#[cfg(test)]
+mod list_state_tests {
+    use telltale_api::model::{ListInfo, ListServedFrom};
+
+    use super::with_primary_states;
+
+    fn row(name: &str, source: &str, state: &str, hits: u64) -> ListInfo {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "kind": "block", "enabled": true, "mode": "enforce", "source": source,
+            "local": false, "state": state, "bytes": 0, "lines": 0, "entries": 0, "unique": 0,
+            "regexSkipped": 0, "hits": hits, "overlap": [],
+        }))
+        .unwrap()
+    }
+
+    // REQ: FLT-020, CLU-002 — the download state and which address served the copy are the
+    // primary's; the configuration and the hits stay this node's. Another source under the same
+    // name, and a list only the primary has, change nothing.
+    #[test]
+    fn flt_020_a_replica_shows_the_primarys_list_state() {
+        let mut own = vec![
+            row("a", "https://lists.example/a", "pending", 7),
+            row("b", "https://lists.example/b", "pending", 0),
+        ];
+        let mut a = row("a", "https://lists.example/a", "ok", 99);
+        a.served_from = Some(ListServedFrom {
+            role: "mirror".into(),
+            host: "mirror.example".into(),
+            fallback: true,
+            since_unix_seconds: Some(5),
+            address_error: Some("HTTP 404".into()),
+        });
+        let others = vec![
+            a,
+            row("b", "https://lists.example/elsewhere", "ok", 1),
+            row("c", "https://lists.example/c", "ok", 1),
+        ];
+        with_primary_states(&mut own, others);
+        assert_eq!(own.len(), 2);
+        assert_eq!((own[0].state.as_str(), own[0].hits), ("ok", 7));
+        let from = own[0].served_from.as_ref().unwrap();
+        assert_eq!((from.role.as_str(), from.fallback), ("mirror", true));
+        assert_eq!(own[1].state, "pending");
+    }
 }
 
 #[cfg(test)]

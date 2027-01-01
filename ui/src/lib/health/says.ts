@@ -89,6 +89,9 @@ const REASONS: Table = {
       ? tn('The certificate for {target} expired {days} day ago', 'The certificate for {target} expired {days} days ago', count(p.days), { target: s(p.target), days: n(p.days) })
       : undefined,
   list_failing: (p) => (has(p, 'list') ? t('List {list} fails to download', { list: s(p.list) }) : undefined),
+  // REQ: CLU-005, FLT-004, OBS-040 (ADR-335) — a new primary keeps the filter it took over until it has a current copy of every list in it.
+  filter_waiting_for_lists: (p) =>
+    has(p, 'lists') ? t('The filter is still the one this node took over as primary, so list and filter changes wait until it has a current copy of: {lists}. Make those downloads work (Refresh now takes a list that really is shorter), or disable or remove the lists. A much shorter or older copy from a mirror doesn’t count, also with Refresh now: to use it, set the list’s “Download from” to the mirror’s address.', { lists: s(p.lists) }) : undefined,
   list_stale: (p) =>
     has(p, 'list', 'days')
       ? tn("List {list} hasn't changed in {days} day", "List {list} hasn't changed in {days} days", count(p.days), { list: s(p.list), days: n(p.days) })

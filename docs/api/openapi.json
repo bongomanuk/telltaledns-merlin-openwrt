@@ -7586,7 +7586,7 @@
           "config"
         ],
         "summary": "Add or change a filter list (ADR-069).",
-        "description": "The body has the same fields as `[[list]]` in `telltale.toml` (the name comes from the path),\ne.g. `{\"url\": \"https://example.com/hosts.txt\"}`. A name the config files use is overridden: this definition replaces theirs\nuntil it's deleted again (`GET /api/v1/config/overrides` lists such changes). The whole\nconfiguration is checked before anything is stored. On a node whose configuration comes from\nGit, the response's `toml` says what to add to the repository to keep the change. A list read\nfrom a local file (`path`) is added, or pointed at another file, only by an administrator (an\nadmin's sign-in or API token; no agent token); the operator role covers URL lists, inline\nrules, a file list's other settings, and deleting any list (ADR-180).",
+        "description": "The body has the same fields as `[[list]]` in `telltale.toml` (the name comes from the path),\ne.g. `{\"url\": \"https://example.com/hosts.txt\"}`. A name the config files use is overridden: this definition replaces theirs\nuntil it's deleted again (`GET /api/v1/config/overrides` lists such changes). The whole\nconfiguration is checked before anything is stored. On a node whose configuration comes from\nGit, the response's `toml` says what to add to the repository to keep the change. A list read\nfrom a local file (`path`) is added, or pointed at another file, only by an administrator (an\nadmin's sign-in or API token; no agent token); the operator role covers URL lists, inline\nrules, a file list's other settings, and deleting any list (ADR-180).\n\n`mirrors` (with a `url`): other `https://` addresses of the same list, tried in order when `url`\nfails. Left out, a list TelltaleDNS knows gets the built-in mirrors; `[]` turns\nthat off for this list.",
         "operationId": "put_list",
         "parameters": [
           {
@@ -11031,15 +11031,223 @@
           "config"
         ],
         "summary": "Blockable services.",
-        "description": "The catalog of services a group can block with one switch (`blocked_services` in a group:\n`tiktok`, `fortnite`, `netflix`, ...), each with the domains it blocks. Compiled into the\nbinary; a service blocks its domains and everything under them for that group only.",
+        "description": "The services a group can block with one switch (`blocked_services` in a group: `tiktok`,\n`fortnite`, `netflix`, ...), each with the domains it blocks: the built-in catalog and your\nown `[[service]]` definitions. A service blocks its domains and everything under them for the\ngroups and schedules that name it only.",
         "operationId": "services",
         "responses": {
           "200": {
-            "description": "Every service, by category.",
+            "description": "Every service: the built-ins by category, then your own by ID.",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Items_ServiceInfo"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/services/{id}": {
+      "put": {
+        "tags": [
+          "config"
+        ],
+        "summary": "Add or change a blocked service (FLT-019).",
+        "description": "The body has the same fields as `[[service]]` (the ID comes from the path): `{\"name\":\n\"School games\", \"category\": \"gaming\", \"rules\": [\"example.com\", \"||example.org^\"]}`. Each rule\nis a domain, or `||domain^`: it is blocked with everything under it for the groups and\nschedules that name the service. A built-in's ID (`tiktok`) adds these domains to it, or with\n`\"replace\": true` blocks these only. `rules` is the whole list, not an addition to what is\nstored. A definition the config files have is overridden until this one is deleted.",
+        "operationId": "put_service",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The service's ID: 1-32 lowercase letters, digits, `-` or `_`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dryRun",
+            "in": "query",
+            "description": "Validate and report the change without applying it.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "simulate",
+            "in": "query",
+            "description": "REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,\n`7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the\nchange would have done to those queries (`simulation`). `auto`: only when\n`[simulate] plans_by_default` is on.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "simulateUntil",
+            "in": "query",
+            "description": "REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).\nDefault now.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Applied (or, with dryRun, what would change).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigChange"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "The configuration changed since the If-Match version: re-read it and retry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A field is wrong (a rule that isn't a domain, the ID), or the configuration wouldn't be valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "config"
+        ],
+        "summary": "Remove a service definition (FLT-019).",
+        "description": "Removes what the API stored under this ID, which brings back the config files' definition if\nthere is one; with none stored, hides the files' definition. A built-in's ID then blocks what\nthe catalog says again. A service of your own that a group or schedule still names is refused\n(422 names them).",
+        "operationId": "delete_service",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The service's ID.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dryRun",
+            "in": "query",
+            "description": "Validate and report the change without applying it.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "simulate",
+            "in": "query",
+            "description": "REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,\n`7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the\nchange would have done to those queries (`simulation`). `auto`: only when\n`[simulate] plans_by_default` is on.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "simulateUntil",
+            "in": "query",
+            "description": "REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).\nDefault now.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigChange"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No definition by that ID.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A group or schedule still names it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -11059,7 +11267,7 @@
           {
             "name": "kinds",
             "in": "query",
-            "description": "The kinds to compare, comma separated (`client`, `record`, `forward`, `rule`, `upstream`,\n`upstream_group`, `list`, `group`, `schedule`, `anomaly_mute`, `alert_destination`,\n`alert_rule`, `router`, `zone`, `kubernetes_map`, and the one-section kinds such as\n`ratelimit`, `dnssec` or `filter_settings`). Default: all of them.",
+            "description": "The kinds to compare, comma separated (`client`, `record`, `forward`, `rule`, `upstream`,\n`upstream_group`, `list`, `service`, `group`, `schedule`, `anomaly_mute`, `alert_destination`,\n`alert_rule`, `router`, `zone`, `kubernetes_map`, and the one-section kinds such as\n`ratelimit`, `dnssec` or `filter_settings`). Default: all of them.",
             "required": false,
             "schema": {
               "type": "string"
@@ -11126,13 +11334,13 @@
           "config"
         ],
         "summary": "Export the settings made by hand, as one TOML file.",
-        "description": "The entries made in the web UI or through the API and stored on this node: devices, local\nnames, forwarded domains, quick rules, upstreams, upstream groups, lists, groups and schedules,\nand, only when named in `kinds`, anomaly mutes. The answer is a settings file\n(`application/toml`, an attachment named `telltale-settings-<date>.toml`, `Cache-Control:\nno-store`): a `[telltale_settings]` header (an integer `format`, `created`, `from`, `kinds`,\nwhat was left out and why, the entries a credential was taken out of), then one `[[table]]` per\nentry. It is not a backup: no users, tokens, sessions, audit log, statistics, router keys or\ncluster identity. The whole user part of an address (name and password), the values of its query,\nits fragment and header values are left out of what is written (never marked `(hidden)`), but the\nfile names devices with their MAC addresses and client IDs, local names, addresses and notes:\ntreat it like a backup. Left out and named in the header: entries a config file (or the cluster\nversion a promoted primary builds on) defines, entries that name a file on this machine (a list's\n`path`; an upstream's `tls_ca`, `tls_client_cert`, `tls_client_key`), program or socket\nupstreams, node-only entries, expired rules and mutes, and entries with a value the file cannot\ncarry (`invalid`). On a primary promoted from a replica the header says\n(`inherited_left_out = true`) that the entries inherited from the cluster version are not in the\nfile. It runs on a standalone node or a cluster's primary: a replica answers 409 and names the\nprimary. Needs the operator role (agents: `config:read` plus another scope that gives the\noperator role, and no restriction to a group); audited as `settings.export` (counts only).\nChanges nothing.\n\nWith `differing=true` (ADR-313) it writes what the stored settings DIFFER in from the config\nfiles, to paste into one (the node never writes it): the entries the files lack, and those that\nreplace a file's (`overrides` in the header, each with a comment saying what to keep). It is not\na file to import. It takes the comparison's one place (`503` with `Retry-After` while another\nruns) and answers `409` where the comparison says `applied: false` or a row differs from an\ninherited cluster version. A server that does not know it answers with the plain export: check\nfor `differing = true`.",
+        "description": "The entries made in the web UI or through the API and stored on this node: devices, local\nnames, forwarded domains, quick rules, upstreams, upstream groups, lists, blocked service\ndefinitions, groups and schedules,\nand, only when named in `kinds`, anomaly mutes. The answer is a settings file\n(`application/toml`, an attachment named `telltale-settings-<date>.toml`, `Cache-Control:\nno-store`): a `[telltale_settings]` header (an integer `format`, `created`, `from`, `kinds`,\nwhat was left out and why, the entries a credential was taken out of), then one `[[table]]` per\nentry. It is not a backup: no users, tokens, sessions, audit log, statistics, router keys or\ncluster identity. The whole user part of an address (name and password), the values of its query,\nits fragment and header values are left out of what is written (never marked `(hidden)`), but the\nfile names devices with their MAC addresses and client IDs, local names, addresses and notes:\ntreat it like a backup. Left out and named in the header: entries a config file (or the cluster\nversion a promoted primary builds on) defines, entries that name a file on this machine (a list's\n`path`; an upstream's `tls_ca`, `tls_client_cert`, `tls_client_key`), program or socket\nupstreams, node-only entries, expired rules and mutes, and entries with a value the file cannot\ncarry (`invalid`). On a primary promoted from a replica the header says\n(`inherited_left_out = true`) that the entries inherited from the cluster version are not in the\nfile. It runs on a standalone node or a cluster's primary: a replica answers 409 and names the\nprimary. Needs the operator role (agents: `config:read` plus another scope that gives the\noperator role, and no restriction to a group); audited as `settings.export` (counts only).\nChanges nothing.\n\nWith `differing=true` (ADR-313) it writes what the stored settings DIFFER in from the config\nfiles, to paste into one (the node never writes it): the entries the files lack, and those that\nreplace a file's (`overrides` in the header, each with a comment saying what to keep). It is not\na file to import. It takes the comparison's one place (`503` with `Retry-After` while another\nruns) and answers `409` where the comparison says `applied: false` or a row differs from an\ninherited cluster version. A server that does not know it answers with the plain export: check\nfor `differing = true`.",
         "operationId": "settings_export",
         "parameters": [
           {
             "name": "kinds",
             "in": "query",
-            "description": "The kinds to include, comma separated: `upstream`, `upstream_group`, `list`, `schedule`,\n`group`, `client`, `record`, `forward`, `rule`, `anomaly_mute`. Default: all but\n`anomaly_mute` (mutes are about particular devices and travel only when named).",
+            "description": "The kinds to include, comma separated: `upstream`, `upstream_group`, `list`, `service`,\n`schedule`, `group`, `client`, `record`, `forward`, `rule`, `anomaly_mute`. Default: all but\n`anomaly_mute` (mutes are about particular devices and travel only when named).",
             "required": false,
             "schema": {
               "type": "string"
@@ -11208,7 +11416,7 @@
           "config"
         ],
         "summary": "Import the settings from a settings file, or devices from a CSV (a preview first; one change to apply it).",
-        "description": "The body is a settings file (the answer of `GET /api/v1/settings/export`, `text/plain` or\n`application/toml`, at most 2 MiB). By default this only checks it and answers what an import\nwould do (`dryRun: true`): for each entry of the kinds read (`kinds`) `add` (it is new here),\n`unchanged` (the same entry is stored here already), `conflict` (an entry of that name exists and\nis not the same, or a config file or the cluster version this node builds on defines it: the\nimport never replaces one, and there is no way to ask it to), `refused` (it cannot be imported:\nit names a file on this machine, which is never imported, or a program or socket upstream, or a\nreference to something that does not exist, or any other content this node refuses; nothing is\nstored while one is), `needs_value` (a credential was taken out of the entry when the file was\nwritten and has not been put back: the entry is not created) or `left_out` (an expired rule or\nmute). To import, repeat the request with `dryRun=false` and `If-Match` set to the preview's\n`configVersion`: every `add` entry is stored in ONE change (in the order upstreams, upstream\ngroups, lists, schedules, groups, devices, local names, forwarded domains, quick rules, mutes),\nor none is, and the node reloads once. **An import cannot be undone through the API**: take a\nbackup first (`telltale backup create`). If the reload fails after the change was stored, the\nanswer is a `500` that names the entries (they are saved, not applied). A change made since the\npreview (another version) stores nothing (`412`). Needs the operator role and a person: an agent\ntoken is refused whatever its scopes. A replica answers `409` and names the primary; a cluster\nwhose configuration comes from Git answers `409` (`gitops_managed`), and on a node whose\nconfiguration source is Git the answer carries `keepInGit`. One import is checked at a time on a\nnode (`503` with `Retry-After` for another). `Idempotency-Key` is honoured for an import. Audited\nas `settings.import` with the counts and the names, never the file.\n\nA device (`[[client]]`) without `groups` is stored with none and keeps its network's group; one\nstored with `[\"default\"]` is then not the same entry. Addresses are compared as for a CSV\n(below). A new device with a network that has bits set past its prefix is `refused`.\n\n**Devices from a CSV** (`format=csv`, the body at most 256 KiB of UTF-8): a header row with a\n`name` column (or `hostname`, `device`) and at least one of `ip` (IP or CIDR), `mac` and `match`\n(any match key, `id:<client-id>` too), and optionally `group` and `kind`; comma, semicolon or\ntab; several values in a cell are separated by `|` or `;`; other columns are ignored and named\nin a warning. Rows of one name are one device. It only adds: an existing device is `unchanged`\nor `conflict`, as is one whose address another device holds or would lose its groups to. A\nmissing group is `refused`, so nothing is stored. A device with no group keeps its network's\ngroup. Each `add` entry's `warnings` say what will be stored. An apply needs `If-Match` AND the\npreview's `planHash`. The check of MAC addresses uses only what this node sees at that moment.",
+        "description": "The body is a settings file (the answer of `GET /api/v1/settings/export`, `text/plain` or\n`application/toml`, at most 2 MiB). By default this only checks it and answers what an import\nwould do (`dryRun: true`): for each entry of the kinds read (`kinds`) `add` (it is new here),\n`unchanged` (the same entry is stored here already), `conflict` (an entry of that name exists and\nis not the same, or a config file or the cluster version this node builds on defines it: the\nimport never replaces one, and there is no way to ask it to), `refused` (it cannot be imported:\nit names a file on this machine, which is never imported, or a program or socket upstream, or a\nreference to something that does not exist, or any other content this node refuses; nothing is\nstored while one is), `needs_value` (a credential was taken out of the entry when the file was\nwritten and has not been put back: the entry is not created) or `left_out` (an expired rule or\nmute). To import, repeat the request with `dryRun=false` and `If-Match` set to the preview's\n`configVersion`: every `add` entry is stored in ONE change (in the order upstreams, upstream\ngroups, lists, service definitions, schedules, groups, devices, local names, forwarded domains,\nquick rules, mutes),\nor none is, and the node reloads once. **An import cannot be undone through the API**: take a\nbackup first (`telltale backup create`). If the reload fails after the change was stored, the\nanswer is a `500` that names the entries (they are saved, not applied). A change made since the\npreview (another version) stores nothing (`412`). Needs the operator role and a person: an agent\ntoken is refused whatever its scopes. A replica answers `409` and names the primary; a cluster\nwhose configuration comes from Git answers `409` (`gitops_managed`), and on a node whose\nconfiguration source is Git the answer carries `keepInGit`. One import is checked at a time on a\nnode (`503` with `Retry-After` for another). `Idempotency-Key` is honoured for an import. Audited\nas `settings.import` with the counts and the names, never the file.\n\nA device (`[[client]]`) without `groups` is stored with none and keeps its network's group; one\nstored with `[\"default\"]` is then not the same entry. Addresses are compared as for a CSV\n(below). A new device with a network that has bits set past its prefix is `refused`.\n\n**Devices from a CSV** (`format=csv`, the body at most 256 KiB of UTF-8): a header row with a\n`name` column (or `hostname`, `device`) and at least one of `ip` (IP or CIDR), `mac` and `match`\n(any match key, `id:<client-id>` too), and optionally `group` and `kind`; comma, semicolon or\ntab; several values in a cell are separated by `|` or `;`; other columns are ignored and named\nin a warning. Rows of one name are one device. It only adds: an existing device is `unchanged`\nor `conflict`, as is one whose address another device holds or would lose its groups to. A\nmissing group is `refused`, so nothing is stored. A device with no group keeps its network's\ngroup. Each `add` entry's `warnings` say what will be stored. An apply needs `If-Match` AND the\npreview's `planHash`. The check of MAC addresses uses only what this node sees at that moment.",
         "operationId": "settings_import",
         "parameters": [
           {
@@ -11223,7 +11431,7 @@
           {
             "name": "kinds",
             "in": "query",
-            "description": "The kinds to read from the file, comma separated: `upstream`, `upstream_group`, `list`,\n`schedule`, `group`, `client`, `record`, `forward`, `rule`, `anomaly_mute`. Default: all but\n`anomaly_mute` (mutes are about particular devices and are imported only when named).",
+            "description": "The kinds to read from the file, comma separated: `upstream`, `upstream_group`, `list`,\n`service`, `schedule`, `group`, `client`, `record`, `forward`, `rule`, `anomaly_mute`. Default: all but\n`anomaly_mute` (mutes are about particular devices and are imported only when named).",
             "required": false,
             "schema": {
               "type": "string"
@@ -21623,7 +21831,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "Stable: `upstream_down`, `upstream_group_down`, `group_on_backup` (every regular member of\na group is benched and a backup answers: degraded), `no_default_upstream` (no upstream for\nthe queries no route matches: no group `default` and no route that applies to every query;\nsevere), `stored_settings_not_applied` (the merge of the config files with the settings saved\nfrom the web UI or API was refused, so the node runs without them: degraded; its `path`\nparameter is the key path of the first error),\n`not_serving`, `node_down`,\n`sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,\n`slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,\n`rollout_stuck`, `kubernetes_stale`, `kubernetes_table_missing` (a resolver pod turned\nready without the cluster's workload table), `history_unavailable` (a node's history store fails:\ndegraded, never severe), `site_differs` (a node's groups follow the site it announced, not\nthe one `[cluster] site` says now), `site_empty` (`TELLTALE_CLUSTER_SITE` is empty, or unset\nwhere a site is required: the node uses its `[cluster] site`), `query_log_failing` (a node's\nquery log can't be written: degraded, never severe), `cluster_proxy_not_shared` (the\nprimary keeps its own `[outbound]` with `keep_cluster_proxy = false` and publishes none:\ndegraded).",
+            "description": "Stable: `upstream_down`, `upstream_group_down`, `group_on_backup` (every regular member of\na group is benched and a backup answers: degraded), `no_default_upstream` (no upstream for\nthe queries no route matches: no group `default` and no route that applies to every query;\nsevere), `stored_settings_not_applied` (the merge of the config files with the settings saved\nfrom the web UI or API was refused, so the node runs without them: degraded; its `path`\nparameter is the key path of the first error),\n`not_serving`, `node_down`,\n`sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,\n`slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,\n`rollout_stuck`, `kubernetes_stale`, `kubernetes_table_missing` (a resolver pod turned\nready without the cluster's workload table), `history_unavailable` (a node's history store fails:\ndegraded, never severe), `site_differs` (a node's groups follow the site it announced, not\nthe one `[cluster] site` says now), `site_empty` (`TELLTALE_CLUSTER_SITE` is empty, or unset\nwhere a site is required: the node uses its `[cluster] site`), `query_log_failing` (a node's\nquery log can't be written: degraded, never severe), `cluster_proxy_not_shared` (the\nprimary keeps its own `[outbound]` with `keep_cluster_proxy = false` and publishes none:\ndegraded), `filter_waiting_for_lists` (a node that took over as primary keeps the filter it\ntook over until it has a current copy of every list in it: degraded).",
             "example": "upstream_down"
           },
           "level": {
@@ -23425,6 +23633,20 @@
                   "format": "int64",
                   "minimum": 0
                 },
+                "mirrors": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "REQ: FLT-020 — the addresses tried, in order, when the list's `url` fails."
+                },
+                "mirrorsFrom": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Where `mirrors` come from: `known` (the built-in table) or `configured` (the list's own\n`mirrors`). Absent for a list without any."
+                },
                 "mode": {
                   "type": "string",
                   "description": "REQ: OBS-018 — `enforce`, or `shadow` (compiled, never blocks; its would-be blocks are\nat `GET /analytics/shadow-lists`)."
@@ -23439,11 +23661,31 @@
                   },
                   "description": "Lists it shares names with, most shared first."
                 },
+                "publishedUnixSeconds": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int64",
+                  "description": "When the copy in use says it was published (its header).",
+                  "minimum": 0
+                },
                 "regexSkipped": {
                   "type": "integer",
                   "format": "int64",
                   "description": "REQ: FLT-003 (review 02-08) — regex rules this list ships that the active snapshot\nleaves out: over `[filter] max_regexes`, too large for the matcher, or not valid.",
                   "minimum": 0
+                },
+                "servedFrom": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/ListServedFrom",
+                      "description": "Which address the copy in use came from, for a list with more than one."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "source": {
                   "type": "string",
@@ -24064,9 +24306,20 @@
                 "id",
                 "name",
                 "category",
-                "domains"
+                "domains",
+                "source"
               ],
               "properties": {
+                "builtinDomains": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "The built-in's own domains, when a definition of yours extends or replaces them."
+                },
                 "category": {
                   "type": "string",
                   "description": "`social`, `video`, `music`, `gaming`, `messaging`, `dating`, `ai`, ..."
@@ -24086,6 +24339,10 @@
                 "name": {
                   "type": "string",
                   "example": "TikTok"
+                },
+                "source": {
+                  "type": "string",
+                  "description": "REQ: FLT-019 — `builtin`, `custom` (your own), `extended` (a built-in with your domains\nadded) or `replaced` (a built-in's ID with your domains only)."
                 }
               }
             }
@@ -25095,6 +25352,20 @@
             "format": "int64",
             "minimum": 0
           },
+          "mirrors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "REQ: FLT-020 — the addresses tried, in order, when the list's `url` fails."
+          },
+          "mirrorsFrom": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where `mirrors` come from: `known` (the built-in table) or `configured` (the list's own\n`mirrors`). Absent for a list without any."
+          },
           "mode": {
             "type": "string",
             "description": "REQ: OBS-018 — `enforce`, or `shadow` (compiled, never blocks; its would-be blocks are\nat `GET /analytics/shadow-lists`)."
@@ -25109,11 +25380,31 @@
             },
             "description": "Lists it shares names with, most shared first."
           },
+          "publishedUnixSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the copy in use says it was published (its header).",
+            "minimum": 0
+          },
           "regexSkipped": {
             "type": "integer",
             "format": "int64",
             "description": "REQ: FLT-003 (review 02-08) — regex rules this list ships that the active snapshot\nleaves out: over `[filter] max_regexes`, too large for the matcher, or not valid.",
             "minimum": 0
+          },
+          "servedFrom": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ListServedFrom",
+                "description": "Which address the copy in use came from, for a list with more than one."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "source": {
             "type": "string",
@@ -25231,6 +25522,17 @@
             "description": "Check: the rules the compiler would use.",
             "minimum": 0
           },
+          "servedFrom": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ListServedFrom",
+                "description": "REQ: FLT-020 — Refresh, for a list with more than one address: where the stored copy\ncame from."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "state": {
             "type": [
               "string",
@@ -25294,6 +25596,45 @@
           },
           "url": {
             "type": "string"
+          }
+        }
+      },
+      "ListServedFrom": {
+        "type": "object",
+        "description": "REQ: FLT-020 — the address that supplied the copy of a list in use.",
+        "required": [
+          "role",
+          "host",
+          "fallback"
+        ],
+        "properties": {
+          "addressError": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why `url` didn't give the list, the last time another address answered. An agent gets\nit without the text of any line."
+          },
+          "fallback": {
+            "type": "boolean",
+            "description": "It isn't the list's `url`: the copy was fetched there because `url` didn't give it."
+          },
+          "host": {
+            "type": "string",
+            "description": "The host of that address, never more of it."
+          },
+          "role": {
+            "type": "string",
+            "description": "`primary` (where the list's author publishes first; also any address TelltaleDNS knows\nnothing about) or `mirror`. The list's own `url` can be a mirror."
+          },
+          "sinceUnixSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "For a fallback: since when the copy has come from other addresses than `url`.",
+            "minimum": 0
           }
         }
       },
@@ -28513,9 +28854,20 @@
           "id",
           "name",
           "category",
-          "domains"
+          "domains",
+          "source"
         ],
         "properties": {
+          "builtinDomains": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The built-in's own domains, when a definition of yours extends or replaces them."
+          },
           "category": {
             "type": "string",
             "description": "`social`, `video`, `music`, `gaming`, `messaging`, `dating`, `ai`, ..."
@@ -28535,6 +28887,10 @@
           "name": {
             "type": "string",
             "example": "TikTok"
+          },
+          "source": {
+            "type": "string",
+            "description": "REQ: FLT-019 — `builtin`, `custom` (your own), `extended` (a built-in with your domains\nadded) or `replaced` (a built-in's ID with your domains only)."
           }
         }
       },

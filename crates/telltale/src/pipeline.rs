@@ -557,6 +557,23 @@ pub(crate) fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// What a block by list `n` says. REQ: FLT-012, FLT-019 — a `svc-` list is a service's, under its
+/// display name.
+fn reason(clients: &ClientTable, n: &str) -> String {
+    match n.strip_prefix(telltale_config::services::PREFIX) {
+        Some(id) => format!("blocked service {}", clients.service_name(id)),
+        None => format!("blocked by list {n}"),
+    }
+}
+
+/// [`reason`], for a name blocked because of what its CNAME points to.
+fn cname_reason(clients: &ClientTable, n: &str) -> String {
+    match n.strip_prefix(telltale_config::services::PREFIX) {
+        Some(id) => format!("CNAME target blocked: service {}", clients.service_name(id)),
+        None => format!("CNAME target blocked by list {n}"),
+    }
+}
+
 impl FilterState {
     pub(crate) fn new(
         matcher: Arc<Matcher>,
@@ -597,9 +614,12 @@ impl FilterState {
                         .lists
                         .as_ref()
                         .is_some_and(|l| l.iter().any(|l| **l == **n));
+                    // REQ: FLT-019 — a service list is one by its name, whether or not the
+                    // configuration still has the service (a removed one's list is in the
+                    // snapshot until the next compile).
                     let wanted = now
-                        || match telltale_config::services::of_list(n) {
-                            Some(s) => g.services.iter().any(|x| **x == *s.id),
+                        || match n.strip_prefix(telltale_config::services::PREFIX) {
+                            Some(id) => g.services.iter().any(|x| **x == *id),
                             None if sched.scheduled.iter().any(|x| x == n) => explicit,
                             None => g.lists.is_none() || explicit,
                         };
@@ -650,20 +670,8 @@ impl FilterState {
             group_masks: (0..clients.groups().len())
                 .map(|g| union(&[u16::try_from(g).unwrap_or(0)]))
                 .collect(),
-            reasons: names
-                .iter()
-                .map(|n| match telltale_config::services::of_list(n) {
-                    Some(s) => format!("blocked service {}", s.name),
-                    None => format!("blocked by list {n}"),
-                })
-                .collect(),
-            cname_reasons: names
-                .iter()
-                .map(|n| match telltale_config::services::of_list(n) {
-                    Some(s) => format!("CNAME target blocked: service {}", s.name),
-                    None => format!("CNAME target blocked by list {n}"),
-                })
-                .collect(),
+            reasons: names.iter().map(|n| reason(&clients, n)).collect(),
+            cname_reasons: names.iter().map(|n| cname_reason(&clients, n)).collect(),
             list_names: names,
             shadow_ids,
             shadow_group_masks,
@@ -3906,6 +3914,105 @@ blocked_services = ["tiktok"]
             "every list still applies"
         );
         assert!(blocked(&ask("10.0.1.5:1000", "ads.example.com")));
+    }
+
+    /// REQ: FLT-019 — a service of one's own, a built-in with domains added and a built-in
+    /// replaced block for the groups that name them, under the definition's name. A service list
+    /// nobody names (its service was just removed) reaches no group, not even one that uses every
+    /// list.
+    #[test]
+    fn flt_019_defined_services_block_for_the_groups_that_name_them() {
+        let cfg: telltale_config::Config = telltale_config::Loader::new()
+            .toml_str(
+                "t.toml",
+                r#"
+[[service]]
+id = "homework"
+name = "Homework games"
+rules = ["games.example"]
+
+[[service]]
+id = "tiktok"
+rules = ["tok.example"]
+
+[[service]]
+id = "youtube"
+replace = true
+rules = ["tube.example"]
+
+[[group]]
+name = "default"
+
+[[group]]
+name = "kids"
+networks = ["10.0.1.0/24"]
+blocked_services = ["homework", "tiktok", "youtube"]
+"#,
+            )
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        let mut lists: Vec<(String, String)> = telltale_config::services::expand(&cfg)
+            .list
+            .iter()
+            .map(|l| {
+                let mut rules = String::new();
+                for r in &l.rules {
+                    rules.push_str(r.as_str());
+                    rules.push('\n');
+                }
+                (l.name.to_string(), rules)
+            })
+            .collect();
+        lists.push(("svc-gone".into(), "||gone.example^\n".into()));
+        let lists: Vec<(&str, &str)> = lists
+            .iter()
+            .map(|(n, r)| (n.as_str(), r.as_str()))
+            .collect();
+        let p = Pipeline::new(
+            Settings::default(),
+            Arc::new(Cache::new(CachePolicy::default())),
+            Arc::new(Router::default()),
+            Policy {
+                clients: Arc::new(ClientTable::from_config(&cfg)),
+                ..Policy::open()
+            },
+        );
+        install_lists(&p, &lists);
+        let ask = |peer: &str, name: &str| {
+            let mut out = [0u8; 4096];
+            let meta = RequestMeta {
+                peer: peer.parse().unwrap(),
+                local: None,
+                transport: Transport::Udp,
+                client_id: None,
+            };
+            match Handler(Arc::clone(&p)).handle(&query(name, rtype::A, true), &meta, &mut out) {
+                Response::Ready(len) => out[..len].to_vec(),
+                _ => Vec::new(),
+            }
+        };
+        let blocked =
+            |r: &[u8]| summarize(r).is_ok_and(|s| s.rcode == rcode::NOERROR && s.answers == 1);
+        let says = |r: &[u8], text: &str| r.windows(text.len()).any(|w| w == text.as_bytes());
+        let kid = |name: &str| ask("10.0.1.5:1000", name);
+        for (name, service) in [
+            ("a.games.example", "blocked service Homework games"),
+            ("tok.example", "blocked service TikTok"),
+            ("www.tiktok.com", "blocked service TikTok"),
+            ("tube.example", "blocked service YouTube"),
+        ] {
+            let r = kid(name);
+            assert!(blocked(&r) && says(&r, service), "{name}");
+            assert!(
+                !blocked(&ask("10.0.0.9:1000", name)),
+                "{name}: other groups"
+            );
+        }
+        assert!(!blocked(&kid("youtube.com")), "replaced");
+        assert!(!blocked(&kid("gone.example")));
+        assert!(!blocked(&ask("10.0.0.9:1000", "gone.example")));
     }
 
     /// REQ: FLT-010 (T7.10) — schedules: bedtime blocks everything for its group during the

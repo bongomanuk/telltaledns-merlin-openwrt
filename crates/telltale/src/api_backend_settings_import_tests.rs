@@ -1796,6 +1796,7 @@ fn importable_fields() -> std::collections::BTreeSet<String> {
         "Upstream",
         "UpstreamGroup",
         "FilterList",
+        "ServiceConfig",
         "ScheduleConfig",
         "GroupConfig",
         "ClientConfig",
@@ -1931,6 +1932,14 @@ const NOT_PATH_VALUED: &[&str] = &[
     "FilterList.refresh_secs",
     "FilterList.max_bytes",
     "FilterList.stale_after_days",
+    // REQ: FLT-020 — `https://` addresses only, by validation: never a file or a program.
+    "FilterList.mirrors",
+    // REQ: FLT-019 — a service: names and domains only.
+    "ServiceConfig.id",
+    "ServiceConfig.name",
+    "ServiceConfig.category",
+    "ServiceConfig.rules",
+    "ServiceConfig.replace",
     "ScheduleConfig.name",
     "ScheduleConfig.action",
     "ScheduleConfig.lists",
@@ -2681,6 +2690,78 @@ async fn api_014_import_refuses_a_file_of_what_differs() {
         .await
         .unwrap();
     assert_eq!(out.summary["add"], 1);
+}
+
+/// REQ: FLT-019, API-014 — services travel with the group and the schedule that name them: the
+/// export writes them, a clean node adds all of them in one change (the definitions before what
+/// names them), a second preview calls them unchanged, and a group without its service is refused.
+#[tokio::test]
+async fn flt_019_services_travel_with_what_names_them() {
+    let from = Node::standalone(OWN);
+    from.store(
+        "service",
+        "games",
+        &json!({"id": "games", "name": "School games", "rules": ["a.example"]}),
+    );
+    from.store(
+        "service",
+        "tiktok",
+        &json!({"id": "tiktok", "rules": ["tok.example"], "replace": true}),
+    );
+    from.store(
+        "schedule",
+        "night",
+        &json!({"name": "night", "action": "block_services", "services": ["games"],
+            "window": [{ "days": ["daily"], "start": "21:00", "end": "07:00" }]}),
+    );
+    from.store(
+        "group",
+        "teens",
+        &json!({"name": "teens", "blocked_services": ["games", "tiktok"], "schedules": ["night"]}),
+    );
+    let exported = from.api.settings_export(&[]).unwrap().text;
+    let parsed = crate::settings_file::parse(&exported).unwrap();
+    assert_eq!(parsed.service.len(), 2, "{exported}");
+
+    let to = Node::standalone(OWN);
+    // The preview says what stops being blocked here: the file's definition replaces a built-in's.
+    let preview = to.preview(&exported).await;
+    assert!(
+        preview
+            .warnings
+            .iter()
+            .any(|w| w.contains("no longer blocked") && w.contains("tiktok")),
+        "{:?}",
+        preview.warnings
+    );
+    let done = to.apply(&exported, &[]).await.unwrap();
+    assert!(done.applied, "{done:?}");
+    let mut stored = to.stored("service");
+    stored.sort();
+    assert_eq!(stored, ["games", "tiktok"]);
+    let running = to.src.config.load_full();
+    let games = telltale_config::services::effective(&running, "games").unwrap();
+    assert_eq!(
+        (games.name.as_str(), games.domains.len()),
+        ("School games", 1)
+    );
+    let again = to.preview(&exported).await;
+    assert!(
+        again.entries.iter().all(|e| e.outcome == "unchanged"),
+        "{:#?}",
+        again.entries
+    );
+
+    let other = Node::standalone(OWN);
+    let out = other
+        .import(&exported, &["group"], false, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome(&out, "group", "teens").outcome,
+        "refused",
+        "{out:?}"
+    );
 }
 
 // REQ: API-018 (ADR-324) — the same node, reading a CSV of devices.

@@ -273,6 +273,7 @@ fn harness(settings: Settings) -> Harness {
                 ],
                 default_role: None,
                 require_verified_email: false,
+                use_proxy: false,
             }],
             mcp: Some(McpOAuth {
                 provider: "fake".into(),
@@ -1809,6 +1810,7 @@ fn fake_provider() -> ProviderSettings {
         roles: vec![],
         default_role: Some(Role::Viewer),
         require_verified_email: false,
+        use_proxy: false,
     }
 }
 

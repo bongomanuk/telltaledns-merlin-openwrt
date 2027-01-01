@@ -1,0 +1,32 @@
+# TelltaleDNS built-in list mirrors (REQ: FLT-020, ADR-337).
+#
+# Data, not code: compiled into the binary. A family lists the addresses one author publishes the same
+# files at. A list whose `url` begins with one of them (and ends in a file path) is fetched from the
+# others when `url` fails; `[filter] known_mirrors = false` turns that off. Only addresses the list's
+# author names go here, over https, on the author's own accounts: never a third party's server.
+#
+# `primary`: the author's own address and its other spellings (the first is the one fetched as a
+# fallback). `mirrors`: the author's mirrors, in the order they are tried. Each entry is a prefix; the
+# rest of the path is the same at every one of them.
+
+[[family]]
+name = "hagezi"
+primary = [
+  "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/",
+  "https://raw.githubusercontent.com/hagezi/dns-blocklists/refs/heads/main/",
+  "https://github.com/hagezi/dns-blocklists/raw/main/",
+  "https://github.com/hagezi/dns-blocklists/raw/refs/heads/main/",
+  "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/",
+  "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@main/",
+  "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists/",
+  "https://fastly.jsdelivr.net/gh/hagezi/dns-blocklists@latest/",
+  "https://fastly.jsdelivr.net/gh/hagezi/dns-blocklists@main/",
+  "https://fastly.jsdelivr.net/gh/hagezi/dns-blocklists/",
+  "https://gcore.jsdelivr.net/gh/hagezi/dns-blocklists@latest/",
+  "https://gcore.jsdelivr.net/gh/hagezi/dns-blocklists@main/",
+  "https://gcore.jsdelivr.net/gh/hagezi/dns-blocklists/",
+]
+mirrors = [
+  "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/",
+  "https://codeberg.org/hagezi/mirror2/raw/branch/main/dns-blocklists/",
+]

@@ -1305,6 +1305,7 @@ fn flt_004_disabled_lists_are_left_out_of_the_list_metrics() {
         refresh: Duration::from_hours(24),
         max_bytes: 1 << 20,
         enabled: true,
+        addresses: telltale_filter::fetch::ListAddresses::default(),
     });
     let _ = fetcher.due(&specs, 1_000_000);
     let src = sources();
@@ -1347,6 +1348,73 @@ fn flt_004_disabled_lists_are_left_out_of_the_list_metrics() {
     // Enabled again: the state the fetcher kept is back, unchanged.
     src.config.store(Arc::new(on));
     assert_eq!(list_lines(&src, "broken"), before);
+}
+
+// REQ: FLT-020, OBS-010 — a list with mirrors says whether its copy came from a mirror and
+// whether that was another address than its `url`; a list with none has neither series.
+#[test]
+fn flt_020_metrics_say_primary_or_mirror() {
+    use telltale_filter::fetch::{Client, FetchSettings, ListSpec, Store, SystemResolver};
+    let on = telltale_config::Loader::new()
+        .toml_str(
+            "t.toml",
+            "[[list]]\nname = \"configured\"\n\
+             url = \"https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/pro.txt\"\n\
+             [[list]]\nname = \"fellback\"\nurl = \"https://example.com/l.txt\"\n\
+             mirrors = [\"https://mirror.example/l.txt\"]\n\
+             [[list]]\nname = \"plain\"\nurl = \"https://example.com/plain.txt\"\n",
+        )
+        .env(Vec::<(String, String)>::new())
+        .load()
+        .unwrap()
+        .config;
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let specs = ListSpec::from_config(&on);
+    for spec in &specs {
+        store.save_source(&spec.name, b"a.example\n").unwrap();
+        let telltale_filter::fetch::ListSource::Url(url) = spec.source.clone() else {
+            panic!("a URL list");
+        };
+        let meta = ListMeta {
+            source: url,
+            served_by: (spec.name == "fellback").then(|| "https://mirror.example/l.txt".into()),
+            content_hash: Some("h".into()),
+            bytes: 10,
+            lines: 1,
+            last_attempt: Some(1_000),
+            last_success: Some(1_000),
+            ..ListMeta::default()
+        };
+        store.save_meta(&spec.name, &meta).unwrap();
+    }
+    let fetcher = Arc::new(Fetcher::new(
+        store,
+        Client::new(Arc::new(SystemResolver), &[]).unwrap(),
+        FetchSettings::from_config(&on),
+    ));
+    let _ = fetcher.due(&specs, 1_000_000);
+    let src = sources();
+    src.lists
+        .store(Some(Arc::new(ListsShared::detached(fetcher))));
+    src.config.store(Arc::new(on));
+    let out = render(&src);
+    let lines: Vec<&str> = out
+        .lines()
+        .filter(|l| {
+            l.starts_with("telltale_list_mirror_in_use{")
+                || l.starts_with("telltale_list_fallback_in_use{")
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "telltale_list_mirror_in_use{list=\"configured\"} 1",
+            "telltale_list_mirror_in_use{list=\"fellback\"} 1",
+            "telltale_list_fallback_in_use{list=\"configured\"} 0",
+            "telltale_list_fallback_in_use{list=\"fellback\"} 1",
+        ]
+    );
 }
 
 // REQ: FLT-004 — what a list that has never loaded exports: a failure count and no last-success

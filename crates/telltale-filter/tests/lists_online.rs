@@ -7,8 +7,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use telltale_config::ListKind;
 use telltale_filter::fetch::{
-    Client, FetchSettings, Fetcher, ListSource, ListSpec, Outcome, Store, SystemResolver,
+    Client, Conditional, FetchSettings, Fetcher, ListSource, ListSpec, MirrorTable, Origin,
+    Outcome, Response, Store, SystemResolver, check_built_in_copy,
 };
 use telltale_filter::parse::{ListOptions, parse_list};
 
@@ -64,6 +66,7 @@ async fn flt_001_real_lists_parse_cleanly() {
             refresh: Duration::from_hours(24),
             max_bytes: 256 << 20,
             enabled: true,
+            addresses: telltale_filter::fetch::ListAddresses::default(),
         })
         .collect();
     let mut failures = Vec::new();
@@ -96,5 +99,67 @@ async fn flt_001_real_lists_parse_cleanly() {
             ));
         }
     }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// REQ: FLT-020 — the suggested `HaGeZi` lists are on the author's own address, with the author's
+/// mirrors to fall back on. No network.
+#[test]
+fn flt_020_suggested_lists_are_on_the_primary_address() {
+    let presets = include_str!("../../../presets/lists.toml");
+    let urls: Vec<&str> = presets
+        .lines()
+        .filter_map(|l| l.strip_prefix("url = \"")?.strip_suffix('"'))
+        .filter(|u| u.contains("hagezi"))
+        .collect();
+    assert!(!urls.is_empty(), "no HaGeZi list is suggested");
+    for url in urls {
+        let a = MirrorTable::built_in().addresses(url, ListKind::Block, None, true);
+        assert!(
+            url.starts_with("https://raw.githubusercontent.com/hagezi/dns-blocklists/main/"),
+            "{url}"
+        );
+        assert_eq!(a.url_origin, Origin::Primary, "{url}");
+        assert_eq!(a.fallbacks.len(), 2, "{url}");
+        assert!(
+            a.fallbacks.iter().all(|f| f.origin == Origin::Mirror),
+            "{url}"
+        );
+    }
+}
+
+/// REQ: FLT-020 — the built-in mirrors answer, with copies the fetcher would take from them, for
+/// the lists TelltaleDNS suggests. A failure means `presets/list-mirrors.toml` needs a change.
+/// (The author's primary address is only reported: that one failing is what mirrors are for.)
+#[tokio::test]
+#[ignore = "network: downloads published lists"]
+async fn flt_020_built_in_mirrors_answer() {
+    let client = Client::new(Arc::new(SystemResolver), &[]).unwrap();
+    let presets = include_str!("../../../presets/lists.toml");
+    let urls: Vec<&str> = presets
+        .lines()
+        .filter_map(|l| l.strip_prefix("url = \"")?.strip_suffix('"'))
+        .collect();
+    let mut checked = 0;
+    let mut failures = Vec::new();
+    for url in urls {
+        let others = MirrorTable::built_in().addresses(url, ListKind::Block, None, true);
+        for f in others.fallbacks {
+            let got = client.get(&f.url, &Conditional::default(), 256 << 20).await;
+            let verdict = match got {
+                Ok(Response::Body { data, .. }) => check_built_in_copy(&data, 50),
+                Ok(Response::NotModified) => Err("304".to_owned()),
+                Err(e) => Err(e.message),
+            };
+            println!("{}: {verdict:?}", f.url);
+            if f.origin == Origin::Mirror {
+                checked += 1;
+                if let Err(e) = verdict {
+                    failures.push(format!("{}: {e}", f.url));
+                }
+            }
+        }
+    }
+    assert!(checked > 0, "no suggested list has a built-in mirror");
     assert!(failures.is_empty(), "{failures:?}");
 }

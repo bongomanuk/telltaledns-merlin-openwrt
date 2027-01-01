@@ -475,6 +475,10 @@ fn carrier_row(kind: &str, carrier: &str) -> serde_json::Value {
         ("list", "url") => {
             json!({"name": "c", "url": format!("https://u:{PROBE}@lists.example/a.txt?t={PROBE}#{PROBE}")})
         }
+        ("list", "mirrors") => {
+            json!({"name": "c", "url": "https://lists.example/a.txt",
+                "mirrors": [format!("https://u:{PROBE}@m.example/a.txt?t={PROBE}")]})
+        }
         // A new field of an upstream or a list that holds a credential: the export has to take it out
         // (`strip_upstream`, `strip_list`) and a probe for it belongs here, or this fails.
         (kind, other) => panic!(

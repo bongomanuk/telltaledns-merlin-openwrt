@@ -5,7 +5,7 @@
 // decides nothing: the server reads a file again, in full, when it is imported.
 
 /** The kinds a settings file holds, in the order an import applies them (the API's names). */
-export const KINDS = ['upstream', 'upstream_group', 'list', 'schedule', 'group', 'client', 'record', 'forward', 'rule', 'anomaly_mute'] as const;
+export const KINDS = ['upstream', 'upstream_group', 'list', 'service', 'schedule', 'group', 'client', 'record', 'forward', 'rule', 'anomaly_mute'] as const;
 
 /** What the export and the import read when no kind is named: all but the mutes, which are about particular devices. */
 export const byDefault = (k: string): boolean => k !== 'anomaly_mute';

@@ -94,7 +94,7 @@ The project turns on clippy's pedantic lints, and CI fails on any warning. A few
   [Size and performance budgets](https://paimonsoror.github.io/telltaledns/dev-budgets.html#speed).
 - **No `unwrap()` or `expect()` on runtime paths.** Clippy denies them; tests may use them.
 - **A new runtime dependency** needs a one-line justification in the pull request, and it must not
-  push the container image past 17.00 MiB.
+  push the container image past 17.50 MiB.
 - **Generated files are never edited by hand**: the OpenAPI document, the UI's API types, the
   configuration schema, and the requirements trace. Change the source and regenerate;
   [the gates page](https://paimonsoror.github.io/telltaledns/dev-gates.html#generated) lists the
@@ -216,6 +216,14 @@ The web UI's languages are data files: `ui/src/locales/<tag>.json` holds pairs o
 translation, and `npm run check:i18n` (in `ui/`, and in CI) checks that every translation keeps the
 placeholders, tags, web addresses, and numbers of its English. The Languages section of
 [`ui/README.md`](ui/README.md) explains the format and the tools.
+
+- **The in-app help** (the tooltip and panel of each "?" button) is translated in
+  `docs/help/<tag>.json`, beside the English `docs/help/topics.json`: each field is a pair, English
+  then translation, and you can edit it on GitHub without any tools. The same words for page and
+  button names as in your language's pack, addresses, names, numbers and settings kept as written,
+  `""` where unsure (English is shown). A help pull request changes only that file; a partial one is
+  welcome. The guide is
+  [Translate the in-app help](https://paimonsoror.github.io/telltaledns/dev-languages.html#help).
 
 - **A new language** has an entry in `ui/src/locales/manifest.json`, with its owners: the GitHub
   accounts of the people who answer for its content, and `offered: false`. The translator adds the

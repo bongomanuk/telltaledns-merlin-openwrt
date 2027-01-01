@@ -97,7 +97,7 @@ function newKey(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export type EntryPath = 'upstreams' | 'upstream-groups' | 'lists' | 'groups' | 'alerts/destinations' | 'alerts/rules' | 'alerts/settings' | 'schedules' | 'anomaly-mutes' | 'ratelimit' | 'exclusions' | 'simulate-settings' | 'reverse-dns' | 'cluster/rollout-settings' | 'routers' | 'listen-interfaces' | 'outbound-proxy' | 'kubernetes/map' | 'dnssec' | 'special' | 'slo-settings' | 'upstream-check' | 'local-settings' | 'identify-settings' | 'zones' | 'access' | 'agents-settings' | 'updates-settings' | 'probe-settings' | 'drill-settings' | 'clients-settings' | 'filter-settings' | 'kubernetes-settings' | 'anomaly-settings' | 'telemetry/sinks';
+export type EntryPath = 'upstreams' | 'upstream-groups' | 'lists' | 'groups' | 'alerts/destinations' | 'alerts/rules' | 'alerts/settings' | 'schedules' | 'anomaly-mutes' | 'ratelimit' | 'exclusions' | 'simulate-settings' | 'reverse-dns' | 'cluster/rollout-settings' | 'routers' | 'listen-interfaces' | 'outbound-proxy' | 'kubernetes/map' | 'dnssec' | 'special' | 'slo-settings' | 'upstream-check' | 'local-settings' | 'identify-settings' | 'zones' | 'access' | 'agents-settings' | 'updates-settings' | 'probe-settings' | 'drill-settings' | 'clients-settings' | 'filter-settings' | 'kubernetes-settings' | 'anomaly-settings' | 'telemetry/sinks' | 'services';
 
 function encodeEntryName(path: EntryPath, name: string): string {
   // REQ: FLT-017 — kubernetes/map keys keep their slashes (`namespace/kind/name`).
@@ -529,8 +529,11 @@ export const api = {
     if (version === undefined) throw new ApiError({ status: 0, code: 'unavailable', detail: t('cannot reach the server') });
     return Number(version);
   },
-  deleteEntry: (path: EntryPath, name: string) =>
-    call<S['ConfigChange']>('DELETE', `/${path}/${encodeEntryName(path, name)}`, { headers: { 'idempotency-key': newKey() } }),
+  deleteEntry: (path: EntryPath, name: string, dryRun = false) =>
+    call<S['ConfigChange']>('DELETE', `/${path}/${encodeEntryName(path, name)}`, {
+      query: { dryRun: dryRun || undefined },
+      headers: dryRun ? {} : { 'idempotency-key': newKey() },
+    }),
   deleteRule: (id: string) =>
     call<S['ConfigChange']>('DELETE', `/rules/${encodeURIComponent(id)}`, { headers: { 'idempotency-key': newKey() } }),
   deleteClient: (name: string) =>

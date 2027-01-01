@@ -24,6 +24,7 @@
     <li><a href="#check">Check it</a></li>
     <li><a href="#try">Try it</a></li>
     <li><a href="#send">Send it</a></li>
+    <li><a href="#help">Translate the in-app help</a></li>
     <li><a href="#alive">Keep it alive</a></li>
     <li><a href="#safety">Safety</a></li>
     <li><a href="#trouble">Troubleshooting</a></li>
@@ -34,7 +35,7 @@
 <section id="what">
   <h2>What a language pack is</h2>
   <p>The web UI is written in English, and English never waits for a translation. A language pack is a plain data file, <code>&lt;tag&gt;.json</code>, with your translation of the UI's texts. A text you have not translated, or one the check cannot accept, shows in English.</p>
-  <p><b>Some English is plain on purpose, so leave it.</b> The in-app help, which is the tooltip and the panel of each <b class="ui">?</b> button, and what the server says (error details and alert text) are not in a pack: they stay in English on a translated page, the help marked as English text, and the card's count of translated texts leaves them out. So do the test pack's own banner, confirmation and buttons, and names and values.</p>
+  <p><b>Some English is plain on purpose, so leave it.</b> The in-app help, which is the tooltip and the panel of each <b class="ui">?</b> button, is not in a pack: it has a file of its own (see <a href="#help">Translate the in-app help</a>), and what that file does not translate shows in English, marked as English text. What the server says (error details and alert text) stays in English on a translated page. The card's count of translated texts leaves both out. So do the test pack's own banner, confirmation and buttons, and names and values, which stay in English.</p>
   <p>Inside, each part of the UI is a list of pairs: the English first, your translation second. A part (a <i>context</i>) is named after the page or component that shows it, such as <code>cache</code>.</p>
 <pre><code>{
   "cache": [
@@ -44,7 +45,7 @@
   ]
 }</code></pre>
   <p class="muted">An excerpt of the made-up test language this page uses for every example. Its tag is <code>qaa</code>, one that the language-code standards reserve for private use, so the card refuses it as a language. Your pack uses your language's real tag. The English texts in the examples are the test fixture's, not the UI's.</p>
-  <p>A pack is data and is never run. A translation is shown only while it agrees with the English it replaces: the same placeholders, tags, web addresses and numbers. If not, the English shows.</p>
+  <p>A pack is data and is never run. A translation is shown only while it agrees with the English it replaces: the same placeholders, tags, web addresses, domain names, IP addresses and numbers, at most three times as long (or 60 characters longer). If not, the English shows.</p>
   <p>The words used here:</p>
   <ul>
     <li><b>Tag</b> (a language tag): the short code for a language, such as <code>de</code> or <code>pt-BR</code>.</li>
@@ -195,7 +196,8 @@ i18n: 2 failure(s)</code></pre>
       <tr><td><q>Keep … exactly as it is: it is replaced by a value.</q><br><q>… isn't in the English: a translation keeps the placeholders the English has, and no others.</q></td><td><code>placeholders: missing</code><br><code>placeholders: added at N</code></td><td>Write each placeholder back exactly, braces included, and remove any that is not in the English.</td></tr>
       <tr><td><q>Keep the tag … exactly as in the English.</q><br><q>The tag … isn't in the English.</q></td><td><code>tags: missing</code><br><code>tags: added at N</code></td><td>Keep each markup tag, such as <code>&lt;b&gt;</code> and <code>&lt;/b&gt;</code>, around the same words.</td></tr>
       <tr><td><q>Keep the web address exactly as in the English: …</q><br><q>This web address isn't in the English: …</q><br><q>The translation has more web addresses than the English.</q></td><td><code>urls: missing</code><br><code>urls: added at N</code><br><code>urls: added: the English has N</code></td><td>Copy the address from the English, character for character.</td></tr>
-      <tr><td><q>Keep … as written.</q><br><q>Remove …: a translation adds no address, port, path or setting.</q></td><td><code>structural: missing</code><br><code>structural: added at N</code></td><td>Keep what the English has, and add nothing that looks like an address, port, path or setting. A time such as 24:00 counts as one.</td></tr>
+      <tr><td><q>Keep … as written.</q><br><q>Remove …: a translation adds no address, port, path or setting.</q></td><td><code>structural: missing</code><br><code>structural: added at N</code><br><code>name: …</code>, <code>ipv6: …</code> (a domain name, an IPv6 address)</td><td>Keep what the English has, and add nothing that looks like an address, port, path or setting. A time such as 24:00 counts as one.</td></tr>
+      <tr><td><q>It breaks the rule "angle" of the check.</q><br><q>It breaks the rule "length" of the check.</q></td><td><code>angle: added</code><br><code>angle: missing</code><br><code>length: longer than the N this English allows</code></td><td>Keep the number of <code>&lt;</code> of the English. Shorten a translation that is more than three times as long as the English and more than 60 characters longer.</td></tr>
       <tr><td><q>Keep the number ….</q></td><td><code>digits: missing</code></td><td>Write the number in digits. A language that needs words can ask a maintainer for an exemption.</td></tr>
       <tr><td><q>Keep … untranslated: it is a value people type.</q></td><td><code>verbatim: missing</code></td><td>Keep the word the notes file lists as "keep as written".</td></tr>
       <tr><td><q>Keep … as written: it is code.</q><br><q>… isn't in the English: a translation adds no code.</q></td><td><code>code: missing</code><br><code>code: added at N</code></td><td>Keep text in backticks, and add none.</td></tr>
@@ -282,10 +284,44 @@ i18n: 2 failure(s)</code></pre>
   <h3>How a language is offered, and taken off</h3>
   <ul>
     <li><b>A new language starts with <code>"offered": false</code></b>. A maintainer sets it to <code>true</code> at release time. Only then does the web UI use it for people whose browser asks for it, and list it in <b class="ui">Settings → Account → Language</b> and on the sign-in page. The tag names the browsers it answers: a catalog named with a region (<code>fr-FR</code>) answers requests for that tag, one named by the language alone (<code>fr</code>) answers every request of that language and script, so name it for one region only on purpose. A maintainer then pastes the new line of the README's languages list: <code>node scripts/i18n.mjs report --readme-line</code> prints it and <code>npm run check:i18n</code> fails when it differs.</li>
-    <li><b>The percentage</b> beside a language is the share of the web UI's texts its pack covers at this build, rounded down: 88.9% shows as 88% and 99.9% as 99%, never 100% until every text is translated. The report prints the same figure in each language's <code>coverage</code> line. It counts the texts of the layer; the in-app help and the server's own messages stay in English and are not in it. A text added in English lowers every language until it is translated.</li>
+    <li><b>The percentage</b> beside a language is the share of the web UI's texts its pack covers at this build, rounded down: 88.9% shows as 88% and 99.9% as 99%, never 100% until every text is translated. The report prints the same figure in each language's <code>coverage</code> line. It counts the texts of the layer; the in-app help, which has files of its own, and the server's own messages are not in it. A text added in English lowers every language until it is translated.</li>
     <li><b>The 80% rule</b> (ADR-189): if a language covers under 80% of the previous release's text at two releases in a row, it stops being offered until it catches up. It stays reachable with <code>?lang=</code>. The report names any offered language under 80% (<code>offered languages under 80 %</code>), and a test holds a release to it; no release step applies the two-release rule yet.</li>
     <li><b>Right to left</b> is not offered before the layout is ready: the check fails <code>offered: true</code> for such a language.</li>
   </ul>
+</section>
+
+<section id="help">
+  <h2>Translate the in-app help</h2>
+  <p>The tooltip and the panel of each <b class="ui">?</b> button are translated in a file of their own, <code>docs/help/&lt;tag&gt;.json</code>, beside the English <code>docs/help/topics.json</code>. You can edit it on GitHub: open the file, choose the pencil, and propose your changes. No tools and no build are needed. The language must be in the manifest first (see <a href="#send">Send it</a>).</p>
+<pre><code>{
+  "$comment": "Write French in the second place of each pair. …",
+  "query-log": {
+    "title": ["See every question your devices ask", ""],
+    "term": ["Query log", ""],
+    "summary": ["A searchable history of each lookup: …", ""]
+  }
+}</code></pre>
+  <p>Each topic has up to six fields (<code>title</code>, <code>term</code>, <code>summary</code>, <code>when</code>, <code>example</code>, <code>caution</code>), and each field is a pair: the English, then your translation.</p>
+  <ul>
+    <li><b>Write in the second place.</b> Leave <code>""</code> where you are unsure: the English is shown. A partial file is welcome, and one topic is a fine pull request.</li>
+    <li><b>Use your pack's words</b> for page and button names, and translate the meaning, not word for word. In <code>term</code> you may keep the English DNS term beside yours, such as <q>… (serve-stale)</q>, so a reader can search the documentation for it.</li>
+    <li><b>Keep as written:</b> web addresses, domain names, IP addresses and ports, numbers and times (<code>07:00</code> stays <code>07:00</code>), <code>[sections]</code>, <code>setting_names</code> and <code>`commands`</code>.</li>
+    <li><b>A quotation mark</b> inside a text is written <code>\"</code>.</li>
+  </ul>
+  <h3>What a red check means</h3>
+  <p>The check names the file, the topic and the field (and, for a file it cannot read, the line and column). What it says after them:</p>
+  <ul>
+    <li><code>not acceptable JSON</code>: a missing or extra comma or quotation mark at that line, or a key written twice.</li>
+    <li><code>structural</code>, <code>urls</code>, <code>digits</code>, <code>code</code>, <code>placeholders</code>, <code>tags</code>: something to keep as written is missing, changed or added.</li>
+    <li><code>name</code> or <code>ipv6</code>: a domain name or an IPv6 address differs from the English. A full stop between two words in Latin letters reads as a domain name, <code>。</code> included: when a sentence ends in a Latin word and the next starts with one, put a space after the <code>。</code> (<code>DoH。 AdGuard</code>, not <code>DoH。AdGuard</code>). Write an abbreviation with its space, as in <code>p. ex.</code>.</li>
+    <li><code>digits: missing</code> for a number the English writes with a comma, such as <code>1,400</code>: keep a separator (<code>1 400</code> or <code>1,400</code>), not <code>1400</code>.</li>
+    <li><code>structural</code> for a domain followed by a full-width colon and a number (<code>ntp.org：2.2</code>): put a space after the <code>：</code>.</li>
+    <li><code>angle</code>: the number of <code>&lt;</code> differs from the English.</li>
+    <li><code>length</code>: the translation is more than three times as long as the English, and more than 60 characters longer.</li>
+    <li><code>mixed-script</code> or <code>code-point</code>: a look-alike letter of another alphabet, or an invisible or direction character.</li>
+  </ul>
+  <p>Missing, outdated (the English changed since) and left-over fields are reported and never fail: the English is shown. <code>node scripts/i18n.mjs sync-help &lt;tag&gt;</code> (in <code>ui/</code>) adds new fields and, for a field whose English changed, writes the new English with an empty translation and keeps your old pair as a third item, <code>{"oldEnglish": …, "oldTranslation": …}</code>, so you can edit it instead of typing it again. A maintainer keeps translations through an edit of the English that does not change the meaning with <code>carry-help &lt;topic&gt; &lt;field&gt;</code>.</p>
+  <p>A pull request for the help changes only <code>docs/help/&lt;tag&gt;.json</code>, and the language's owner reviews it. After it merges, the translation is in the next <code>edge</code> build and the next release.</p>
 </section>
 
 <section id="alive">

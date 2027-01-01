@@ -12,7 +12,7 @@ npm ci
 npm run dev        # http://localhost:5173, proxies /api to a server on 127.0.0.1:8053 (TELLTALE_API=...)
 npm run check      # svelte-check (types, a11y)
 npm run check:i18n # messages, contexts, locale files and the text ratchets (ADR-189)
-npm run build      # dist/ + .gz files; fails over the budgets: the UI with English 440 KiB
+npm run build      # dist/ + .gz files; fails over the budgets: the UI with English 448 KiB
                    # gzipped (everything outside assets/locales/), each language 80, all of them 400
 npm run types      # regenerate src/lib/api-types.ts from ../docs/api/openapi.json (CI checks it's current)
 ```
@@ -72,9 +72,21 @@ unchanged. Every other language is a data file fetched before the page is drawn;
 shown only if it agrees with the English it replaces, otherwise English is. Three languages are
 offered (`fr-FR`, `ru-RU` and `zh-Hans`, the entries of `src/locales/manifest.json` with
 `offered: true`); `?lang=en-XA` shows the pseudo-locale (accented, longer English) for one page load.
-The in-app help (the tooltip and panel of each "?" button) and the words the server composes (error
-details, alert text) are outside the layer: they stay in English, a pack's count of translated texts
-leaves them out, and the help is marked `lang="en"` on a page in another language.
+The words the server composes (error details, alert text) are outside the layer and stay in English.
+The in-app help is outside it too and has files of its own (below); a pack's count of translated texts
+leaves both out.
+
+**The in-app help** (`docs/help/topics.json`, the tooltip and panel of each "?" button) is translated
+in `docs/help/<tag>.json` (API-012, ADR-333): topic id, then field, then `["English", "translation"]`,
+in the order of `topics.json`. The check (`npm run check:i18n`) holds each non-empty translation to
+the same agreement rule as the packs, with the glossary; it reports missing, outdated
+and left-over fields and never fails on them. `node scripts/i18n.mjs sync-help <tag>` adds new fields
+and keeps an outdated translation as a third item beside the new English; `carry-help <topic> <field>`
+(maintainers) keeps translations through an edit of the English that doesn't change its meaning.
+`prebuild` writes each language's file to `assets/locales/help-<tag>-<sha8>.json` (at most 40 KiB
+gzipped, 200 KiB for all; `scripts/help-budgets.mjs`), which the page fetches when its first "?" is
+drawn (`src/lib/help-text.svelte.ts`); a field without a current translation shows the English, marked
+`lang="en"`. The completion figure does not count the help.
 
 **The language setting** (`src/lib/components/LanguageSetting.svelte`, logic in
 `src/lib/i18n/setting.ts`, API-012) is a card under Settings → Account (both detail views) and a
@@ -241,13 +253,12 @@ two rules for a catalog the build shipped, and does for any other.
    of its English, every structural token (a URL, a path, `[x]`, `=`, `_`, `$`, `|`, a host and port,
    an IP address, a glossary term), every number, and every word `src/locales/verbatim.json` lists
    for it; it adds no address, port, path or setting (also written with fullwidth or ideographic
-   punctuation, `８．８．８．８`); and it has no direction overrides, invisible characters, lone
-   surrogates or words that mix scripts. The added-token lines of the report name no address.
-   An address written in the language's own script shows only as an added-token line (`例子.公司`,
-   for its `.` between two letters of that script; after a bare `https://` it fails), and with an
-   ideographic full stop (`例子。公司`) not at all. Digits of another script (`٨٫٨٫٨٫٨`) and an
-   address with spaces in it (`8 . 8 . 8 . 8`) are not seen either: the language's owner reads the
-   text for these.
+   punctuation, `８．８．８．８`); it has the same domain names and IPv6 addresses as its English and
+   the same number of `<`, and is at most three times as long (or 60 characters longer); and it has no
+   direction overrides, invisible characters, lone surrogates or words that mix scripts. An address
+   written with an ideographic full stop in the language's own script (`例子。公司`), digits of another
+   script (`٨٫٨٫٨٫٨`) and an address with spaces in it (`8 . 8 . 8 . 8`) are not seen: the language's
+   owner reads the text for these.
 3. The job summary's **sensitive** lines (messages `src/locales/notes.json` marks sensitive: the
    pull request carries a back-translation of each) and **swap** lines (a new translation equal to
    another message's old one) are explained.

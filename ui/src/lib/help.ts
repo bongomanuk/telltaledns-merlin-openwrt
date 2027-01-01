@@ -25,6 +25,9 @@ export interface Topic {
 
 const topics = new Map<string, Topic>((rawTopics as Topic[]).map((t) => [t.id, t]));
 
+/** The topic of an id the bundle has. */
+export const knownTopic = (id: string): Topic | undefined => topics.get(id);
+
 /** The topic, or a stand-in that says it's missing (the CI check keeps this from shipping). */
 export function topic(id: string): Topic {
   return (

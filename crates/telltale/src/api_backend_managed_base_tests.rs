@@ -819,6 +819,15 @@ fn every_kind() -> Vec<Case> {
             in_effect: |c| has(&c.schedule, |x| x.name.as_str(), "bedtime"),
         },
         Case {
+            what: "service",
+            write: Write::Managed(
+                ManagedKind::Service,
+                "homework",
+                json!({ "name": "Homework", "rules": ["example.com"] }),
+            ),
+            in_effect: |c| has(&c.service, |x| x.id.as_str(), "homework"),
+        },
+        Case {
             what: "anomaly mute",
             write: Write::Managed(
                 ManagedKind::AnomalyMute,
@@ -3585,6 +3594,39 @@ async fn clu_010_a_write_that_sets_max_backoff_secs_warns_while_a_member_runs_an
         c.warnings
     );
     assert_eq!(n.version(), before, "nothing was stored");
+}
+
+/// REQ: FLT-019, CLU-010 — the dry run of a service definition names the members on an earlier
+/// version, which would refuse the shared `service` key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flt_019_a_service_write_warns_while_a_member_runs_an_earlier_version() {
+    let (n, member) = Node::first_primary_with_member_on(config(WITH_BACKUP), "0.1.0");
+    member.seen().await;
+    let c = n
+        .api
+        .write_managed(ManagedWrite {
+            kind: ManagedKind::Service,
+            name: "games".to_owned(),
+            body: Some(json!({ "rules": ["a.example"] })),
+            dry_run: true,
+            expect: None,
+            by: "tests".to_owned(),
+            simulate: None,
+            by_admin: true,
+        })
+        .await
+        .unwrap();
+    let said: Vec<&String> = c
+        .warnings
+        .iter()
+        .filter(|w| w.starts_with("`service` isn't known to"))
+        .collect();
+    assert_eq!(said.len(), 1, "{:?}", c.warnings);
+    assert!(
+        said[0].contains(&member.node_id) && said[0].contains("(version 0.1.0)"),
+        "{}",
+        said[0]
+    );
 }
 
 /// A config file with one alert destination, `hook`, for the rules the tests below write.
@@ -6394,4 +6436,282 @@ async fn clu_006_promoted_primary_keeps_its_node_only_proxy() {
         published["outbound"],
         json!({ "proxy": "http://inherited.example:3128" })
     );
+}
+
+// ---- FLT-019 (ADR-331): services of one's own
+
+/// A service's definition in the configuration in effect.
+fn service(n: &Node, id: &str) -> Option<telltale_config::ServiceConfig> {
+    n.running()
+        .service
+        .iter()
+        .find(|s| s.id.as_str() == id)
+        .cloned()
+}
+
+/// Whether a change warns that names stop being blocked (the node's other warnings aside).
+fn says_unblocked(warnings: &[String]) -> bool {
+    warnings.iter().any(|w| w.contains("no longer blocked"))
+}
+
+/// REQ: FLT-019, AGT-002 — a write keeps the display name (the entry's key is its ID), a change
+/// says what stops being blocked, and a built-in's ID keeps the built-in's domains unless told to
+/// replace them.
+#[tokio::test]
+async fn flt_019_a_write_keeps_the_name_and_says_what_stops_being_blocked() {
+    let n = Node::standalone(config(OWN));
+    let body = json!({ "name": "School games", "rules": ["a.example", "b.example"] });
+    let out = n
+        .write(ManagedKind::Service, "games", Some(body))
+        .await
+        .unwrap();
+    assert_eq!(out.after.as_ref().unwrap()["name"], "School games");
+    assert_eq!(out.after.as_ref().unwrap()["id"], "games");
+    assert!(out.impact.contains("a.example"), "{}", out.impact);
+    assert!(!says_unblocked(&out.warnings), "{:?}", out.warnings);
+    assert_eq!(
+        service(&n, "games").unwrap().name.unwrap().as_str(),
+        "School games"
+    );
+    assert_eq!(n.stored(crate::managed::SERVICE), ["games"]);
+
+    let out = n
+        .write(
+            ManagedKind::Service,
+            "games",
+            Some(json!({ "rules": ["a.example"] })),
+        )
+        .await
+        .unwrap();
+    assert!(
+        out.warnings.iter().any(|w| w.contains("b.example")),
+        "{:?}",
+        out.warnings
+    );
+
+    // A built-in: added to, then replaced.
+    let out = n
+        .write(
+            ManagedKind::Service,
+            "tiktok",
+            Some(json!({ "rules": ["tok.example"] })),
+        )
+        .await
+        .unwrap();
+    assert!(!says_unblocked(&out.warnings), "{:?}", out.warnings);
+    let out = n
+        .write(
+            ManagedKind::Service,
+            "tiktok",
+            Some(json!({ "rules": ["tok.example"], "replace": true })),
+        )
+        .await
+        .unwrap();
+    assert!(
+        out.warnings.iter().any(|w| w.contains("tiktok.com")),
+        "{:?}",
+        out.warnings
+    );
+    assert!(
+        out.warnings.iter().any(|w| w.contains("later updates")),
+        "{:?}",
+        out.warnings
+    );
+
+    // Another `id` in the body, and a rule that is no domain, are refused and nothing changes.
+    let before = n.version();
+    for body in [
+        json!({ "id": "other", "rules": ["a.example"] }),
+        json!({ "rules": ["@@||a.example^"] }),
+        json!({ "rules": [] }),
+    ] {
+        assert!(
+            n.write(ManagedKind::Service, "games", Some(body.clone()))
+                .await
+                .is_err(),
+            "{body}"
+        );
+    }
+    assert_eq!(n.version(), before);
+}
+
+/// REQ: FLT-019 — a service of one's own that a group or schedule names can't be removed, and
+/// the refusal names them; a built-in's definition can, and the built-in is what's left.
+#[tokio::test]
+async fn flt_019_a_named_service_is_not_removed() {
+    let n = Node::standalone(config(OWN));
+    for (id, body) in [
+        ("games", json!({ "rules": ["a.example"] })),
+        ("tiktok", json!({ "rules": ["tok.example"] })),
+    ] {
+        n.write(ManagedKind::Service, id, Some(body)).await.unwrap();
+    }
+    n.write(
+        ManagedKind::Group,
+        "kids",
+        Some(json!({ "blocked_services": ["games", "tiktok"] })),
+    )
+    .await
+    .unwrap();
+    n.write(
+        ManagedKind::Schedule,
+        "night",
+        Some(json!({ "action": "block_services", "services": ["games"],
+            "window": [{ "days": ["daily"], "start": "21:00", "end": "07:00" }] })),
+    )
+    .await
+    .unwrap();
+    let refused = n
+        .write(ManagedKind::Service, "games", None)
+        .await
+        .unwrap_err();
+    assert!(
+        refused.detail.contains("group `kids`") && refused.detail.contains("schedule `night`"),
+        "{}",
+        refused.detail
+    );
+    assert!(service(&n, "games").is_some());
+
+    let out = n.write(ManagedKind::Service, "tiktok", None).await.unwrap();
+    assert!(out.after.is_none());
+    assert!(
+        out.warnings.iter().any(|w| w.contains("tok.example")),
+        "{:?}",
+        out.warnings
+    );
+    assert!(service(&n, "tiktok").is_none());
+    let missing = n
+        .write(ManagedKind::Service, "tiktok", None)
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code, telltale_api::problem::Code::NotFound);
+}
+
+/// REQ: FLT-019 — a stored definition replaces a file's, DELETE brings the file's back, and
+/// DELETE with nothing stored hides it.
+#[tokio::test]
+async fn flt_019_a_files_definition_is_overridden_hidden_and_brought_back() {
+    let own = format!("{OWN}\n[[service]]\nid = \"games\"\nrules = [\"file.example\"]\n");
+    let n = Node::standalone(config(&own));
+    let rules = |n: &Node| -> Vec<String> {
+        service(n, "games")
+            .map(|s| s.rules.iter().map(ToString::to_string).collect())
+            .unwrap_or_default()
+    };
+    n.write(
+        ManagedKind::Service,
+        "games",
+        Some(json!({ "rules": ["ui.example"] })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rules(&n), ["ui.example"]);
+    n.write(ManagedKind::Service, "games", None).await.unwrap();
+    assert_eq!(rules(&n), ["file.example"]);
+    n.write(ManagedKind::Service, "games", None).await.unwrap();
+    assert!(service(&n, "games").is_none());
+    n.write(ManagedKind::Service, "games", None).await.unwrap();
+    assert_eq!(rules(&n), ["file.example"], "brought back");
+}
+
+/// REQ: FLT-019, OBS-015 (ADR-280) — a file's definition removed while a group made in the UI
+/// names it: the stored settings are all set aside, and Health says so.
+#[tokio::test]
+async fn flt_019_a_files_definition_removed_under_a_ui_group_sets_the_stored_settings_aside() {
+    let own = format!("{OWN}\n[[service]]\nid = \"games\"\nrules = [\"file.example\"]\n");
+    let n = Node::standalone(config(&own));
+    n.write(
+        ManagedKind::Group,
+        "kids",
+        Some(json!({ "blocked_services": ["games"] })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(not_applied(&n), vec![]);
+    let mut without = config(OWN);
+    without.node.data_dir = n.src.file_config.load_full().node.data_dir.clone();
+    store_files(&n.src, without);
+    reload(&n.src);
+    assert_eq!(not_applied(&n).len(), 1);
+    assert!(n.running().group.iter().all(|g| g.name.as_str() != "kids"));
+}
+
+/// REQ: FLT-019, CLU-010 (ADR-264) — a write while a member runs an earlier version says which.
+#[tokio::test]
+async fn flt_019_a_write_warns_about_a_member_on_an_earlier_version() {
+    let (n, member) = Node::first_primary_with_member_on(config(OWN), "0.14.0");
+    member.seen().await;
+    let out = n
+        .write(
+            ManagedKind::Service,
+            "games",
+            Some(json!({ "rules": ["a.example"] })),
+        )
+        .await
+        .unwrap();
+    assert!(
+        out.warnings.iter().any(|w| w.contains("0.14.0")),
+        "{:?}",
+        out.warnings
+    );
+}
+
+/// REQ: FLT-019, API-002 — on a node whose configuration comes from Git, the change says what to
+/// add: the definition by its ID, and the group that names it.
+#[tokio::test]
+async fn flt_019_a_git_node_is_told_what_to_keep() {
+    let mut c = config(OWN);
+    c.cluster.config_source = telltale_config::SafeString::from("gitops");
+    let n = Node::standalone(c);
+    let out = n
+        .write(
+            ManagedKind::Service,
+            "games",
+            Some(json!({ "name": "School games", "rules": ["a.example"] })),
+        )
+        .await
+        .unwrap();
+    let service = out.keep_in_git.unwrap();
+    let out = n
+        .write(
+            ManagedKind::Group,
+            "kids",
+            Some(json!({ "blocked_services": ["games"] })),
+        )
+        .await
+        .unwrap();
+    let both = format!("{OWN}\n{service}\n{}", out.keep_in_git.unwrap());
+    let loaded = config(&both);
+    assert_eq!(loaded.service[0].id.as_str(), "games", "{both}");
+    assert_eq!(
+        loaded.service[0]
+            .name
+            .as_ref()
+            .map(telltale_config::SafeString::as_str),
+        Some("School games")
+    );
+    assert_eq!(loaded.group[0].blocked_services[0].as_str(), "games");
+}
+
+/// REQ: FLT-020, API-002 — a `mirrors` edit changes what can be downloaded and blocked, so a
+/// change shows it before and after, as a `url` edit does (the audit log stores the same two).
+#[tokio::test]
+async fn flt_020_a_mirrors_edit_shows_in_the_change() {
+    let n = Node::standalone(config(REMOVABLE));
+    let url = "https://lists.example/a.txt";
+    n.write(ManagedKind::List, "mine", Some(json!({ "url": url })))
+        .await
+        .unwrap();
+    let mirrors = json!(["https://mirror.example/a.txt"]);
+    let c = dry(
+        &n,
+        ManagedKind::List,
+        "mine",
+        Some(json!({ "url": url, "mirrors": mirrors })),
+    )
+    .await
+    .unwrap();
+    let (before, after) = (c.before.unwrap(), c.after.unwrap());
+    assert_eq!(before.get("mirrors"), None, "{before}");
+    assert_eq!(after.get("mirrors"), Some(&mirrors), "{after}");
 }

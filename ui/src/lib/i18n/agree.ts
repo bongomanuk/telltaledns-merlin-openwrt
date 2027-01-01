@@ -1,9 +1,10 @@
-// REQ: API-012 (ADR-189) — the whole agreement rule, as the check script applies it: every finding,
+// REQ: API-012 (ADR-189, ADR-333) — the whole agreement rule, as the check script applies it: every finding,
 // FAIL and REPORT, with the token and where it is in the translation. A module of its own, apart
 // from the runtime's first-use check (`agreesAtRuntime` in `safe.ts`), so code loaded later can run
 // the build's rule without the page's first load carrying it. Pure; it imports the readings of
-// `safe.ts` and the digit and added-token rules of `added.ts` only, by their file names (`.ts`), as
-// Node's own type stripping needs (the check script imports this module).
+// `safe.ts`, the digit and added-token rules of `added.ts` and the name, address, `<` and length rules of
+// `strict.ts`, by their file names (`.ts`), as Node's own type stripping needs (the check script imports
+// this module).
 import { addedStructural, digits, isAdded, missingFrom, whole } from './added.ts';
 import {
   CODE_SPAN,
@@ -22,6 +23,7 @@ import {
   type Finding,
   type Verdict,
 } from './safe.ts';
+import { lengthFailure, strictFailures } from './strict.ts';
 
 export type { AgreeOptions, Finding, Verdict } from './safe.ts';
 
@@ -57,6 +59,14 @@ function failures(english: string, translation: string, o: AgreeOptions): Findin
   for (const m of mixedScript(translation)) add('mixed-script', m.word, 'mixes Latin with Cyrillic or Greek letters', m.at);
   both('code', all(english, CODE_SPAN), all(translation, CODE_SPAN));
   for (const f of forbidden(translation, o.dir)) add('code-point', f.cp, 'forbidden', f.at);
+  // REQ: API-012 (ADR-333) — the length first: a text that fails it is read no further by these rules.
+  const long = lengthFailure(english, translation);
+  // One finding per cause: a translation that already fails for an address or a token is not told of the
+  // name inside it as well, nor one that fails for a tag of the `<` inside it.
+  const address = fails.some((f) => f.rule === 'urls' || f.rule === 'structural');
+  const tag = fails.some((f) => f.rule === 'tags');
+  const told = (rule: string) => (rule === 'angle' ? tag : address && (rule === 'name' || rule === 'ipv6'));
+  fails.push(...(long ? [long] : strictFailures(english, translation, o).filter((f) => !told(f.rule))));
   return fails;
 }
 

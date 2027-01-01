@@ -387,6 +387,12 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
   query's header bits into its answers makes every answer carry AD (the case RFC 4035 §4.6
   describes). Where that matters, turn validation on: then only answers validated here carry
   AD.
+- **What AD speaks for:** signatures cover records, not the response code, so both have to
+  agree. An NXDOMAIN that comes with records of the name it says doesn't exist is refused like
+  any broken answer, and an answer with another error code is passed on without AD. In an answer
+  with AD, the authority section holds only records that validated: others that an upstream put
+  there are left out. The additional section is passed on as it came; AD says nothing of it
+  (RFC 4035 §3.2.3).
 - **Signed but broken** (forged, expired, or tampered): SERVFAIL with Extended DNS Error 6
   (DNSSEC Bogus). In `permissive` mode it's answered anyway and only counted, which is
   useful for trying validation out.
@@ -401,9 +407,19 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
   signed record at the name, listing NS and no DS, is enough to call it unsigned, and its
   answers are served without AD. Nothing less counts for such a name: under an NSEC3 Opt-Out
   parent (such as `.com`) with no record of the name itself, the answer is still refused, and a
-  negative trust anchor for the name is the way to resolve it.
+  negative trust anchor for the name is the way to resolve it. It is also refused when the
+  upstream doesn't hand on the parent's record: Google's `8.8.8.8` often answers the DS
+  question for such a name with the name's own CNAME instead (seen with
+  `www.vlaanderen.be`). Another upstream, `recursive://` or a negative trust anchor resolves
+  it.
 - **NXDOMAIN and "no such record"** answers are checked too, using the zone's NSEC or NSEC3
   proofs.
+- **More than one signature:** a zone may sign each record set with several keys or
+  algorithms, all the time or during a key rollover. One signature that verifies is enough:
+  the answer is secure, with AD, and the others are passed on to clients that set DO. A record
+  set with no signature that verifies is still bogus. One exception: in a signed zone that
+  its parent delegates without a DS, such answers are served without AD and counted as
+  indeterminate, not insecure (ADR-334).
 - **Bounded:** a validation has a deadline, and asks at most 2,000 questions (ordinary names
   need far fewer, the longest names included). One that reaches the limit gives no answer:
   SERVFAIL, or an expired entry, in `permissive` mode too. It is counted in `telltale_dnssec_validations_capped_total` and warned about at most once a
@@ -597,8 +613,8 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
   proof, then link by link when it starts with a CNAME). So an answer from a wildcard right
   above the name validates (`nasa-gov.go-vip.net A`, and `www.nasa.gov A` through its CNAME),
   and so does a wildcard CNAME further down whose chain ends in an answer, in one lookup (a
-  NODATA behind one is validated link by link). An answer with a second signature
-  that isn't verified (during a key or algorithm rollover) is served without AD, as elsewhere.
+  NODATA behind one is validated link by link). A second signature that isn't verified
+  (during a key or algorithm rollover) doesn't change that, as elsewhere.
   The check reads only the answer itself, on cache misses, in both modes. Zones signed with
   NSEC3 are left to the validation library: the check is skipped only beside a verified NSEC3
   record of the zone that signed the answer (ADR-188). In every zone, an answer with a record

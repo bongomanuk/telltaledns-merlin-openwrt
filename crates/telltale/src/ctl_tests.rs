@@ -838,7 +838,9 @@ fn api_014_ctl_export_settings_arguments() {
     let a = export_args(&["--all-kinds", "--output", "out.toml"]);
     assert_eq!(
         settings::kinds_asked(&a).as_deref(),
-        Some("upstream,upstream_group,list,schedule,group,client,record,forward,rule,anomaly_mute")
+        Some(
+            "upstream,upstream_group,list,service,schedule,group,client,record,forward,rule,anomaly_mute"
+        )
     );
     let bad = |args: &[&str]| {
         let mut argv = vec!["ctl", "export-settings"];

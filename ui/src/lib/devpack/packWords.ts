@@ -56,6 +56,8 @@ export function brokenWords(b: Broken): string {
       if (!added) return t('Keep the web address exactly as in the English: {token}', { token });
       return b.token?.includes('://') ? t("This web address isn't in the English: {token}", { token }) : t('The translation has more web addresses than the English.');
     case 'structural':
+    case 'name':
+    case 'ipv6':
       return added ? t('Remove {token}: a translation adds no address, port, path or setting.', { token }) : t('Keep {token} as written.', { token });
     case 'digits':
       return t('Keep the number {token}.', { token });

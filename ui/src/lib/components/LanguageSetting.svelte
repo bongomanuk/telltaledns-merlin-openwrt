@@ -63,7 +63,7 @@
     <p class="notice warn" role="status" data-testid="language-refused">{t('This browser would not keep the choice, so the language stays as it is.')}</p>
   {/if}
   <p class="muted small" data-testid="language-note">
-    {t("The in-app help and the server's own messages stay in English.")}
+    {t("Help without a translation, and the server's own messages, stay in English.")}
     {t('Choosing a language reloads this page.')}
   </p>
 {/snippet}

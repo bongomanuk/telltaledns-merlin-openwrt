@@ -48,7 +48,12 @@ fn identity(cfg: &Config) -> Option<node::Identity> {
 /// The last manifest this node applied as a replica (kept after a promotion: a promoted node
 /// builds on it).
 pub(crate) fn last_applied(cfg: &Config) -> Option<ClusterManifest> {
-    let dir = node::dir_of(data_dir(cfg));
+    last_applied_in(data_dir(cfg))
+}
+
+/// [`last_applied`], from the data directory.
+pub(crate) fn last_applied_in(data_dir: &Path) -> Option<ClusterManifest> {
+    let dir = node::dir_of(data_dir);
     serde_json::from_slice(&std::fs::read(dir.join(APPLIED)).ok()?).ok()
 }
 

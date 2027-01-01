@@ -14,6 +14,48 @@ use telltale_config::url_secrets::is_plain_scheme;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+/// REQ: OPS-004 (ADR-332) — how a request through the proxy failed. For a caller that writes the
+/// failure where a proxy's address or its own words mustn't be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyFailure {
+    /// The proxy's name didn't resolve, or it didn't take the connection.
+    Unreachable,
+    /// An HTTP proxy answered `CONNECT` with this status.
+    Status(u16),
+    /// The proxy answered something that is no status, or no SOCKS5.
+    Unexpected,
+    /// A SOCKS5 proxy refused the user name or password, or offered no method we use.
+    Credentials,
+    /// The proxy didn't open the tunnel.
+    Tunnel,
+    /// The proxy didn't answer in time.
+    TimedOut,
+    /// The tunnel opened, and TLS with the server through it failed.
+    Tls,
+}
+
+/// A handshake failure with its kind, carried inside the `io::Error`.
+#[derive(Debug)]
+struct Refused {
+    kind: ProxyFailure,
+    text: String,
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The kind of a [`Proxy::tunnel`] error: a read or write that failed is a tunnel that didn't open.
+pub(crate) fn failure_kind(e: &io::Error) -> ProxyFailure {
+    e.get_ref()
+        .and_then(|inner| inner.downcast_ref::<Refused>())
+        .map_or(ProxyFailure::Tunnel, |r| r.kind)
+}
+
 /// A configured outbound proxy.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Proxy {
@@ -208,7 +250,10 @@ async fn http_connect(
     let mut b = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
         if head.len() > 8192 {
-            return Err(fail("HTTP proxy sent an oversized response"));
+            return Err(fail(
+                ProxyFailure::Unexpected,
+                "HTTP proxy sent an oversized response",
+            ));
         }
         stream.read_exact(&mut b).await?;
         head.push(b[0]);
@@ -218,17 +263,29 @@ async fn http_connect(
     let mut parts = first.split_whitespace();
     let version = parts.next().unwrap_or("");
     let status = parts.next().unwrap_or("");
-    if !version.starts_with("HTTP/1.") || status != "200" {
-        return Err(fail(format!(
-            "HTTP proxy answered {} to CONNECT {target}",
-            if status.is_empty() {
-                first.trim()
-            } else {
-                status
-            }
-        )));
+    // REQ: OPS-004 (ADR-332) — only a three-digit status of an HTTP/1 answer is repeated.
+    let code = (version.starts_with("HTTP/1.")
+        && status.len() == 3
+        && status.bytes().all(|b| b.is_ascii_digit()))
+    .then(|| status.parse::<u16>().ok())
+    .flatten();
+    match code {
+        Some(200) => Ok(()),
+        Some(407) => Err(fail(
+            ProxyFailure::Status(407),
+            format!(
+                "HTTP proxy answered 407 to CONNECT {target} (check the user and password in [outbound] proxy)"
+            ),
+        )),
+        Some(code) => Err(fail(
+            ProxyFailure::Status(code),
+            format!("HTTP proxy answered {code} to CONNECT {target}"),
+        )),
+        None => Err(fail(
+            ProxyFailure::Unexpected,
+            format!("HTTP proxy gave an unexpected answer to CONNECT {target}"),
+        )),
     }
-    Ok(())
 }
 
 /// SOCKS5 (RFC 1928), with username/password authentication (RFC 1929) when configured. The
@@ -260,12 +317,22 @@ async fn socks5(
             let mut a = [0u8; 2];
             stream.read_exact(&mut a).await?;
             if a[0] != 1 || a[1] != 0 {
-                return Err(fail("SOCKS5 proxy refused the username or password"));
+                return Err(fail(
+                    ProxyFailure::Credentials,
+                    "SOCKS5 proxy refused the username or password",
+                ));
             }
+        }
+        ([5, _], _) => {
+            return Err(fail(
+                ProxyFailure::Credentials,
+                "SOCKS5 proxy offers no authentication method we can use",
+            ));
         }
         _ => {
             return Err(fail(
-                "SOCKS5 proxy offers no authentication method we can use",
+                ProxyFailure::Unexpected,
+                "SOCKS5 proxy sent a malformed reply",
             ));
         }
     }
@@ -281,7 +348,10 @@ async fn socks5(
         }
         Err(_) => {
             req.push(3);
-            req.push(u8::try_from(host.len()).map_err(|_| fail("name too long for SOCKS5"))?);
+            req.push(
+                u8::try_from(host.len())
+                    .map_err(|_| fail(ProxyFailure::Tunnel, "name too long for SOCKS5"))?,
+            );
             req.extend_from_slice(host.as_bytes());
         }
     }
@@ -290,11 +360,14 @@ async fn socks5(
     let mut head = [0u8; 4];
     stream.read_exact(&mut head).await?;
     if head[0] != 5 || head[1] != 0 {
-        return Err(fail(format!(
-            "SOCKS5 proxy couldn't connect to {} (reply {})",
-            authority(host, port),
-            head[1]
-        )));
+        return Err(fail(
+            ProxyFailure::Tunnel,
+            format!(
+                "SOCKS5 proxy couldn't connect to {} (reply {})",
+                authority(host, port),
+                head[1]
+            ),
+        ));
     }
     // Skip the bound address.
     let skip = match head[3] {
@@ -305,7 +378,12 @@ async fn socks5(
             stream.read_exact(&mut l).await?;
             usize::from(l[0]) + 2
         }
-        _ => return Err(fail("SOCKS5 proxy sent a malformed reply")),
+        _ => {
+            return Err(fail(
+                ProxyFailure::Unexpected,
+                "SOCKS5 proxy sent a malformed reply",
+            ));
+        }
     };
     let mut rest = vec![0u8; skip];
     stream.read_exact(&mut rest).await?;
@@ -320,8 +398,11 @@ fn authority(host: &str, port: u16) -> String {
     }
 }
 
-fn fail(msg: impl Into<String>) -> io::Error {
-    io::Error::other(msg.into())
+fn fail(kind: ProxyFailure, msg: impl Into<String>) -> io::Error {
+    io::Error::other(Refused {
+        kind,
+        text: msg.into(),
+    })
 }
 
 /// Base64 (standard alphabet, padded), for Basic proxy credentials.

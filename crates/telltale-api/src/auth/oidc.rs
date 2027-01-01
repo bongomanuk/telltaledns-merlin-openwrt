@@ -19,8 +19,9 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use openidconnect::core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata};
 use openidconnect::{
-    AuthorizationCode, ClientId, ClientSecret, CsrfToken, DiscoveryError, IssuerUrl, Nonce,
-    PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, TokenResponse,
+    AuthorizationCode, ClientId, ClientSecret, CsrfToken, DiscoveryError, ErrorResponse, IssuerUrl,
+    Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RequestTokenError, Scope,
+    TokenResponse,
 };
 use serde_json::Value;
 use telltale_store::state::User;
@@ -87,6 +88,8 @@ pub struct ProviderSettings {
     pub roles: Vec<(String, Role)>,
     pub default_role: Option<Role>,
     pub require_verified_email: bool,
+    /// REQ: API-004, OPS-004 (ADR-332) — reach this provider with [`Oidc::with_proxied`]'s fetch.
+    pub use_proxy: bool,
 }
 
 /// `[auth.oidc]`.
@@ -188,6 +191,8 @@ fn client_key(ip: IpAddr) -> IpAddr {
 pub struct Oidc {
     settings: OidcSettings,
     fetch: Fetch,
+    /// For the providers with `use_proxy` (ADR-332).
+    proxied: Option<Fetch>,
     discovered: Arc<Mutex<HashMap<String, Arc<Discovered>>>>,
     /// One per provider: held while the provider is fetched, so there is one fetch at a time.
     refresh: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Refresh>>>>,
@@ -249,6 +254,38 @@ impl<'c> openidconnect::AsyncHttpClient<'c> for Client {
         let fetch = Arc::clone(&self.0);
         Box::pin(async move { fetch(request).await.map_err(HttpFailure) })
     }
+}
+
+/// REQ: API-004 (ADR-332) — why the token exchange failed, by kind. A request that didn't get
+/// through is logged with its whole cause and is the provider not answering; an error the provider
+/// sent is a refusal, as it says it; an answer that can't be read is logged by its kind only (the
+/// parser's words and the body can quote what a token response holds).
+fn token_refused<T>(id: &str, e: &RequestTokenError<HttpFailure, T>) -> Problem
+where
+    T: ErrorResponse + std::fmt::Display + 'static,
+{
+    let kind = match e {
+        RequestTokenError::Request(_) => {
+            tracing::warn!(
+                "the token request to sign-in provider `{id}` failed: {}",
+                with_causes(e)
+            );
+            return provider_down(id, CLASS_NO_ANSWER);
+        }
+        RequestTokenError::ServerResponse(_) => {
+            return Problem::new(
+                Code::Unauthorized,
+                format!("the `{id}` provider refused the sign-in: {e}"),
+            );
+        }
+        RequestTokenError::Parse(..) => "it couldn't be parsed",
+        RequestTokenError::Other(_) => "it wasn't a token response",
+    };
+    tracing::warn!("sign-in provider `{id}`: the answer to the token request: {kind}");
+    Problem::new(
+        Code::Unauthorized,
+        format!("the `{id}` provider refused the sign-in: {CLASS_NOT_UNDERSTOOD}"),
+    )
 }
 
 fn provider_down(id: &str, e: impl std::fmt::Display) -> Problem {
@@ -435,6 +472,7 @@ impl Oidc {
         Self {
             settings,
             fetch,
+            proxied: None,
             discovered: Arc::default(),
             refresh: Mutex::new(HashMap::new()),
             flows: Mutex::new(HashMap::new()),
@@ -442,6 +480,25 @@ impl Oidc {
             fetch_limit: FETCH_LIMIT,
             now,
         }
+    }
+
+    /// REQ: API-004, OPS-004 (ADR-332) — the fetch for the providers with `use_proxy`. Without
+    /// it, asking such a provider fails: it is never asked the other way.
+    #[must_use]
+    pub fn with_proxied(mut self, fetch: Fetch) -> Self {
+        self.proxied = Some(fetch);
+        self
+    }
+
+    /// The fetch that reaches `p`: every request for it (discovery, keys, the end-session read,
+    /// the token exchange) goes this one way.
+    fn fetch_for(&self, p: &ProviderSettings) -> Fetch {
+        if !p.use_proxy {
+            return Arc::clone(&self.fetch);
+        }
+        self.proxied.clone().unwrap_or_else(|| {
+            Arc::new(|_| Box::pin(async { Err("no way through the proxy is set up".to_owned()) }))
+        })
     }
 
     /// The same service with another limit for one fetch of a provider (a test).
@@ -544,7 +601,7 @@ impl Oidc {
             REFRESH_AFTER_FAILURE_EMPTY
         };
         let (fetch, now, discovered, settings, limit) = (
-            Arc::clone(&self.fetch),
+            self.fetch_for(p),
             Arc::clone(&self.now),
             Arc::clone(&self.discovered),
             p.clone(),
@@ -710,7 +767,7 @@ impl Oidc {
             .hint("Start again from the sign-in page in this browser."));
         }
         let p = self.provider(id)?;
-        let http = Client(Arc::clone(&self.fetch));
+        let http = Client(self.fetch_for(p));
         let mut d = self.discover(p, false).await?;
         let client = |d: &Discovered| -> Result<_, Problem> {
             Ok(CoreClient::from_provider_metadata(
@@ -729,12 +786,7 @@ impl Oidc {
             .set_pkce_verifier(PkceCodeVerifier::new(flow.verifier.clone()))
             .request_async(&http)
             .await
-            .map_err(|e| {
-                Problem::new(
-                    Code::Unauthorized,
-                    format!("the `{id}` provider refused the sign-in: {e}"),
-                )
-            })?;
+            .map_err(|e| token_refused(id, &e))?;
         let id_token = tokens
             .id_token()
             .ok_or_else(|| Problem::new(Code::Unauthorized, "the provider sent no ID token"))?;

@@ -125,7 +125,7 @@ test('api_012 the setting lists the browser, English and each offered language w
   await expect(option(page, 'auto')).toHaveAttribute('aria-pressed', 'true');
   for (const which of ['en', ...OFFERED.map((l) => l.tag)]) await expect(option(page, which)).toHaveAttribute('aria-pressed', 'false');
   // What stays English, and that choosing reloads.
-  await expect(page.getByTestId('language-note')).toContainText("The in-app help and the server's own messages stay in English.");
+  await expect(page.getByTestId('language-note')).toContainText("Help without a translation, and the server's own messages, stay in English.");
   await expect(page.getByTestId('language-note')).toContainText('Choosing a language reloads this page.');
   // One figure: the report prints the same percent for each language as the setting shows.
   const report = lib.formatReport(lib.check(UI, { ratchets: false }));

@@ -754,7 +754,10 @@ pub(crate) trait Host {
         Ok(())
     }
     /// Installs `to` (the signed, pinned self-update in production).
-    fn install(&mut self, to: &str) -> Result<crate::selfupdate::Outcome, String>;
+    fn install(
+        &mut self,
+        to: &str,
+    ) -> Result<crate::selfupdate::Outcome, crate::selfupdate::Failed>;
     /// Restarts the node (`systemctl restart telltale`), bounded.
     fn restart(&mut self) -> Result<(), String>;
     /// Waits, bounded, for the restarted node to be healthy: how it was checked (or why it
@@ -1027,8 +1030,10 @@ pub(crate) fn serve_request(
             return done("up_to_date");
         }
         Err(e) => {
-            warn!("update: {} not installed: {e}", r.to);
-            record(&r, "failed", Some(e), None, false);
+            // REQ: OPS-004 (ADR-332) — the journal gets the detail, the world-readable result
+            // the sentence with nothing of the proxy in it.
+            warn!("update: {} not installed: {}", r.to, e.detail);
+            record(&r, "failed", Some(e.recorded), None, false);
             return done("failed");
         }
     };

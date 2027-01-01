@@ -96,8 +96,10 @@ pub const LIST_TUNING: [&str; 9] = [
     "stale_after_days",
 ];
 
-/// A list's address, which holds the credential.
-pub const LIST_CARRIERS: [&str; 1] = ["url"];
+/// A list's addresses, which can hold a credential. REQ: FLT-020 — validation refuses one in
+/// `mirrors`, which are hidden all the same; nothing of `url` is ever sent to a mirror, so a mirror
+/// may change while a hidden value of `url` is put back.
+pub const LIST_CARRIERS: [&str; 2] = ["url", "mirrors"];
 
 /// The fields of a list that decide what it reads: a local file in place of the address.
 pub const LIST_ROUTING: [&str; 1] = ["path"];
@@ -396,7 +398,21 @@ pub fn hide_credentials(kind: &str, def: &mut Value) {
                 }
             }
         }
-        "list" => hide_url_field(o, kind, "url"),
+        "list" => {
+            hide_url_field(o, kind, "url");
+            // REQ: FLT-020 — never a credential in a valid definition.
+            match o.get_mut("mirrors") {
+                Some(Value::Array(mirrors)) => {
+                    for m in mirrors {
+                        if let Value::String(s) = m {
+                            *s = url_secrets::hide_url(s, shape_of(kind, "url"));
+                        }
+                    }
+                }
+                Some(Value::String(s)) => *s = url_secrets::hide_url(s, shape_of(kind, "url")),
+                _ => {}
+            }
+        }
         // REQ: OPS-004, API-002 (ADR-284) — the release index mirror's address: the password of a
         // user part (one a configuration file holds; a write refuses it) reads `(hidden)`.
         "updates" => {
@@ -1044,7 +1060,8 @@ const UPSTREAM_POLICY: Policy = Policy {
 
 const LIST_POLICY: Policy = Policy {
     tuning: &LIST_TUNING,
-    carriers: &[],
+    // REQ: FLT-020 — see `LIST_CARRIERS`: the mirrors are no part of where `url` goes.
+    carriers: &["mirrors"],
     addresses: &[("url", Shape::Web)],
 };
 

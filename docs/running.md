@@ -219,6 +219,9 @@ Moved to [Devices, groups and local names](running/devices-and-groups.md#local-z
 ## Filter lists
 Moved to [Blocking and allowing](running/blocking.md#filter-lists).
 
+### Mirrors
+Moved to [Blocking and allowing](running/blocking.md#mirrors).
+
 ### List syntax
 Moved to [Blocking and allowing](running/blocking.md#list-syntax).
 
@@ -256,6 +259,12 @@ Moved to [Devices, groups and local names](running/devices-and-groups.md#example
 
 ### Blocked services
 Moved to [Devices, groups and local names](running/devices-and-groups.md#blocked-services).
+
+#### Your own services, and your domains on a built-in one
+Moved to [Devices, groups and local names](running/devices-and-groups.md#your-own-services-and-your-domains-on-a-built-in-one).
+
+#### Upgrading and going back
+Moved to [Devices, groups and local names](running/devices-and-groups.md#upgrading-and-going-back).
 
 ### Rewrites
 Moved to [Devices, groups and local names](running/devices-and-groups.md#rewrites).
@@ -379,6 +388,9 @@ Moved to [Encrypted DNS, upstreams and DNSSEC](running/encrypted-dns-and-upstrea
 <!-- stubs:begin Clusters -->
 ## Clusters
 Moved to [Running a cluster](running/cluster.md#clusters).
+
+#### Lists after a failover
+Moved to [Running a cluster](running/cluster.md#lists-after-a-failover).
 
 ### Compare nodes
 Moved to [Running a cluster](running/cluster.md#compare-nodes).
@@ -571,6 +583,9 @@ Moved to [Web UI, API and agents](running/web-ui-api-and-agents.md#plans-and-app
 <!-- stubs:begin Users and sign-in -->
 ## Users and sign-in
 Moved to [Users, roles and sign-in](running/users-and-sign-in.md#users-and-sign-in).
+
+### Providers behind a proxy
+Moved to [Users, roles and sign-in](running/users-and-sign-in.md#providers-behind-a-proxy).
 
 ### Audit log
 Moved to [Users, roles and sign-in](running/users-and-sign-in.md#audit-log).

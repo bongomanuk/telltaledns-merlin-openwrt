@@ -27,6 +27,7 @@
     upstream: t('Upstreams'),
     upstream_group: t('Upstream groups'),
     list: t('Lists'),
+    service: t('Blocked services'),
     schedule: t('Schedules'),
     group: t('Groups'),
     client: t('Devices'),

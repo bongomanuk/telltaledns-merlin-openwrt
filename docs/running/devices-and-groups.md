@@ -388,11 +388,60 @@ name = "kids"
 networks = ["192.168.20.0/24"]
 blocked_services = ["tiktok", "roblox", "fortnite"]
 ```
-- `telltale services list` (or `GET /api/v1/services`, or the Groups page) shows every service with the domains it blocks: social networks (TikTok, Instagram, Snapchat, ...), video and music (YouTube, Netflix, Twitch, Spotify, ...), games (Roblox, Fortnite, Minecraft, Steam, Xbox, PlayStation, Discord), messaging and AI chat.
+- `GET /api/v1/services` (or the Groups page) shows every service with the domains it blocks, and `telltale services list` the built-in ones and those in your config files (not the ones made in the UI or through the API): social networks (TikTok, Instagram, Snapchat, ...), video and music (YouTube, Netflix, Twitch, Spotify, ...), games (Roblox, Fortnite, Minecraft, Steam, Xbox, PlayStation, Discord), messaging and AI chat.
 - A service blocks its domains and everything under them, for that group only. A group that uses every list still doesn't get other groups' services.
 - Blocks say which service did it: the query log shows the service, and the EDE text reads `blocked service TikTok`.
-- In the UI: **Groups → Manage groups → Edit → Blocked services**.
-- The catalog is part of the binary (`presets/services/*.toml`); services change with updates. To block one service's extra domain, add a quick rule.
+- In the UI: **Groups → Manage groups → Edit → Blocked services**. A schedule with `block_services` takes the same IDs.
+- The built-in catalog is part of the binary (`presets/services/*.toml`); it changes with updates.
+
+#### Your own services, and your domains on a built-in one
+A `[[service]]` is a named set of domains. With a new `id` it is a service of your own; with a built-in's `id` its domains are **added** to that service:
+```toml
+[[service]]
+id = "school-games"                  # your own
+name = "School games"
+category = "gaming"
+rules = ["example.com", "||games.example.net^"]
+
+[[service]]
+id = "youtube"                       # a built-in: these are blocked too
+rules = ["video-extra.example"]
+
+[[service]]
+id = "tiktok"
+replace = true                       # only these: the built-in's domains are NOT blocked
+rules = ["tiktok.example"]
+
+[[group]]
+name = "kids"
+networks = ["192.168.20.0/24"]
+blocked_services = ["school-games", "youtube"]
+```
+| Field | |
+|---|---|
+| `id` | 1-32 lowercase letters, digits, `-` or `_`, starting with a letter or digit. It can't be changed. |
+| `name` | Optional, up to 64 characters: what the UI, the query log and the EDE text call it. Default: the built-in's name, else the ID. |
+| `category` | Optional, lowercase letters, digits and `-`. Default: the built-in's, else `other`. |
+| `rules` | At least one. A domain, or `||domain^`; both mean the name and everything under it. At least two labels; an internationalized name in its `xn--` form. |
+| `replace` | `false` (default) adds to a built-in; `true` uses your domains only. |
+
+- Nothing else is taken in `rules`: no `@@` exceptions, no `$` modifiers, no regular expressions, wildcards, hosts lines or IP addresses. A definition can only ever block the names it spells out. Use a [`[[list]]`](blocking.md#list-syntax) for the rest.
+- At most 256 definitions, 1,000 rules each and 10,000 in all (512 KiB of rule text). Enabled lists and the services in use together can't be more than 1,024.
+- `replace = true` is the only way a definition blocks less than the built-in, and later updates of the built-in list don't reach that service. A preview of the change lists what stops being blocked.
+- If a later release adds a built-in with an ID you use, the two are combined (more is blocked, never less), unless you set `replace`.
+- Another list's `@@` exception or `$badfilter` rule can override a service's rule, as it can any list's (built-in services included).
+- **In the UI:** **Groups → Blocked services** has your definitions (**Yours**) and the built-in services (**Built-in**, with **Add domains**). The API is `PUT` and `DELETE /api/v1/services/{id}`; agents use `list_services`, `plan_set_service` and `plan_remove_service` (the `config:write:lists` scope, which can therefore also narrow what a built-in blocks).
+- A definition made in the UI or API replaces the config files' definition of the same ID; removing it brings the file's back. A service of your own that a group or schedule still names can't be removed.
+- A `[[group]]` or `[[schedule]]` in a **config file** can name only built-in services and services the files define: one made in the UI doesn't exist yet when the files are checked.
+
+#### Upgrading and going back
+- In a cluster, **upgrade every node before you define the first service**. A node on an earlier version refuses a shared configuration that has one and keeps serving its last version, taking no later changes. The UI, API and MCP warn when such a node is there. During an upgrade, make service changes once the primary is upgraded.
+- **Before going back to an earlier version**, take your services out of every group and schedule, remove the definitions (from the config files and from the UI or API), and wait until every node shows the new configuration version. Only then roll back. Otherwise:
+  - your domains added to built-in services through the UI or API stop being blocked, with no error;
+  - a rolled-back replica that had applied a version with a service can't read it and runs on its own config files alone;
+  - a group or schedule saved in the UI or API that names a service of your own makes the node set all its UI and API settings aside and run on the config files alone;
+  - a config file with `[[service]]` is refused at start.
+- **Before removing a `[[service]]` from a config file**, check the groups and schedules made in the UI or API: if one still names it, all settings made there are set aside until it no longer does (the health page says so).
 
 ### Rewrites
 Answer a name differently for a group, for example a split-horizon name or a test server:

@@ -1655,6 +1655,7 @@ Notes on the table:
 - **An admin's agent token with `cluster:upgrade`:** the same, and nothing else an admin can do.
 - **A cluster member the registry lists** (a replica or a primary, compromised or not): the same over the RPC, naming any user (recorded as unverified). **An ephemeral member or an unlisted peer:** nothing, not even a read of a node's update state.
 - **The hook's token** (`cluster:upgrade` and `analytics:read`): as an agent token, plus the analytics reads. Whoever controls the chart's values or image controls the controller anyway; through the hook they can move native nodes only to signed builds newer than theirs, on their channel (an edge node may be given a release).
+- *Amended by ADR-332:* where the node's file sets `[outbound] proxy`, the root update service connects to that proxy and sends it that file's credentials; it takes the proxy only from a file that root alone can write.
 **Not covered:** a root user of the host; a `systemctl` that fails without restarting anything (a missing binary, a refusal on the system bus): the old process still answers the health check, so the run is recorded `updated` while the old build runs, and the next request for that version answers `up_to_date` (the installed binary is the new one); comparing the node's `MainPID` before and after the restart is the planned follow-up; the signing pipeline (edge builds are signed in CI on every push to main, and that step runs repository code with the key in its environment); the units `install.sh` fetches from `main` when it doesn't run from a checkout (as it does the node's own unit); a root-owned request spool outside the data directory (the follow-up that makes the sandbox a proof, and lets the data directory be anywhere; until then `--cluster-updates` refuses one under `/home` or `/root` or in a folder that isn't root's); maintenance around the restart (a native node restarts without a maintenance window, so `node_down` alerts can fire: a follow-up, which would also need `ops:maintenance` for the hook); per-commit edge assets; an MCP tool; a button on the Cluster page; the `spec/08` §4 cluster minimum-version check before an install; Idempotency-Key on the request (a follow-up; the lock already makes a retry answer `update_in_progress`); nodes with the API off (refused).
 **Consequences:**
 - ADR-046's "the UI never self-updates a node" now reads "never replaces the binary itself": the node asks a root service that the operator turned on (amendment pointer in ADR-046). The Settings panel's steps are unchanged; ADR-288 adds a button to it for a standalone native node whose update service is on.
@@ -2082,7 +2083,7 @@ REQ: FLT-006, OBS-025, OBS-031, CLU-002. Implemented in `telltale_policy::MacTab
 
 **Consequences:**
 - These answers validate: with AD where every link is secure, without it where one is in a zone proven unsigned; in `permissive` mode they're no longer logged as bogus. A wildcard's answer in a zone signed with NSEC whose NSEC doesn't show that the next closer name is absent is bogus (SERVFAIL with EDE 6 in `validate`).
-- A record set with a second signature that isn't verified (an algorithm or key rollover, several signers) is indeterminate (served without AD), as any answer with such a signature is: the wildcard rule leaves that signature out, so a wildcard answer with one and with its proof is indeterminate, not bogus; link by link, a link with one is indeterminate, so the answer stays bogus. Answers that stay bogus: a chain through a DNAME (only CNAMEs are followed); a link that reaches the library's depth limit, which ends bogus here and not indeterminate as it does for the question itself.
+- (Changed by ADR-334: an unused signature beside a proven record set no longer counts.) A record set with a second signature that isn't verified (an algorithm or key rollover, several signers) is indeterminate (served without AD), as any answer with such a signature is: the wildcard rule leaves that signature out, so a wildcard answer with one and with its proof is indeterminate, not bogus; link by link, a link with one is indeterminate, so the answer stays bogus. Answers that stay bogus: a chain through a DNAME (only CNAMEs are followed); a link that reaches the library's depth limit, which ends bogus here and not indeterminate as it does for the question itself.
 - A wildcard CNAME at the question name is checked as its own record set when the library didn't refuse the answer and the CNAME is the answer's only record made from a wildcard: secure in one lookup (not for a NODATA behind it). Otherwise (after a refusal, with another record made from a wildcard in the chain, or when the chain doesn't end in a record of the question's type) it is validated link by link, each link for its own question: that costs the walk's lookups, ends bogus while its 4 slots are busy, and isn't tried again for a minute after a link failed. An answer to a question for ANY or RRSIG made from a wildcard in a zone signed with NSEC doesn't meet the rule (it isn't the question's one record set) and is bogus.
 - Cost: nothing on cache hits; the wildcard check reads only the answer it checks, and an answer it marks bogus costs what any bogus answer does (ADR-098's proof with its lookups and a proof slot; link by link, up to two validating lookups per link, 16 at most, and the unsigned-zone proof for a link that needs one), all within the deadline.
 - If the library proves the denial for the chain's last name, link-by-link validation applies less often (it runs only after a refusal or a bogus verdict); the wildcard rule keeps checking every wildcard answer in a zone signed with NSEC.
@@ -5006,7 +5007,7 @@ REQ: OPS-002, OPS-003, CLU-009.
 
 **Decision:**
 1. **One optional key, `[outbound] proxy`.** A URL: `http://[user:password@]host:port` (HTTP CONNECT) or `socks5://[user:password@]host:port` (SOCKS5; `socks5h` is an alias). The host is an IP literal or a DNS name; the port is required. Omitted (the default): direct connections, exactly as before. `https://` proxies (TLS to the proxy itself) are not supported.
-2. **What it covers.** The daily update check and **Check now** (`POST /api/v1/system/update-check`), and every URL list download: the first fetch, the scheduled refresh, `SIGUSR1`, and **Refresh now**, including redirects and the `.minisig` beside the release index. Inline rules and local files make no connection and are unaffected. Nothing else uses the key: router integrations, OIDC, Git, alerts, telemetry, and `telltale self-update` / the cluster update service keep their own connections, so installing a native update behind a proxy still needs a mirror or a direct route.
+2. **What it covers.** The daily update check and **Check now** (`POST /api/v1/system/update-check`), and every URL list download: the first fetch, the scheduled refresh, `SIGUSR1`, and **Refresh now**, including redirects and the `.minisig` beside the release index. Inline rules and local files make no connection and are unaffected. Nothing else uses the key: router integrations, OIDC, Git, alerts, telemetry, and `telltale self-update` / the cluster update service keep their own connections, so installing a native update behind a proxy still needs a mirror or a direct route. *Amended by ADR-332:* `telltale self-update` and the cluster update service use the proxy of the node's configuration file, and a sign-in provider with `use_proxy` the running one.
 3. **Trust is unchanged.** A proxy sees plaintext only for an `http://` URL; an `https://` URL remains TLS end to end, with the certificate checked for the URL's host, because HTTP CONNECT and SOCKS5 tunnel the TCP stream. The release index and its signature are verified with the release key built into the binary after they arrive; list downloads keep the existing size, invalid-line and shrink checks.
 4. **Failures are visible, never silent.** A malformed URL is a `telltale config check` error at `outbound.proxy` (and a startup error where the fetcher is built). At runtime, an update check's failure sets the status's `error` and is retried on the existing hourly-after-failure schedule; a list download's failure is recorded as before, keeps the previous copy, and stays on the retry ladder. A proxy is never silently bypassed. Credentials are used for the proxy and never appear in `Debug`, logs, the API, or a support package (the key is classified `Url`, which removes them and pseudonymizes the host).
 5. **Implementation.** `telltale-filter::fetch::Client` gains an optional `Proxy` behind an `Arc<RwLock<Option<Proxy>>>` (an HTTP CONNECT and SOCKS5 connector with optional Basic/RFC 1929 credentials). `updates::run` reads the live config on every tick, and `Lists::reload` updates the fetcher's proxy via `Fetcher::set_proxy`, so `SIGHUP` reloads and cluster config replication apply without a restart. No dependency is added; the connector reuses tokio and the existing TLS stack. The guard that refuses link-local and cloud-metadata literals stays in front of the proxy path too (a destination name is resolved by the proxy, by design). `http://` proxies tunnel via HTTP `CONNECT`, so `https://` target URLs are recommended (default corporate proxies often restrict `CONNECT` to port 443); URL credentials are sent verbatim without percent-decoding.
@@ -7257,6 +7258,7 @@ REQ: DOC-006, NFR-001.
 
 **Consequences:**
 - A proxy with credentials that is node-only stays on its node instead of crossing the cluster channel.
+- *Amended by ADR-332:* `telltale self-update` and the update service take a proxy from the node's file only, so `node_only = true` is what keeps them and the running node on the same one.
 - Adding the key on a primary whose proxy the other nodes are using leaves them on it; to take it away, clear it while a node without the key is primary. What such a node passes on appears on none of its own pages or API rows (its row shows its own): another node's shows it. A plain replica of it still offers Edit on its own row, and a save there answers `422` with the reason.
 - The log line and Health reason of `keep_cluster_proxy = false` look at every version the node still holds: once the last one with a proxy leaves the history, they stop. `telltale config diff` reads a saved proxy on a node-only node as `same`, since it changes nothing there.
 - In a cluster only the primary downloads blocklists, so a replica's own proxy serves its update check and `use_proxy` sinks. A list's **Test it** runs with the proxy of the node asked, the download with the primary's.
@@ -7466,6 +7468,8 @@ REQ: NFR-001, API-012.
 
 REQ: NFR-001, OPS-001.
 
+*Superseded in part by ADR-337:* the cap is 17.50 MiB per architecture.
+
 ## ADR-328 — Rebinding protection: what it reads of an answer, which names are exempt, and Explain reports it (Accepted)
 
 **Status:** Accepted (GitHub issue #261).
@@ -7545,3 +7549,231 @@ REQ: FLT-005, FLT-006, API-010, API-014, API-018.
 **Consequences:** such names resolve as insecure (no AD), or as the NXDOMAIN their servers give. Still refused, with a negative trust anchor as the way out: under an NSEC3 Opt-Out parent with no record of the name; where the delegated servers answer nothing to NS and SOA questions and the validation runs out of time first; and where their SOA answer is signed (a signed copy of the parent zone). A name proven this way is remembered, and names below it aren't validated for up to 15 minutes (ADR-098's trade-off).
 
 REQ: DNS-011, NFR-004.
+
+## ADR-331 — Blocked services of your own: `[[service]]`, added to a built-in unless told to replace it (Proposed)
+
+**Status:** Proposed.
+
+**Context:** FLT-012, FLT-019, GitHub issue #255. The 27 blocked services are compiled into the binary: a user can't add one, or add a domain to one.
+
+**Decision:**
+1. **`[[service]] { id, name?, category?, rules, replace = false }`** in the configuration, the API (`PUT`/`DELETE /api/v1/services/{id}`), MCP (`list_services`, `plan_set_service`, `plan_remove_service`), the settings file (kind `service`, before schedules and groups) and a card on the Groups page. The same managed entries as the other kinds (ADR-069), keyed by `id`; `name` is the display name.
+2. **A built-in's ID adds to it.** It replaces the built-in only with `replace = true`. If a later release adds a built-in with a user's ID, the two are combined.
+3. **A rule is a domain or `||domain^`:** ASCII, at least two labels, not an IPv4 address. No `@@`, `$` modifier, regex, wildcard or hosts line: a definition can only add blocks of the names it spells out. A rule that validation takes compiles to exactly one block rule (tested against the list parser).
+4. **Limits:** 256 definitions, 1,000 rules each, 10,000 and 512 KiB of rule text in all (an export stays within the 2 MiB an import reads); enabled lists and services in use at most 1,024.
+5. **Unknown IDs stay errors**, and a service of the user's own that a group or schedule names can't be removed; the refusal names them.
+6. **Every `svc-` list is a service's**, whether the configuration still defines it or not, so a removed service's compiled list never reaches a group that uses every list.
+7. **Previews** say which groups and schedules use the service and what starts and stops being blocked, against what is blocked now.
+8. **Cluster:** definitions are shared, with no `node_only`; the key is not sent while there are none, and a replica drops its own when the primary sends none. No sync schema bump: a write warns when a member is on an earlier version (ADR-264).
+9. **Agents** use the scope `config:write:lists`. It can therefore narrow what a built-in blocks for a group (`replace`), as it can already override a list.
+10. **The core web UI budget rises from 440 to 448 KiB** (the owner), for the editor.
+11. **`service` is a 40th kind** of the settings comparison and its gauge (ADR-311): at most 200 series.
+
+**Alternatives:**
+- **A definition replaces a built-in by default:** not taken; a short definition would silently unblock the rest of the service.
+- **Any AdBlock rule in a service:** not taken; `$badfilter`, `@@` and `$dnsrewrite` reach beyond the service. A `[[list]]` covers them.
+- **A catalog from a URL:** later, if asked.
+
+**Consequences:**
+- **Upgrade every node before the first definition.** A member on an earlier version refuses the shared configuration and keeps serving its last one.
+- **Going back can unblock.** An earlier version refuses `[[service]]` in a file; it does not read stored definitions, so domains added to built-ins stop being blocked with no error; a stored group or schedule naming a user's ID, or a replica's applied version with `service`, leaves that node on its files alone. Remove references and definitions first, and wait until every node shows the new version.
+- Removing a `[[service]]` from a file while a UI-made group names it sets every stored setting aside (ADR-280; health reason `stored_settings_not_applied`).
+- The query path is unchanged.
+
+REQ: FLT-012, FLT-019, AGT-002, AGT-007, AGT-009, API-002, API-014, CLU-003, NFR-001.
+
+## ADR-332 — `self-update` uses the proxy of the node's file, and a sign-in provider can opt in to the running one; it amends ADR-182, ADR-240 and ADR-317 (Proposed)
+
+**Context:** OPS-004, OPS-014, API-004, AGT-008; GitHub issue #250. ADR-240 gave the update check and list downloads a proxy and left `telltale self-update`, the root update service (ADR-182) and OIDC on direct connections. On a host whose only way out is a proxy, a native node reported an update it could not install, and a provider outside the network could not be used. The two have different trust: the update service is root, and the node's user must not be able to steer it; a sign-in provider is often on the local network, where a proxy set for the internet would break it.
+
+**Decision:**
+1. **`self-update`, by hand and as the update service, uses `[outbound] proxy` of the configuration file**: `TELLTALE_CONFIG`, else `/etc/telltale/telltale.toml`. Nothing else: not the environment (`TELLTALE_OUTBOUND_PROXY`, `https_proxy`), not the request file, not `state.db`, not what a primary sent. No new flag or key. Every download of the run goes through it.
+2. **Run as root, a proxy is used only from a file root alone can write**: an absolute path; walked from `/` one handle at a time (`openat`, no links), every folder and the file owned by uid 0 and not writable by a group or others, checked on the handle that is read; no `..`. With or without a proxy, the file must be a regular file of at most 1 MiB and is checked for nesting depth. The ownership rule, links and `..` included, refuses only where a proxy is set: a linked file or folder is followed to see whether it sets one. A `TELLTALE_CONFIG` naming a missing file is refused; a missing default file means a direct connection. A run that isn't root and can't read the file says so and connects directly.
+3. **Only the `proxy` key is read**, so no other section, or key of a newer version, stands in the way of an upgrade. Errors are fixed sentences with a path and a line number: nothing a parser says about the file is printed. `TELLTALE_CONFIG=/dev/null` skips the file, so an operator with a broken one can still upgrade by hand.
+4. **A proxy is never silently bypassed.** A proxy that fails, fails the update. The command and the journal name `host:port`, never credentials; `result.json`, which the API serves, holds a fixed sentence by kind of failure, without the proxy's host, its resolved address or text the proxy sent (a `CONNECT` status is repeated only when it is three digits). A direct failure of the update service says which file it looked in.
+5. **A sign-in provider opts in:** `[[auth.oidc.provider]] use_proxy = true` (default `false`, not written while `false`). Discovery, keys, the end-session read, the token exchange and the MCP token check of that provider go through the node's running `[outbound] proxy`, read for each request (file, saved in the web UI, or the primary's). The `issuer` must be `https://`, and no `http://` request is sent, whatever a discovery document names. The proxied client is separate from the direct one. With no proxy in force the provider is reached directly, said at start-up and when the running proxy is taken away; `config check` warns when the files set none. A proxy value that can't be parsed fails the request.
+6. **Token exchange failures are told apart** (both ways of reaching a provider): a request that didn't get through is `503` with the cause in the log; an error the provider sent stays `401`; an answer that can't be read is logged by its kind only, so no code, secret or token reaches the log.
+
+**Alternatives considered:**
+- *Let the update service read the saved or cluster proxy.* It would have root act on settings the node's user writes.
+- *Honour `https_proxy` or `TELLTALE_OUTBOUND_PROXY` for `self-update`.* The service doesn't get them, and the node ignores the latter, so a run by hand and the service would differ.
+- *A `--proxy` or `--config` flag.* One more source to explain; the file and `TELLTALE_CONFIG` cover it.
+- *Send every provider through the proxy when one is set.* Breaks providers on the local network on upgrade.
+- *A proxy URL per provider.* A second place for credentials and no case asking for it.
+
+**Consequences:**
+- What root can be made to do (ADR-182) now includes connecting to the proxy named in a root-owned file and sending it that file's credentials.
+- A node whose configuration file is linked from somewhere else and sets a proxy has to name the real path, in folders root alone can write, before it can upgrade.
+- A host that has both a proxy in its file and a direct route starts using the proxy for `self-update`, also one the web UI overrides for the running node.
+- The first upgrade to this version on a proxy-only host is by hand (`install.sh` with `https_proxy`). A version older than this, installed with `--to`, downloads directly again.
+- An older version refuses a file with `use_proxy` (unknown field): upgrade first, remove it before rolling back.
+- With password sign-in off and a provider reachable only through a broken proxy, the way in is the file: remove `use_proxy` and restart, or give the node a working `node_only` proxy.
+- No new dependency (`rustix` gains its `process` feature).
+
+**Verification:** `telltale`: `update_proxy_tests` (sources, ownership, file types, errors), `selfupdate_tests` (`ops_014_every_download_goes_through_the_proxy`, the dead, tampering and certificate-replacing proxies, what `result.json` and the journal hold), `ops_004_self_update_proxy` (the binary), `root_host_tests` (the update service takes the route of the file, and fetches nothing when the file is refused), `auth_setup_proxy_tests` (`api_004_*`, `agt_008_*`); `deploy/systemd/e2e.sh` (`self-update --check` in the update unit's sandbox with a proxy that is down: the path by hand, as a locally built binary takes no request).
+
+REQ: OPS-004, OPS-014, API-004, AGT-008, DOC-006.
+
+## ADR-333 — The in-app help can be translated: a file of its own per language, shown field by field with English where it has none; it amends ADR-189 (Proposed)
+
+**Context:** API-012, API-011, ADR-036, ADR-189, ADR-190; GitHub issue #158. ADR-189 kept the in-app help in English and named "a second on-demand file per language with its own budget" as a later task. The help is `docs/help/topics.json`: 89 topics, 534 text fields, about 10,800 words, about 25 KiB gzipped, imported into the core bundle and shared with the site's glossary. It can't go into the language packs: the French pack was 76.6 KiB of its 80 KiB. The French owner offered to translate it.
+
+**Decision:**
+
+1. **The file a translator edits** is `docs/help/<tag>.json`, beside the English: topic id, then field, then `["English", "translation"]`, in the order of `topics.json`; `"$comment"` holds the instructions. It can be edited on GitHub with no tools. It is read with the strict parser of the pair files (a key twice refused), an error names its line and column, and no canonical form is asked for. Only `title`, `term`, `summary`, `when`, `example` and `caution` are read; `id`, `docs` and `diagram` always come from the English file, so no link is translatable. The language must be in `src/locales/manifest.json`; any other `*.json` in `docs/help/` fails.
+2. **Missing and stale are reported, never failed.** The English half of a pair is compared as text (`normalize()`) with the English of now. Empty or absent is *missing*, a changed English is *outdated*, a topic or field that is gone is *left over*: none is shipped, none fails, and names a translator wrote appear only as escaped values. The help does not count in a language's completion.
+3. **Rules, each current pair against the English it replaces** (an outdated one against its own English half, so that an edit of the English never fails). The agreement rule of ADR-189 with the UI's glossary, and: (a) a translation is at most three times its English or 60 characters longer, whichever allows more, and one that is longer is read no further; (b) the same dotted names as the English, both ways: two labels or more of Latin, Cyrillic or Greek letters, the last at least two characters with a letter, and after labels that are all numbers a last label that begins with a letter, or with a lower-case one where the dot may be a sentence's full stop (so `e.g.`, `2.4GHz` and `465。Telegram` are none), read with CJK punctuation as spaces for a missing name and also with it folded (NFKC, the ideographic full stop to `.`) for an added one, the English's own names taken out first; a `.` beside a letter of another script that the English lacks fails too; (c) the same IPv6 addresses as the English; (d) the same count of `<`. A field that fails is not shipped and fails CI. Rules (a) to (d) are part of the agreement rule, so the UI language packs are held to them too: by the check, the build and "Test a language pack". A pack's current pair is likewise held to the English of the source.
+4. **Commands.** `node scripts/i18n.mjs sync-help <tag>` adds new fields; for a field whose English changed it writes the new English with an empty translation and keeps the old pair as a third item (`{"oldEnglish", "oldTranslation"}`), which a later change never replaces with an empty one. `carry-help <topic> <field>` (maintainers) keeps translations through an edit that keeps the meaning. The report prints `help "fr-FR": N of 534 fields (P%), M missing, K outdated` and lists the outdated ones.
+5. **Build.** `prebuild` writes `assets/locales/help-<tag>-<sha8>.json` (`{ topic: { field: translation } }`) for every committed help file, `{}` when nothing can be shown, and its address into the language table. `postbuild.mjs` holds each to **40 KiB** gzipped and all of them to **200 KiB** (the owner's figures), outside the core and the language budgets, and looks for their longer translated values in the core files. The image build copies `docs/help/`, and the gate map runs the UI i18n and static checks for a change there.
+6. **Page.** English stays in the core bundle, so falling back costs nothing and an English reader asks for nothing new. The file of the installed language (its exact tag in the table) is fetched once, after the page is drawn, when the first "?" mounts; a fetch that fails leaves English and is tried again when a panel opens. It is read as a catalog is (known topics, the six fields, non-empty strings, null prototype), and each field is checked again with `agreesAtRuntime` (placeholders, tags, addresses, code, mixed scripts, forbidden characters). That second look does not repeat rules 3(a) to (d), the numbers or the added addresses: it is defence in depth, and the build's check is the gate. Each field shows its translation or the English, and an English field on a translated page is marked `lang="en"`; the "?" tooltip and the panel's title follow the title field.
+7. **Language pack budget: 96 KiB** gzipped per language, raised from 80 KiB (the owner's decision), so that the next UI text fits; all languages together stay at 400 KiB.
+
+**Review:** the language's owner answers for the translation. No back-translation is required of a help pull request; because no rule can see a warning turned round, a maintainer reads a machine back-translation of the `caution` fields once, when the first full translation is reviewed.
+
+**Alternatives considered:** PO or gettext files (a second format and a parser); a Markdown file per language (ambiguous to read back); YAML (indentation mistakes and a dependency); the help inside the language pack (over its budget, and prose among 3,500 short messages); loading the file before the page is drawn (delays first paint by about 30 KiB) or only when a panel opens (the tooltips, which the issue reports, would stay English).
+
+**Not done:** the French translation itself (the translator's); a translated site glossary (the site is one English site); a preview of a help file in "Test a language pack"; a note in the panel that some of it is English.
+
+**Consequences:** a language with help costs about 30 KiB gzipped of image (French and Chinese estimated at about 28 to 30 KiB, Russian about 34), nothing while its file is empty, and one more request on its first "?". The core grows by the loader, under 1 KiB gzipped. Help that lags the English shows English, field by field.
+
+REQ: API-012, API-011.
+
+## ADR-334 — A signature the validator didn't use doesn't count against a record set it has proven secure (Proposed)
+
+**Context:** DNS-011; GitHub issue #265, second report. A zone may sign every record set with several keys or algorithms (`evd.nl`: three, of algorithms 8 and 13). The validation library verifies them until one holds and marks only that one; the others stay indeterminate. Our verdict was the weakest proof of every record, signatures included, so every answer of such a zone was indeterminate (served without AD). Link-by-link validation (ADR-188) takes only secure or insecure links, so a signed CNAME to a name without the type, or without a name at all, was SERVFAIL (`www.evd.nl`): the library refuses that answer in one piece, and the walk that corrects it failed. RFC 6840 §5.4 and §5.11 ask a validator to accept a record set that any one path proves, and not to require all signatures to verify.
+
+**Decision:** when the verdict of an answer (or of a denial's authority section, or of a DS answer in the unsigned-zone proof) is taken, a signature is left out only when all of this holds:
+1. the library left it indeterminate (it was not used, and nothing marked it since);
+2. the record set it covers, by owner name and type, is in the same section, and every record of it is secure;
+3. another signature of that record set in the section is secure.
+
+Every other record counts as before. So a signature of a set that is bogus, indeterminate or insecure, of a set that isn't there (another owner or type), or without a verified signature beside it, still keeps the answer from being secure or insecure; and an answer marked bogus by the wildcard rules (ADR-188, ADR-195) stays bogus. No record is added to or removed from an answer.
+
+**Why nothing is gained by an attacker:** no record becomes secure through this rule; which ones are is the library's verification, as before. A signature isn't data a resolver authenticates: one added on the path to a proven set is now passed on to clients that set DO beside the verified one (before, its presence withheld AD), and a client that validates checks it itself. Our wildcard and denial rules read secure signatures only.
+
+**Consequences:**
+- Answers of such zones are secure with AD, are counted as secure, and teach the NSEC ranges of RFC 8198 where the zone uses NSEC (an answer synthesized from them carries the verified signature of each set only).
+- An unsigned-zone proof now succeeds under a parent that signs this way.
+- A wildcard answer with a second, unverified signature and its proof is secure (ADR-188 served it indeterminate).
+- Not changed: in a signed zone delegated without a DS (nothing in it can be verified from the root), an answer with several signatures per set is indeterminate, where one with a single signature is insecure. Both are served without AD; a link of a CNAME chain in such a zone, when the chain has to be validated link by link, stays bogus. Leaving signatures out there would turn an undecided answer into an insecure one; a separate decision.
+- Cost: on cache misses with validation on only. An answer without an unused signature is read as before and allocates nothing; with one, the section is read once more, once per verdict, to list its proven record sets (not once per signature: an answer can carry many).
+
+**Alternatives considered:**
+- *Leave out every indeterminate signature:* simpler, but a signature of nothing proven would no longer count.
+- *Remove unused signatures from the served answer:* a client that validates may support only the other algorithm (RFC 6840 §5.11).
+- *Patch the validation library to mark them:* a fork to carry.
+
+**Verification:** unit `dns_011_a_spare_signature_is_left_out_only_beside_a_proven_record_set`; offline (`tests/dnssec_multisig.rs`, NSEC and NSEC3, forwarded and `recursive://`): `dns_011_multisig_answers_are_secure`, `dns_011_multisig_one_verified_signature_is_enough`, `dns_011_multisig_unproven_sets_stay_bogus`, `dns_011_multisig_a_signature_of_no_record_set_gets_no_ad`; `dns_011_offline_wildcard_answer_with_a_second_signature_is_secure`.
+
+REQ: DNS-011, NFR-004.
+
+## ADR-335 — A node that takes over as primary keeps the filter it took over until it has a current copy of every list in it (Proposed)
+
+**Context:** CLU-003, CLU-004, CLU-005, FLT-004; ADR-047, ADR-051. A replica holds the primary's compiled snapshot and none of its list sources; only the primary downloads lists. A node that becomes primary therefore compiles from the copies it has itself: none yet, or the ones it downloaded when it was last primary. The first compile after a takeover used whichever lists had a copy, and its snapshot replaced the inherited one on every node, so what was blocked could differ from before the takeover until every source had answered.
+
+**Decision:**
+1. While the newest snapshot on a primary's disk is the one it took over (the inherited one), it compiles only when every list of that snapshot that the configuration still enables has a *current copy*: a stored source with the content the snapshot was compiled from (`source_hash`), or one the node has confirmed with the list's source since it took over (a download, a 304, a file read, the configured inline rules). Until then it keeps serving, and publishing, the inherited snapshot.
+2. "Since it took over" compares no clocks: `<data_dir>/cluster/takeover.json` records, when the node first runs as primary after a version applied as a replica, that version `(epoch, seq)`, the snapshot version on disk, and when each of that snapshot's lists had last been confirmed (`last_success` of the stored copy). A list was confirmed since the takeover when its stored copy says another time than the recorded one. The record survives a restart; another applied version is another takeover.
+3. A download of a URL list with other content than the snapshot's that has no rules where the snapshot has entries, or that lost a larger share than `[filter] max_shrink_percent` of a list of 1,000 entries or more (the inherited snapshot's per-list entry count against the download's rule count), is not a current copy yet. It becomes one when the source has served the same content again: the next scheduled refresh, **Refresh now**, or `SIGUSR1`, as ADR-147 does against a node's own copy (a download the fetcher held against that copy counts as the first time). The node may have no copy of its own, so ADR-147 alone would not see the difference. Rules are counted once per content; what was seen is kept in `takeover.json`.
+4. While it waits, the fetcher is asked once to refresh every awaited list that has no current copy, whatever its schedule says, unless it has attempted it since it started or holds a download of it (two downloads in a row would count as served twice); after that the schedule and the retry ladder go on as ever.
+5. There is no time limit. Disabling or removing a list ends the wait for it (a list whose address changes is waited for until the new address answers). Lists added since the snapshot are never waited for.
+6. The wait is logged, and is the health reason `filter_waiting_for_lists` (degraded) with the lists' names. `telltale lists compile` refuses while it lasts. A configuration write made meanwhile (web UI, API, agent plan, import) that needs a compile and doesn't end the wait carries a warning that it is not in the filter yet.
+7. A node that follows a primary compiles nothing, whether by its list tasks (also when the reload that stops them after a demotion fails) or by `telltale lists compile`.
+8. A node that never applied a version as a replica (a standalone node, a first primary) is not affected, and neither are replicas, emergency primaries (they compile nothing) and resolver pods.
+
+**Consequences:**
+- While one list can't be fetched, no other list, blocked-service or list-configuration change reaches the filter of a cluster that has just failed over. Disabling or removing a list that isn't waited for takes effect when the wait ends, too. What doesn't need a compile still applies at once: quick rules, local records, devices, and which of the compiled lists a group uses. The operator's way out is to disable or remove the list, or to point it at an address that answers.
+- A healthy failover waits only for the downloads (or the 304s).
+- A download held for shrinking (ADR-147) is not a current copy: it waits for the next refresh, or **Refresh now**.
+- Not covered:
+  - A promoted node running an older version does not wait; upgrade every node that can be promoted.
+  - An install still on a list address that no longer serves the list (moved, or closed by its host) stays in the wait after a failover until the address changes, or the list is disabled or removed. Nothing else that needs a compile reaches the filter until then.
+  - A source that serves the same short content twice is believed; a list under 1,000 entries that lost most, but not all, of its rules is taken at once; an older copy of about the same size (a stale mirror) counts as current.
+  - A source whose short content differs on every download is never taken by itself.
+  - `path` lists count as the new primary's own file reads; inline rules as configured.
+  - An awaited list removed and added again under another name is not waited for (lists added since the snapshot never are).
+  - A node that was a replica once and is already primary when upgraded records a takeover at its first start, and may report the wait for lists that changed since its last compile.
+  - The Lists page has no marker of its own for the wait, and **Refresh now**'s answer says new content is compiled although the compile waits.
+- A shadow list is waited for like any other.
+- No new setting, API field or metric; one health reason code.
+
+**Alternatives considered:**
+- *Give up after a time limit:* the same change in what is blocked, later.
+- *Refuse only a download with no rules:* a truncated list would still replace a long one, and a failover would drop the shrink protection the cluster had just before.
+- *Accept a short list only on **Refresh now**:* differs from what ADR-147 does everywhere else, and the fetcher doesn't record who asked.
+- *Drop disabled and removed lists from the groups' masks, so that switching one off applies during the wait:* it changes how a pinned or rolled-back snapshot reads a list the configuration no longer has; left for a later decision.
+- *Send the list sources to replicas with the snapshot:* every eligible node could then compile at once. Much larger (replication, disk and memory on small replicas); a later decision, and compatible with this one.
+- *Carry a missing list's names over from the inherited snapshot:* regexes, modifier rules and `$badfilter` can't all be recovered from the compiled form.
+- *Count a confirmation dated after the snapshot's `created`, or after the takeover:* the first compares the old primary's clock with this node's; both count old copies as confirmed on a board whose clock is behind when it takes over (no battery clock, before NTP).
+
+**Verification:** unit `takeover.rs` (`clu_005_only_a_primary_that_followed_another_waits`, `flt_004_a_current_copy_is_the_inherited_content_or_one_confirmed_since`, `flt_004_disabling_removing_and_adding_lists`, `clu_005_the_takeover_survives_a_restart_and_ends_with_an_own_snapshot`, `flt_004_a_download_with_far_fewer_rules_counts_when_served_again`, `flt_004_edited_lists_and_held_downloads`, `clu_005_a_follower_compiles_nothing`), `lists.rs` (`clu_005_the_compile_waits_and_then_compiles`, `clu_005_lists_compile_refuses_while_it_waits`, `clu_005_a_follower_compiles_nothing`, `clu_005_starting_the_lists_records_the_takeover_first`, `clu_005_a_write_made_while_waiting_says_so`), `health.rs` `clu_005_a_filter_that_waits_for_lists_is_degraded_and_names_them`, `fetch` `flt_004_a_list_asked_for_is_refreshed_once_ahead_of_its_schedule`; end to end `deploy/cluster/promotion-lists-e2e.sh` (a source down at the takeover; a node promoted again with old copies, with a source down and with all answering; a download with no rules and a much shorter one; a waiting primary that steps down with an unreadable config file).
+
+REQ: CLU-003, CLU-004, CLU-005, FLT-004, OBS-015, API-002.
+
+## ADR-336 — AD speaks for the response code and for the authority section too (Proposed)
+
+**Context:** DNS-011. RFC 4035 §3.2.3: a resolver sets AD only when it considers every record set of the answer and authority sections authentic. Signatures are over record sets, never over a message's response code. The verdict (ADR-098) was the weakest proof of the answer section's records, and of the authority section's only when the answer section is empty.
+
+**Decision:** on cache misses, in `validate` and `permissive` mode alike:
+1. **The response code has to fit a secure answer's records** (class IN; before ADR-195's rule):
+   - NOERROR: as before.
+   - NXDOMAIN says that the last name it is about doesn't exist (RFC 6604). When the answer section has records at that name, the answer is **bogus**. That name is the end of the CNAME chain from the question name, and the question name itself for CNAME, ANY, NSEC and RRSIG, which follow no chain. A signature alone is no record there (except for a question for RRSIG). Where that name has no records, the answer is handled as ADR-195 handles it. One part of ADR-195's rule changes: for a DS question, a CNAME at the question name is what was asked only in a NOERROR answer (a DS there is, whatever the code).
+   - Any other code: **indeterminate**, also over an empty answer section, whatever its authority section proves.
+   - The last answer of link-by-link validation (ADR-188) gives the served answer its code, and is held to the same rule: one that doesn't fit ends the walk.
+2. **A secure answer's authority section keeps only what the verdict counts as secure:** secure records, and the unused signatures of record sets that are proven (ADR-334). Everything else is left out, before the answer is cached and whatever the client set.
+
+**Why bogus for NXDOMAIN:** the records show that the name exists, so the code is a denial that its proof can't support, which is bogus already for a denial without records beside it. Indeterminate would still tell the client that there is no such name. Being bogus, such an answer gets what every bogus one gets: a chain is validated link by link (ADR-188), the question is asked again at another member (ADR-201), and either can serve the answer with the code that fits.
+
+**Why indeterminate for other codes:** they claim nothing about names, and a client takes them as a failure with or without AD. They are passed on as before, without AD.
+
+**Why leave records out rather than clear AD:** the authority section of an answer with records is extra. Servers and forwarders put records there that nothing signs (a delegation's NS records, say), so clearing AD would take it from good answers for records no client needs. Leaving them out keeps the answer's AD and makes it true of all that is sent with it. What a validating client does need there, the NSEC or NSEC3 records of a wildcard answer and their signatures, is proven and stays.
+
+**Not changed:** the additional section: by the owner's decision, records there that didn't validate are passed on as they came, since RFC 4035 §3.2.3 doesn't count that section for AD. Also unchanged: verdicts other than secure and what is served with them; the authority section of an answer with an empty answer section, which is what its verdict reads; which records are secure.
+
+**Consequences:**
+- In `validate` mode, an NXDOMAIN beside records of the name is SERVFAIL with EDE 6 unless one of the two ways above serves it; in `permissive` mode it is served as it came, without AD.
+- A secure answer with records may be shorter than the upstream's: its unproven authority records are gone for every client. The cache takes the entry's TTL from the records kept.
+- Cost: cache misses with validation on only. For a secure answer, one comparison of the code and one pass over the authority section, without an allocation when all of it is secure.
+
+**Alternatives considered:**
+- *Set the code to NOERROR:* the records would support it, but it is the validator rewriting what an upstream said, where asking again already recovers the answer.
+- *Count the authority section into the verdict:* one unsigned record beside a good answer would then cost it AD, or the answer.
+- *Leave out the additional section's unproven records too:* not done, by the owner's decision: AD says nothing of them, and a client that needs one has to validate it itself.
+
+**Verification:** unit `dns_011_a_response_code_must_fit_the_answers_records`, `dns_011_only_proven_records_stay_beside_a_secure_answer`, `dns_011_a_cname_answers_a_ds_question_in_a_noerror_answer_only`; offline (`tests/dnssec_multisig/ad_flag.rs`, NSEC and NSEC3, forwarded and `recursive://`): `dns_011_nxdomain_beside_records_of_its_name_is_bogus`, `dns_011_a_chain_answer_with_an_unfitting_code_is_validated_link_by_link`, `dns_011_an_error_response_code_gets_no_ad`, `dns_011_unproven_authority_records_are_left_out_of_a_secure_answer`, `dns_011_proven_authority_records_stay_in_a_secure_answer`, `dns_011_a_ds_question_at_an_alias_gets_no_ad_under_nxdomain`. Live, in `validate` mode: 142 real names (signed, unsigned, negative, CNAME, wildcard and broken ones), each with and without DO, through `recursive://`, `1.1.1.1`, `8.8.8.8` and `9.9.9.9`, beside a build without these rules: no difference in status or AD that stayed over repeated cold runs. A second set of 85 questions (DS at CNAME names, and negative answers) the same way: the names that differed gave the same outcomes on both builds over repeated cold runs. Records seen left out: a signature that `9.9.9.9` sent without its record set, and an unsigned zone's SOA beside a secure CNAME answer to a DS question.
+
+REQ: DNS-011, NFR-004.
+
+## ADR-337 — A list has mirrors: its `url` first, then other addresses of the same list, under checks (Proposed)
+
+**Status:** Proposed.
+
+**Context:** FLT-004, FLT-020. A URL list had one address. When the account or server behind it stops answering, the list stays at its last copy, and a new node gets nothing, until every operator edits the address. Authors of large lists publish them in more than one place.
+
+**Decision:**
+1. **Where the other addresses come from.** `[[list]] mirrors` (at most 4, `https`, no user name, password, query or fragment; `[]`: none). Without the key, a built-in table (`presets/list-mirrors.toml`, data) gives a **block** list at a known address the author's other ones. A family lists the author's primary address with its spellings (raw and `refs/heads` forms, jsDelivr) and the author's mirrors; an address matches by exact prefix, with the same path below it. Only the author's own accounts are listed, no third party's server. Today one family: HaGeZi (GitHub; GitLab and Codeberg). The addresses TelltaleDNS ships (suggested lists, installers, examples) are the author's GitHub ones; the mirrors are used only through this mechanism (the owner, 2026-12-31). `[filter] known_mirrors` (default `true`, not written while true) turns the table off; a configured `mirrors` works either way. Neither key is written at its default.
+2. **Order.** `url` first at every refresh, never sticky. A list whose copy came from `url` gets its usual retries there first; one whose copy came from elsewhere, or that has no copy, one request (and, with no copy, the rest of the retries after the others). Each other address is asked once, in order; for a list configured on a mirror the order is the other mirrors, then the primary.
+3. **When another address is tried:** `url` fails (name, connection, TLS, timeout, any HTTP error, redirect loop, `https` to `http`) or serves something that isn't a usable list. Not: a 304, a held download (ADR-147), a body over the size limit, a disk that can't be written, or a proxy that can't be reached or refuses this node (a proxy that fails to reach one server does switch).
+4. **A copy from another address** is taken only if it is a usable list with at least one rule; if from the built-in table, block rules only, spelled out (no exceptions, regex, or modifiers but `$denyallow` and `$dnstype`, and none for all of `com`, `net`, `org` or `arpa`); and, against a stored copy of the same list: not older by its header date (`Last modified:`, else a dated `Version:`; a date more than a day ahead is ignored), not undated when the stored one is dated, not under `100 - max_shrink_percent` percent of the rules of **the last copy from `url`** (or of the first copy taken, when `url` never gave one), and not over twice those when they are at least 1,000. The limits so hold in total, not from one mirror copy to the next. Up to 48 hours older is mirror lag: the stored copy stays. If `url` failed, that refresh is still a failure (counted, and alerted on as any other), though the copy stays; if `url` answered, nothing has failed. A refusal for size waits for **Refresh now**. The error names one copy that a press takes (the one nearest in size, by host and rule count), and one press takes that one (within a tenth of that count). While another address has a copy as new as the stored one, within the lag, a press takes none and the error says to set `url` to the wanted address instead. A copy that didn't replace the stored one is remembered with its validators and asked for conditionally while the stored copy and the limits are the same, so that retries don't download it again. The addresses the table knows for a list are the same list: these comparisons, and `url`'s own second look for a shrunk download (ADR-147), hold after `url` changes from one of them to another.
+5. **A working `url` takes the list back; one rolled back to before what this node last saw there doesn't roll the list back.** While the copy came from another address, an older copy at `url` is taken by the schedule when it is what `url` publishes now: dated later than anything `url` served before, or the same date within 48 hours (or two refresh intervals) of the switch. A mirror's later date alone so doesn't keep the list away from `url`. Otherwise the stored copy stays (silently within 48 hours of lag, held and said beyond it) and **Refresh now** takes `url`'s. The limit: "rolled back" is relative to what this node last got from `url`, not to the stored copy. An older tree dated after that is taken however far it is behind the mirror's copy, and a node that never had `url`'s copy takes what `url` returns with in the first 48 hours (or two intervals); a mirror's date can't be trusted to tell these apart.
+6. **What is recorded and said.** The stored metadata keeps the list's `url` as its source and records which address the copy came from, that address's validators (none are sent elsewhere), and the copy's date and rule count (computed from the stored file for copies saved earlier). The API (`mirrors`, `mirrorsFrom`, `servedFrom`, `publishedUnixSeconds`), the Lists page, `telltale_list_mirror_in_use` and `telltale_list_fallback_in_use`, and the log say whether the copy in use came from the primary address or a mirror (also when that mirror is the configured `url`, and with the built-in mirrors off), and whether it was a fallback; only hosts are named. A warning is logged when a list leaves its `url`, not while it is merely configured on a mirror.
+7. **Cluster.** After a failover (ADR-335) a mirror's copy counts only if it is not far smaller than the inherited list and was published no more than 48 hours before the inherited snapshot was compiled (or has no date); confirming it again doesn't change that. The keys are shared settings; a write that sets one warns when a member runs an earlier version (ADR-264). A replica's `GET /api/v1/lists` reads the primary's list state; a primary on an earlier version leaves the replica's own rows.
+8. **Image size cap (the owner approved, 2026-12-31): 17.50 MiB per architecture,** `35 * 512 * 1024` bytes, up from 17.00 MiB (ADR-327). Measured: the release binary, stripped and `gzip -9`, grows from 17,210,353 to 17,316,696 bytes (+106,343, 0.10 MiB; amd64 host build). The image on the base commit read 16.88 MiB on amd64 (arm64 16.04, arm/v7 16.31), so about 0.02 MiB would be left under 17.00, less than the next fix may need. The number changes where ADR-327 lists it; `AGENTS.md` rule 8 is the owner's to edit. No other budget changes.
+
+**Alternatives considered:**
+- *Mirrors only as configuration:* every operator of an affected list would have to act, which is the problem.
+- *Third-party mirrors in the table:* not taken; a list decides what a network can reach, so only the author's accounts are built in.
+- *Plain-http or unnamed copies:* not built in.
+- *Remember the address that worked and keep using it:* not taken; `url` is what the operator chose, and asking it costs one request.
+- *No checks beyond those of `url`'s copy:* not taken; a mirror is an address the operator may not have chosen.
+
+**Consequences:**
+- A list at a known address can be fetched from addresses that are not in the configuration. The log, the page and the docs say so, and one key turns it off. This includes the author's primary address for a list configured on a mirror.
+- The checks bound what another address can do; they don't make it harmless. A built-in mirror that passes them can still add many names, targeted ones included (up to double the rules), or leave out up to half (of the last copy from `url`). A node with no copy has nothing to compare with and takes a mirror's copy whatever its size and date; after a failover the inherited snapshot stands in for it (item 7). The date rules stop an honestly stale mirror and a plain replay, not a mirror that lies about its date. Such a copy stays while `url` is down; once `url` is back it takes over as item 5 says.
+- A refresh can take `fetch_timeout_secs` per address; Refresh now waits that long.
+- A node rolled back to an earlier version keeps the stored copy, refuses a configuration file or a shared version that sets `mirrors` or `known_mirrors`, and ignores the new metadata.
+- The query path is unchanged.
+- *Supersedes in part ADR-327 (Accepted):* its number. About 0.52 MiB is left on amd64 (an estimate from the growth above; the `image` job measures it).
+
+REQ: FLT-020, FLT-004, API-002, OBS-010, CLU-002, CLU-010, NFR-001, OPS-001.
+

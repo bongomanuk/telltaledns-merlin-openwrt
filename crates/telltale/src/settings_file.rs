@@ -1,6 +1,7 @@
 //! REQ: API-014 (ADR-268; GitHub issue #196) — the settings file: a portable, versioned TOML export
 //! of the settings a person made by hand (devices, local names, forwarded domains, quick rules,
-//! upstreams and their groups, lists, groups, schedules, and, only when asked for, anomaly mutes),
+//! upstreams and their groups, lists, blocked service definitions, groups, schedules, and, only when
+//! asked for, anomaly mutes),
 //! and the types a later import reads it back with.
 //!
 //! It is not a backup: it carries no users, tokens, sessions, audit log, statistics, router keys or
@@ -21,7 +22,8 @@
 //! The format: a `[telltale_settings]` header (an integer `format`, `created`, the app version it
 //! `from`, the `kinds` asked for, what was left out), then one `[[table]]` per entry, named by the
 //! config's own section where the kind is a config struct (`client`, `upstream`, `upstream_group`,
-//! `list`, `group`, `schedule`, `anomaly_mute`, `rule`, and `record`, one table per record), or by
+//! `list`, `service`, `group`, `schedule`, `anomaly_mute`, `rule`, and `record`, one table per
+//! record), or by
 //! the API's concept where it is not (`forward`: a domain and its servers). Kinds come in the order
 //! an import applies them (what others refer to first), entries by name. The header is what keeps
 //! the file out of a configuration directory: the config loader refuses a file that has it (an
@@ -50,7 +52,7 @@ use telltale_api::model::SettingsDiffEntry;
 use telltale_config::url_secrets::{self, Shape};
 use telltale_config::{
     AnomalyMuteConfig, ClientConfig, Config, FilterList, GroupConfig, RuleConfig, SafeString,
-    ScheduleConfig, Upstream, UpstreamGroup,
+    ScheduleConfig, ServiceConfig, Upstream, UpstreamGroup,
 };
 
 use crate::managed::{Entries, Ovr, is_plugin_url};
@@ -70,6 +72,8 @@ pub(crate) enum Kind {
     Upstream,
     UpstreamGroup,
     List,
+    /// REQ: FLT-019 — before the schedules and groups that block them.
+    Service,
     Schedule,
     Group,
     Client,
@@ -81,10 +85,11 @@ pub(crate) enum Kind {
 
 impl Kind {
     /// Every kind, in file order.
-    pub(crate) const ALL: [Kind; 10] = [
+    pub(crate) const ALL: [Kind; 11] = [
         Kind::Upstream,
         Kind::UpstreamGroup,
         Kind::List,
+        Kind::Service,
         Kind::Schedule,
         Kind::Group,
         Kind::Client,
@@ -100,6 +105,7 @@ impl Kind {
             Kind::Upstream => "upstream",
             Kind::UpstreamGroup => "upstream_group",
             Kind::List => "list",
+            Kind::Service => "service",
             Kind::Schedule => "schedule",
             Kind::Group => "group",
             Kind::Client => "client",
@@ -146,6 +152,7 @@ pub(crate) const fn coverage(kind: ManagedKind) -> Coverage {
         ManagedKind::List => Coverage::Exported(Kind::List),
         ManagedKind::Group => Coverage::Exported(Kind::Group),
         ManagedKind::Schedule => Coverage::Exported(Kind::Schedule),
+        ManagedKind::Service => Coverage::Exported(Kind::Service),
         ManagedKind::AnomalyMute => Coverage::Exported(Kind::AnomalyMute),
         ManagedKind::AlertDestination
         | ManagedKind::AlertRule
@@ -348,6 +355,8 @@ pub(crate) struct SettingsFile {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) list: Vec<FilterList>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) service: Vec<ServiceConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) schedule: Vec<ScheduleConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) group: Vec<GroupConfig>,
@@ -381,6 +390,7 @@ impl SettingsFile {
                 Some(Kind::Upstream) => self.upstream.len(),
                 Some(Kind::UpstreamGroup) => self.upstream_group.len(),
                 Some(Kind::List) => self.list.len(),
+                Some(Kind::Service) => self.service.len(),
                 Some(Kind::Schedule) => self.schedule.len(),
                 Some(Kind::Group) => self.group.len(),
                 Some(Kind::Client) => self.client.len(),
@@ -640,18 +650,26 @@ pub(crate) fn strip_upstream(u: &mut Upstream) -> Option<Vec<String>> {
     Some(fields)
 }
 
-/// A list without the credentials in its address: whether it changed, or `None` when the address
-/// cannot be read (see [`strip_address`]).
-pub(crate) fn strip_list(l: &mut FilterList) -> Option<bool> {
-    let Some(url) = l.url.as_mut() else {
-        return Some(false);
-    };
-    let stripped = strip_address(url.as_str(), Shape::Web, None)?;
-    if stripped == url.as_str() {
-        return Some(false);
+/// A list without the credentials in its addresses (`url`, `mirrors`): the fields that had
+/// something taken out, or `None` when an address cannot be read (see [`strip_address`]).
+pub(crate) fn strip_list(l: &mut FilterList) -> Option<Vec<String>> {
+    let mut fields = Vec::new();
+    if let Some(url) = l.url.as_mut() {
+        let stripped = strip_address(url.as_str(), Shape::Web, None)?;
+        if stripped != url.as_str() {
+            *url = safe(&stripped)?;
+            fields.push("url".to_owned());
+        }
     }
-    *url = safe(&stripped)?;
-    Some(true)
+    // REQ: FLT-020 — validation refuses a credential in a mirror; taken out all the same.
+    for (i, m) in l.mirrors.iter_mut().flatten().enumerate() {
+        let stripped = strip_address(m.as_str(), Shape::Web, None)?;
+        if stripped != m.as_str() {
+            *m = safe(&stripped)?;
+            fields.push(format!("mirrors[{i}]"));
+        }
+    }
+    Some(fields)
 }
 
 /// A forwarded domain's servers as the file writes them, and the indexes of those that had
@@ -787,6 +805,7 @@ fn build_plain(input: &Input<'_>, base: &Config, classes: Option<&Classes>) -> S
         upstream: Vec::new(),
         upstream_group: Vec::new(),
         list: Vec::new(),
+        service: Vec::new(),
         schedule: Vec::new(),
         group: Vec::new(),
         client: Vec::new(),
@@ -846,15 +865,21 @@ fn build_plain(input: &Input<'_>, base: &Config, classes: Option<&Classes>) -> S
                     } else {
                         let mut l = l.clone();
                         match strip_list(&mut l) {
-                            Some(changed) => {
-                                if changed {
-                                    note(&mut removed, kind, name, vec!["url".to_owned()]);
+                            Some(fields) => {
+                                if !fields.is_empty() {
+                                    note(&mut removed, kind, name, fields);
                                 }
                                 file.list.push(l);
                             }
                             None => left.push(out(kind, name, Reason::Invalid)),
                         }
                     }
+                }
+            }
+            Kind::Service => {
+                let defined = |n: &str| base.service.iter().any(|b| b.id.as_str() == n);
+                for (_, s) in own(kind, &stored.services, defined, &mut choice, &mut left) {
+                    file.service.push(s.clone());
                 }
             }
             Kind::Schedule => {

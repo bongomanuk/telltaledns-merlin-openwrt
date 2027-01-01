@@ -77,6 +77,7 @@ pub(crate) fn validate(cfg: &Config, errors: &mut Vec<ConfigError>, files: bool)
     upstream_check(cfg, &mut r);
     sinks(cfg, &mut r);
     outbound(cfg, &mut r);
+    oidc_proxy(cfg, &mut r);
     routers(cfg, &mut r);
     rewrites(cfg, &mut r);
     zones(cfg, &mut r);
@@ -900,6 +901,28 @@ fn outbound(cfg: &Config, r: &mut Report<'_>) {
     }
 }
 
+/// REQ: API-004, OPS-004 (ADR-332) — a provider reached through the proxy is reached over HTTPS
+/// only; and it says so when these files set no proxy (one may still come from the web UI or the
+/// cluster primary).
+fn oidc_proxy(cfg: &Config, r: &mut Report<'_>) {
+    for (n, p) in cfg.auth.oidc.provider.iter().enumerate() {
+        if !p.use_proxy {
+            continue;
+        }
+        if !p.issuer.as_str().starts_with("https://") {
+            r.err(
+                format!("auth.oidc.provider[{n}].issuer"),
+                "must be an https:// URL with use_proxy = true",
+            );
+        }
+        if cfg.outbound.proxy.is_none() {
+            r.warn(format!(
+                "auth.oidc.provider[{n}].use_proxy: no proxy in these files ([outbound] proxy): one saved in the web UI or sent by the cluster primary applies; with none, the provider is reached directly"
+            ));
+        }
+    }
+}
+
 /// The shape of a proxy URL (`http://`, `socks5://` or `socks5h://`), without storing it.
 fn proxy_url(s: &str) -> Result<(), &'static str> {
     let (scheme, rest) = s
@@ -1589,7 +1612,7 @@ fn schedules(cfg: &Config, r: &mut Report<'_>) {
             }
         }
         for (j, x) in s.services.iter().enumerate() {
-            if crate::services::find(x.as_str()).is_none() {
+            if !crate::services::known(cfg, x.as_str()) {
                 r.err(
                     format!("{p}.services[{j}]"),
                     format!("no service `{}` (see `telltale services list`)", x.as_str()),
@@ -1692,9 +1715,10 @@ fn anomaly_mutes(cfg: &Config, r: &mut Report<'_>) {
 
 // REQ: FLT-012 (T7.9) — blocked services exist; `svc-` list names are theirs.
 fn services(cfg: &Config, r: &mut Report<'_>) {
+    service_definitions(cfg, r);
     for (i, g) in cfg.group.iter().enumerate() {
         for (j, s) in g.blocked_services.iter().enumerate() {
-            if crate::services::find(s.as_str()).is_none() {
+            if !crate::services::known(cfg, s.as_str()) {
                 r.err(
                     format!("group[{i}].blocked_services[{j}]"),
                     format!("no service `{}` (see `telltale services list`)", s.as_str()),
@@ -1712,6 +1736,103 @@ fn services(cfg: &Config, r: &mut Report<'_>) {
                 ),
             );
         }
+    }
+    // REQ: FLT-019 — every service a group or schedule names is a list of the snapshot, next to
+    // the enabled ones.
+    let used = crate::services::used(cfg).len();
+    let enabled = cfg.list.iter().filter(|l| l.enabled).count();
+    if used > 0 && enabled + used > MAX_LISTS {
+        r.err(
+            "list",
+            format!(
+                "{enabled} enabled lists and {used} blocked services in use: together at most {MAX_LISTS}"
+            ),
+        );
+    }
+}
+
+/// How many refused rules of one `[[service]]` are named one by one.
+const MAX_SERVICE_RULE_ERRORS: usize = 5;
+
+// REQ: FLT-019 (ADR-331) — `[[service]]`: a simple ID used once, a readable name, domains only,
+// within the size limits.
+fn service_definitions(cfg: &Config, r: &mut Report<'_>) {
+    use crate::services as svc;
+    if cfg.service.len() > svc::MAX_DEFINITIONS {
+        r.err(
+            "service",
+            format!("at most {} service definitions", svc::MAX_DEFINITIONS),
+        );
+    }
+    let mut ids = HashSet::new();
+    let (mut total, mut bytes) = (0usize, 0usize);
+    for (i, s) in cfg.service.iter().enumerate() {
+        let p = format!("service[{i}]");
+        let id = s.id.as_str();
+        if !svc::valid_id(id) {
+            r.err(
+                format!("{p}.id"),
+                "use 1-32 lowercase letters, digits, `-` or `_`, starting with a letter or digit",
+            );
+        } else if !ids.insert(id) {
+            r.err(
+                format!("{p}.id"),
+                format!("service `{id}` is defined twice"),
+            );
+        }
+        if let Some(name) = &s.name {
+            let n = name.as_str();
+            if n.trim().is_empty() || n.chars().count() > svc::MAX_NAME {
+                r.err(
+                    format!("{p}.name"),
+                    format!("use 1-{} characters", svc::MAX_NAME),
+                );
+            } else if n.chars().any(crate::text::hides_text_shown) {
+                r.err(
+                    format!("{p}.name"),
+                    "the name holds a control, invisible or text direction character",
+                );
+            }
+        }
+        if s.category
+            .as_ref()
+            .is_some_and(|c| !svc::valid_category(c.as_str()))
+        {
+            r.err(
+                format!("{p}.category"),
+                "use 1-32 lowercase letters, digits or `-`",
+            );
+        }
+        if s.rules.is_empty() {
+            r.err(format!("{p}.rules"), "needs at least one domain");
+        }
+        if s.rules.len() > svc::MAX_RULES {
+            r.err(
+                format!("{p}.rules"),
+                format!("at most {} rules in one service", svc::MAX_RULES),
+            );
+        }
+        total += s.rules.len();
+        bytes += s.rules.iter().map(|x| x.as_str().len()).sum::<usize>();
+        let refused = s.rules.iter().enumerate().filter_map(|(j, x)| {
+            svc::rule_domain(x.as_str())
+                .err()
+                .map(|why| (j, x.as_str(), why))
+        });
+        for (j, rule, why) in refused.take(MAX_SERVICE_RULE_ERRORS) {
+            let shown: String = rule.chars().take(80).collect();
+            r.err(format!("{p}.rules[{j}]"), format!("`{shown}`: {why}"));
+        }
+    }
+    if total > svc::MAX_RULES_TOTAL || bytes > svc::MAX_RULE_BYTES {
+        r.err(
+            "service",
+            format!(
+                "at most {} rules and {} KiB of rules over all service definitions",
+                svc::MAX_RULES_TOTAL,
+                svc::MAX_RULE_BYTES >> 10
+            ),
+        );
     }
 }
 
@@ -2917,6 +3038,9 @@ fn lists(cfg: &Config, r: &mut Report<'_>) {
                 ),
             }
         }
+        if let Some(mirrors) = &l.mirrors {
+            list_mirrors(l, mirrors, &p, r);
+        }
         if let Some(path) = &l.path
             && path.is_empty()
         {
@@ -2969,6 +3093,56 @@ fn lists(cfg: &Config, r: &mut Report<'_>) {
     }
     if f.compile_memory.bytes() < 16 << 20 {
         r.err("filter.compile_memory", "must be at least 16MiB");
+    }
+}
+
+/// Most `mirrors` a list takes.
+const MAX_LIST_MIRRORS: usize = 4;
+
+/// REQ: FLT-020 (ADR-337) — a list's `mirrors`: only beside a `url`, few, `https`, each once, and
+/// without a user name, password or query (a mirror's address is shown as it is written). Messages
+/// name the entry by its place, never by its text.
+fn list_mirrors(
+    l: &crate::schema::FilterList,
+    mirrors: &[crate::SafeString],
+    p: &str,
+    r: &mut Report<'_>,
+) {
+    if l.url.is_none() {
+        r.err(
+            format!("{p}.mirrors"),
+            "set `mirrors` only on a list with a `url`",
+        );
+    }
+    if mirrors.len() > MAX_LIST_MIRRORS {
+        r.err(
+            format!("{p}.mirrors"),
+            format!("at most {MAX_LIST_MIRRORS} mirrors"),
+        );
+    }
+    let mut seen = HashSet::new();
+    for (i, m) in mirrors.iter().enumerate() {
+        let at = format!("{p}.mirrors[{i}]");
+        let m = m.as_str();
+        let host_and_path = m.strip_prefix("https://").unwrap_or_default();
+        let authority = host_and_path
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        if authority.is_empty() || m.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            r.err(&at, "must be an `https://` address");
+        } else if authority.contains('@') || m.contains(['?', '#']) {
+            r.err(
+                &at,
+                "a mirror's address can't hold a user name, a password, a query or a fragment",
+            );
+        }
+        if l.url.as_deref() == Some(m) {
+            r.err(&at, "is the list's `url`");
+        }
+        if !seen.insert(m) {
+            r.err(&at, "is listed twice");
+        }
     }
 }
 

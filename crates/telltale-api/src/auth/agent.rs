@@ -76,7 +76,7 @@ pub const SCOPES: &[(&str, &str, ScopeGroup)] = &[
     ),
     (
         "config:write:lists",
-        "add, change, and remove filter lists, and check a list without changing it (Refresh now is not included)",
+        "add, change, and remove filter lists and blocked service definitions (which can narrow what a built-in service blocks), and check a list without changing it (Refresh now is not included)",
         G::Change,
     ),
     (
@@ -342,7 +342,8 @@ pub fn required(method: &Method, path: &str) -> Need {
         if under("/api/v1/upstreams") || under("/api/v1/upstream-groups") {
             return Need::Scope("config:write:upstreams");
         }
-        if under("/api/v1/lists") {
+        // REQ: FLT-019 (ADR-331) — a service definition changes what is blocked, as a list does.
+        if under("/api/v1/lists") || under("/api/v1/services") {
             return Need::Scope("config:write:lists");
         }
         // Schedules are group settings (FLT-010, T9.7).

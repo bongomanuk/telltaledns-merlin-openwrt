@@ -1887,6 +1887,49 @@ fn render_lists(w: &mut PromWriter, fetcher: &Fetcher, cfg: &telltale_config::Co
             .any(|l| !l.enabled && l.name.as_str() == name)
     });
     render_list_status(w, &status);
+    render_list_addresses(w, &status, cfg);
+}
+
+/// REQ: FLT-020, OBS-010 — for the lists that have more than one address: whether the copy in use
+/// came from a mirror of the list's author, and whether it came from another address than `url`.
+fn render_list_addresses(
+    w: &mut PromWriter,
+    status: &[(String, ListMeta)],
+    cfg: &telltale_config::Config,
+) {
+    use telltale_filter::fetch::{ListSpec, Origin, served};
+    let rows: Vec<(String, bool, bool)> = ListSpec::from_config(cfg)
+        .iter()
+        .filter(|s| s.enabled)
+        .filter_map(|s| {
+            let (_, meta) = status.iter().find(|(n, _)| *n == s.name)?;
+            let from = served(s, meta)?;
+            Some((s.name.clone(), from.origin == Origin::Mirror, from.fallback))
+        })
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    let name = "telltale_list_mirror_in_use";
+    w.family(
+        name,
+        "gauge",
+        "1 while the list copy in use came from a mirror of the list, whether that is the \
+         configured address or a fallback; 0 from the primary address. Lists with mirrors only.",
+    );
+    for (list, mirror, _) in &rows {
+        w.sample(name, &[("list", list)], u64::from(*mirror));
+    }
+    let name = "telltale_list_fallback_in_use";
+    w.family(
+        name,
+        "gauge",
+        "1 while the list copy in use came from another address than the list's `url`, which \
+         didn't give it. Lists with mirrors only.",
+    );
+    for (list, _, fallback) in &rows {
+        w.sample(name, &[("list", list)], u64::from(*fallback));
+    }
 }
 
 /// REQ: FLT-004 — inline rules are never fetched, so they have no last-success time: one would

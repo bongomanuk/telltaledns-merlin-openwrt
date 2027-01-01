@@ -231,7 +231,10 @@ const random = (n: number, seed: number) => {
   let x = seed;
   return Array.from({ length: n }, () => String.fromCharCode(97 + ((x = (Math.imul(x, 1103515245) + 12345) >>> 0) >>> 8) % 26)).join('');
 };
-const LONG = "<script lang=\"ts\">\n  import { tr } from '../lib/i18n';\n  const { t } = tr('long');\n</script>\n\n<p>{t('Long')}</p>\n";
+// A long English: a translation is at most three times its English (ADR-333), so only a long one can carry
+// a language over its size.
+const LONG_EN = `Long ${'x'.repeat(60_000)}`;
+const LONG = `<script lang="ts">\n  import { tr } from '../lib/i18n';\n  const { t } = tr('long');\n</script>\n\n<p>{t('${LONG_EN}')}</p>\n`;
 const holds = (d: string, tx: string) => qaa(d, (c) => ((c.cache as [string, string][]).find((p) => p[0] === 'Holds')![1] = tx));
 /** Gives a language plural rules in the fixture's table, so a manifest case trips only its own rule. */
 const withPlurals = (d: string, lang: string, cats: string[]) =>
@@ -316,12 +319,12 @@ const MISTAKES: [string, string, (d: string) => void, string?][] = [
     'size',
     (d) => {
       put(d, 'src/pages/Long.svelte', LONG);
-      qaa(d, (c) => (c.long = [['Long', random(170_000, 7)]]));
+      qaa(d, (c) => (c.long = [[LONG_EN, random(170_000, 7)]]));
     },
   ],
   ['literal text in a file that holds none', 'literal-text', (d) => edit(d, 'src/pages/Cache.svelte', (s) => `${s}<p>Plain words</p>\n`)],
   [
-    // Six languages of about 73 KiB each: each within its 80 KiB, together over 400.
+    // Six languages of about 73 KiB each: each within its 96 KiB, together over 400.
     'all languages over their size',
     'size',
     (d) => {
@@ -332,8 +335,8 @@ const MISTAKES: [string, string, (d: string) => void, string?][] = [
       manifest(d, (m) => {
         for (const t of tags.slice(1)) m[t] = { ...m.qaa };
       });
-      qaa(d, (c) => (c.long = [['Long', big]]));
-      for (const t of tags.slice(1)) put(d, `src/locales/${t}.json`, lib.serializeCatalog({ long: [['Long', big]] }));
+      qaa(d, (c) => (c.long = [[LONG_EN, big]]));
+      for (const t of tags.slice(1)) put(d, `src/locales/${t}.json`, lib.serializeCatalog({ long: [[LONG_EN, big]] }));
     },
   ],
   ['an Intl call in a file on the layer', 'intl', (d) => edit(d, 'src/pages/Cache.svelte', (s) => s.replace('</script>', '  const f = new Intl.NumberFormat();\n</script>'))],

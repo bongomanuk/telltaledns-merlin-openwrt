@@ -46,12 +46,97 @@ pub struct ListMeta {
     /// files of older versions, which ignore it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recheck_at: Option<u64>,
+    /// REQ: FLT-020 (ADR-337) — the list's `url` the stored content belongs to (whichever address
+    /// supplied it). Another than the configured one after `url` was changed, until the new one
+    /// answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_url: Option<String>,
+    /// The other address the stored content came from; absent: from `content_url` itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub served_by: Option<String>,
+    /// The validators of `served_by` (`etag` and `last_modified` are then absent, so a version
+    /// that doesn't read this sends none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mirror_etag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mirror_last_modified: Option<String>,
+    /// Since when the copy has come from other addresses than `url`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mirror_since: Option<u64>,
+    /// Why `url` didn't give the copy, the last time another address answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_error: Option<String>,
+    /// When the stored content says it was published (its header), and how many rules it holds:
+    /// what a copy from another address is compared with. Absent: not looked at yet, or no date.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules: Option<u64>,
+    /// The newest publication date `url` itself has served: whether what it serves now is older
+    /// than what it served before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url_published: Option<u64>,
+    /// While the copy comes from other addresses, the rule count their copies are compared with
+    /// (the last copy from `url`, or the first taken when `url` never gave one), so that the size
+    /// limits hold in total and not only from one copy to the next.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_rules: Option<u64>,
+    /// The copy the list's error says a Refresh now takes: one refused for its size.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_refused: Option<SizeRefused>,
+    /// Copies from other addresses that didn't replace the stored one, so that they aren't
+    /// downloaded again while they stay the same.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub passed_over: Vec<PassedOver>,
+}
+
+/// REQ: FLT-020 — the copy a Refresh now takes: the address it is at, and its rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SizeRefused {
+    pub url: String,
+    pub rules: u64,
+}
+
+/// REQ: FLT-020 — what was made of a copy at another address than `url`, and the validators to ask
+/// whether it is still the same.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassedOver {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
+    /// The stored copy and the limits it was judged against: it holds while they do.
+    pub against: String,
+    pub verdict: Verdict,
+}
+
+/// Why a copy from another address didn't replace the stored one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Verdict {
+    /// Older than the stored copy, by no more than mirror lag.
+    Behind,
+    /// Far smaller or larger than the stored copy.
+    OtherSize {
+        rules: u64,
+        why: String,
+    },
+    Refused {
+        why: String,
+    },
 }
 
 impl ListMeta {
     /// True when a usable stored source exists.
     pub fn has_content(&self) -> bool {
         self.content_hash.is_some()
+    }
+
+    /// REQ: FLT-020 — whether the stored content is the list's at `key` (its `url`, or what else
+    /// identifies its source), whichever address supplied it: only then is a new copy compared with
+    /// it. A file from a version that didn't record `content_url` says by `source`.
+    pub fn is_copy_of(&self, key: &str) -> bool {
+        self.has_content() && self.content_url.as_deref().unwrap_or(&self.source) == key
     }
 
     /// True when the stored content is inline rules from the config. They're stored when the
@@ -103,6 +188,17 @@ impl Store {
                 content_hash: None,
                 etag: None,
                 last_modified: None,
+                content_url: None,
+                url_published: None,
+                base_rules: None,
+                size_refused: None,
+                passed_over: Vec::new(),
+                served_by: None,
+                mirror_etag: None,
+                mirror_last_modified: None,
+                mirror_since: None,
+                published: None,
+                rules: None,
                 ..meta
             };
         }

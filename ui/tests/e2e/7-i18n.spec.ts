@@ -8,6 +8,7 @@ import { candidates, canonical, match, type Request } from '../../src/lib/i18n/m
 import { agreesAtRuntime as runtimeCheck, codePoints, schemes, tokens, urls } from '../../src/lib/i18n/safe';
 import { extraAgrees } from '../../src/lib/i18n/added';
 import { agree } from '../../src/lib/i18n/agree';
+import { identity, ship } from '../../src/lib/i18n/shipping';
 import { LOWER, UPPER, pseudo } from '../../src/lib/i18n/pseudo';
 import { hash } from '../../src/lib/i18n/ident';
 import { PairFileError, merge, parse, shapeError, shapeProblem, skeleton } from '../../src/lib/i18n/pairs';
@@ -363,6 +364,28 @@ test('api_012 a maintainer may exempt an entry from the added-token rule', () =>
   }
   // An exemption covers added tokens only: an address the English has must stay.
   expect(failed('See https://a.example', '见 https://b.example', { exemptAdded: ['https://b.example'] })).toEqual(['urls', 'structural']);
+});
+
+// REQ: API-012 (ADR-333) — the rules of `strict.ts` are part of the agreement rule; their cases are in
+// 7-i18n-help.spec.ts.
+test('api_012 the agreement rule holds a translation to the length the help rules give', () => {
+  expect(failed('Wait', 'q'.repeat(64))).toEqual([]);
+  expect(failed('Wait', 'q'.repeat(65))).toEqual(['length']);
+});
+
+test('api_012 a current pair is held to the English of the source', () => {
+  const entries = new Map([[identity('common', 'Wait'), { ctx: 'common', english: 'Wait' }]]);
+  const shipped = (english: string) => ship({ common: [[english, 'q'.repeat(80)]] }, entries);
+  for (const english of ['Wait', `Wait${' '.repeat(100)}`]) {
+    expect(shipped(english).findings.filter((f) => f.level === 'fail').map((f) => f.check)).toEqual(['length']);
+    expect(shipped(english).table).toEqual({});
+  }
+});
+
+test('api_012 a maintainers exemption covers the name inside an exempted token', () => {
+  const tx = 'Qa dns.example:853';
+  expect(agree('Holds', tx).fails.map((f) => f.rule)).toEqual(['structural']);
+  expect(agree('Holds', tx, { exemptAdded: ['dns.example:853'] }).fails).toEqual([]);
 });
 
 test('api_012 the agreement rule takes linear time on any text', () => {

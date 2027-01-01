@@ -70,6 +70,35 @@ pub(crate) fn set_default(
     tracing::subscriber::set_default(subscriber)
 }
 
+/// What one thread logs from here until the guard is dropped.
+pub(crate) struct Captured {
+    lines: Lines,
+    _guard: DefaultGuard,
+}
+
+impl Captured {
+    /// Every line so far, one per line of text.
+    pub(crate) fn text(&self) -> String {
+        let lines = self.lines.0.lock().map(|v| v.clone()).unwrap_or_default();
+        lines
+            .into_iter()
+            .fold(String::new(), |mut all, (level, text)| {
+                let _ = writeln!(all, "{level} {text}");
+                all
+            })
+    }
+}
+
+/// [`set_default`] with a subscriber that keeps the lines.
+pub(crate) fn capture() -> Captured {
+    let lines = Lines::default();
+    let guard = set_default(lines.clone());
+    Captured {
+        lines,
+        _guard: guard,
+    }
+}
+
 /// Runs `body` with the subscriber installed on this thread; returns its result and what was logged.
 pub(crate) fn said<T>(body: impl FnOnce() -> T) -> (T, Vec<(tracing::Level, String)>) {
     let lines = Lines::default();

@@ -1,6 +1,12 @@
 // REQ: moved out of `auth_setup.rs` so the test code is a file of its own (CodeQL ignores test paths).
 use super::*;
 
+/// [`super::open`], with the configuration given as the running one.
+fn open(c: &Config) -> io::Result<Arc<Auth>> {
+    let running = Arc::new(c.clone());
+    super::open(c, Arc::new(move || Arc::clone(&running)))
+}
+
 fn cfg(dir: &Path) -> Config {
     let mut c = Config::default();
     c.node.data_dir = telltale_config::SafeString::new(dir.to_string_lossy()).unwrap();
@@ -170,6 +176,7 @@ fn provider(secret_file: Option<&str>) -> telltale_config::OidcProvider {
         role: Vec::new(),
         default_role: None,
         require_verified_email: false,
+        use_proxy: false,
     }
 }
 

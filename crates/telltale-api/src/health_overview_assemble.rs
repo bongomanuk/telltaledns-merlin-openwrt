@@ -1113,7 +1113,7 @@ fn checks(i: &Inputs, parts: &[&LabelledPart], reasons: &[HealthReason]) -> Vec<
     }
     out.push(OverviewCheck {
         key: "blocklists".into(),
-        level: level_of(&["list_failing", "list_stale"]),
+        level: level_of(&["list_failing", "list_stale", "filter_waiting_for_lists"]),
         value: lists,
         href: "#/lists".into(),
     });

@@ -1427,7 +1427,7 @@ test('api_013 the card says what its count of translated texts leaves out', asyn
   await openCard(s.page);
   await chooseFile(s.page, FR_TEXT);
   await expect(s.page.getByTestId('devpack-summary')).toContainText('texts translated');
-  await expect(s.page.getByTestId('devpack-not-counted')).toHaveText("Not in this count: the in-app help, and the server's own messages. They stay in English.");
+  await expect(s.page.getByTestId('devpack-not-counted')).toHaveText("Not in this count: the in-app help, and the server's own messages. Help without a translation, and those messages, stay in English.");
   await done(s);
 });
 

@@ -108,6 +108,7 @@ oidc = []
 helm = ["helm-lint", "helm-render-tests", "helm-alerts", "slo-rules", "ci-only"]
 native = [
   "binary", "e2e-doh", "e2e-watchdog", "e2e-systemd-guided", "e2e-systemd-units", "e2e-cluster", "e2e-cluster-router-macs",
+  "e2e-cluster-promotion-lists",
   "e2e-cluster-failover", "e2e-cluster-gitops-failover", "e2e-cluster-remove", "e2e-cluster-rotate", "e2e-cluster-rollout",
   "e2e-cluster-git", "feature-wedge", "ci-only",
 ]
@@ -473,6 +474,13 @@ full = true
 est = "about 7 min; timing-sensitive: one job on its machine"
 why = "a primary and a replica as real processes: replication, failover, cold start, maintenance (CI job native)"
 
+[step.e2e-cluster-promotion-lists]
+tier = "T4"
+cmd = "bash deploy/cluster/promotion-lists-e2e.sh target/bench-fast/telltale"
+requires = ["binary"]
+full = true
+why = "a new primary keeps the filter it took over until it has its lists (CI job native)"
+
 [step.e2e-cluster-router-macs]
 tier = "T4"
 cmd = "bash deploy/cluster/router-macs-e2e.sh target/bench-fast/telltale"
@@ -564,7 +572,7 @@ why = "the three bench test files nothing in CI runs (test_multisource is Linux 
 
 [step.size-proxy]
 tier = "T5"
-cmd = "# runner: the release-size job (cargo build --release -p telltale, strip, gzip -9; ADR-287, ADR-309) on this head and on the base; CI's image job measures the real image against the 17.00 MiB cap (ADR-327)"
+cmd = "# runner: the release-size job (cargo build --release -p telltale, strip, gzip -9; ADR-287, ADR-309) on this head and on the base; CI's image job measures the real image against the 17.50 MiB cap (ADR-337)"
 manual = true
 why = "the binary's compressed size against the image cap"
 
@@ -617,7 +625,7 @@ a = ["fuzz-targeted"]
 
 [crate.telltale-cluster]
 why = "replication, election, the cluster wire"
-r = ["election-sim", "e2e-cluster", "e2e-cluster-failover"]
+r = ["election-sim", "e2e-cluster", "e2e-cluster-failover", "e2e-cluster-promotion-lists"]
 a = ["e2e-cluster-router-macs", "e2e-cluster-gitops-failover", "e2e-cluster-remove", "e2e-cluster-rotate", "e2e-cluster-rollout", "e2e-cluster-git", "fuzz-targeted"]
 ci = ["deploy/cluster/upgrade-e2e.sh (rolling upgrade against the published edge build: needs the internet; run it for a change to the wire or a shared config section)"]
 
@@ -761,7 +769,7 @@ globs = ["ui/src/locales/**", "ui/i18n-baseline.json", "ui/tests/i18n-fixtures/*
 r = ["ui-i18n", "ui-static"]
 a = ["ui-e2e-i18n"]
 final = true
-why = "translation files and the baseline (data: no code, so no end-to-end suite; ui-static because `npm run build` enforces the per-language bundle budget, 80 KiB each and 400 KiB together)"
+why = "translation files and the baseline (data: no code, so no end-to-end suite; ui-static because `npm run build` enforces the per-language bundle budget, 96 KiB each and 400 KiB together)"
 
 [[rule]]
 id = "ui-i18n-code"
@@ -818,6 +826,14 @@ r = ["ui-static"]
 why = "the generated OpenAPI document (never edited by hand: the committed-file test and the UI types check it)"
 
 [[rule]]
+id = "help-text"
+globs = ["docs/help/*.json"]
+r = ["ui-i18n", "ui-static"]
+a = ["ui-e2e-i18n"]
+final = true
+why = "the in-app help and its translations (API-012, ADR-333): the UI imports topics.json, the i18n check reads each translation and `npm run build` ships them and enforces their budgets"
+
+[[rule]]
 id = "docs-generated"
 globs = ["docs/api/**", "docs/config-schema.json", "docs/v1-requirements.md"]
 why = "generated files (their tests are the [[reader]] entries)"
@@ -847,7 +863,7 @@ why = "the Helm chart"
 [[rule]]
 id = "deploy-cluster"
 globs = ["deploy/cluster/**"]
-r = ["e2e-cluster", "e2e-cluster-failover"]
+r = ["e2e-cluster", "e2e-cluster-failover", "e2e-cluster-promotion-lists"]
 a = ["e2e-cluster-router-macs", "e2e-cluster-gitops-failover", "e2e-cluster-remove", "e2e-cluster-rotate", "e2e-cluster-rollout", "e2e-cluster-git"]
 ci = ["deploy/cluster/upgrade-e2e.sh (needs the published edge build and the internet)"]
 why = "the cluster end-to-end scripts (timing-sensitive: one job on its machine)"
@@ -1002,7 +1018,12 @@ tests = [{ crate = "telltale", filter = "identify" }]
 
 [[reader]]
 globs = ["presets/lists.toml"]
-tests = [{ crate = "telltale-api" }]
+tests = [{ crate = "telltale-api" }, { crate = "telltale-filter", test = "lists_online" }]
+
+[[reader]]
+globs = ["presets/list-mirrors.toml"]
+embedded = true
+tests = [{ crate = "telltale-config", filter = "mirrors" }]
 
 [[reader]]
 globs = ["fuzz/seeds/prefetch_plan/**"]

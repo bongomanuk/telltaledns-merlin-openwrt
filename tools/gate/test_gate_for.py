@@ -363,12 +363,22 @@ class TestMapping(unittest.TestCase):
         self.assertIn("fuzz-targeted", ids(p, "A"))
 
     def test_the_locale_budget_step_is_required_for_a_locale_file(self):
-        # `npm run build` (in ui-static) enforces 80 KiB per language and 400 KiB together (ui/scripts/postbuild.mjs).
+        # `npm run build` (in ui-static) enforces 96 KiB per language and 400 KiB together (ui/scripts/postbuild.mjs).
         p = plan(["ui/src/locales/fr-FR.json"])
         self.assertIn("ui-static", ids(p))
         self.assertIn("ui-i18n", ids(p))
         self.assertNotIn("ui-e2e", ids(p))
         self.assertIn("npm run build", p.step_def("ui-static")["cmd"])
+
+    def test_the_help_files_run_the_ui_i18n_and_static_checks(self):
+        # The UI imports topics.json and ships each translation (ADR-333): docs/ is not documentation only here.
+        for path in ("docs/help/topics.json", "docs/help/fr-FR.json"):
+            p = plan([path])
+            self.assertEqual(p.mode, "narrow", path)
+            self.assertIn("ui-i18n", ids(p), path)
+            self.assertIn("ui-static", ids(p), path)
+            self.assertNotIn("ui-e2e", ids(p), path)
+            self.assertIn("ui-e2e-i18n", ids(p, "A"), path)
 
     def test_docs_only_is_tier_zero(self):
         p = plan(["docs/running/blocking.md"])

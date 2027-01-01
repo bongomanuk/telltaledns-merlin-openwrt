@@ -132,6 +132,11 @@ pub(crate) fn routes(backend: Arc<dyn Backend>, auth: Arc<Auth>) -> Router {
             "/api/v1/schedules/{name}",
             put(put_schedule).delete(delete_schedule),
         )
+        // REQ: FLT-019 — blocked services of your own, and changes to built-in ones.
+        .route(
+            "/api/v1/services/{id}",
+            put(put_service).delete(delete_service),
+        )
         // REQ: OBS-038 (ADR-161)
         .route(
             "/api/v1/anomaly-mutes/{name}",
@@ -428,6 +433,10 @@ pub(crate) async fn delete_upstream_group(
 /// from a local file (`path`) is added, or pointed at another file, only by an administrator (an
 /// admin's sign-in or API token; no agent token); the operator role covers URL lists, inline
 /// rules, a file list's other settings, and deleting any list (ADR-180).
+///
+/// `mirrors` (with a `url`): other `https://` addresses of the same list, tried in order when `url`
+/// fails. Left out, a list TelltaleDNS knows gets the built-in mirrors; `[]` turns
+/// that off for this list.
 #[utoipa::path(put, path = "/api/v1/lists/{name}", tag = "config",
     params(("name" = String, Path, description = "The name."), DryRun),
     request_body = Object,
@@ -1488,6 +1497,86 @@ pub(crate) async fn put_schedule(
         request,
         name,
         Op::Managed(ManagedKind::Schedule, Some(input)),
+    )
+    .await
+}
+
+/// Add or change a blocked service (FLT-019).
+///
+/// The body has the same fields as `[[service]]` (the ID comes from the path): `{"name":
+/// "School games", "category": "gaming", "rules": ["example.com", "||example.org^"]}`. Each rule
+/// is a domain, or `||domain^`: it is blocked with everything under it for the groups and
+/// schedules that name the service. A built-in's ID (`tiktok`) adds these domains to it, or with
+/// `"replace": true` blocks these only. `rules` is the whole list, not an addition to what is
+/// stored. A definition the config files have is overridden until this one is deleted.
+#[utoipa::path(put, path = "/api/v1/services/{id}", tag = "config",
+    params(("id" = String, Path, description = "The service's ID: 1-32 lowercase letters, digits, `-` or `_`."), DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "A field is wrong (a rule that isn't a domain, the ID), or the configuration wouldn't be valid."),
+        (status = 409, body = Problem, description = "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once (`Retry-After`: retry shortly)."),
+    ))]
+pub(crate) async fn put_service(
+    State((backend, auth)): State<Ctx>,
+    Path(id): Path<String>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    let input = match body(b) {
+        Ok(i) => i,
+        Err(p) => return p.into_response(),
+    };
+    let request = format!("PUT /services/{id} {}", json_of(&input));
+    write(
+        backend,
+        auth,
+        headers,
+        ext,
+        dry(&q),
+        request,
+        id,
+        Op::Managed(ManagedKind::Service, Some(input)),
+    )
+    .await
+}
+
+/// Remove a service definition (FLT-019).
+///
+/// Removes what the API stored under this ID, which brings back the config files' definition if
+/// there is one; with none stored, hides the files' definition. A built-in's ID then blocks what
+/// the catalog says again. A service of your own that a group or schedule still names is refused
+/// (422 names them).
+#[utoipa::path(delete, path = "/api/v1/services/{id}", tag = "config",
+    params(("id" = String, Path, description = "The service's ID."), DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "The result."),
+        (status = 404, body = Problem, description = "No definition by that ID."),
+        (status = 422, body = Problem, description = "A group or schedule still names it."),
+        (status = 409, body = Problem, description = "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once (`Retry-After`: retry shortly)."),
+    ))]
+pub(crate) async fn delete_service(
+    State((backend, auth)): State<Ctx>,
+    Path(id): Path<String>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    let request = format!("DELETE /services/{id}");
+    write(
+        backend,
+        auth,
+        headers,
+        ext,
+        dry(&q),
+        request,
+        id,
+        Op::Managed(ManagedKind::Service, None),
     )
     .await
 }
@@ -3617,6 +3706,7 @@ impl Op {
             Self::Managed(ManagedKind::AlertDestination, _) => "alert_destination",
             Self::Managed(ManagedKind::AlertRule, _) => "alert_rule",
             Self::Managed(ManagedKind::Schedule, _) => "schedule",
+            Self::Managed(ManagedKind::Service, _) => "service",
             Self::Managed(ManagedKind::AnomalyMute, _) => "anomaly_mute",
             Self::Managed(ManagedKind::RateLimit, _) => "ratelimit",
             Self::Managed(ManagedKind::Exclusions, _) => "exclusions",

@@ -194,9 +194,87 @@ fn role(r: UserRole) -> Role {
     }
 }
 
+/// The configuration this node runs now (`[outbound] proxy` changes without a restart).
+pub(crate) type Running = Arc<dyn Fn() -> Arc<Config> + Send + Sync>;
+
+/// REQ: API-004, OPS-004 (ADR-332) — what is said when a provider with `use_proxy` finds no proxy:
+/// it is reached directly. `None` when there is nothing to say.
+pub(crate) fn oidc_without_proxy(providers: &Config, running: &Config) -> Option<String> {
+    if running.outbound.proxy.is_some() {
+        return None;
+    }
+    let ids: Vec<&str> = providers
+        .auth
+        .oidc
+        .provider
+        .iter()
+        .filter(|p| p.use_proxy)
+        .map(|p| p.id.as_str())
+        .collect();
+    (!ids.is_empty()).then(|| {
+        format!(
+            "sign-in provider {} has use_proxy = true and no [outbound] proxy is in force: it is reached directly",
+            ids.join(", ")
+        )
+    })
+}
+
+/// REQ: API-004, OPS-004 (ADR-332) — what a change of configuration from `current` to `new` says:
+/// the line above, once, when it takes away the proxy that providers with `use_proxy` went through.
+pub(crate) fn oidc_proxy_taken_away(current: &Config, new: &Config) -> Option<String> {
+    current.outbound.proxy.as_ref()?;
+    // The providers as they run now: `[auth]` changes need a restart.
+    oidc_without_proxy(current, new)
+}
+
+/// One request of a sign-in: no redirects, at most 1 MiB, 15 s.
+async fn ask(
+    client: telltale_filter::fetch::Client,
+    req: axum::http::Request<Vec<u8>>,
+) -> Result<axum::http::Response<Vec<u8>>, String> {
+    match tokio::time::timeout(Duration::from_secs(15), client.request(req, 1 << 20)).await {
+        Ok(Ok(r)) => Ok(r),
+        Ok(Err(e)) => Err(e.message),
+        Err(_) => Err("timed out".to_owned()),
+    }
+}
+
+/// REQ: API-004, OPS-004 (ADR-332) — the fetch of the providers with `use_proxy`, through the
+/// proxy in force at the time of each request. Its own client, never a clone of the direct one (a
+/// client's clones share its proxy). `https://` only, whatever a discovery document names, so the
+/// proxy sees host names and nothing else; an unusable proxy fails the request, and no proxy at
+/// all is a direct connection.
+fn proxied_fetch(
+    client: telltale_filter::fetch::Client,
+    running: Running,
+) -> telltale_api::auth::oidc::Fetch {
+    Arc::new(move |req| {
+        let (client, running) = (client.clone(), Arc::clone(&running));
+        Box::pin(async move {
+            if req.uri().scheme_str() != Some("https") {
+                return Err("endpoint is http:// and use_proxy is on: not sent".to_owned());
+            }
+            let proxy = running()
+                .outbound
+                .proxy
+                .as_ref()
+                .map(|p| telltale_filter::fetch::Proxy::parse(p.as_str()))
+                .transpose()
+                .map_err(|_| "[outbound] proxy isn't a proxy URL: not sent".to_owned())?;
+            client.set_proxy(proxy);
+            ask(client, req).await
+        })
+    })
+}
+
 /// REQ: API-004 — OIDC providers from `[auth.oidc]`, reaching them with the same HTTPS client
-/// as list downloads (system resolver, Mozilla roots, no redirects, 1 MiB, 15 s).
-fn oidc(cfg: &Config) -> io::Result<Option<telltale_api::auth::oidc::Oidc>> {
+/// as list downloads (system resolver, Mozilla roots, no redirects, 1 MiB, 15 s), directly or,
+/// with `use_proxy`, through the running `[outbound] proxy`. `extra_roots` is for tests.
+pub(crate) fn oidc(
+    cfg: &Config,
+    running: Running,
+    extra_roots: &[rustls::pki_types::CertificateDer<'static>],
+) -> io::Result<Option<telltale_api::auth::oidc::Oidc>> {
     use telltale_api::auth::oidc::{Fetch, Oidc, OidcSettings, ProviderSettings};
     let o = &cfg.auth.oidc;
     if o.provider.is_empty() {
@@ -234,22 +312,26 @@ fn oidc(cfg: &Config) -> io::Result<Option<telltale_api::auth::oidc::Oidc>> {
                 .collect(),
             default_role: p.default_role.map(role),
             require_verified_email: p.require_verified_email,
+            use_proxy: p.use_proxy,
         });
     }
-    let client =
-        telltale_filter::fetch::Client::new(Arc::new(telltale_filter::fetch::SystemResolver), &[])
-            .map_err(io::Error::other)?;
-    let fetch: Fetch = Arc::new(move |req| {
-        let client = client.clone();
-        Box::pin(async move {
-            match tokio::time::timeout(Duration::from_secs(15), client.request(req, 1 << 20)).await
-            {
-                Ok(Ok(r)) => Ok(r),
-                Ok(Err(e)) => Err(e.message),
-                Err(_) => Err("timed out".to_owned()),
-            }
-        })
-    });
+    let new_client = || {
+        telltale_filter::fetch::Client::new(
+            Arc::new(telltale_filter::fetch::SystemResolver),
+            extra_roots,
+        )
+        .map_err(io::Error::other)
+    };
+    let client = new_client()?;
+    let fetch: Fetch = Arc::new(move |req| Box::pin(ask(client.clone(), req)));
+    let proxied = if providers.iter().any(|p| p.use_proxy) {
+        if let Some(line) = oidc_without_proxy(cfg, &running()) {
+            warn!("{line}");
+        }
+        Some(proxied_fetch(new_client()?, running))
+    } else {
+        None
+    };
     info!(providers = providers.len(), "OIDC sign-in enabled");
     // REQ: AGT-008 (T7.4) — MCP clients sign in through one provider.
     let mcp = (!o.mcp_provider.is_empty()).then(|| telltale_api::auth::oidc::McpOAuth {
@@ -260,14 +342,18 @@ fn oidc(cfg: &Config) -> io::Result<Option<telltale_api::auth::oidc::Oidc>> {
             o.mcp_audience.to_string()
         },
     });
-    Ok(Some(Oidc::new(
+    let oidc = Oidc::new(
         OidcSettings {
             public_url: o.public_url.to_string(),
             providers,
             mcp,
         },
         fetch,
-    )))
+    );
+    Ok(Some(match proxied {
+        Some(proxied) => oidc.with_proxied(proxied),
+        None => oidc,
+    }))
 }
 
 fn open_state(cfg: &Config) -> io::Result<State> {
@@ -367,7 +453,7 @@ fn request_key(dir: &Path) -> io::Result<[u8; 32]> {
 }
 
 /// Opens the auth service for the server. Blocking (Argon2 for a bootstrap password).
-pub(crate) fn open(cfg: &Config) -> io::Result<Arc<Auth>> {
+pub(crate) fn open(cfg: &Config, running: Running) -> io::Result<Arc<Auth>> {
     let auth = Arc::new(Auth::new(Arc::new(open_state(cfg)?), settings(cfg)));
     match request_key(&data_dir(cfg)) {
         Ok(k) => auth.set_request_key(k),
@@ -380,7 +466,7 @@ pub(crate) fn open(cfg: &Config) -> io::Result<Arc<Auth>> {
     // A broken provider setup (say, a missing secret file) changes nothing about password
     // sign-in: with `disable_local_login` on, the break-glass networks still decide who may use
     // one (`settings` above already applied them).
-    match oidc(cfg) {
+    match oidc(cfg, running, &[]) {
         Ok(Some(o)) => auth.set_oidc(o),
         Ok(None) => {}
         // REQ: CLU-009 (ADR-120) — a Helm resolver pod has the chart's whole configuration but
@@ -584,3 +670,7 @@ pub(crate) fn hash_password() -> io::Result<bool> {
 #[cfg(test)]
 #[path = "auth_setup_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "auth_setup_proxy_tests.rs"]
+mod proxy_tests;

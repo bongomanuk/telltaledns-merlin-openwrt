@@ -4,7 +4,7 @@
 use std::cell::Cell;
 
 use super::*;
-use crate::selfupdate::Outcome;
+use crate::selfupdate::{Failed, Outcome};
 
 const NOW: u64 = 1_795_000_000_000;
 
@@ -27,10 +27,11 @@ type Install<'a> = Box<dyn FnOnce(&str) -> Result<Outcome, String> + 'a>;
 struct Installs<'a>(Option<Install<'a>>);
 
 impl Host for Installs<'_> {
-    fn install(&mut self, to: &str) -> Result<Outcome, String> {
+    fn install(&mut self, to: &str) -> Result<Outcome, Failed> {
         self.0
             .take()
             .map_or_else(|| Err("asked twice".to_owned()), |f| f(to))
+            .map_err(Failed::from)
     }
     fn restart(&mut self) -> Result<(), String> {
         Ok(())
@@ -807,11 +808,12 @@ impl Host for Scripted {
     fn ready(&mut self) -> Result<(), String> {
         self.not_ready.clone().map_or(Ok(()), Err)
     }
-    fn install(&mut self, to: &str) -> Result<Outcome, String> {
+    fn install(&mut self, to: &str) -> Result<Outcome, Failed> {
         self.calls.push(format!("install {to}"));
         self.install
             .take()
             .unwrap_or_else(|| Err("asked twice".into()))
+            .map_err(Failed::from)
     }
     fn restart(&mut self) -> Result<(), String> {
         self.calls.push("restart".into());

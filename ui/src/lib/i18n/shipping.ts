@@ -1,8 +1,8 @@
-// REQ: API-012 (ADR-189) — what the build ships of a locale file, as one pure function that the check
-// script (`scripts/i18n-lib.mjs`) and code in the browser share: every pair is checked against its own
-// English half, and a pair that agrees and whose identity (context, normalized English, note) is in the
-// source now, compared as text, ships under the hash of that source entry. Pure; its imports name
-// their files (`.ts`), as Node's own type stripping needs.
+// REQ: API-012 (ADR-189, ADR-333) — what the build ships of a locale file, as one pure function that the
+// check script (`scripts/i18n-lib.mjs`) and code in the browser share: a pair whose identity (context,
+// normalized English, note) is in the source now, compared as text, is checked against the source's
+// English and, if it agrees, ships under the hash of that source entry; any other pair is checked against
+// its own English half. Pure; its imports name their files (`.ts`), as Node's own type stripping needs.
 import { agree } from './agree.ts';
 import { englishKey, hash, type English } from './ident.ts';
 import { CATEGORIES, LEFTOVER, type Catalog, type Pair } from './pairs.ts';
@@ -49,11 +49,11 @@ export type ShipOptions = {
 type NoteValue = { exemptDigits?: unknown; exemptAdded?: unknown };
 
 /**
- * What one locale file ships. Every pair is checked against its own English half (so a change to
- * the English in the source alone can never make a locale fail); a pair that agrees and whose
- * identity (context, normalized English, note) is in the source now, compared as text, ships under
- * the hash of that source entry. Returns the table (hash -> translation), the identities translated,
- * the pairs left over, and the findings.
+ * What one locale file ships. A pair whose identity (context, normalized English, note) is in the
+ * source now, compared as text, is checked against the source's English and, if it agrees, ships under
+ * the hash of that source entry. Any other pair is checked against its own English half (so a change to
+ * the English in the source cannot make a locale fail). Returns the table (hash -> translation), the
+ * identities translated, the pairs left over, and the findings.
  */
 export function ship(cat: Catalog, entries: ReadonlyMap<string, ShipEntry>, { verbatim = new Map(), notes = new Map(), glossary = [], dir = 'ltr', currentOnly = false, positions }: ShipOptions = {}) {
   const findings: ShipFinding[] = [];
@@ -85,8 +85,9 @@ export function ship(cat: Catalog, entries: ReadonlyMap<string, ShipEntry>, { ve
       const opts = { verbatim: (verbatim.get(id) ?? []) as string[], glossary, dir, exemptDigits: !!n?.exemptDigits, exemptAdded: Array.isArray(ea) ? (ea as string[]) : undefined, positions };
       // A plural form against the English form of its category (`one`), else English `other`; a
       // form other than `other` may leave out placeholders (a dual, or a "one" that names no number).
+      const english = e ? e.english : p[0];
       const forms: [string, string, boolean][] =
-        typeof p[1] === 'string' ? [[p[0] as string, p[1], false]] : Object.entries(p[1] as Record<string, string>).map(([c, x]) => [c === 'one' ? p[0][0] : p[0][1], x, c !== 'other']);
+        typeof p[1] === 'string' ? [[english as string, p[1], false]] : Object.entries(p[1] as Record<string, string>).map(([c, x]) => [c === 'one' ? english[0] : english[1], x, c !== 'other']);
       let ok = true;
       for (const [en, tx, subset] of forms) {
         if (tx === '') {

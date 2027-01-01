@@ -185,6 +185,7 @@ fn managed_action(kind: ManagedKind) -> &'static str {
         ManagedKind::AlertDestination => "alert_destination",
         ManagedKind::AlertRule => "alert_rule",
         ManagedKind::Schedule => "schedule",
+        ManagedKind::Service => "service",
         ManagedKind::AnomalyMute => "anomaly_mute",
         ManagedKind::RateLimit => "ratelimit",
         ManagedKind::Exclusions => "exclusions",
@@ -399,14 +400,19 @@ async fn send<T: serde::de::DeserializeOwned>(
         } => SIMULATE_DEADLINE,
         _ => DEADLINE,
     };
+    // REQ: FLT-019 — during an upgrade (replicas first) the primary may be the older node.
+    let needs_newer = matches!(
+        &w,
+        Write::Managed {
+            kind: ManagedKind::Service,
+            ..
+        }
+    );
     let body = serde_json::to_vec(&w).map_err(|e| Problem::internal(e.to_string()))?;
     let reply = cluster
         .call(&primary, KIND, body, deadline)
         .await
-        .map_err(|e| {
-            Problem::unavailable(format!("the primary didn't take the change: {e}"))
-                .hint("retry; if it keeps failing, check the Cluster page")
-        })?;
+        .map_err(|e| call_failed(&e, needs_newer))?;
     match serde_json::from_slice::<Answer>(&reply) {
         Ok(Answer::Ok(v)) => serde_json::from_value(v)
             .map_err(|e| Problem::internal(format!("unreadable answer from the primary: {e}"))),
@@ -415,6 +421,19 @@ async fn send<T: serde::de::DeserializeOwned>(
             "unreadable answer from the primary: {e}"
         ))),
     }
+}
+
+/// Why a forwarded write got no answer. `needs_newer`: the write is of a kind that an earlier
+/// version can't read (its handler answers `unknown variant`).
+fn call_failed(error: &str, needs_newer: bool) -> Problem {
+    if needs_newer && error.contains("unknown variant") {
+        return Problem::unavailable(
+            "the primary runs an earlier version that doesn't know blocked service definitions",
+        )
+        .hint("upgrade the primary, then make the change again");
+    }
+    Problem::unavailable(format!("the primary didn't take the change: {error}"))
+        .hint("retry; if it keeps failing, check the Cluster page")
 }
 
 /// Forwards a local-name or forwarded-domain write.
@@ -447,6 +466,23 @@ pub(crate) async fn client(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // REQ: FLT-019 — a definition forwarded to a primary of an earlier version says what to do;
+    // any other failure is reported as before.
+    #[test]
+    fn flt_019_an_older_primary_is_named_for_a_service_write() {
+        let p = call_failed("unknown variant `service`", true);
+        assert_eq!(
+            p.hint.as_deref(),
+            Some("upgrade the primary, then make the change again")
+        );
+        for p in [
+            call_failed("unknown variant `service`", false),
+            call_failed("connection reset", true),
+        ] {
+            assert!(!p.detail.contains("earlier version"), "{}", p.detail);
+        }
+    }
 
     // REQ: CLU-002 — a refused write keeps its code across the channel (409 stays 409).
     #[test]

@@ -21,6 +21,8 @@ use rustls::{ClientConfig, RootCertStore};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
+use super::proxy::{ProxyFailure, failure_kind};
+
 const MAX_REDIRECTS: usize = 5;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -58,6 +60,14 @@ pub struct Conditional {
     pub last_modified: Option<String>,
 }
 
+impl Conditional {
+    /// No validator: the request is unconditional.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.etag.is_none() && self.last_modified.is_none()
+    }
+}
+
 #[derive(Debug)]
 pub enum Response {
     /// 304: the stored copy is current.
@@ -75,6 +85,20 @@ pub enum Response {
 pub struct HttpError {
     pub message: String,
     pub retryable: bool,
+    /// REQ: OPS-004 (ADR-332) — where it failed, for a caller that words its own message.
+    pub failed: FailedAt,
+}
+
+/// Where a request failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedAt {
+    /// The server couldn't be resolved, connected to or spoken TLS with, with no proxy.
+    Connect,
+    /// At the proxy, or between this host and the server through it.
+    Proxy(ProxyFailure),
+    /// The body is over the caller's size limit.
+    TooLarge,
+    Other,
 }
 
 impl HttpError {
@@ -82,13 +106,19 @@ impl HttpError {
         Self {
             message: message.into(),
             retryable: true,
+            failed: FailedAt::Other,
         }
     }
     fn fatal(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             retryable: false,
+            failed: FailedAt::Other,
         }
+    }
+    fn at(mut self, failed: FailedAt) -> Self {
+        self.failed = failed;
+        self
     }
 }
 
@@ -382,7 +412,7 @@ impl Client {
             .ok_or_else(|| HttpError::fatal("URL has no host"))?;
         let bare_host = host.trim_start_matches('[').trim_end_matches(']');
         let port = uri.port_u16().unwrap_or(if https { 443 } else { 80 });
-        let tcp = self.connect(bare_host, port).await?;
+        let (tcp, proxied) = self.connect(bare_host, port).await?;
 
         let path = uri.path_and_query().map_or("/", |p| p.as_str());
         let host_hdr = host_header(bare_host, uri.port_u16());
@@ -407,7 +437,7 @@ impl Client {
                 .tls
                 .connect(name, tcp)
                 .await
-                .map_err(|e| HttpError::retry(format!("TLS with {bare_host}: {e}")))?;
+                .map_err(|e| tls_failed(bare_host, &e, proxied))?;
             send(TokioIo::new(tls), req).await?
         } else {
             send(TokioIo::new(tcp), req).await?
@@ -436,6 +466,7 @@ impl Client {
             return Err(HttpError {
                 message: msg,
                 retryable,
+                failed: FailedAt::Other,
             });
         }
         refuse_compressed(header(http::header::CONTENT_ENCODING))?;
@@ -447,7 +478,7 @@ impl Client {
             .and_then(|v| v.parse::<u64>().ok())
             && len > max_bytes
         {
-            return Err(HttpError::fatal(too_big(max_bytes)));
+            return Err(HttpError::fatal(too_big(max_bytes)).at(FailedAt::TooLarge));
         }
         let mut body = resp.into_body();
         let mut data = Vec::new();
@@ -455,7 +486,7 @@ impl Client {
             let frame = frame.map_err(|e| HttpError::retry(format!("reading body: {e}")))?;
             if let Some(chunk) = frame.data_ref() {
                 if data.len() as u64 + chunk.len() as u64 > max_bytes {
-                    return Err(HttpError::fatal(too_big(max_bytes)));
+                    return Err(HttpError::fatal(too_big(max_bytes)).at(FailedAt::TooLarge));
                 }
                 data.extend_from_slice(chunk);
             }
@@ -513,7 +544,7 @@ impl Client {
             .ok_or_else(|| HttpError::fatal("URL has no host"))?;
         let bare_host = host.trim_start_matches('[').trim_end_matches(']');
         let port = uri.port_u16().unwrap_or(if https { 443 } else { 80 });
-        let tcp = self.connect(bare_host, port).await?;
+        let (tcp, proxied) = self.connect(bare_host, port).await?;
         let path = uri.path_and_query().map_or("/", |p| p.as_str());
         let host_hdr = host_header(bare_host, uri.port_u16());
         let mut out = Request::builder().method(parts.method).uri(path);
@@ -531,7 +562,7 @@ impl Client {
                 .tls
                 .connect(name, tcp)
                 .await
-                .map_err(|e| HttpError::retry(format!("TLS with {bare_host}: {e}")))?;
+                .map_err(|e| tls_failed(bare_host, &e, proxied))?;
             send(TokioIo::new(tls), req).await?
         } else {
             send(TokioIo::new(tcp), req).await?
@@ -540,7 +571,8 @@ impl Client {
         Ok((parts, BodyStream(body)))
     }
 
-    async fn connect(&self, host: &str, port: u16) -> Result<TcpStream, HttpError> {
+    /// The stream to `host:port`, and whether it goes through the proxy.
+    async fn connect(&self, host: &str, port: u16) -> Result<(TcpStream, bool), HttpError> {
         // REQ: OPS-004 (ADR-240) — through the configured proxy, which resolves a destination
         // name itself (so no lookup of it leaks here). A literal link-local target is still
         // refused; a name is left to the proxy, as a SOCKS5 proxy may resolve what this host
@@ -561,23 +593,33 @@ impl Client {
                     "{host} is a link-local or cloud-metadata address: refused (set [filter] allow_link_local_urls = true for a list hosted there)"
                 )));
             }
+            // REQ: OPS-004 (ADR-332) — a proxy that can't be reached is said to be the proxy.
             let tcp = self
                 .connect_direct(proxy.host(), proxy.port(), false)
-                .await?;
+                .await
+                .map_err(|mut e| {
+                    e.message = format!("proxy {}: {}", proxy_debug_host(&proxy), e.message);
+                    e.at(FailedAt::Proxy(ProxyFailure::Unreachable))
+                })?;
             return match tokio::time::timeout(CONNECT_TIMEOUT, proxy.tunnel(tcp, host, port)).await
             {
-                Ok(Ok(s)) => Ok(s),
+                Ok(Ok(s)) => Ok((s, true)),
                 Ok(Err(e)) => Err(HttpError::retry(format!(
                     "proxy {}: {e}",
                     proxy_debug_host(&proxy)
-                ))),
+                ))
+                .at(FailedAt::Proxy(failure_kind(&e)))),
                 Err(_) => Err(HttpError::retry(format!(
                     "proxy {}: the tunnel timed out",
                     proxy_debug_host(&proxy)
-                ))),
+                ))
+                .at(FailedAt::Proxy(ProxyFailure::TimedOut))),
             };
         }
-        self.connect_direct(host, port, !self.link_local).await
+        self.connect_direct(host, port, !self.link_local)
+            .await
+            .map(|s| (s, false))
+            .map_err(|e| e.at(FailedAt::Connect))
     }
 
     /// Connects to `host:port` directly, resolving it here. `guard_link_local`: refuse the
@@ -689,6 +731,15 @@ fn refuse_compressed(encoding: Option<String>) -> Result<(), HttpError> {
         )),
         _ => Ok(()),
     }
+}
+
+/// The TLS handshake with `host` failed, directly or through the proxy.
+fn tls_failed(host: &str, e: &std::io::Error, proxied: bool) -> HttpError {
+    HttpError::retry(format!("TLS with {host}: {e}")).at(if proxied {
+        FailedAt::Proxy(ProxyFailure::Tls)
+    } else {
+        FailedAt::Connect
+    })
 }
 
 /// `proxy` for an error message: its host and port, never its credentials.

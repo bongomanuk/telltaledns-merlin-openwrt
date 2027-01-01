@@ -12,6 +12,11 @@
 //                                            left-over pairs to "~leftover" (or deletes them)
 //   node scripts/i18n.mjs carry <context> --from "<old>" --to "<new>"   for maintainers: an English
 //                                            edit that keeps the meaning keeps its translations
+//   node scripts/i18n.mjs sync-help <tag> [--prune]   for translators of the in-app help (ADR-333):
+//                                            writes docs/help/<tag>.json with every field of
+//                                            docs/help/topics.json, keeping the translations
+//   node scripts/i18n.mjs carry-help <topic> <field> [--from "<old>"]   for maintainers: the same as
+//                                            carry, for a field of the in-app help
 //   node scripts/i18n.mjs baseline           lowers i18n-baseline.json's counts to the tree's (and
 //                                            lists new files at zero); never raises one
 //   node scripts/i18n.mjs plurals            for maintainers, once and reviewed: rewrites
@@ -27,6 +32,7 @@ if (!process.features.typescript) {
   process.exit(2);
 }
 const { baselineOf, carry, check, formatReport, languagesLine, pluralTable, prebuild, serializeJson, summaryMarkdown, sync } = await import('./i18n-lib.mjs');
+const { carryHelp, syncHelp } = await import('./help-lib.mjs');
 
 const ROOT = join(import.meta.dirname, '..');
 const [cmd, ...args] = process.argv.slice(2);
@@ -86,6 +92,22 @@ switch (cmd) {
     console.log(`i18n carry: ${carry(ROOT, ctx, from, to)} pair(s) rewritten`);
     break;
   }
+  case 'sync-help': {
+    const [tag] = args;
+    if (!tag) throw new Error('usage: sync-help <tag> [--prune]');
+    syncHelp(ROOT, tag, { prune: args.includes('--prune') });
+    console.log(`i18n sync-help: docs/help/${tag}.json`);
+    break;
+  }
+  case 'carry-help': {
+    const [id, field] = args;
+    const from = args.includes('--from') ? args[args.indexOf('--from') + 1] : undefined;
+    if (!id || !field || (args.includes('--from') && from === undefined)) throw new Error('usage: carry-help <topic> <field> [--from "<old>"]');
+    const done = carryHelp(ROOT, id, field, { from });
+    for (const { tag, was } of done) console.log(`i18n carry-help: ${tag}: was ${JSON.stringify(was)}`);
+    console.log(`i18n carry-help: ${done.length} pair(s) rewritten`);
+    break;
+  }
   case 'plurals': {
     const table = pluralTable();
     writeFileSync(join(ROOT, 'src', 'locales', 'plurals.json'), serializeJson(table));
@@ -102,6 +124,6 @@ switch (cmd) {
     break;
   }
   default:
-    console.error('usage: node scripts/i18n.mjs check | report [--summary] | prebuild | sync <tag> [--prune] | carry <context> --from <old> --to <new> | baseline | plurals');
+    console.error('usage: node scripts/i18n.mjs check | report [--summary] | prebuild | sync <tag> [--prune] | carry <context> --from <old> --to <new> | sync-help <tag> [--prune] | carry-help <topic> <field> [--from <old>] | baseline | plurals');
     process.exit(2);
 }

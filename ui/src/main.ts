@@ -2,6 +2,7 @@ import { mount } from 'svelte';
 import './app.css';
 import App from './App.svelte';
 import { installFormat, makeFormat } from './lib/format';
+import { helpFile } from './lib/help-text.svelte';
 import { earlyCalls, install, load, tr, type Choice } from './lib/i18n';
 import { DEVPACK_KEY, devpack } from './lib/i18n/devpack';
 import { LOCALES, TEMPLATE } from './lib/i18n/locales.gen';
@@ -20,6 +21,9 @@ function use(choice: Choice) {
   installFormat(makeFormat(rt.formatLocale, tr));
   document.documentElement.lang = rt.lang;
   document.documentElement.dir = rt.dir;
+  // REQ: API-012 (ADR-333) — the help translation of exactly this language, if the build has one.
+  helpFile.url = Object.hasOwn(LOCALES, rt.lang) ? LOCALES[rt.lang].help : undefined;
+  helpFile.dir = rt.dir;
   return rt;
 }
 

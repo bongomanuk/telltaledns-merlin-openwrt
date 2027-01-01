@@ -25,6 +25,10 @@
     // REQ: FLT-004 (ADR-180) — admin-only local file source; visible so editing can clear it when switching source.
     { key: 'path', label: t('Local file path'), type: 'text', placeholder: '/etc/telltale/lists/custom.txt', advanced: true,
       help: t('Admin-only: local file on the node, mutually exclusive with Download from and Rules.') },
+    // REQ: FLT-020 — other addresses of the same list, tried when the URL fails.
+    { key: 'mirrors', label: t('Mirrors'), type: 'lines', advanced: true, showIf: (v) => !!v.url,
+      nullableLabel: t('Use the built-in mirrors, if there are any'), placeholder: 'https://mirror.example.org/hosts.txt',
+      help: t('Other https addresses of the same list, one per line, tried when "Download from" fails. HaGeZi lists have built-in mirrors. Unticked and left empty: no mirrors.') },
     { key: 'rules', label: t('Rules'), type: 'lines', placeholder: t('ads.example.com, ||tracker.example^ (one per line)') },
     { key: 'kind', label: t('Kind'), type: 'select', options: ['block', 'allow'], initial: 'block' },
     { key: 'match', label: t('Plain names match'), type: 'select', options: ['subtree', 'exact'], advanced: true,
@@ -42,6 +46,9 @@
   ];
   // REQ: FLT-004, API-002 (ADR-284) — `[filter]` download and safety defaults (admin-only).
   const filterSettingsFields: Field[] = [
+    // REQ: FLT-020 — the off switch of the built-in mirrors.
+    { key: 'known_mirrors', label: t('Use built-in mirrors'), type: 'bool', defaultTrue: true,
+      help: t("When a HaGeZi block list can't be fetched from its address, fetch it from the author's other addresses (GitHub, GitLab, Codeberg). Off: only addresses in the configuration are contacted.") },
     { key: 'refresh_secs', label: t('Default refresh interval (seconds)'), type: 'number', placeholder: '86400' },
     { key: 'stale_after_days', label: t('Mark lists stale after (days)'), type: 'number', placeholder: '30',
       help: t('0 disables stale-list checks.') },
@@ -131,11 +138,17 @@
   let presetsLoaded = $state(false);
   let authorityChecked = $state(false);
   let presetError = $state<unknown>(null);
+  // REQ: CLU-005, API-002 (ADR-335) — "Add" has no preview: what the answer warns about is shown.
+  let presetWarnings = $state<string[]>([]);
   let presetBusy = $state(false);
   const presetWritable = $derived(writable && authorityChecked && gitops.writable);
   let editorRevision = $state(0);
   let editor = $state<ConfigEditor | null>(null);
-  const configured = (p: S['ListPreset']) => lists.some(l => l.name === p.name || l.source === p.url);
+  // REQ: FLT-020 — the same list at another of its addresses is configured too.
+  const configured = (p: S['ListPreset']) => lists.some(l => l.name === p.name || l.source === p.url || !!l.mirrors?.includes(p.url));
+  // REQ: FLT-020 — lists whose own address didn't give the copy in use.
+  const onFallback = $derived(lists.filter((l) => l.enabled && l.servedFrom?.fallback).length);
+  const servedText = (s: S['ListServedFrom']) => (s.role === 'mirror' ? t('Mirror: {host}', { host: s.host }) : t('Primary: {host}', { host: s.host }));
   const presetOptions = $derived<PresetOption[]>(
     presets.map((p) => ({
       name: p.name,
@@ -175,10 +188,11 @@
     if (presetBusy || !presetWritable || !writable) return;
     presetBusy = true;
     presetError = null;
+    presetWarnings = [];
     try {
       applyLists(await api.lists());
       if (configured(p)) return;
-      await api.putEntry('lists', p.name, { url: p.url, mode });
+      presetWarnings = (await api.putEntry('lists', p.name, { url: p.url, mode })).warnings;
       editorRevision++;
       applyLists(await api.lists());
     } catch (e) {
@@ -253,6 +267,7 @@
     {/if}
   </div>
   <ErrorNote {error} />
+  {#if onFallback}<p class="small warn-text" data-testid="lists-on-fallback">{tn('{n} list is downloading from another address than its own.', '{n} lists are downloading from another address than their own.', onFallback, { n: num(onFallback) })}</p>{/if}
   {#if missing.length}<p class="small muted" data-testid="lists-missing">{t("Without {nodes}: they didn't answer.", { nodes: missing.join(', ') })}</p>{/if}
   <section class="card">
     {#if !loaded}
@@ -283,7 +298,15 @@
               <tr class:off={!l.enabled}>
                 <td>
                   <strong translate="no">{l.name}</strong>{#if !l.enabled} <span class="badge">{words.off}</span>{/if}{#if l.mode === 'shadow'} <span class="badge info" title={words.shadowTip}>{words.shadow}</span>{/if}
+                  <!-- REQ: FLT-020 — primary or mirror, for a list with more than one address. -->
+                  {#if l.servedFrom} <span class="badge {l.servedFrom.fallback ? 'warn' : 'info'}" data-testid="list-served-from">{servedText(l.servedFrom)}</span>{/if}
                   {#if advanced}<div class="muted small src" translate="no">{l.source}</div>{/if}
+                  {#if l.servedFrom?.fallback}
+                    <div class="small warn-text" data-testid="list-fallback">{t('Using {host} instead; switched {when}.', { host: l.servedFrom.host, when: ago(l.servedFrom.sinceUnixSeconds) })}{#if l.servedFrom.addressError}{' '}{t('Its own address:')} <span translate="no">{l.servedFrom.addressError}</span>{/if}</div>
+                  {:else if l.servedFrom?.addressError && !l.error}
+                    <div class="small warn-text" data-testid="list-own-address">{t('Its own address:')} <span translate="no">{l.servedFrom.addressError}</span></div>
+                  {/if}
+                  {#if advanced && l.servedFrom && l.publishedUnixSeconds}<div class="muted small" data-testid="list-published">{t('List published {when}', { when: ago(l.publishedUnixSeconds) })}</div>{/if}
                   {#if l.error}<div class="small err" translate="no">{l.error}</div>{/if}
                   <!-- REQ: FLT-003 (review 02-08) — regex rules the snapshot leaves out. -->
                   {#if l.regexSkipped > 0}<div class="small warn-text" data-testid="list-regex-skipped">{#if l.regexSkipped === 1}<T ctx="lists" msg={'{n} regex rule left out (over the limit of <maxregexes/>, or too large to compile)'} params={{ n: num(l.regexSkipped) }} {maxregexes} />{:else}<T ctx="lists" msg={'{n} regex rules left out (over the limit of <maxregexes/>, or too large to compile)'} params={{ n: num(l.regexSkipped) }} {maxregexes} />{/if}</div>{/if}
@@ -328,6 +351,7 @@
                         <div class="notice small {nowTone(r)}" data-testid="list-now-notice">
                           <p>{nowText(r)}{#if r.error} <span translate="no" data-testid="list-now-error">{r.error}</span>{/if}</p>
                           <p class="muted"><T ctx="lists" msg={'In {ms} ms, on <b>{node}</b>.'} params={{ ms: num(r.elapsedMs), node: r.node }}>{#snippet b(x: string)}<span class="mono" translate="no" data-testid="list-now-node">{x}</span>{/snippet}</T></p>
+                          {#if r.servedFrom}<p class="muted" data-testid="list-now-served">{servedText(r.servedFrom)}</p>{/if}
                           {#if r.detail}<p class="muted" translate="no">{r.detail}</p>{/if}
                           {#if r.warnings?.length}<p class="muted"><T ctx="lists" msg={"Lines it can't use: <span>{lines}</span>"} params={{ lines: r.warnings.slice(0, 3).join('; ') }}>{#snippet span(x: string)}<span translate="no" data-testid="list-now-warnings">{x}</span>{/snippet}</T></p>{/if}
                         </div>
@@ -392,6 +416,7 @@
   {#snippet suggestedTab()}
     <GitopsNotice />
     <ErrorNote error={presetError} />
+    {#each presetWarnings as w, i (i)}<p class="small warn-text" role="status" translate="no" data-testid="preset-warning">{w}</p>{/each}
     {#if presetsLoaded && presets.length === 0 && !presetError}
       <p class="empty muted">{t('No suggested lists available.')}</p>
     {:else}

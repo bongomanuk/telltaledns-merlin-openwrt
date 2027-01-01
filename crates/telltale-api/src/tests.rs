@@ -458,6 +458,10 @@ impl Backend for Fake {
             last_checked_unix_seconds: None,
             last_changed_unix_seconds: None,
             stale_days: None,
+            mirrors: Vec::new(),
+            mirrors_from: None,
+            served_from: None,
+            published_unix_seconds: None,
         };
         vec![list("ads"), list("quiet")]
     }
@@ -2677,8 +2681,8 @@ async fn api_001_openapi_is_served_and_documents_every_route() {
     // /telemetry/sinks/{name}/test, and /system/sinks (T59.3, ADR-292); 152 with OBS-047's
     // /anomaly-settings/default (ADR-305); 153 with OBS-049's /analytics/anomalies/relearn;
     // 154 with OBS-050's /analytics/changes (ADR-320); 155 with OBS-051's
-    // /analytics/breakdown (ADR-321).
-    assert_eq!(paths.len(), 155);
+    // /analytics/breakdown (ADR-321); 156 with FLT-019's /services/{id}.
+    assert_eq!(paths.len(), 156);
     for (path, ops) in paths {
         for (method, op) in ops.as_object().unwrap() {
             // AGT-001: every operation has a summary and a description for agents.
@@ -3549,6 +3553,60 @@ fn user_token(app: &TestApp, name: &str, role: auth::Role) -> String {
         )
         .unwrap();
     format!("tt_{id}_{secret}")
+}
+
+// REQ: FLT-019, API-002, AGT-004 — who may change a blocked service: an operator, and an agent
+// with `config:write:lists`; not a viewer, not an agent without it, and no token restricted to a
+// group.
+#[tokio::test]
+async fn flt_019_who_may_change_a_blocked_service() {
+    let (app, fake) = app();
+    let operator = user_token(&app, "olga", auth::Role::Operator);
+    let viewer = user_token(&app, "vic", auth::Role::Viewer);
+    let reader = agent_token(&app, "reader", &["config:read"]).await;
+    let lister = agent_token(&app, "lister", &["config:write:lists"]).await;
+    // It has the scope: only its group can refuse it.
+    let body = serde_json::json!({"name": "kids-helper", "kind": "agent", "group": "kids",
+        "scopes": ["config:read", "config:write:clients", "config:write:lists"]});
+    let (s, _, v) = send(&app, app.signed_in("POST", "/api/v1/tokens", body)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let kids = v["token"].as_str().unwrap().to_owned();
+    let call = |method: &str, bearer: &str| {
+        Request::builder()
+            .method(method)
+            .uri("/api/v1/services/games")
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("x-telltale-reason", "test")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"rules":["a.example"]}"#))
+            .unwrap()
+    };
+    let writes = || {
+        fake.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.starts_with("managed Service games"))
+            .count()
+    };
+    for method in ["PUT", "DELETE"] {
+        for token in [&viewer, &reader, &kids] {
+            let (s, _, v) = send(&app, call(method, token)).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{method}: {v}");
+        }
+        let (_, _, v) = send(&app, call(method, &kids)).await;
+        assert!(
+            v.to_string().contains("restricted to group"),
+            "{method}: {v}"
+        );
+        assert_eq!(writes(), if method == "PUT" { 0 } else { 2 });
+        for token in [&operator, &lister] {
+            // The fake backend records the write and answers 503.
+            let (s, _, v) = send(&app, call(method, token)).await;
+            assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{method}: {v}");
+        }
+    }
+    assert_eq!(writes(), 4);
 }
 
 // REQ: FLT-004, API-002, AGT-004, AGT-009 (ADR-206) — Check now and Refresh now of a configured list
@@ -10103,6 +10161,63 @@ async fn api_002_config_entries_show_the_admin_only_sections_to_admins_only() {
     ] {
         assert!(!text.contains(secret), "the resource shows {secret}: {v}");
     }
+}
+
+/// A backend whose service writes answer with 1,000 rules before and after, and the TOML for Git.
+struct LargeServiceBackend {
+    inner: Fake,
+}
+
+impl Backend for LargeServiceBackend {
+    fake_reads!();
+    fn write_managed(
+        &self,
+        w: ManagedWrite,
+    ) -> BoxFuture<Result<crate::model::ConfigChange, Problem>> {
+        let applied = !w.dry_run;
+        let rules: Vec<String> = (0..1000)
+            .map(|i| format!("a-long-domain-{i:05}.example"))
+            .collect();
+        Box::pin(async move {
+            Ok(serde_json::from_value(serde_json::json!({
+                "applied": applied, "configVersion": 3,
+                "before": { "rules": rules },
+                "after": { "rules": rules },
+                "keepInGit": format!("[[service]]\nid = \"games\"\nrules = {rules:?}\n"),
+                "warnings": []
+            }))
+            .unwrap())
+        })
+    }
+}
+
+// REQ: FLT-019, AGT-007, AGT-009 — planning, applying and listing a large service change each
+// answer whole: within the cap, with the plan's state.
+#[tokio::test]
+async fn flt_019_a_large_service_change_answers_an_agent_whole() {
+    let app = app_over(Arc::new(LargeServiceBackend {
+        inner: Fake::default(),
+    }));
+    let agent = agent_token(&app, "lister", &["config:read", "config:write:lists"]).await;
+    let args = serde_json::json!({"id": "games", "rules": ["a.example"], "reason": "test"});
+    let made = mcp_call(&app, &agent, "plan_set_service", args).await;
+    let plan = &made["result"]["structuredContent"];
+    assert_eq!(plan["state"], "ready", "{made}");
+    assert_eq!(plan["preview"]["after"]["rulesTotal"], 1000);
+    assert!(plan["preview"].get("keepInGit").is_none());
+    let id = plan["planId"].as_str().unwrap().to_owned();
+    let args = serde_json::json!({ "planId": id });
+    let done = mcp_call(&app, &agent, "apply_plan", args).await;
+    let out = &done["result"]["structuredContent"];
+    assert_eq!(out["state"], "applied", "{done}");
+    assert_eq!(out["result"]["before"]["rulesTotal"], 1000);
+    assert_eq!(out["result"]["after"]["rulesTotal"], 1000);
+    assert!(out["result"]["keepInGit"].is_null());
+    assert!(out["result"]["keepInGitOmitted"].is_string());
+    let listed = mcp_call(&app, &agent, "list_plans", serde_json::json!({})).await;
+    let item = &listed["result"]["structuredContent"]["items"][0];
+    assert_eq!(item["state"], "applied", "{listed}");
+    assert_eq!(item["result"]["after"]["rulesTotal"], 1000);
 }
 
 /// A backend whose settings writes answer with a mirror address that carries a login, as a

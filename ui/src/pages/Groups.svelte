@@ -7,6 +7,8 @@
   import ErrorNote from '../lib/components/ErrorNote.svelte';
   import HelpButton from '../lib/components/HelpButton.svelte';
   import { currentMode } from '../lib/mode.svelte';
+  import { can } from '../lib/session.svelte';
+  import { gitops } from '../lib/gitops.svelte';
   import ConfigEditor, { type Field } from '../lib/components/ConfigEditor.svelte';
   import ClientChip, { DEVICE_KIND_TEXT } from '../lib/components/ClientChip.svelte';
   import { loadWorkloads, workloads } from '../lib/workloads.svelte';
@@ -14,7 +16,7 @@
   // REQ: API-005 — a group's top names are keyed by the name and its occurrence: two names can read alike.
   import { keyed } from '../lib/keys';
   import T from '../lib/i18n/T.svelte';
-  const { t } = tr('groups');
+  const { t, tn } = tr('groups');
 
   // REQ: FLT-017 — the workloads a group holds (the default group: those without one).
   const workloadsIn = (group: string) =>
@@ -30,6 +32,58 @@
   let error = $state<unknown>(null);
   let listNames = $state<string[]>([]);
   let services = $state<S['ServiceInfo'][]>([]);
+  // REQ: FLT-019 — the built-in services (with or without your domains), filtered by the box above them.
+  let serviceFilter = $state('');
+  let serviceEditor = $state<ReturnType<typeof ConfigEditor>>();
+  const builtins = $derived(services.filter((s) => s.source !== 'custom'));
+  const serviceRows = $derived.by(() => {
+    const q = serviceFilter.trim().toLowerCase();
+    return builtins.filter((s) => !q || `${s.id} ${s.name} ${s.category}`.toLowerCase().includes(q));
+  });
+  // REQ: FLT-019 — the pickers show the names, your own services marked.
+  const serviceLabels = $derived(
+    Object.fromEntries(services.map((s) => [s.id, s.source === 'custom' ? t('{name} (yours)', { name: s.name }) : s.name])),
+  );
+  const serviceFields = $derived<Field[]>([
+    { key: 'name', label: t('Name'), type: 'text', placeholder: t('School games'),
+      help: t('What it is called. Leave it empty for a built-in to keep its name.') },
+    { key: 'category', label: t('Category'), type: 'text',
+      help: t('Lowercase, like social, video or gaming. Left empty: other.') },
+    { key: 'rules', label: t('Domains'), type: 'lines', placeholder: 'example.com\n||example.org^',
+      help: t('One per line. Each is blocked with everything under it, for the groups and schedules that name this service.') },
+    { key: 'replace', label: t('Use only these domains'), type: 'bool',
+      help: t("For a built-in's ID: without this, your domains are added to the built-in ones.") },
+  ]);
+  // What the draft stops blocking: the built-in domains it doesn't spell out again.
+  const replaces = (values: Record<string, unknown>, id: string) => {
+    const s = builtins.find((x) => x.id === id);
+    if (!values.replace || !s) return null;
+    const kept = new Set(((values.rules as string[] | undefined) ?? []).map((r) => r.trim().toLowerCase().replace(/^\|\|/, '').replace(/\^$/, '').replace(/\.$/, '')));
+    const gone = (s.builtinDomains ?? s.domains).filter((d) => !kept.has(d));
+    if (!gone.length) return t("Later updates of the built-in {name} list won't reach this service.", { name: s.name });
+    const some = gone.slice(0, 10).join(', ') + (gone.length > 10 ? ', …' : '');
+    return tn(
+      "{n} built-in domain of {name} will no longer be blocked, and later updates of the built-in list won't reach this service: {domains}",
+      "{n} built-in domains of {name} will no longer be blocked, and later updates of the built-in list won't reach this service: {domains}",
+      gone.length,
+      { n: num(gone.length), name: s.name, domains: some },
+    );
+  };
+  const domainCount = (n: number) => tn('{n} domain', '{n} domains', n, { n: num(n) });
+  const kinds = { custom: t('your own'), adds: t('adds to the built-in'), replaces: t('replaces the built-in') };
+  const serviceSummary = (d: Record<string, unknown>) =>
+    [
+      d.name ? String(d.name) : '',
+      builtins.some((x) => x.id === d.id) ? (d.replace ? kinds.replaces : kinds.adds) : kinds.custom,
+      domainCount(((d.rules as string[]) ?? []).length),
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  const serviceWords = {
+    extended: t('your domains added'),
+    replaced: t('replaced by yours'),
+    add: t('Add domains'),
+  };
   // REQ: FLT-010 (T9.7) — schedules, edited below the groups.
   let scheduleNames = $state<string[]>([]);
   let upstreamGroupNames = $state<string[]>([]);
@@ -53,7 +107,7 @@
       help: t('Days: mon … sun, weekdays, weekends, daily. An end before the start runs past midnight.'),
       toText: windowText, fromText: windowsFrom },
     { key: 'lists', label: t('Lists (enable_lists)'), type: 'multi', options: listNames },
-    { key: 'services', label: t('Services (block_services)'), type: 'multi', options: services.map((s) => s.id) },
+    { key: 'services', label: t('Services (block_services)'), type: 'multi', options: services.map((s) => s.id), optionLabels: serviceLabels, verbatimLabels: true },
     { key: 'tz', label: t('Time zone'), type: 'text', placeholder: 'America/New_York', advanced: true,
       help: t('IANA time zone. Default: the node\u2019s.') },
   ]);
@@ -123,7 +177,7 @@
       help: t('Google, Bing, DuckDuckGo, Yandex, and Pixabay show only safe results; YouTube uses Restricted Mode.') },
     { key: 'youtube_restrict', label: t('YouTube restriction'), type: 'select', options: ['strict', 'moderate', 'off'], advanced: true },
     // REQ: FLT-012 (T7.9)
-    { key: 'blocked_services', label: t('Blocked services'), type: 'multi', options: services.map((s) => s.id),
+    { key: 'blocked_services', label: t('Blocked services'), type: 'multi', options: services.map((s) => s.id), optionLabels: serviceLabels, verbatimLabels: true,
       help: t('Block a whole service (all its domains) for this group, on top of its lists.') },
     // REQ: FLT-014 (T7.20), DNS-016 (T7.21) — answer filtering and DNS64 (T8.6).
     { key: 'rebinding_protection', label: t('Rebinding protection'), type: 'bool', advanced: true,
@@ -196,9 +250,30 @@
   $effect(load);
   const advanced = $derived(currentMode() === 'advanced');
   const total = $derived(groups.reduce((a, g) => a + g.queries24h, 0));
+  const writableServices = $derived(can('operator') && gitops.writable);
 </script>
 
 {#snippet mono(x: string)}<span class="mono" translate="no">{x}</span>{/snippet}
+
+{#snippet builtinServices()}
+  <label class="small">{t('Find a service')} <input type="search" bind:value={serviceFilter} /></label>
+  <div class="table-wrap services">
+    <table class="compact">
+      <thead><tr><th>{t('Service')}</th><th>{t('Category')}</th><th class="num">{t('Domains')}</th>{#if writableServices}<th></th>{/if}</tr></thead>
+      <tbody>
+        {#each serviceRows as s (s.id)}
+          <tr data-testid="service-row" data-service={s.id}>
+            <td><strong translate="no">{s.name}</strong> <span class="mono muted small" translate="no">{s.id}</span>
+              {#if s.source === 'extended' || s.source === 'replaced'}<span class="badge warn">{s.source === 'replaced' ? serviceWords.replaced : serviceWords.extended}</span>{/if}</td>
+            <td class="small muted" translate="no">{s.category}</td>
+            <td class="num">{num(s.domains.length)}</td>
+            {#if writableServices}<td class="actions"><button class="link small" aria-label={t('Add domains to {name}', { name: s.name })} onclick={() => serviceEditor?.openNamed(s.id)}>{serviceWords.add}</button></td>{/if}
+          </tr>
+        {/each}
+      </tbody>
+    </table>
+  </div>
+{/snippet}
 
 <div class="page">
   <h1>{t('Groups')}<HelpButton id="groups" /></h1>
@@ -337,6 +412,13 @@
   <ConfigEditor kind="group" path="groups" title={t('Manage groups')} noun={t('group')} fields={groupFields}
     summary={(d) => `${((d.networks as string[]) ?? []).join(', ') || words.only} · ${d.lists ? t('{n} lists', { n: (d.lists as string[]).length }) : words.every}`}
     onchanged={load} />
+  <!-- REQ: FLT-019 (ADR-331) — services of your own, and your changes to the built-in ones. -->
+  <ConfigEditor bind:this={serviceEditor} kind="service" path="services" title={t('Blocked services')} noun={t('service')} help="blocked-services"
+    fields={serviceFields} keyField="id" addOnly previewRemove warn={replaces} nameLabel={t('ID')} namePlaceholder="school_games"
+    nameHelp={t("1-32 lowercase letters, digits, - or _. A built-in's ID changes that service.")}
+    configuredLabel={t('Yours')} extraTab={{ id: 'builtin', label: t('Built-in'), count: builtins.length, content: builtinServices }}
+    summary={serviceSummary}
+    onchanged={load} />
   <!-- REQ: FLT-010 (T9.7) — schedules made here; groups follow them through `schedules`. -->
   <ConfigEditor kind="schedule" path="schedules" title={t('Schedules')} noun={t('schedule')} help="schedules" fields={scheduleFields}
     summary={(d) => `${String(d.action ?? '')}: ${((d.window as { days: string[]; start: string; end: string }[]) ?? []).map((w) => `${w.days.join(',')} ${w.start}-${w.end}`).join('; ')}`}
@@ -344,6 +426,15 @@
 </div>
 
 <style>
+  .services {
+    max-height: 22rem;
+    overflow: auto;
+    margin-top: 8px;
+  }
+  .services .actions {
+    text-align: end;
+    white-space: nowrap;
+  }
   .workloads {
     display: flex;
     flex-wrap: wrap;

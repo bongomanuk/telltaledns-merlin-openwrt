@@ -175,11 +175,20 @@ pub(crate) fn render_metrics(w: &mut PromWriter) {
 }
 
 /// How long a check or refresh may take on a node with `cfg`: one download's time limit
-/// (`[filter] fetch_timeout_secs`, shared by the cluster) and a margin. A refresh that waits for
-/// one of the same list already under way can take longer: it is answered after this, and goes
-/// on.
+/// (`[filter] fetch_timeout_secs`, shared by the cluster) for each address the list with the most
+/// of them has (REQ: FLT-020), and a margin. A refresh that waits for one of the same list already
+/// under way can take longer: it is answered after this, and goes on.
 pub(crate) fn deadline(cfg: &Config) -> Duration {
-    Duration::from_secs(u64::from(cfg.filter.fetch_timeout_secs)).saturating_add(MARGIN)
+    let table = telltale_filter::fetch::MirrorTable::built_in();
+    let others = cfg
+        .list
+        .iter()
+        .map(|l| table.of_list(cfg, l).fallbacks.len())
+        .max()
+        .unwrap_or(0);
+    let addresses = 1 + u64::try_from(others).unwrap_or(u64::MAX);
+    Duration::from_secs(u64::from(cfg.filter.fetch_timeout_secs).saturating_mul(addresses))
+        .saturating_add(MARGIN)
 }
 
 /// What a node that doesn't download lists answers.
@@ -418,6 +427,9 @@ async fn refresh(shared: &ListsShared, spec: &ListSpec, mut r: ListNowResult) ->
         .find(|(n, _)| *n == spec.name)
         .map(|(_, m)| m);
     r.state = Some(crate::lists::state_of(meta.as_ref()).to_owned());
+    r.served_from = meta
+        .as_ref()
+        .and_then(|m| crate::lists::served_from(spec, m));
     let copy = meta.filter(telltale_filter::fetch::ListMeta::has_content);
     if let Some(m) = &copy {
         r.bytes = Some(m.bytes);

@@ -170,6 +170,7 @@
           <tr><th scope="row"><code>drill_report</code>, <code>failover_test_status</code></th><td>node failover drill reports and upstream backup failover test status/results</td></tr>
           <tr><th scope="row"><code>list_effectiveness</code></th><td>list hits, unique names, overlap; all of it in pages, or one list with everything it overlaps</td></tr>
           <tr><th scope="row"><code>find_anomalies</code></th><td>rate spikes, beaconing, NXDOMAIN storms, sweeps of local addresses, DGA-like names, from every node, optionally only the unacknowledged ones</td></tr>
+          <tr><th scope="row"><code>list_services</code></th><td>the services a group or schedule can block, built-in and your own, and one service's domains</td></tr>
           <tr><th scope="row"><code>list_anomaly_mutes</code></th><td>the kinds of finding muted for devices or groups, until when, and why</td></tr>
           <tr><th scope="row"><code>new_domains</code></th><td>first-seen domains per device</td></tr>
           <tr><th scope="row"><code>vqlog</code></th><td>any count, top list, percentile, or time series (below)</td></tr>
@@ -191,6 +192,7 @@
           <tr><th scope="row"><code>plan_forward_domain</code></th><td>send a domain to other DNS servers</td></tr>
           <tr><th scope="row"><code>plan_add_list</code>, <code>plan_update_group</code></th><td>filter lists and groups</td></tr>
           <tr><th scope="row"><code>plan_set_schedule</code></th><td>weekly schedules: a bedtime, extra lists, blocked services</td></tr>
+          <tr><th scope="row"><code>plan_set_service</code>, <code>plan_remove_service</code></th><td>blocked services of your own, and your domains on a built-in one; the plan says what stops being blocked</td></tr>
           <tr><th scope="row"><code>plan_update_upstreams</code></th><td>upstream servers (<code>max_backoff_secs</code>, URL, timeouts) and groups (<code>strategy</code>, <code>members</code>, <code>backup</code>)</td></tr>
           <tr><th scope="row"><code>plan_remove_upstream</code>, <code>plan_remove_upstream_group</code>, <code>plan_remove_list</code>, <code>plan_remove_group</code>, <code>plan_remove_forward</code></th><td>remove what a plan can add: an entry made through the API or UI is deleted, an override goes back to the config file's entry, and an entry only a config file defines is hidden (the file is not edited)</td></tr>
           <tr><th scope="row"><code>plan_set_anomaly_mute</code>, <code>plan_remove_anomaly_mute</code></th><td>mute kinds of device anomaly for devices or groups (a TV's hourly sweep of local addresses, say, with a note and an end date), or take the mute away</td></tr>

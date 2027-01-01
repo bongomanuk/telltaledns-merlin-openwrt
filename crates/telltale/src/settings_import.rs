@@ -315,7 +315,7 @@ fn upstream_shape(u: &Upstream) -> (Option<Value>, bool) {
 fn list_shape(l: &FilterList) -> (Option<Value>, bool) {
     let mut stripped = l.clone();
     match settings_file::strip_list(&mut stripped) {
-        Some(changed) => (Some(to_json(&stripped)), changed),
+        Some(fields) => (Some(to_json(&stripped)), !fields.is_empty()),
         None => (None, false),
     }
 }
@@ -688,6 +688,15 @@ fn mute_cand(m: &telltale_config::AnomalyMuteConfig, now: i64) -> Cand {
     }
 }
 
+/// REQ: FLT-019 — the services an entry names that only a definition makes: a built-in is there
+/// whatever a config file says.
+fn own_services(ids: &[telltale_config::SafeString]) -> Vec<String> {
+    ids.iter()
+        .filter(|id| telltale_config::services::find(id.as_str()).is_none())
+        .map(ToString::to_string)
+        .collect()
+}
+
 /// The entries of the kinds asked for, in the order an import applies them.
 fn candidates(file: &SettingsFile, kinds: &[Kind], now: i64) -> Vec<Cand> {
     let removed = removed_of(file);
@@ -709,16 +718,31 @@ fn candidates(file: &SettingsFile, kinds: &[Kind], now: i64) -> Vec<Cand> {
                 )
             })),
             Kind::List => out.extend(file.list.iter().map(|l| list_cand(l, &removed))),
+            Kind::Service => out.extend(
+                file.service
+                    .iter()
+                    .map(|s| plain_cand(kind, s.id.as_str(), s, Vec::new())),
+            ),
             Kind::Schedule => out.extend(file.schedule.iter().map(|s| {
                 plain_cand(
                     kind,
                     s.name.as_str(),
                     s,
-                    vec![("lists", Kind::List, texts(&s.lists))],
+                    vec![
+                        ("lists", Kind::List, texts(&s.lists)),
+                        ("services", Kind::Service, own_services(&s.services)),
+                    ],
                 )
             })),
             Kind::Group => out.extend(file.group.iter().map(|g| {
-                let mut refs = vec![("schedules", Kind::Schedule, texts(&g.schedules))];
+                let mut refs = vec![
+                    ("schedules", Kind::Schedule, texts(&g.schedules)),
+                    (
+                        "blocked_services",
+                        Kind::Service,
+                        own_services(&g.blocked_services),
+                    ),
+                ];
                 if let Some(lists) = &g.lists {
                     refs.push(("lists", Kind::List, texts(lists)));
                 }
@@ -763,6 +787,7 @@ fn entries_of(file: &SettingsFile, kind: Kind) -> usize {
         Kind::Upstream => file.upstream.len(),
         Kind::UpstreamGroup => file.upstream_group.len(),
         Kind::List => file.list.len(),
+        Kind::Service => file.service.len(),
         Kind::Schedule => file.schedule.len(),
         Kind::Group => file.group.len(),
         Kind::Client => file.client.len(),
@@ -816,6 +841,7 @@ fn check_shape(file: &SettingsFile, kinds: &[Kind]) -> Result<(), Problem> {
                     .collect(),
             )?,
             Kind::List => twice(kind, file.list.iter().map(|x| x.name.as_str()).collect())?,
+            Kind::Service => twice(kind, file.service.iter().map(|x| x.id.as_str()).collect())?,
             Kind::Schedule => twice(
                 kind,
                 file.schedule.iter().map(|x| x.name.as_str()).collect(),
@@ -847,6 +873,7 @@ fn defines(cfg: &Config, kind: Kind, name: &str) -> bool {
         Kind::Upstream => cfg.upstream.iter().any(|x| same(x.name.as_str())),
         Kind::UpstreamGroup => cfg.upstream_group.iter().any(|x| same(x.name.as_str())),
         Kind::List => cfg.list.iter().any(|x| same(x.name.as_str())),
+        Kind::Service => cfg.service.iter().any(|x| same(x.id.as_str())),
         Kind::Schedule => cfg.schedule.iter().any(|x| same(x.name.as_str())),
         Kind::Group => cfg.group.iter().any(|x| same(x.name.as_str())),
         Kind::Client => cfg.client.iter().any(|x| same(x.name.as_str())),
@@ -888,6 +915,7 @@ fn stored_shape(kind: Kind, name: &str, e: &Entries) -> Option<Stored> {
         Kind::Upstream => entry(find(&e.upstreams, name), |u| upstream_shape(u).0),
         Kind::UpstreamGroup => entry(find(&e.upstream_groups, name), |g| Some(to_json(g))),
         Kind::List => entry(find(&e.lists, name), |l| list_shape(l).0),
+        Kind::Service => entry(find(&e.services, name), |s| Some(to_json(s))),
         Kind::Schedule => entry(find(&e.schedules, name), |s| Some(to_json(s))),
         Kind::Group => entry(find(&e.groups, name), |g| Some(to_json(g))),
         Kind::Client => entry(find(&e.clients, name), |c| client_cand(c).shape),
@@ -970,6 +998,7 @@ fn referable_in(file: &SettingsFile) -> HashSet<(Kind, String)> {
         .iter()
         .map(|x| (Kind::UpstreamGroup, x.name.as_str()));
     let lists = file.list.iter().map(|x| (Kind::List, x.name.as_str()));
+    let services = file.service.iter().map(|x| (Kind::Service, x.id.as_str()));
     let schedules = file
         .schedule
         .iter()
@@ -978,6 +1007,7 @@ fn referable_in(file: &SettingsFile) -> HashSet<(Kind, String)> {
     upstreams
         .chain(upstream_groups)
         .chain(lists)
+        .chain(services)
         .chain(schedules)
         .chain(groups)
         .map(|(kind, name)| (kind, norm(name)))
@@ -991,6 +1021,7 @@ const fn managed_kind(kind: Kind) -> Option<ManagedKind> {
         Kind::Upstream => ManagedKind::Upstream,
         Kind::UpstreamGroup => ManagedKind::UpstreamGroup,
         Kind::List => ManagedKind::List,
+        Kind::Service => ManagedKind::Service,
         Kind::Schedule => ManagedKind::Schedule,
         Kind::Group => ManagedKind::Group,
         Kind::Record => ManagedKind::Record,

@@ -306,7 +306,7 @@ work on the release script, so **the gate before a release runs in a checkout** 
 - The chart (`helm-lint`, `helm-render-tests`, `helm-alerts`) and the `deploy/` end-to-end scripts
   against the binary: `e2e-ctl`, `e2e-agent`, `e2e-mcp`, `e2e-backup`, `e2e-sinks`, `e2e-email`,
   `e2e-routers`, `e2e-routers-ui`, `e2e-dhcp-push`, `e2e-dnsmasq-file`, `e2e-doh`, the cluster scripts
-  (`e2e-cluster`, `e2e-cluster-router-macs`, `e2e-cluster-failover`, `e2e-cluster-gitops-failover`,
+  (`e2e-cluster`, `e2e-cluster-promotion-lists`, `e2e-cluster-router-macs`, `e2e-cluster-failover`, `e2e-cluster-gitops-failover`,
   `e2e-cluster-remove`, `e2e-cluster-rotate`, `e2e-cluster-rollout`, `e2e-cluster-git`),
   `e2e-watchdog`, `e2e-systemd-guided` and `e2e-systemd-units`. The scripts that need Docker, the
   internet, sudo or a cluster are named in the map's `[ci_only]` table and left to CI.

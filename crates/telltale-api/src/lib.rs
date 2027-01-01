@@ -423,6 +423,11 @@ pub trait Backend: Send + Sync + 'static {
     /// Configured lists; `GET /api/v1/lists` fills each one's `hits` from
     /// [`Backend::list_hits`].
     fn lists(&self) -> Vec<ListInfo>;
+    /// REQ: FLT-020 — the rows of `GET /api/v1/lists`: [`Backend::lists`], with a cluster
+    /// replica's download state taken from the primary, which downloads the lists.
+    fn list_rows(&self) -> Vec<ListInfo> {
+        self.lists()
+    }
     /// REQ: OBS-009 (T7.14) — queries each list blocked or allowed since start, by list name:
     /// this node's, and in a cluster every node's added up (the nodes serving DNS needn't be
     /// the one serving the API).
@@ -1326,6 +1331,9 @@ pub enum ManagedKind {
     AlertRule,
     /// REQ: FLT-010 (T9.7) — a schedule (`/schedules/{name}`).
     Schedule,
+    /// REQ: FLT-019 (ADR-331) — a `[[service]]` (`/services/{id}`): your own blocked service, or
+    /// domains added to a built-in one. The key is the ID; `name` is the display name.
+    Service,
     /// REQ: OBS-038 (ADR-161) — an anomaly mute (`/anomaly-mutes/{name}`): kinds of finding that
     /// stop counting for some devices or groups.
     AnomalyMute,
@@ -1901,7 +1909,7 @@ async fn fallback(
     paths(
         system_info, system_health, health_overview::health_overview, system_probes, system_interfaces, maintenance_api::start, maintenance_api::end, update_api::node_update_status, update_api::node_update_request, drill_api::start, drill_api::end, drill_api::active, drill_api::list, drill_api::report, drill_api::affinity, failover_test_api::start, failover_test_api::end, failover_test_api::status, upstream_checks, shadow_lists, overblocking, update_check, plans::list, plans::approve, plans::reject, cluster, compare::cluster_compare, rhythm_api::client_rhythm, timeline::client_timeline, config_api::cluster_promote, config_api::backup_download, support_api::make, support_api::map, git_hook, stats_summary, stats_timeseries, stats_top, stats_latency, stats_slo, attribution::slo_attribution, heatmap::stats_heatmap, flow::stats_flow, latency_heatmap::latency_heatmap, latency_heatmap::latency_exemplars, queries,
         queries_stream,
-        explain, lists, list_presets, upstream_presets, groups, services, clients, upstreams,
+        explain, lists, list_presets, upstream_presets, groups, services, config_api::put_service, config_api::delete_service, clients, upstreams,
         auth::routes::status, auth::routes::setup, auth::routes::login, auth::routes::logout,
         auth::routes::get_me, auth::routes::change_password, auth::routes::totp_setup,
         auth::routes::totp_enable, auth::routes::totp_disable, auth::routes::list_tokens, auth::routes::token_scopes,
@@ -3034,7 +3042,7 @@ async fn lists(
     // few or no queries itself.
     let items = blocking(move || {
         let hits = bk.list_hits();
-        let mut items = bk.lists();
+        let mut items = bk.list_rows();
         for l in &mut items {
             l.hits = hits.get(&l.name).copied().unwrap_or(0);
             // REQ: API-002, FLT-004 (ADR-261) — a list's address without the credentials in it.
@@ -3049,6 +3057,16 @@ async fn lists(
                 // was refused, never text of the line the reason quotes. People keep the whole
                 // message, to put the list right.
                 l.error = Some(config_api::error_without_text(e));
+            }
+            // REQ: FLT-020, API-002 — as `source`, and as `error` for an agent.
+            for m in &mut l.mirrors {
+                *m = secret_fields::hide_url_credentials(m);
+            }
+            if agent
+                && let Some(from) = &mut l.served_from
+                && let Some(e) = &from.address_error
+            {
+                from.address_error = Some(config_api::error_without_text(e));
             }
         }
         Ok(items)
@@ -3066,11 +3084,12 @@ pub const LOCAL_LIST_ERROR: &str = "the list's local file couldn't be used; an a
 
 /// Blockable services.
 ///
-/// The catalog of services a group can block with one switch (`blocked_services` in a group:
-/// `tiktok`, `fortnite`, `netflix`, ...), each with the domains it blocks. Compiled into the
-/// binary; a service blocks its domains and everything under them for that group only.
+/// The services a group can block with one switch (`blocked_services` in a group: `tiktok`,
+/// `fortnite`, `netflix`, ...), each with the domains it blocks: the built-in catalog and your
+/// own `[[service]]` definitions. A service blocks its domains and everything under them for the
+/// groups and schedules that name it only.
 #[utoipa::path(get, path = "/api/v1/services", tag = "config",
-    responses((status = 200, body = Items<model::ServiceInfo>, description = "Every service, by category.")))]
+    responses((status = 200, body = Items<model::ServiceInfo>, description = "Every service: the built-ins by category, then your own by ID.")))]
 async fn services(State(b): State<Shared>) -> Json<Items<model::ServiceInfo>> {
     Json(Items {
         missing_nodes: Vec::new(),

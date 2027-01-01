@@ -41,7 +41,7 @@ use crate::{Shared, blocking};
 
 type Ctx = (Shared, Arc<Auth>);
 
-/// How many kinds one request may name (there are ten).
+/// How many kinds one request may name (there are eleven).
 const MAX_KINDS: usize = 32;
 
 /// REQ: API-014 (ADR-268) — the most a settings file may be, which is also what an import body may
@@ -65,8 +65,8 @@ pub(crate) fn routes(backend: Shared, auth: Arc<Auth>) -> Router {
 #[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub(crate) struct ExportQuery {
-    /// The kinds to include, comma separated: `upstream`, `upstream_group`, `list`, `schedule`,
-    /// `group`, `client`, `record`, `forward`, `rule`, `anomaly_mute`. Default: all but
+    /// The kinds to include, comma separated: `upstream`, `upstream_group`, `list`, `service`,
+    /// `schedule`, `group`, `client`, `record`, `forward`, `rule`, `anomaly_mute`. Default: all but
     /// `anomaly_mute` (mutes are about particular devices and travel only when named).
     pub kinds: Option<String>,
     /// `true` writes what DIFFERS from the config files instead (ADR-313), to paste into one. The
@@ -78,7 +78,8 @@ pub(crate) struct ExportQuery {
 /// Export the settings made by hand, as one TOML file.
 ///
 /// The entries made in the web UI or through the API and stored on this node: devices, local
-/// names, forwarded domains, quick rules, upstreams, upstream groups, lists, groups and schedules,
+/// names, forwarded domains, quick rules, upstreams, upstream groups, lists, blocked service
+/// definitions, groups and schedules,
 /// and, only when named in `kinds`, anomaly mutes. The answer is a settings file
 /// (`application/toml`, an attachment named `telltale-settings-<date>.toml`, `Cache-Control:
 /// no-store`): a `[telltale_settings]` header (an integer `format`, `created`, `from`, `kinds`,
@@ -217,7 +218,7 @@ pub(crate) async fn settings_export(
 #[into_params(parameter_in = Query)]
 pub(crate) struct DiffQuery {
     /// The kinds to compare, comma separated (`client`, `record`, `forward`, `rule`, `upstream`,
-    /// `upstream_group`, `list`, `group`, `schedule`, `anomaly_mute`, `alert_destination`,
+    /// `upstream_group`, `list`, `service`, `group`, `schedule`, `anomaly_mute`, `alert_destination`,
     /// `alert_rule`, `router`, `zone`, `kubernetes_map`, and the one-section kinds such as
     /// `ratelimit`, `dnssec` or `filter_settings`). Default: all of them.
     pub kinds: Option<String>,
@@ -351,7 +352,7 @@ pub(crate) struct ImportQuery {
     /// stores nothing.
     pub dry_run: Option<bool>,
     /// The kinds to read from the file, comma separated: `upstream`, `upstream_group`, `list`,
-    /// `schedule`, `group`, `client`, `record`, `forward`, `rule`, `anomaly_mute`. Default: all but
+    /// `service`, `schedule`, `group`, `client`, `record`, `forward`, `rule`, `anomaly_mute`. Default: all but
     /// `anomaly_mute` (mutes are about particular devices and are imported only when named).
     pub kinds: Option<String>,
     /// What the body is: `toml` (the default: a settings file) or `csv` (devices, one per row; then
@@ -379,7 +380,8 @@ const MAX_PLAN_HASH: usize = 128;
 /// written and has not been put back: the entry is not created) or `left_out` (an expired rule or
 /// mute). To import, repeat the request with `dryRun=false` and `If-Match` set to the preview's
 /// `configVersion`: every `add` entry is stored in ONE change (in the order upstreams, upstream
-/// groups, lists, schedules, groups, devices, local names, forwarded domains, quick rules, mutes),
+/// groups, lists, service definitions, schedules, groups, devices, local names, forwarded domains,
+/// quick rules, mutes),
 /// or none is, and the node reloads once. **An import cannot be undone through the API**: take a
 /// backup first (`telltale backup create`). If the reload fails after the change was stored, the
 /// answer is a `500` that names the entries (they are saved, not applied). A change made since the

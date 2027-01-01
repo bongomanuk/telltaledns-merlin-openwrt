@@ -1718,7 +1718,12 @@ async fn start_http(
     // and DNS keeps answering.
     if cfg.api.enabled {
         let c = cfg.clone();
-        let auth = match tokio::task::spawn_blocking(move || crate::auth_setup::open(&c)).await {
+        // REQ: API-004, OPS-004 (ADR-332) — sign-in through the proxy follows the running one.
+        let live = Arc::clone(sources);
+        let running: crate::auth_setup::Running = Arc::new(move || live.config.load_full());
+        let opened =
+            tokio::task::spawn_blocking(move || crate::auth_setup::open(&c, running)).await;
+        let auth = match opened {
             Ok(Ok(a)) => a,
             Ok(Err(e)) => {
                 error!("api disabled: cannot open the user database: {e}");
@@ -2564,6 +2569,11 @@ async fn reload(
         sources
             .lists
             .store(lists.as_ref().map(|l| Arc::clone(&l.shared)));
+    }
+    // REQ: API-004, OPS-004 (ADR-332) — said once, when the proxy a sign-in provider goes through
+    // is taken away.
+    if let Some(line) = crate::auth_setup::oidc_proxy_taken_away(current, &new) {
+        warn!("{line}");
     }
     let restart = restart_only_changes(current, &new);
     if !restart.is_empty() {
