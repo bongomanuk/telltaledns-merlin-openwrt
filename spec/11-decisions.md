@@ -5099,6 +5099,8 @@ REQ: DNS-013, DNS-005, DNS-006, DNS-007.
 
 REQ: API-002, API-010, API-011, FLT-005, CLU-003.
 
+**Amended by ADR-338:** what a promoted primary stores on top of an inherited version is set aside, where it differs, once the node follows a newer primary's version.
+
 ## ADR-244 — Query log display timezone, day separators, and winning upstream attribution (Proposed)
 
 **Context:** GitHub issue #161 (Parts 1 & 2). The Query log shows `HH:MM:SS.mmm` in the browser's local timezone with a date-only tooltip and no day boundaries, making multi-day windows ("Since: 7 days", "All") hard to read and offering no way to view timestamps in UTC or a chosen IANA timezone (such as `Europe/Amsterdam`). In addition, `QueryRow` omitted the winning upstream that answered a forwarded query even though `QueryEvent.upstream` and the query-log segment already record the 16-bit upstream ID, and `telltale_upstream_requests_total` counts every attempt (including lost hedged or parallel-raced attempts) rather than which upstream won.
@@ -7776,6 +7778,60 @@ REQ: DNS-011, NFR-004.
 - *Supersedes in part ADR-327 (Accepted):* its number. About 0.52 MiB is left on amd64 (an estimate from the growth above; the `image` job measures it).
 
 REQ: FLT-020, FLT-004, API-002, OBS-010, CLU-002, CLU-010, NFR-001, OPS-001.
+
+## ADR-338 — Settings a node saved as primary are set aside once a newer primary's version replaces them (Proposed)
+
+**Status:** Proposed.
+
+**Context:** GitHub issue #271; CLU-005, CLU-003, CLU-013. A change made through the API or UI is a row in the primary's `state.db`, and followers don't apply rows (listening interfaces aside). A node that gave up the role kept its rows and merged them over the inherited version when it was primary again (ADR-051, ADR-243), so what had been changed or deleted in between came back, and could not be told from a change made today. A pin of its own came back the same way.
+
+**Decision:**
+1. **When.** A node that is not primary, following a version of another node whose content is from a term at least as late as the latest it led: `epoch >= own`, or for an emergency primary's version `base.epoch > own`. `own` is the term kept in `state.db` (with the cluster's ID, written while it publishes as a non-emergency primary) or the one in `published.json`, whichever is later. A version that carries the node's own pin changes nothing. It runs after each version is applied, when a follower starts (an upgrade, a stop in between), and in `telltale cluster promote` before the role changes. Never on a node that is primary.
+2. **What.** Rows that differ from the version's shared configuration on its own, without the node's files: what a file adds is what a row may be holding back. A row that says the same changes nothing when merged, and stays editable. Kept whatever they say: listening interfaces, `node_only` entries, the proxy of a node with `[outbound] node_only`, and kinds this build doesn't know. A `node_only` row that would have the merge refused with that version is set aside too. Any doubt (an entry that doesn't decode) sets the row aside.
+3. **Kept, not deleted.** The row is renamed in `state.db` to `set_aside:<epoch>.<seq>:<kind>` in one transaction and the configuration version is bumped. The log and a cluster event name kinds and names, never values. `telltale cluster set-aside [--json]` reads them, offline. Router key files that a set-aside router names are kept. Earlier versions ignore the renamed kinds.
+4. **Pin.** The node's own pin (`pinned.json`, and the pin in `rollout.json`) is removed by the same test, also when the newer primary is pinned to something else.
+5. **Failure.** The version takes effect regardless; the step is retried until it completes. DNS answering never waits on it.
+
+**Alternatives considered:**
+- *Set aside every row:* simpler, but a handover and back with no change would leave nothing editable.
+- *Delete the rows:* a change no other node received would be lost.
+- *Merge by time of change:* rows carry no record of what they replaced, and node clocks differ.
+
+**Consequences:**
+- A node that is primary again carries on from the cluster's version. What it had stored and no longer agrees has to be made again.
+- A standalone node that joins a cluster sets aside the stored entries that differ from the cluster's.
+- Entries that already came back before the upgrade are now the cluster's settings; check the current primary once. Every node that can become primary needs the upgrade.
+- Supersedes in part ADR-243 (Proposed): rows it stores are no longer merged after the node has followed a newer version. No query-path change.
+
+**Verification:** `superseded_tests.rs` (`clu_005_*`, `clu_006_*`, `clu_013_*`), `clu_005_the_key_file_of_a_set_aside_router_is_kept`, and the three former-primary tests in `replication.rs`.
+
+REQ: CLU-005, CLU-003, CLU-006, CLU-013.
+
+## ADR-339 — Removals of users and tokens are carried to every node (Proposed)
+
+**Status:** Proposed.
+
+**Context:** CLU-003, API-003, ADR-045. Users and tokens are managed on the primary and travel as one document. Nodes keep accounts made on them before they joined, so a document not listing an account can't by itself mean it was removed.
+
+**Decision:**
+1. **Removals are records.** Deleting a user (with its tokens) or revoking a token records it in `state.db` (`meta`, no schema change) in the same transaction. A user is known by lower-case name and creation time; a single sign-on account also by provider, subject, and the time of removal, which covers older rows of that identity. An account made again is another one.
+2. **They travel** as `removed` in the users and tokens document, left out when empty. A node adds what it receives to its own, removes matching rows however they got there, and doesn't take them in again. An emergency primary passes the inherited document on.
+3. **Tokens of the cluster's accounts:** under a later primary's document (the test of ADR-338 item 1, without the pin), a token made on the node for such an account that the document doesn't have is removed. A follower applies this to the version it already has when it starts.
+4. **An admin always remains:** if taking a document in would leave the node without an enabled admin, its admins are left as they are, with a warning.
+5. **Accounts made before joining** are never removed because a document lacks them (ADR-045). Once their node is primary they are published like any other.
+6. **Emergency primary:** changes to users and tokens are accepted as before and not published (documented; refusing them is not done).
+
+**Alternatives considered:**
+- *Treat every published row as the cluster's and remove by absence:* a primary with few accounts would remove others, admins included, with no way to get their passwords back.
+
+**Consequences:**
+- Records of removals are small and kept for good.
+- Removals made on earlier versions are not recorded.
+- A node on an earlier version ignores `removed`.
+
+**Verification:** `clu_003_*` in `identity.rs` and `removals_tests.rs`.
+
+REQ: CLU-003, API-003.
 
 ## ADR-340 — A cluster node is called by one label: pod, `[node] name`, site, ID (Proposed)
 

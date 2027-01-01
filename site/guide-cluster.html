@@ -72,7 +72,7 @@
     <li><b>Outbound proxy:</b> shared too. Nodes at sites with different proxies each add <code>node_only = true</code> under <code>[outbound]</code> in their own file and keep their own <code>proxy</code> (or none, to connect directly). As primary, such a node goes on sharing the cluster's proxy as it last held it, and uses its own for itself; <code>keep_cluster_proxy = false</code> turns that off, so it shares none and its health says so. A primary with <code>node_only</code> that never held a cluster proxy shares none, so give every node that needs a proxy its own section. Only the primary downloads blocklists. Upgrade a node before adding either key, and remove them before rolling that node back: an older version refuses the file. An upgrade reads a proxy from the node's own file only (<a href="guide-upgrades.html#checks">behind a proxy</a>).</li>
     <li><b>Blocklists:</b> only the primary downloads and compiles them; the others fetch just the parts that changed.</li>
     <li><b>Node names:</b> every page, alert, and API answer calls a node the same way: its Kubernetes pod name, else its <code>[node] name</code>, else its site, else its ID. Two nodes that would be called the same, such as two at the site <code>default</code>, also show a short ID (<code>default (1a2b3c4d)</code>), as does a node whose name is another node's site or name. Set <code>[node] name</code> on each machine to name it; each node sets its own, and a reload is enough.</li>
-    <li><b>Accounts:</b> users and API tokens are the primary's, so the same sign-in works on every node.</li>
+    <li><b>Accounts:</b> users and API tokens are the primary's, so the same sign-in works on every node, and removing one is carried to every node.</li>
     <li><b>One view:</b> every node's dashboard, top lists, query log, and live view cover the whole cluster, and each query-log row names the node that answered. <b>Showing</b> on the dashboard narrows it to one node or site.</li>
   </ul>
 </section>
@@ -90,6 +90,7 @@
         <li>On an eligible node, open the <b>Cluster</b> page and choose <b>Promote this node…</b>. It asks for your password again (and your authenticator code, if you use two-factor sign-in). Or stop the node, run <code>telltale cluster promote</code>, and start it.</li>
         <li>The node continues from the last version it applied, and every node follows it.</li>
         <li>If the old primary comes back, it steps down by itself. Anything it changed in the meantime is listed under <b>Conflicts</b> (Cluster → Health), so you can make those changes again.</li>
+        <li>What the old primary had saved in its web UI that differs from the cluster's settings now is set aside, so it doesn't come back if that node is primary again. <code>telltale cluster set-aside</code> on that node lists it. <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/cluster.md#settings-set-aside">Settings set aside</a>.</li>
       </ol>
       <p class="muted">Promotion is refused while the primary is up, so a mistake can't split the cluster. To move the role back later, stop the current primary, wait until the Cluster page shows it as down (it has to be silent for about 15 seconds), then promote the node you want.</p>
     </div>

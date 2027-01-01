@@ -389,6 +389,9 @@ Moved to [Encrypted DNS, upstreams and DNSSEC](running/encrypted-dns-and-upstrea
 ## Clusters
 Moved to [Running a cluster](running/cluster.md#clusters).
 
+#### Settings set aside
+Moved to [Running a cluster](running/cluster.md#settings-set-aside).
+
 #### Lists after a failover
 Moved to [Running a cluster](running/cluster.md#lists-after-a-failover).
 
