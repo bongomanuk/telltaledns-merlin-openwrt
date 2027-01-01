@@ -434,3 +434,328 @@ fn obs_009_lists_carry_this_nodes_hits_by_name() {
         .collect();
     assert_eq!(hits, [("ads".to_owned(), 2), ("quiet".to_owned(), 0)]);
 }
+
+// REQ: OPS-011 (ADR-341; GitHub issue #271) — one node of a cluster with one of each kind of
+// name and typed text, in the places the program writes them: the accounts and tokens in its
+// database and ones that are gone, the events, the log, the cluster's name and IDs, a node that
+// has left, and a list that was removed. Every file, path and manifest is searched.
+mod identities {
+    use super::*;
+    use telltale_api::auth::{Auth, Settings};
+    use telltale_cluster::net::{Cluster, MaintenanceWindow};
+    use telltale_cluster::node::Identity;
+    use telltale_store::state::State;
+
+    const ACCOUNT: &str = "marguerite-ops";
+    const SSO_ACCOUNT: &str = "zelda@corp-mail-271.com";
+    const SSO_SUBJECT: &str = "auth0-subject-zelda-55012";
+    const TOKEN: &str = "kitchen-puller";
+    const DELETED: &str = "quentin-gone";
+    const REASON: &str = "replacing the attic SSD (Dr. Oyelaran's advice)";
+    const PIN_REASON: &str = "rolling back the Fernsby change";
+    const CLUSTER: &str = "fernsby-home-lab";
+    const SITE: &str = "attic-site-271";
+    const GONE_ID: &str = "9f3a1c7d2b4e6f80";
+    const GONE_SITE: &str = "cellar-site-271";
+    const OLD_LIST: &str = "grandma-blocklist";
+
+    const LISTS: &str = "[node]\nname = \"attic-node-271\"\n[[list]]\nname = \"kept-list\"\nrules = [\"ads.example.com\"]\n";
+
+    struct Seeded {
+        backend: ApiBackend,
+        /// Never in a package below `none`.
+        names: Vec<String>,
+        /// Never in a `strict` package.
+        typed: Vec<&'static str>,
+        _dir: tempfile::TempDir,
+    }
+
+    fn seed() -> Seeded {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(State::in_memory().unwrap());
+        let user = state.create_user(ACCOUNT, "x", "admin", false, 1).unwrap();
+        state
+            .create_oidc_user(SSO_ACCOUNT, "viewer", "corp", SSO_SUBJECT, 1)
+            .unwrap();
+        state
+            .create_token("t1", user.id, TOKEN, b"hash", "read", None, 1)
+            .unwrap();
+
+        let id = Identity::init(
+            dir.path(),
+            CLUSTER,
+            vec!["https://127.0.0.1:1".into()],
+            SITE,
+        )
+        .unwrap();
+        let (cluster_id, node_id) = (id.meta.cluster_id.clone(), id.meta.node_id.clone());
+        let cluster = Cluster::new(id, "0.1.0");
+        seed_events(&cluster, &node_id);
+
+        let mut src = crate::http::tests::sources_in(&dir.path().join("data"));
+        let cfg = telltale_config::Loader::new()
+            .toml_str("t.toml", LISTS)
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        src.config.store(Arc::new(cfg));
+        src.cluster = Some(cluster);
+        let _ = src
+            .auth
+            .set(Arc::new(Auth::new(state, Settings::default())));
+        seed_log(&cluster_id, &node_id);
+
+        let names = [
+            ACCOUNT,
+            SSO_ACCOUNT,
+            SSO_SUBJECT,
+            TOKEN,
+            DELETED,
+            CLUSTER,
+            SITE,
+            GONE_ID,
+            GONE_SITE,
+            OLD_LIST,
+            &cluster_id,
+            &node_id,
+            "attic-node-271",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        Seeded {
+            backend: ApiBackend { src: Arc::new(src) },
+            names,
+            typed: vec![REASON, "Oyelaran", PIN_REASON, "Fernsby change"],
+            _dir: dir,
+        }
+    }
+
+    /// The window and the events, as the program writes them.
+    fn seed_events(cluster: &Cluster, node_id: &str) {
+        let now = crate::maintenance::now_ms();
+        cluster.set_maintenance(
+            Some(MaintenanceWindow {
+                until_ms: now + 300_000,
+                since_ms: now,
+                reason: REASON.to_owned(),
+                by: format!("{ACCOUNT} via {SITE}"),
+            }),
+            false,
+        );
+        cluster.event(
+            "pinned",
+            node_id,
+            format!("to version 2.3 by token:{TOKEN} (owner: {ACCOUNT}): {PIN_REASON}"),
+        );
+        cluster.event("unpinned", node_id, format!("by {DELETED}"));
+        cluster.event(
+            "removed",
+            GONE_ID,
+            format!("removed from the cluster by {DELETED} while it was up"),
+        );
+        cluster.event(
+            "joined",
+            GONE_ID,
+            format!("site {GONE_SITE}, version 0.1.0"),
+        );
+    }
+
+    fn seed_log(cluster_id: &str, node_id: &str) {
+        for (level, line) in [
+            (
+                "WARN",
+                format!(
+                    "cluster: users made on this node now use the primary's account of the same name users=[\"{ACCOUNT}\", \"{DELETED}\"]"
+                ),
+            ),
+            (
+                "WARN",
+                format!("cluster: pinned to=(2, 3) by={DELETED} reason={PIN_REASON}"),
+            ),
+            (
+                "WARN",
+                format!(
+                    "a warning about {SSO_ACCOUNT}, subject {SSO_SUBJECT}, token {TOKEN} and {ACCOUNT}"
+                ),
+            ),
+            (
+                "WARN",
+                format!(
+                    "list refresh failed (keeping the previous copy): HTTP 503 list={OLD_LIST}"
+                ),
+            ),
+            (
+                "WARN",
+                "list refresh failed (keeping the previous copy): HTTP 503 list=kept-list"
+                    .to_owned(),
+            ),
+            (
+                "WARN",
+                format!(
+                    "cluster: ignoring a cluster key from a node that isn't the primary from={GONE_ID}"
+                ),
+            ),
+            (
+                "WARN",
+                format!("cluster {CLUSTER} ({cluster_id}): node {node_id} at {SITE}"),
+            ),
+            (
+                "WARN",
+                format!(
+                    "maintenance started ({REASON}): /readyz answers 503; DNS keeps answering until_ms=1 by={DELETED}"
+                ),
+            ),
+            (
+                "INFO",
+                format!(
+                    "maintenance until 2026-11-16T05:00:00Z ({REASON}): not ready until then; DNS keeps answering until_ms=1 reason={REASON}"
+                ),
+            ),
+            (
+                "INFO",
+                format!("maintenance window ended by itself reason={REASON}"),
+            ),
+            (
+                "INFO",
+                format!("cluster member cluster={CLUSTER} node={node_id} primary=true"),
+            ),
+            (
+                "INFO",
+                format!("a node joined the cluster node={GONE_ID} site={GONE_SITE}"),
+            ),
+        ] {
+            support_log::global().push(format!("2026-11-16T04:56:32.000Z  {level} {line}"));
+        }
+    }
+
+    fn survivors<'a>(all: &str, values: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+        let all = all.to_lowercase();
+        values
+            .into_iter()
+            .filter(|v| all.contains(&v.to_lowercase()))
+            .map(|v| {
+                let at = all.find(&v.to_lowercase()).unwrap_or(0);
+                let from = all[..at].rfind('\n').map_or(0, |i| i + 1);
+                let to = all[at..].find('\n').map_or(all.len(), |i| at + i);
+                format!("{v}: {}", &all[from..to])
+            })
+            .collect()
+    }
+
+    fn whole_package(out: &SupportPackageOutput) -> String {
+        format!("{}\n{}\n{}", out.file_name, out.manifest, everything(out))
+    }
+
+    #[test]
+    fn ops_011_a_strict_package_has_no_account_reason_cluster_id_or_old_list_name() {
+        let _s = serial();
+        let s = seed();
+        let out = build(&s.backend, &req("strict", 0, false), false).unwrap();
+        let all = whole_package(&out);
+        let left = survivors(
+            &all,
+            s.names
+                .iter()
+                .map(String::as_str)
+                .chain(s.typed.iter().copied()),
+        );
+        assert!(left.is_empty(), "survived at strict:\n{}", left.join("\n"));
+        // Still useful: the same value has the same pseudonym in the view and the log, and the
+        // lists that are configured keep their names.
+        for want in [
+            "account-1",
+            "list=list-1",
+            "list=kept-list",
+            "for 5 min (<omitted>), by account-",
+        ] {
+            assert!(all.contains(want), "{want} missing:\n{all}");
+        }
+    }
+
+    #[test]
+    fn ops_011_a_standard_package_hides_the_same_names_and_none_keeps_them() {
+        let _s = serial();
+        let s = seed();
+        let out = build(&s.backend, &req("standard", 5, false), false).unwrap();
+        let all = whole_package(&out);
+        let left = survivors(&all, s.names.iter().map(String::as_str));
+        assert!(
+            left.is_empty(),
+            "survived at standard:\n{}",
+            left.join("\n")
+        );
+        // Typed text stays at `standard`, as a note in the settings does.
+        assert!(all.contains("attic SSD"), "{all}");
+
+        let out = build(&s.backend, &req("none", 0, false), false).unwrap();
+        let all = whole_package(&out);
+        for kept in [ACCOUNT, DELETED, TOKEN, CLUSTER, GONE_ID, OLD_LIST, REASON] {
+            assert!(all.contains(kept), "{kept} is a real value at none:\n{all}");
+        }
+    }
+
+    #[test]
+    fn ops_011_a_part_of_a_cluster_package_hides_them_too() {
+        let _s = serial();
+        let s = seed();
+        let wire = part(
+            &s.backend,
+            &telltale_api::model::SupportCollectRequest {
+                level: Some("strict".to_owned()),
+                reveal: Vec::new(),
+                query_sample: 0,
+                key: "07".repeat(32),
+                max_bytes: MAX_BYTES,
+            },
+        )
+        .unwrap();
+        let p = telltale_support::cluster::Part::from_wire(&wire).unwrap();
+        let files: Vec<String> = p
+            .files
+            .iter()
+            .map(|f| format!("== {}\n{}", f.path, f.text))
+            .collect();
+        let all = format!("{}\n{}\n{}", p.node, p.manifest, files.join("\n"));
+        let left = survivors(
+            &all,
+            s.names
+                .iter()
+                .map(String::as_str)
+                .chain(s.typed.iter().copied()),
+        );
+        assert!(
+            left.is_empty(),
+            "survived in the part:\n{}",
+            left.join("\n")
+        );
+    }
+
+    // Without the running node there is no database to ask: the log's own wording is what names.
+    #[test]
+    fn ops_011_an_offline_package_hides_the_names_its_log_files_say() {
+        let _s = serial();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("logs")).unwrap();
+        let t = "2026-11-16T04:56:32.000Z  WARN";
+        std::fs::write(
+            dir.path().join("logs/telltale.log"),
+            format!(
+                "{t} users=[\"{ACCOUNT}\"]\n\
+                 {t} cluster: pinned to=(2, 3) by={DELETED} reason={PIN_REASON}\n\
+                 {t} bare mention of {ACCOUNT} and {DELETED}\n\
+                 {t} stepping down from={GONE_ID}\n\
+                 {t} list refresh failed list={OLD_LIST}\n"
+            ),
+        )
+        .unwrap();
+        let mut cfg = telltale_config::Config::default();
+        cfg.node.data_dir = telltale_config::SafeString::new(dir.path().to_str().unwrap()).unwrap();
+        let (out, _) = offline(&cfg, &req("strict", 0, false)).unwrap();
+        let left = survivors(
+            &whole_package(&out),
+            [ACCOUNT, DELETED, PIN_REASON, GONE_ID, OLD_LIST],
+        );
+        assert!(left.is_empty(), "survived offline:\n{}", left.join("\n"));
+    }
+}

@@ -7,7 +7,7 @@
 //!
 //! What a pass produces is never scanned again (a pseudonym `10.4.7.9` is not an address to move).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use regex_automata::meta::Regex;
@@ -42,10 +42,12 @@ impl Counts {
 pub struct Known {
     names: Vec<(String, Category)>,
     secrets: Vec<String>,
+    /// REQ: OPS-011 (ADR-341) — the lists configured now: their names are shown.
+    lists: BTreeSet<String>,
 }
 
 /// Names too common to hide (they'd turn ordinary words into pseudonyms).
-fn generic(name: &str) -> bool {
+pub(crate) fn generic(name: &str) -> bool {
     name.chars().count() < 2
         || [
             "default",
@@ -80,6 +82,16 @@ impl Known {
         }
     }
 
+    /// REQ: OPS-011 (ADR-341) — a list that is configured now. A package shows those names (it
+    /// says which lists there are); any other list's name in a log line becomes `list-N`.
+    pub fn current_list(&mut self, name: &str) {
+        self.lists.insert(name.to_owned());
+    }
+
+    pub(crate) fn is_current_list(&self, name: &str) -> bool {
+        self.lists.contains(name)
+    }
+
     /// A secret held inline (a client secret, a header value): removed wherever it appears.
     pub fn add_secret(&mut self, value: &str) {
         let v = value.trim();
@@ -108,6 +120,7 @@ pub struct Redactor {
     pseudo: Pseudonyms,
     matcher: Option<Matcher>,
     counts: Counts,
+    lists: BTreeSet<String>,
 }
 
 enum Seg<'a> {
@@ -205,6 +218,16 @@ fn host_like(core: &str) -> Option<(&str, &str)> {
     (ok && !file && !keep_domain(name)).then_some((name, port))
 }
 
+/// REQ: OPS-011 (ADR-341) — the shape of a cluster or node ID: 16 lowercase hex digits with at
+/// least one letter (16 digits alone are a time in microseconds).
+fn id_like(piece: &str) -> bool {
+    piece.len() == 16
+        && piece
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && piece.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
 /// A run that looks like a key or token: 24 or more of base64 or hex characters, with both letters
 /// and digits (a long word or a plain number is left alone).
 fn token_like(piece: &str) -> bool {
@@ -268,6 +291,7 @@ impl Redactor {
             pseudo,
             matcher: None,
             counts: Counts::default(),
+            lists: BTreeSet::new(),
         }
     }
 
@@ -290,6 +314,7 @@ impl Redactor {
     /// Sets the values the first pass replaces. Fails (with a reason) only if there are too many
     /// for one search.
     pub fn set_known(&mut self, known: &Known) -> Result<(), String> {
+        self.lists.clone_from(&known.lists);
         let mut rows: Vec<(String, Target)> = known
             .secrets
             .iter()
@@ -322,6 +347,10 @@ impl Redactor {
             targets: rows.into_iter().map(|(_, t)| t).collect(),
         });
         Ok(())
+    }
+
+    pub(crate) fn is_current_list(&self, name: &str) -> bool {
+        self.lists.contains(name)
     }
 
     /// A counted pseudonym for a name in `cat` (`Off` keeps the name).
@@ -583,7 +612,11 @@ impl Redactor {
     }
 
     fn flush_run(&mut self, run: &mut String, out: &mut String) {
-        if token_like(run) {
+        if self.level != Level::Off && id_like(run) {
+            // REQ: OPS-011 (ADR-341) — a node that has left is in old log lines only.
+            let shown = self.name(Category::Id, run);
+            out.push_str(&shown);
+        } else if token_like(run) {
             self.counts.bump("token");
             out.push_str("<token>");
         } else {

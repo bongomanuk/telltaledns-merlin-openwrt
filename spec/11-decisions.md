@@ -7777,7 +7777,6 @@ REQ: DNS-011, NFR-004.
 
 REQ: FLT-020, FLT-004, API-002, OBS-010, CLU-002, CLU-010, NFR-001, OPS-001.
 
-
 ## ADR-340 — A cluster node is called by one label: pod, `[node] name`, site, ID (Proposed)
 
 **Context:** CLU-008, CLU-002; GitHub issue #266. No cluster view used `[node] name`: a node was its pod name, else its site, else its ID, written out in many places. `cluster init` and `join` without `--site` put a node at the site `default`, so a two-node cluster had two nodes called `default`. That label was also how a node was asked for and how its conditions were matched: asking for the other node acted on the one answering, one node's maintenance hid the other's health reasons and probe alerts, and their alerts shared one state.
@@ -7802,3 +7801,16 @@ REQ: FLT-020, FLT-004, API-002, OBS-010, CLU-002, CLU-010, NFR-001, OPS-001.
 - Metric labels (`node` is the node ID, `site` the site) and log lines are unchanged. The query path is unchanged.
 
 REQ: CLU-008, CLU-002, CLU-010, CLU-014, OPS-010, OBS-010.
+
+## ADR-341 — Support package: accounts, cluster identifiers, removed lists and typed reasons; it amends ADR-156 (Proposed)
+**Context:** OPS-011; a user's comment on GitHub issue #271. ADR-156 promises pseudonyms for names that identify and no free text. Its first pass is fed by the configuration and live views, and shape scanners can't know an account name, a reason or a 16-digit ID. Account and token names, maintenance reasons, the cluster's name and IDs, removed list names, Kubernetes node and pod names in the cluster view, and a Git commit's author and message need sources and rules of their own.
+**Decision (below `none`):**
+- **Accounts and tokens.** The collector reads account names, sign-in providers' subjects and token names from the settings database, through one call that selects those columns only, and gives them to the redactor. No file is written from them. This is the one exception to ADR-156's "no collector can reach the user or token stores".
+- **Where the program writes them.** Who did something, removed list names, sites of nodes that left and typed text are also found by the program's own wording (log fields such as `by=`, `users=`, `list=`; event details; the pin's health reason; the view's `maintenance`, `pinned` and `source` objects). That covers deleted accounts, departed nodes and offline packages. The list is in `telltale-support/src/identity.rs`: a new line or event that names a person or holds typed text is added there.
+- **Pseudonyms:** `account-N`, `token-N`, `id-N` (cluster and node IDs; 16 hex digits with a letter are one by shape), `list-N`, `cluster-N`.
+- **Typed text** (maintenance, drill and pin reasons, a Git commit's subject, ref and path, what a pin holds back) is `<omitted>` at `strict` and kept, redacted, at `standard`, as the configuration's free-text fields are.
+- **Shown:** the names of configured lists (OPS-011: "list names and counts"), and of upstreams, groups of upstreams, routers, schedules, sinks and sign-in providers, as before. A list that is no longer configured isn't one of "the lists", so its name in a log line is a pseudonym.
+- **Common words** (`admin`, `root`, `read`, ...) as account or token names are replaced only where a line says they are a name: everywhere would rewrite field names and prose.
+**Alternatives rejected:** dropping event details and log lines at `strict` (loses the timeline triage needs); marking values where they are logged (log files written by earlier versions are in the package too); hiding configured list names (changes what OPS-011 promises, and a list's name is how a list failure is read).
+**Consequences:** a name mentioned only in a message whose wording isn't listed, and no longer in the database, can survive; the package still says to look it over. `standard` now hides these names too, since it is "as strict, plus"; `none` is unchanged.
+**Verification:** `ops_011_*` tests seed each kind of value into a cluster node and search every file, path and manifest of `strict`, `standard`, cluster-part and offline packages.

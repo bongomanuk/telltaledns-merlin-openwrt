@@ -7,6 +7,7 @@ use crate::Level;
 use crate::archive::{Tar, gzip};
 use crate::classify::config_view;
 use crate::cluster::{Part, PartFile};
+use crate::identity;
 use crate::manifest::{FileEntry, Manifest, Status};
 use crate::pseudo::Pseudonyms;
 use crate::redact::{Known, Redactor};
@@ -131,6 +132,28 @@ impl Package {
         let out = self.red.text(text);
         let counts = self.red.counts().since(&before);
         self.push(path, collector, out.into_bytes(), counts, keep_tail);
+    }
+
+    /// REQ: OPS-011 (ADR-341) — [`Self::add_text`] for lines the program wrote (a log, metrics,
+    /// a dump): who did something and what a person typed are taken out where the line says so.
+    pub fn add_lines(&mut self, path: &str, collector: &str, text: &str, keep_tail: bool) {
+        let before = self.red.counts().clone();
+        let named = identity::redact_lines(&mut self.red, text);
+        let out = self.red.text(&named);
+        let counts = self.red.counts().since(&before);
+        self.push(path, collector, out.into_bytes(), counts, keep_tail);
+    }
+
+    /// REQ: OPS-011 (ADR-341) — adds what a collector read from the node: the fields that hold
+    /// who did something or what a person typed first, then the whole through the redactor.
+    pub fn add_view(&mut self, path: &str, collector: &str, value: &Value) {
+        let before = self.red.counts().clone();
+        let mut value = value.clone();
+        identity::redact_value(&mut self.red, &mut value);
+        let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "null".to_owned());
+        let out = self.red.text(&text);
+        let counts = self.red.counts().since(&before);
+        self.push(path, collector, out.into_bytes(), counts, false);
     }
 
     /// Adds text the package made itself, with nothing in it to redact (build facts, counts).

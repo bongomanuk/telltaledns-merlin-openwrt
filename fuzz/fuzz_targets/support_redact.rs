@@ -16,7 +16,11 @@ fn redact(level: Level, text: &str) -> String {
     known.add(Category::Device, "tv-room");
     let mut r = Redactor::new(level, Pseudonyms::new([7; 32]));
     r.set_known(&known).expect("two known values fit one search");
-    r.text(text)
+    // REQ: OPS-011 (ADR-341) — a log line goes through the wording rules first.
+    telltale_support::identity::learn_lines(&mut known, text);
+    r.set_known(&known).expect("the names of one input fit one search");
+    let named = telltale_support::identity::redact_lines(&mut r, text);
+    r.text(&named)
 }
 
 fuzz_target!(|data: &[u8]| {

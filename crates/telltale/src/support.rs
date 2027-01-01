@@ -19,6 +19,7 @@ use telltale_api::problem::{Code, Problem};
 use telltale_api::{Backend as _, SupportPackageOutput};
 use telltale_support::Level;
 use telltale_support::classify::known_from_config;
+use telltale_support::identity::{learn_account, learn_lines, learn_token, learn_value};
 use telltale_support::package::{Options, Package};
 use telltale_support::pseudo::Category;
 use telltale_support::redact::Known;
@@ -190,6 +191,8 @@ struct Collected {
     stats: Part,
     top: Option<Part>,
     sample: Option<Part>,
+    /// Account and token names, for the redactor only: never a file.
+    identities: Part,
 }
 
 /// Runs every collector (each on a thread of its own, with a deadline). `detailed`: `standard` and
@@ -232,6 +235,19 @@ fn collect(
                 Value::Object(out)
             })
         }),
+        identities: gather(me, started, |b| {
+            // REQ: OPS-011 (ADR-341) — names only, so they can be hidden; nothing writes them.
+            let Some(auth) = b.src.auth.get() else {
+                return Value::Null;
+            };
+            match auth.state().identity_names() {
+                Ok((accounts, tokens)) => json!({ "accounts": accounts, "tokens": tokens }),
+                Err(e) => {
+                    tracing::warn!("support package: couldn't read the account names: {e}");
+                    Value::Bool(false)
+                }
+            }
+        }),
         sample: (detailed && sample_rows > 0).then(|| {
             let n = usize::try_from(sample_rows).unwrap_or(0);
             gather(me, started, move |b| {
@@ -245,9 +261,10 @@ fn collect(
     }
 }
 
-/// The names the redactor replaces everywhere: the configuration's, and live state's (devices the
-/// router or mDNS named, groups, nodes, workloads).
-fn known_names(cfg_json: &Value, c: &Collected) -> Known {
+/// The names the redactor replaces everywhere: the configuration's, live state's (devices the
+/// router or mDNS named, groups, nodes, workloads, the cluster and its IDs, accounts and tokens),
+/// and the ones the log and the events name.
+fn known_names(cfg_json: &Value, c: &Collected, text: &Texts) -> Known {
     let mut known = known_from_config(cfg_json);
     let got = |r: &Part| r.as_ref().ok().cloned().unwrap_or(Value::Null);
     names_in(&got(&c.clients), &["name"], Category::Device, &mut known);
@@ -266,11 +283,70 @@ fn known_names(cfg_json: &Value, c: &Collected) -> Known {
         Category::Namespace,
         &mut known,
     );
+    // REQ: OPS-011 (ADR-341) — the cluster's name and IDs, where its nodes run, and who.
+    let (view, info) = (got(&c.cluster), got(&c.info));
+    for name in [view.get("name"), info.pointer("/cluster/name")] {
+        if let Some(n) = name.and_then(Value::as_str) {
+            known.add(Category::Cluster, n);
+        }
+    }
+    for v in [&view, &info] {
+        names_in(
+            v,
+            &["clusterId", "nodeId", "thisNode", "votedFor", "newPrimary"],
+            Category::Id,
+            &mut known,
+        );
+        names_in(v, &["site", "kubeNode"], Category::Node, &mut known);
+        names_in(v, &["pod"], Category::Pod, &mut known);
+    }
+    let names = got(&c.identities);
+    let list = |key: &str| {
+        names
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+    };
+    list("accounts").for_each(|n| learn_account(&mut known, n));
+    list("tokens").for_each(|n| learn_token(&mut known, n));
+    // Which lists are configured, before the log names others.
+    for l in got(&c.lists).as_array().into_iter().flatten() {
+        if let Some(n) = l.get("name").and_then(Value::as_str) {
+            known.current_list(n);
+        }
+    }
+    for part in [&c.cluster, &c.info, &c.health] {
+        learn_value(&mut known, &got(part));
+    }
+    if let Ok(Value::String(metrics)) = &c.metrics {
+        learn_lines(&mut known, metrics);
+    }
+    text.learn(&mut known);
     known
 }
 
+/// The lines the package will hold that the program wrote: read once, so what is searched for
+/// names is what goes in.
+struct Texts {
+    log: support_log::Snapshot,
+    watchdog: Option<String>,
+}
+
+impl Texts {
+    fn learn(&self, known: &mut Known) {
+        for l in &self.log.lines {
+            learn_lines(known, l);
+        }
+        if let Some(dump) = &self.watchdog {
+            learn_lines(known, dump);
+        }
+    }
+}
+
 /// The package's files, each through the redactor.
-fn add_files(pkg: &mut Package, cfg_json: &Value, c: Collected, detailed: bool) {
+fn add_files(pkg: &mut Package, cfg_json: &Value, c: Collected, texts: &Texts, detailed: bool) {
     pkg.add_json(
         "node/host.json",
         "node",
@@ -295,26 +371,31 @@ fn add_files(pkg: &mut Package, cfg_json: &Value, c: Collected, detailed: bool) 
     if let Some(r) = c.sample {
         file(pkg, "queries/sample.json", "queries", r);
     }
-    add_logs(pkg, detailed);
+    // `false`: the database couldn't be read; no database at all (`null`) has no accounts.
+    if !matches!(&c.identities, Ok(v) if *v != Value::Bool(false)) {
+        pkg.note("The account and token names couldn't be read: they are hidden only where a log line or an event says one. Look the package over.");
+    }
+    add_logs(pkg, &texts.log, detailed);
 }
 
 /// REQ: OPS-012 (ADR-163) — the newest watchdog dump, if the node wrote one. At `strict` its
 /// log lines are left out: the package's own log is warnings and errors only there.
-fn add_watchdog(pkg: &mut Package, data_dir: &std::path::Path, detailed: bool) {
+fn read_watchdog(data_dir: &std::path::Path, detailed: bool) -> Option<String> {
     let dir = data_dir.join("watchdog");
     let mut names = crate::watchdog::dump_names(&dir);
     names.sort();
-    let Some(newest) = names.pop() else {
-        return;
-    };
-    let Ok(text) = std::fs::read_to_string(dir.join(newest)) else {
-        return;
-    };
-    let text = match text.find("\n== log") {
+    let newest = names.pop()?;
+    let text = std::fs::read_to_string(dir.join(newest)).ok()?;
+    Some(match text.find("\n== log") {
         Some(at) if !detailed => format!("{}\n== log: left out at the strict level\n", &text[..at]),
         _ => text,
-    };
-    pkg.add_text("watchdog/latest-dump.txt", "watchdog", &text, true);
+    })
+}
+
+fn add_watchdog(pkg: &mut Package, dump: Option<&str>) {
+    if let Some(text) = dump {
+        pkg.add_lines("watchdog/latest-dump.txt", "watchdog", text, true);
+    }
 }
 
 /// What decides a package's names, key, and size: this node's own package (numbered names, a key
@@ -362,7 +443,12 @@ fn make(
 
     // Collected first, so the redactor knows every name before it writes a line.
     let collected = collect(&me, started, detailed, query_sample, now);
-    let known = known_names(&cfg_json, &collected);
+    let data_dir = std::path::Path::new(cfg.node.data_dir.as_str());
+    let texts = Texts {
+        log: support_log::global().snapshot(),
+        watchdog: read_watchdog(data_dir, detailed),
+    };
+    let known = known_names(&cfg_json, &collected, &texts);
     let opts = Options {
         level,
         key: basis.key,
@@ -374,12 +460,8 @@ fn make(
     };
     let mut pkg = Package::new(opts, &known)
         .map_err(|e| Problem::internal(format!("the package couldn't start: {e}")))?;
-    add_files(&mut pkg, &cfg_json, collected, detailed);
-    add_watchdog(
-        &mut pkg,
-        std::path::Path::new(cfg.node.data_dir.as_str()),
-        detailed,
-    );
+    add_files(&mut pkg, &cfg_json, collected, &texts, detailed);
+    add_watchdog(&mut pkg, texts.watchdog.as_deref());
     Ok(Made {
         pkg,
         node_name: cfg.node.name.as_str().to_owned(),
@@ -512,13 +594,8 @@ pub(crate) fn build(
 fn file(pkg: &mut Package, path: &str, collector: &str, r: Result<Value, String>) {
     match r {
         Ok(Value::Null) => pkg.add_missing(path, collector, "not available on this node"),
-        Ok(Value::String(s)) => pkg.add_text(path, collector, &s, false),
-        Ok(v) => pkg.add_text(
-            path,
-            collector,
-            &serde_json::to_string_pretty(&v).unwrap_or_default(),
-            false,
-        ),
+        Ok(Value::String(s)) => pkg.add_lines(path, collector, &s, false),
+        Ok(v) => pkg.add_view(path, collector, &v),
         Err(why) => pkg.add_missing(path, collector, &why),
     }
 }
@@ -530,12 +607,11 @@ fn add_log_lines(pkg: &mut Package, lines: &[String], detailed: bool) {
         text.push_str(l);
         text.push('\n');
     }
-    pkg.add_text("logs/node.log", "log", &text, true);
+    pkg.add_lines("logs/node.log", "log", &text, true);
 }
 
 /// The node's own log (ADR-156), from this process's ring.
-fn add_logs(pkg: &mut Package, detailed: bool) {
-    let snap = support_log::global().snapshot();
+fn add_logs(pkg: &mut Package, snap: &support_log::Snapshot, detailed: bool) {
     add_log_lines(pkg, &snap.lines, detailed);
     let files = match &snap.files {
         support_log::Files::On => "on".to_owned(),
@@ -546,6 +622,18 @@ fn add_logs(pkg: &mut Package, detailed: bool) {
         "Log: INFO and above from this process, kept in memory (the last 2,000 lines) and, when on, in files under the data directory. Files: {files}. Lines dropped under load: {}.",
         snap.dropped
     ));
+}
+
+/// The log files under the data directory, the older first.
+fn read_log_files(data_dir: &std::path::Path) -> Vec<String> {
+    let dir = data_dir.join("logs");
+    let mut lines = Vec::new();
+    for name in ["telltale.log.1", "telltale.log"] {
+        if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
+            lines.extend(text.lines().map(str::to_owned));
+        }
+    }
+    lines
 }
 
 /// A package made without the node running: the configuration files and the log files under the
@@ -572,7 +660,15 @@ pub(crate) fn offline(
         max_bytes: MAX_BYTES,
         keyed_labels: false,
     };
-    let mut pkg = Package::new(opts, &known_from_config(&cfg_json))
+    // The files are read first, so the redactor knows what they name (REQ: OPS-011, ADR-341).
+    let data_dir = std::path::Path::new(cfg.node.data_dir.as_str());
+    let lines = read_log_files(data_dir);
+    let watchdog = read_watchdog(data_dir, detailed);
+    let mut known = known_from_config(&cfg_json);
+    for l in lines.iter().map(String::as_str).chain(watchdog.as_deref()) {
+        learn_lines(&mut known, l);
+    }
+    let mut pkg = Package::new(opts, &known)
         .map_err(|e| Problem::internal(format!("the package couldn't start: {e}")))?;
     pkg.add_json(
         "node/host.json",
@@ -597,13 +693,6 @@ pub(crate) fn offline(
     ] {
         pkg.add_missing(path, part, "offline: the node's live state isn't read");
     }
-    let dir = std::path::Path::new(cfg.node.data_dir.as_str()).join("logs");
-    let mut lines: Vec<String> = Vec::new();
-    for name in ["telltale.log.1", "telltale.log"] {
-        if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
-            lines.extend(text.lines().map(str::to_owned));
-        }
-    }
     if lines.is_empty() {
         pkg.add_missing(
             "logs/node.log",
@@ -613,11 +702,7 @@ pub(crate) fn offline(
     } else {
         add_log_lines(&mut pkg, &lines, detailed);
     }
-    add_watchdog(
-        &mut pkg,
-        std::path::Path::new(cfg.node.data_dir.as_str()),
-        detailed,
-    );
+    add_watchdog(&mut pkg, watchdog.as_deref());
     pkg.note("Offline package: made from the configuration files and the log files, without asking a running node. It has no live state.");
     let node_name = cfg.node.name.as_str();
     let who = if level == Level::Off {

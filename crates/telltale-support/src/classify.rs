@@ -621,6 +621,8 @@ fn walk_known(v: &Value, path: &str, known: &mut Known) {
             }
         }
         Value::String(s) => match class_of(path) {
+            // REQ: OPS-011 (ADR-341) — the lists a package may name.
+            Some(Plain) if path == "list[].name" => known.current_list(s),
             Some(Name(cat)) => known.add(cat, s),
             Some(NameOrAddress(cat)) => {
                 let rest = s.strip_prefix("id:").unwrap_or(s);
