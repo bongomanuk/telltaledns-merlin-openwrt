@@ -65,6 +65,11 @@ mod site_tests;
 #[path = "federated_outbound_tests.rs"]
 mod outbound_tests;
 
+// REQ: CLU-008, CLU-002 (ADR-340, GitHub issue #266) — node labels over a real stream.
+#[cfg(test)]
+#[path = "federated_node_name_tests.rs"]
+mod node_name_tests;
+
 /// How long a replica waits for the primary's configuration version before using its own.
 const VERSION_DEADLINE: Duration = Duration::from_secs(1);
 
@@ -5749,7 +5754,7 @@ mod part_plan_tests {
 /// can't help it: at most its deadline, never for ever. Two real nodes, joined over a real
 /// stream, on one runtime with a single worker.
 #[cfg(test)]
-mod bridge_tests {
+pub(crate) mod bridge_tests {
     use std::sync::mpsc;
     use std::time::Instant;
 
@@ -5764,6 +5769,8 @@ mod bridge_tests {
     #[derive(Default)]
     struct Local {
         held_back: bool,
+        /// Its own listener probe fails.
+        failing_probe: bool,
     }
 
     impl Backend for Local {
@@ -5790,6 +5797,13 @@ mod bridge_tests {
             _: &telltale_api::model::SupportCollectRequest,
         ) -> Result<Vec<u8>, Problem> {
             Ok(empty_part("k8s"))
+        }
+        fn probes(&self) -> Vec<telltale_api::model::ProbeResult> {
+            if self.failing_probe {
+                vec![failing_probe()]
+            } else {
+                Vec::new()
+            }
         }
         fn timeseries(&self, _: Step, _: u64, _: u64) -> Vec<TimeBucket> {
             Vec::new()
@@ -5884,12 +5898,24 @@ mod bridge_tests {
         }
     }
 
+    /// A listener probe that has failed three times.
+    pub(crate) fn failing_probe() -> telltale_api::model::ProbeResult {
+        telltale_api::model::ProbeResult {
+            target: "udp://127.0.0.1:53".into(),
+            listener: true,
+            consecutive_failures: 3,
+            ..telltale_api::model::ProbeResult::default()
+        }
+    }
+
     /// A replica's federated backend, and the primary it asks (which answers one read: its
     /// configuration version, 4242).
-    pub(super) struct Nodes {
-        pub(super) rt: tokio::runtime::Runtime,
-        pub(super) fed: Arc<Federated>,
-        pub(super) primary: String,
+    pub(crate) struct Nodes {
+        pub(crate) rt: tokio::runtime::Runtime,
+        pub(crate) fed: Arc<Federated>,
+        pub(crate) primary: String,
+        /// The replica's side of the cluster (the node `fed` answers for).
+        pub(crate) replica: Arc<Cluster>,
         _stop: tokio::sync::watch::Sender<bool>,
         _dirs: (tempfile::TempDir, tempfile::TempDir),
     }
@@ -5910,6 +5936,35 @@ mod bridge_tests {
 
     /// As [`two_nodes`], with the primary answering with `handler`.
     pub(super) fn two_nodes_answering(handler: RpcHandler) -> Nodes {
+        two_nodes_sited("k8s", "pi", Local::default(), handler)
+    }
+
+    /// Both nodes at the site `default`, as `cluster init` and `join` without `--site` leave
+    /// them; each node's own listener probe fails.
+    pub(crate) fn two_nodes_at_one_site() -> Nodes {
+        let handler: RpcHandler = Arc::new(|_peer, _kind, body| {
+            Box::pin(async move {
+                match serde_json::from_slice::<Read>(&body) {
+                    Ok(Read::Probes) => {
+                        serde_json::to_vec(&vec![failing_probe()]).map_err(|e| e.to_string())
+                    }
+                    _ => Err("a read these tests don't ask".to_owned()),
+                }
+            })
+        });
+        let local = Local {
+            failing_probe: true,
+            ..Local::default()
+        };
+        two_nodes_sited("default", "default", local, handler)
+    }
+
+    fn two_nodes_sited(
+        primary_site: &str,
+        replica_site: &str,
+        local: Local,
+        handler: RpcHandler,
+    ) -> Nodes {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -5921,8 +5976,13 @@ mod bridge_tests {
             .unwrap()
             .local_addr()
             .unwrap();
-        let primary_id =
-            Identity::init(a.path(), "home", vec![format!("https://{addr}")], "k8s").unwrap();
+        let primary_id = Identity::init(
+            a.path(),
+            "home",
+            vec![format!("https://{addr}")],
+            primary_site,
+        )
+        .unwrap();
         let token = primary_id
             .create_token_for(
                 60,
@@ -5942,15 +6002,22 @@ mod bridge_tests {
                     secret: token.secret,
                     csr_pem: key.csr_pem,
                     advertise: vec![],
-                    site: "pi".into(),
+                    site: replica_site.into(),
                     eligible: true,
                     version: "0.1.0".into(),
                 },
                 None,
             )
             .unwrap();
-        let replica_id =
-            Identity::save_joined(b.path(), &key.key_pem, &joined, "pi", true, vec![]).unwrap();
+        let replica_id = Identity::save_joined(
+            b.path(),
+            &key.key_pem,
+            &joined,
+            replica_site,
+            true,
+            vec![],
+        )
+        .unwrap();
         let (primary, replica) = (
             Cluster::new(primary_id, "0.1.0"),
             Cluster::new(replica_id, "0.1.0"),
@@ -5975,8 +6042,9 @@ mod bridge_tests {
         }
         Nodes {
             rt,
-            fed: Arc::new(Federated::new(Arc::new(Local::default()), replica)),
+            fed: Arc::new(Federated::new(Arc::new(local), Arc::clone(&replica))),
             primary: primary_node,
+            replica,
             _stop: stop_tx,
             _dirs: (a, b),
         }
@@ -6184,7 +6252,10 @@ mod bridge_tests {
             "the control: it shows"
         );
         let held = Federated::new(
-            Arc::new(Local { held_back: true }),
+            Arc::new(Local {
+                held_back: true,
+                ..Local::default()
+            }),
             Arc::clone(&nodes.fed.cluster),
         );
         assert!(

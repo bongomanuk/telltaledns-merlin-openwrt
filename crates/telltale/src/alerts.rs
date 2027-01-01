@@ -1921,6 +1921,40 @@ mod tests {
         assert_eq!(subjects(&o(&away, AlertWhen::NodeDown)), ["attic"]);
     }
 
+    /// REQ: OBS-010, OPS-010 (ADR-340, GitHub issue #266) — two nodes at one site with no name of
+    /// their own keep their own alert states, and one in maintenance doesn't silence the other's.
+    #[test]
+    fn obs_010_two_nodes_at_one_site_alert_apart() {
+        use telltale_api::model::NodeMaintenance;
+        let n = crate::federated::bridge_tests::two_nodes_at_one_site();
+        let _in = n.rt.enter();
+        let seen = |paused: &Paused| {
+            observe(
+                n.fed.as_ref(),
+                &rule(AlertWhen::ProbeFailing, 0),
+                1000,
+                &[],
+                paused,
+                &std::cell::OnceCell::default(),
+            )
+        };
+        let found = seen(&Paused::default());
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_ne!(found[0].0, found[1].0, "one alert state per node");
+
+        let mut view = crate::cluster::view(&n.replica, &crate::host::HostMonitor::default());
+        for node in &mut view.nodes {
+            if node.this_node {
+                node.maintenance = Some(NodeMaintenance {
+                    until: "2099-01-01T00:00:00Z".into(),
+                    ..NodeMaintenance::default()
+                });
+            }
+        }
+        let found = seen(&Paused::new(&view, None, "unused"));
+        assert_eq!(found.len(), 1, "only this node is paused: {found:?}");
+    }
+
     /// REQ: OPS-010 (ADR-118) — a node in maintenance raises no `node_down` or probe alert;
     /// one that was firing resolves with "(maintenance)"; the `maintenance` rule fires while
     /// it lasts; after the window, `for_secs` counts from zero again.
