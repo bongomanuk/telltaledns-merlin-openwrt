@@ -825,6 +825,7 @@
     ["ready","就绪"],
     ["running","进行中"],
     ["seen {time} ago","{time}前看到过"],
+    ["site {site}","站点 {site}"],
     ["the primary (its file and UI)","主节点（它的配置文件与界面）"],
     ["this node","本节点"],
     ["up","在线"],

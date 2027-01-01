@@ -808,6 +808,9 @@ pub struct ExplainNode {
     /// The node's site, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,
+    /// REQ: CLU-008 (ADR-340) — what the node is called, as query rows name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — one name a cached answer points to with a
@@ -4348,6 +4351,14 @@ pub struct NodeRemoval {
 pub struct ClusterNode {
     pub node_id: String,
     pub site: String,
+    /// REQ: CLU-008 (ADR-340) — its `[node] name`, when one is set on it (absent otherwise, and
+    /// from older nodes).
+    pub name: Option<String>,
+    /// REQ: CLU-008, CLU-002 (ADR-340) — what to call it, and what every other answer calls it:
+    /// its pod, else its `[node] name`, else its site, else its ID, with its short ID after it
+    /// when another node would be called the same. Accepted wherever a request names a node.
+    #[serde(default)]
+    pub label: String,
     /// A Kubernetes resolver pod (CLU-009): dropped when no longer heard from.
     pub ephemeral: bool,
     /// Votes in automatic failover only (ADR-056).
@@ -4410,6 +4421,28 @@ pub struct ClusterNode {
     /// REQ: OPS-010 — its maintenance window, while it's in maintenance (older nodes never
     /// report one).
     pub maintenance: Option<NodeMaintenance>,
+}
+
+impl ClusterNode {
+    /// What this node is known by.
+    pub fn names(&self) -> crate::node_label::NodeNames {
+        crate::node_label::NodeNames {
+            id: self.node_id.clone(),
+            pod: self.pod.clone().unwrap_or_default(),
+            name: self.name.clone().unwrap_or_default(),
+            site: self.site.clone(),
+        }
+    }
+
+    /// REQ: CLU-008 (ADR-340) — its label; a view built without one gives its pod, name, site,
+    /// or ID.
+    pub fn shown_as(&self) -> String {
+        if self.label.is_empty() {
+            self.names().base().to_owned()
+        } else {
+            self.label.clone()
+        }
+    }
 }
 
 /// A cluster event (joins, connections, published and applied versions, failures).

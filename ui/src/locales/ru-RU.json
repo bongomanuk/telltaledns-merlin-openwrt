@@ -853,6 +853,7 @@
     ["ready","готов"],
     ["running","работает"],
     ["seen {time} ago","виден {time} назад"],
+    ["site {site}","площадка {site}"],
     ["the primary (its file and UI)","основной узел (его файл и интерфейс)"],
     ["this node","этот узел"],
     ["up","работает"],

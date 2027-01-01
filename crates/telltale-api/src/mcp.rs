@@ -361,7 +361,7 @@ pub fn tools() -> Vec<Tool> {
             description: "Read-only. The failover test running on one node and the last five results that node kept in memory (newest first; a restart clears them). A running test has its group, the backups and the regular upstreams, the seconds left, who started it, how many names the backups have answered so far, and the probes that have come back with their verdict. A result has the verdict (passed: every probe passed; partly: some did; failed: none did; no_probes: probes were off or none came back), the probes (the backup, `ok` or the kind of failure: timeout, network, refused, servfail, bad_answer or other, and the milliseconds the node measured), and per upstream the change of its counters while the test ran. The verdict comes from the probes alone: a test the household's traffic did not reach has a verdict too. Start one with plan_failover_test. Needs analytics:read.",
             input_schema: || {
                 json!({"type": "object", "properties": {
-                "node": {"type": "string", "description": "The node: local (default), or a node's ID, site, or pod name (cluster_status lists them)."}
+                "node": {"type": "string", "description": "The node: local (default), or a node's ID, label, site, or pod name (cluster_status lists them)."}
             }, "additionalProperties": false})
             },
             calls: |a| {
@@ -1318,7 +1318,7 @@ pub fn write_tools() -> Vec<WriteTool> {
             description: "Plans a change (nothing changes until apply_plan). A failover drill: for 15 to 300 seconds (default 60) one node stops answering the targets (everyone, a group, or some devices) while the other nodes keep serving, so devices with a working second DNS server switch to it. About a minute after it ends, drill_report says who followed, how fast, and who was stuck. The preview lists every precondition (another node ready and answering, no drill in the last 10 minutes, no rollout baking or pin, health not severe), the baseline (devices that used the node in the last hour), and the devices it would stop answering. Devices without a working second server lose DNS for the drill's length: start with one device for 30 seconds. Needs the ops:drill scope, which no token has by default.",
             input_schema: || {
                 json!({"type": "object", "properties": {
-                "node": {"type": "string", "description": "The node to drill: local (default), or a node's ID, site, or pod name (cluster_status lists them)."},
+                "node": {"type": "string", "description": "The node to drill: local (default), or a node's ID, label, site, or pod name (cluster_status lists them)."},
                 "forSecs": {"type": "integer", "minimum": 15, "maximum": 300, "description": "How long (default 60)."},
                 "group": {"type": "string", "description": "Drill one group's devices."},
                 "clients": {"type": "array", "items": {"type": "string"}, "description": "Drill these devices (addresses, names, or Kubernetes workloads). With neither group nor clients: everyone."},
@@ -1361,7 +1361,7 @@ pub fn write_tools() -> Vec<WriteTool> {
             description: "Plans a change (nothing changes until apply_plan). A failover test of one upstream group (it needs backup upstreams) on one node: for 15 to 300 seconds (default 60) the group asks its backups first and its regular upstreams only when a backup is slow or fails, so the names that node looks up through the group go to the backups meanwhile (the answers it gives are cached as usual). Unless `probes` is false, the node also sends up to 6 lookups of made-up names under example.com straight to the backups, the first at the start and the rest spread over the time, and judges the answers (NOERROR and NXDOMAIN pass); failover_test_status then says the verdict: passed, partly, failed, or no_probes. With `probesOnly` it sends only those lookups: no group changes its order and no household name moves, so it is also allowed while the node is in maintenance. The preview lists every precondition (the node is not in maintenance (unless `probesOnly`), no test runs on it, no regular upstream of the group has an open circuit breaker, a backup has a closed one) and says what will be sent. Nothing is saved to the configuration; the test ends by itself, when the node enters maintenance, or when upstream, group, route or listener settings change anywhere in the cluster. Needs the ops:failover_test permission, which no API token has by default and only an admin's API token can hold.",
             input_schema: || {
                 json!({"type": "object", "properties": {
-                "node": {"type": "string", "description": "The node to test: local (default), or a node's ID, site, or pod name (cluster_status lists them)."},
+                "node": {"type": "string", "description": "The node to test: local (default), or a node's ID, label, site, or pod name (cluster_status lists them)."},
                 "group": {"type": "string", "description": "The upstream group (it needs backup upstreams)."},
                 "forSecs": {"type": "integer", "minimum": 15, "maximum": 300, "description": "How long (default 60)."},
                 "probes": {"type": "boolean", "description": "Send the lookups of made-up names straight to the backups and judge them (default true)."},
@@ -2350,7 +2350,7 @@ pub fn write_tools() -> Vec<WriteTool> {
             description: "Changes at once (audited, no plan). Puts a node in maintenance for up to 2 hours: it reports not ready, so load balancers and Kubernetes stop sending it new queries, but it keeps answering every query that still arrives; its alerts and health conditions are left out, and it isn't elected primary, until the window ends (or end_maintenance). The primary under automatic failover first hands its role to another eligible node; otherwise the result's note says to promote another node first. Your reason is shown with the window. Needs the ops:maintenance scope.",
             input_schema: || {
                 json!({"type": "object", "properties": {
-                "node": {"type": "string", "description": "The node: its ID, site, or pod name from cluster_status, or local (the node you're connected to)."},
+                "node": {"type": "string", "description": "The node: its ID, label, site, or pod name from cluster_status, or local (the node you're connected to)."},
                 "forSecs": {"type": "integer", "minimum": 60, "maximum": 7200, "description": "How long, in seconds (default 3600)."},
                 "reason": reason_schema()
             }, "required": ["node", "reason"], "additionalProperties": false})
@@ -2382,7 +2382,7 @@ pub fn write_tools() -> Vec<WriteTool> {
             description: "Changes at once (audited, no plan). Ends a node's maintenance: it's ready for traffic again, and alerts and the health level cover it again. Needs the ops:maintenance scope.",
             input_schema: || {
                 json!({"type": "object", "properties": {
-                "node": {"type": "string", "description": "The node: its ID, site, or pod name, or local."},
+                "node": {"type": "string", "description": "The node: its ID, label, site, or pod name, or local."},
                 "reason": reason_schema()
             }, "required": ["node", "reason"], "additionalProperties": false})
             },

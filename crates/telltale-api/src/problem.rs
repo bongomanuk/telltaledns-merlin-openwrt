@@ -46,7 +46,7 @@ pub enum Code {
     MaintenanceInvalid,
     /// REQ: OPS-010 — the node a request is for isn't reachable over the cluster channel.
     NodeUnreachable,
-    /// REQ: OPS-010 — no cluster node by that ID, site, or pod name.
+    /// REQ: OPS-010 — no cluster node by that ID, label, site, or pod name.
     NodeUnknown,
     /// REQ: OBS-024 — this node is already running a simulation (one at a time per node).
     SimulationBusy,

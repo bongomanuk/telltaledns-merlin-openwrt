@@ -542,6 +542,9 @@ pub struct Member {
     /// often we've seen it restart, and its cache, from its heartbeats.
     pub kube_node: String,
     pub pod: String,
+    /// REQ: CLU-008 (ADR-340) — the `[node] name` it reports (cleaned); until its first
+    /// heartbeat, the one the registry holds.
+    pub name: String,
     pub started_ms: u64,
     pub restarts: u32,
     pub cache_entries: Option<u64>,
@@ -636,6 +639,8 @@ pub struct LocalState {
     /// T6.14 — Kubernetes node and pod names, process start (Unix ms), and the cache.
     pub kube_node: String,
     pub pod: String,
+    /// REQ: CLU-008 (ADR-340) — `[node] name` when set ([`Cluster::set_name`]).
+    pub name: String,
     pub started_ms: u64,
     pub cache_entries: Option<u64>,
     pub cache_hit_permille: Option<u32>,
@@ -1398,6 +1403,8 @@ impl Cluster {
         // meanwhile stays in it).
         let stored = self.identity.update_registry(|nodes| {
             let known = nodes.iter().find(|n| n.node_id == node_id);
+            // REQ: CLU-001, CLU-009 — a member this registry doesn't know is ephemeral.
+            let ephemeral = known.is_none_or(|n| n.ephemeral);
             let rec = crate::node::NodeRecord {
                 node_id: m.node_id.clone(),
                 site: m.site.clone(),
@@ -1411,7 +1418,13 @@ impl Cluster {
                 joined: known.map_or_else(|| now_ms() / 1000, |n| n.joined),
                 // Set at join (ADR-056, CLU-009); Hello doesn't carry them.
                 witness: known.is_some_and(|n| n.witness),
-                ephemeral: known.is_none_or(|n| n.ephemeral),
+                ephemeral,
+                // REQ: CLU-008 (ADR-340) — as [`Self::record_name`] keeps it.
+                name: if ephemeral {
+                    String::new()
+                } else {
+                    m.name.clone()
+                },
             };
             if nodes.contains(&rec) {
                 return false;
@@ -1422,6 +1435,42 @@ impl Cluster {
         });
         if let Err(e) = stored {
             warn!("cluster: can't record {node_id} in the registry: {e}");
+        }
+    }
+
+    /// REQ: CLU-008 (ADR-340) — the `[node] name` this node reports in its heartbeats (empty:
+    /// none is set). The primary also keeps it in its own registry record.
+    pub fn set_name(&self, name: &str) {
+        let name = crate::node::clean_name(name);
+        self.local
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .name
+            .clone_from(&name);
+        if self.is_primary() {
+            self.record_name(&self.identity.meta.node_id, &name);
+        }
+    }
+
+    /// REQ: CLU-008 (ADR-340) — puts a member's name in its registry record (the primary's job),
+    /// so the name outlives the member being down. Only an existing record of a lasting member is
+    /// changed: a node that was removed isn't added again, and a resolver pod's name isn't kept
+    /// (its pod name names it, and it leaves the registry with it).
+    fn record_name(&self, node_id: &str, name: &str) {
+        let stored = self.identity.update_registry(|nodes| {
+            match nodes
+                .iter_mut()
+                .find(|n| n.node_id == node_id && !n.ephemeral && n.name != name)
+            {
+                Some(n) => {
+                    name.clone_into(&mut n.name);
+                    true
+                }
+                None => false,
+            }
+        });
+        if let Err(e) = stored {
+            warn!("cluster: can't record the name of {node_id} in the registry: {e}");
         }
     }
 
@@ -2820,6 +2869,7 @@ impl Cluster {
                 host: l.host.clone().map(Box::new),
                 kube_node: l.kube_node.clone(),
                 pod: l.pod.clone(),
+                node_name: l.name.clone(),
                 started_ms: l.started_ms,
                 cache_entries: l.cache_entries,
                 cache_hit_permille: l.cache_hit_permille,
@@ -2871,6 +2921,18 @@ impl Cluster {
         // locked (the registry is a file).
         let leads =
             matches!(&f.body, Some(Body::Hello(h)) if h.primary && self.may_lead(&h.node_id));
+        // REQ: CLU-008 (ADR-340) — the name the registry holds for a Hello's sender (a file, read
+        // before the lock too): what it is called until its first heartbeat.
+        let recorded_name = match &f.body {
+            Some(Body::Hello(h)) => self
+                .identity
+                .registry()
+                .into_iter()
+                .find(|n| n.node_id == h.node_id)
+                .map(|n| crate::node::clean_name(&n.name))
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
         let mut members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
         match f.body {
             Some(Body::Hello(h)) => {
@@ -2951,6 +3013,7 @@ impl Cluster {
                             .map(|p| p.kube_node.clone())
                             .unwrap_or_default(),
                         pod: prev.as_ref().map(|p| p.pod.clone()).unwrap_or_default(),
+                        name: prev.as_ref().map_or(recorded_name, |p| p.name.clone()),
                         started_ms: prev.as_ref().map_or(0, |p| p.started_ms),
                         restarts: prev.as_ref().map_or(0, |p| p.restarts),
                         cache_entries: prev.as_ref().and_then(|p| p.cache_entries),
@@ -3009,6 +3072,7 @@ impl Cluster {
                     .max(stable_seq(hb.applied_seq, hb.canary_of));
                 let mut restarted = false;
                 let mut maintenance_changed = None;
+                let mut renamed = None;
                 if let Some(m) = members.get_mut(id) {
                     // REQ: OPS-010 — its maintenance window (an older node sends none).
                     let window = (hb.maintenance_until_ms > 0).then(|| MaintenanceWindow {
@@ -3071,6 +3135,12 @@ impl Cluster {
                     }
                     m.kube_node = hb.kube_node;
                     m.pod = hb.pod;
+                    // REQ: CLU-008 (ADR-340) — untrusted text; an older node sends none.
+                    let name = crate::node::clean_name(&hb.node_name);
+                    if name != m.name {
+                        m.name.clone_from(&name);
+                        renamed = Some(name);
+                    }
                     m.cache_entries = hb.cache_entries;
                     m.cache_hit_permille = hb.cache_hit_permille;
                     if hb.echo_ms > 0 {
@@ -3094,6 +3164,11 @@ impl Cluster {
                 }
                 let id = id.clone();
                 drop(members);
+                if let Some(name) = renamed
+                    && self.is_primary()
+                {
+                    self.record_name(&id, &name);
+                }
                 if restarted {
                     self.event("restarted", &id, "its process started again");
                 }

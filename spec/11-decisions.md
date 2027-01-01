@@ -7777,3 +7777,28 @@ REQ: DNS-011, NFR-004.
 
 REQ: FLT-020, FLT-004, API-002, OBS-010, CLU-002, CLU-010, NFR-001, OPS-001.
 
+
+## ADR-340 — A cluster node is called by one label: pod, `[node] name`, site, ID (Proposed)
+
+**Context:** CLU-008, CLU-002; GitHub issue #266. No cluster view used `[node] name`: a node was its pod name, else its site, else its ID, written out in many places. `cluster init` and `join` without `--site` put a node at the site `default`, so a two-node cluster had two nodes called `default`. That label was also how a node was asked for and how its conditions were matched: asking for the other node acted on the one answering, one node's maintenance hid the other's health reasons and probe alerts, and their alerts shared one state.
+
+**Decision:**
+1. **The rule.** A node's label is its pod name, else its `[node] name` when one is set, else its site, else its ID. The host name is never a node's name in a cluster (in a container it is a random ID, and it would replace the site labels of every node that sets nothing). The pod comes first: pods can share one configuration, and one name.
+2. **Told apart.** When two nodes this one knows would get the same label, each carries the first 8 characters of its ID (`default (1a2b3c4d)`); so does a node whose name is another node's ID, `local`, or `this node`. Nodes known are itself, its peers, and the lasting members only its registry lists.
+3. **One function, sent to the UI.** The server computes it (`ClusterNode.label`, with `ClusterNode.name`); every answer, alert subject, audit "via", and page uses it. The web UI builds no label of its own.
+4. **Asking for a node.** By ID, else by label, else by `[node] name`, pod, or site. A text that more than one node goes by is an error that lists their labels; it never means one of them, least of all the node asked. A witness doesn't make a site ambiguous. `[drill] nodes` takes a name while no other node has it (a site there still means every node at it, as before).
+5. **Between nodes.** The name goes in `Heartbeat` (tag 33), so a reloaded name shows within seconds and an older node ignores it (the protocol stays 1). It is untrusted text: control, invisible, and text-direction characters and `|` (the separator in alert subjects) are removed, and it is cut at 64 characters. The primary keeps it in the registry (`NodeRecord.name`, written only when set), so a node that is down keeps its name; resolver pods' names aren't recorded.
+
+**Alternatives considered:**
+- *Only add the ID where two labels match:* fixes the wrong-node defects, not the report: the set name still shows nowhere.
+- *The host name as the fallback, as a standalone node has:* see 1.
+- *The name in `Hello`:* a changed name would show only after a reconnect.
+- *Site before name:* every node has a site (`default` at least), so the name would never show.
+
+**Consequences:**
+- A node with a `[node] name` set long ago is called that in the cluster from now on, in alert subjects too: an alert that is firing over the upgrade can resolve and fire once more under the new subject. The same happens when a second node with the same label joins or leaves.
+- A request that named a node by a site or name that more than one node has used to act on one of them; it is now refused.
+- In a cluster of mixed versions, each node labels by what it knows: an older node shows the old labels, and a newer one has no name for an older one.
+- Metric labels (`node` is the node ID, `site` the site) and log lines are unchanged. The query path is unchanged.
+
+REQ: CLU-008, CLU-002, CLU-010, CLU-014, OPS-010, OBS-010.

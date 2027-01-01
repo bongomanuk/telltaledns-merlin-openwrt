@@ -47,6 +47,8 @@ pub(crate) fn start(
         || id.meta.witness;
     let cluster = Cluster::new(id, VERSION);
     cluster.set_ephemeral(cfg.cluster.ephemeral);
+    // REQ: CLU-008 (ADR-340) — in the first heartbeat already; replication keeps it current.
+    cluster.set_name(&cfg.node.name);
     // REQ: CLU-005 (ADR-154, GitHub issue #3) — how this node's configuration is managed goes out in
     // its first Hello, which peers keep until the stream reconnects: set it before anything
     // connects, not when replication starts (a Hello that said `file` made a Git-managed node look
@@ -440,6 +442,8 @@ pub(crate) fn view(
         source_commit: Some(local.source_commit.clone()).filter(|s| !s.is_empty()),
         node_id: me.node_id.clone(),
         site: me.site.clone(),
+        name: Some(local.name.clone()).filter(|s| !s.is_empty()),
+        label: String::new(),
         role: match c.role().0 {
             telltale_cluster::node::Role::Primary => "primary",
             telltale_cluster::node::Role::Emergency => "emergency primary",
@@ -489,6 +493,8 @@ pub(crate) fn view(
             source_commit: Some(p.source_commit.clone()).filter(|s| !s.is_empty()),
             node_id: p.node_id.clone(),
             site: p.site.clone(),
+            name: Some(p.name.clone()).filter(|s| !s.is_empty()),
+            label: String::new(),
             role: if p.primary { "primary" } else { "replica" }.into(),
             this_node: false,
             eligible: p.eligible,
@@ -549,6 +555,7 @@ pub(crate) fn view(
             nodes.push(ClusterNode {
                 node_id: r.node_id.clone(),
                 site: r.site.clone(),
+                name: Some(r.name.clone()).filter(|s| !s.is_empty()),
                 witness: r.witness,
                 eligible: r.eligible,
                 role: "replica".into(),
@@ -558,6 +565,15 @@ pub(crate) fn view(
                 ..ClusterNode::default()
             });
         }
+    }
+    // REQ: CLU-008 (ADR-340) — the label every other answer gives the node: from all the nodes
+    // this one knows, whether or not they are listed here.
+    let labels = crate::node_names::all(c);
+    for n in &mut nodes {
+        n.label = labels
+            .get(&n.node_id)
+            .cloned()
+            .unwrap_or_else(|| n.node_id.clone());
     }
     query_shares(&mut nodes);
     let sync = c.sync_status();
@@ -657,6 +673,7 @@ pub(crate) fn merge_primary_siblings(
         local.nodes[1..].sort_by(|a, b| (&a.site, &a.node_id).cmp(&(&b.site, &b.node_id)));
     }
     local.newest_config_seq = local.newest_config_seq.max(primary_newest_seq);
+    relabel(&mut local.nodes);
     query_shares(&mut local.nodes);
     let refreshed_health = health_checks(&local.nodes, false, local.newest_config_seq, None, 365);
     let refreshed_versions = versions_check(&local.nodes);
@@ -676,6 +693,21 @@ pub(crate) fn merge_primary_siblings(
         }
     }
     local.healthy = local.checks.iter().all(|c| c.ok);
+}
+
+/// REQ: CLU-008 (ADR-340) — the labels of a view put together from two nodes' views, which may
+/// each have told different nodes apart (or, from an older primary, none).
+fn relabel(nodes: &mut [telltale_api::model::ClusterNode]) {
+    let names: Vec<_> = nodes
+        .iter()
+        .map(telltale_api::model::ClusterNode::names)
+        .collect();
+    let labels = telltale_api::node_label::labels(&names);
+    for n in nodes {
+        if let Some(l) = labels.get(&n.node_id) {
+            n.label.clone_from(l);
+        }
+    }
 }
 
 /// REQ: CLU-010 — mixed versions work (within one protocol version) but are meant to be
@@ -1278,6 +1310,11 @@ pub(crate) fn status(cfg: &telltale_config::Config, out: &mut impl Write) -> Exi
     let expires = expiry_unix(&id.cert_pem);
     let _ = writeln!(out, "cluster    {} ({})", m.cluster_name, m.cluster_id);
     let _ = writeln!(out, "node       {}", m.node_id);
+    // REQ: CLU-008 (ADR-340) — `[node] name`, when set.
+    let name = telltale_cluster::node::clean_name(&cfg.node.name);
+    if !name.is_empty() {
+        let _ = writeln!(out, "name       {name}");
+    }
     let _ = writeln!(out, "site       {}", m.site);
     let _ = writeln!(
         out,
@@ -1523,6 +1560,7 @@ pub(crate) fn witness(cfg: &telltale_config::Config) -> ExitCode {
         let (stop_tx, stop) = watch::channel(false);
         info!(cluster = %id.meta.cluster_name, node = %id.meta.node_id, "witness: voting in elections only");
         let cluster = Cluster::new(id, VERSION);
+        cluster.set_name(&cfg.node.name);
         let c = Arc::clone(&cluster);
         cluster.set_rpc_handler(Arc::new(move |peer, kind, body| {
             let c = Arc::clone(&c);
@@ -1977,6 +2015,7 @@ mod tests {
                 joined: 0,
                 witness: false,
                 ephemeral: false,
+                name: String::new(),
             }],
             failover: failover.into(),
             ..ClusterManifest::default()

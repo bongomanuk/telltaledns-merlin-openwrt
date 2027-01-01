@@ -2,6 +2,7 @@
   // REQ: API-003, API-005 — my account (password, two-factor), API tokens, users (admin),
   // and system information.
   import { api, type S } from '../lib/api';
+  import { nodeChoice } from '../lib/nodes';
   import { can, session, refreshSession } from '../lib/session.svelte';
   import { ago, dateTime, duration, num } from '../lib/format';
   import { poll } from '../lib/poll';
@@ -114,7 +115,7 @@
     const options = [...fixed.map((n) => n.nodeId), ...sites.map((s) => `site:${s}`), 'ephemeral'];
     const optionLabels: Record<string, string> = {
       ephemeral: t('resolver pods (Kubernetes)'),
-      ...Object.fromEntries(fixed.map((n) => [n.nodeId, `${n.site} (${n.nodeId.slice(0, 8)})`])),
+      ...Object.fromEntries(fixed.map((n) => [n.nodeId, nodeChoice(n)])),
       ...Object.fromEntries(sites.map((s) => [`site:${s}`, t('every node at site {site}', { site: s })])),
     };
     return [

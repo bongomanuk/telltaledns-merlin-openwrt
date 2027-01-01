@@ -1276,11 +1276,7 @@ pub(crate) enum Op {
 
 /// A cluster member as people know it: its pod, site, or ID.
 fn via_label(cluster: &Cluster, peer: &str) -> String {
-    cluster
-        .members()
-        .into_iter()
-        .find(|m| m.node_id == peer)
-        .map_or_else(|| peer.to_owned(), |m| crate::drill::member_label(&m))
+    crate::node_names::label(cluster, peer)
 }
 
 /// A peer's call: a start or an end (a user acted there; never through an ephemeral member), or a

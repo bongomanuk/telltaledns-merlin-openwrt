@@ -83,14 +83,14 @@ pub fn check_secs(secs: u32, max: u32) -> Result<u32, Problem> {
 /// answering whatever still arrives. Its alerts and health conditions are left out, and it
 /// doesn't stand in elections, until the window ends (by itself, or with DELETE). The window
 /// survives a restart. Starting again replaces the window. `id` is `local` (the node answering)
-/// or a cluster node's ID, site, or pod name: the request goes to that node over the cluster
+/// or a cluster node's ID, label, site, or pod name: the request goes to that node over the cluster
 /// channel. On the primary under automatic failover, `handover` (default true) hands the primary
 /// role to another eligible node first (configuration changes pause for about 30 s); otherwise
 /// the primary keeps the role and the answer's `note` says to promote another node first. It
 /// changes no configuration, so a GitOps-managed cluster takes it too. Needs the operator role
 /// (agents: the `ops:maintenance` scope); audit-logged as `node.maintenance.start`.
 #[utoipa::path(post, path = "/api/v1/nodes/{id}/maintenance", tag = "system",
-    params(("id" = String, Path, description = "`local`, or a node's ID, site, or pod name.")),
+    params(("id" = String, Path, description = "`local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused.")),
     request_body = MaintenanceRequest,
     responses(
         (status = 200, body = MaintenanceResult, description = "The node's window, and what happened to the primary role."),
@@ -162,7 +162,7 @@ async fn start(
 /// usual time. Nothing happens if it wasn't in maintenance. `id` as for starting. Needs the
 /// operator role (agents: `ops:maintenance`); audit-logged as `node.maintenance.end`.
 #[utoipa::path(delete, path = "/api/v1/nodes/{id}/maintenance", tag = "system",
-    params(("id" = String, Path, description = "`local`, or a node's ID, site, or pod name.")),
+    params(("id" = String, Path, description = "`local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused.")),
     responses(
         (status = 200, body = MaintenanceResult, description = "The node, no longer in maintenance."),
         (status = 404, body = Problem, description = "No such node (`node_unknown`)."),

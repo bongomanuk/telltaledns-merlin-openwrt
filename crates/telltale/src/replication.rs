@@ -2777,6 +2777,8 @@ async fn serving_loop(
         let host = sources.host.latest();
         let cache_hit_permille = hit_permille(cache.hits, cache.misses);
         let cache_entries = u64::try_from(sources.cache.stats().entries).ok();
+        // REQ: CLU-008 (ADR-340) — `[node] name` as it is now.
+        cluster.set_name(&sources.config.load().node.name);
         cluster.set_local(|l| {
             l.qps = total / 60;
             l.queries_last_minute = total;

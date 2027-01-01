@@ -182,6 +182,10 @@ pub struct Heartbeat {
     pub drill_since_ms: u64,
     #[prost(uint64, tag = "32")]
     pub drill_until_ms: u64,
+    /// REQ: CLU-008 (ADR-340) — the `[node] name` set on it; empty when none is (never the host
+    /// name) and from older nodes, which ignore it in what they receive.
+    #[prost(string, tag = "33")]
+    pub node_name: String,
 }
 
 /// REQ: CLU-008 (T6.11) — the resources of the machine a node runs on, for monitoring and
@@ -281,6 +285,9 @@ pub struct Frame {
     pub body: Option<Body>,
 }
 
+// A frame is built or read one at a time per stream and dropped at once: a heartbeat held inline
+// costs less than an allocation for each.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum Body {
     #[prost(message, tag = "1")]

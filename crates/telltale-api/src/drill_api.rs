@@ -136,7 +136,7 @@ pub(crate) struct DryRun {
 /// takes it too. Needs the operator role (agents: the `ops:drill` scope, which no token gets by
 /// default); audit-logged as `drill.start`.
 #[utoipa::path(post, path = "/api/v1/nodes/{id}/drill", tag = "system", operation_id = "drill_start",
-    params(("id" = String, Path, description = "`local`, or a node's ID, site, or pod name."), DryRun),
+    params(("id" = String, Path, description = "`local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused."), DryRun),
     request_body = DrillRequest,
     responses(
         (status = 201, body = DrillStart, description = "The drill started."),
@@ -213,7 +213,7 @@ async fn start(
 /// still runs 60 seconds later. 404 when no drill runs there. Needs the operator role (agents:
 /// `ops:drill`); audit-logged as `drill.end`.
 #[utoipa::path(delete, path = "/api/v1/nodes/{id}/drill", tag = "system", operation_id = "drill_end",
-    params(("id" = String, Path, description = "`local`, or a node's ID, site, or pod name.")),
+    params(("id" = String, Path, description = "`local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused.")),
     responses(
         (status = 200, body = DrillStart, description = "The drill that ended (`until` is now)."),
         (status = 404, body = Problem, description = "No such node, or no drill running there."),
@@ -257,7 +257,7 @@ async fn end(
 /// Its targets, reason, time left, and how many queries (from how many devices) it hasn't
 /// answered so far. 404 when none runs.
 #[utoipa::path(get, path = "/api/v1/nodes/{id}/drill", tag = "system", operation_id = "drill_active",
-    params(("id" = String, Path, description = "`local`, or a node's ID, site, or pod name.")),
+    params(("id" = String, Path, description = "`local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused.")),
     responses(
         (status = 200, body = ActiveDrill, description = "The running drill."),
         (status = 404, body = Problem, description = "No drill runs there (or no such node)."),

@@ -67,7 +67,7 @@ pub struct NodeSeries {
 #[serde(rename_all = "camelCase")]
 pub struct NodeNumbers {
     pub node_id: String,
-    /// Its pod name, else its site, else its ID.
+    /// Its label, as the Cluster page names it (`ClusterNode.label`).
     pub label: String,
     /// The node answering this request.
     pub this_node: bool,
@@ -804,12 +804,7 @@ pub(crate) async fn cluster_compare(
             .iter()
             .filter(|n| !n.witness)
             .map(|n| {
-                let label = n
-                    .pod
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| Some(n.site.clone()).filter(|s| !s.is_empty()))
-                    .unwrap_or_else(|| n.node_id.clone());
+                let label = n.shown_as();
                 let scope = (!n.this_node).then(|| format!("node:{}", n.node_id));
                 (n.node_id.clone(), label, n.this_node, scope)
             })

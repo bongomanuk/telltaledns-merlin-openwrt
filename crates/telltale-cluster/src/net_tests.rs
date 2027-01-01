@@ -2596,6 +2596,7 @@ fn record(node_id: &str, eligible: bool, witness: bool) -> crate::node::NodeReco
         joined: 1,
         witness,
         ephemeral: false,
+        name: String::new(),
     }
 }
 
@@ -5017,4 +5018,82 @@ fn clu_009_a_pod_that_leaves_or_expires_takes_its_host_samples_with_it() {
     let gone = primary.gc_ephemeral(Duration::ZERO);
     assert_eq!(gone, vec![expired.clone()]);
     assert!(primary.host_history(&expired).is_empty(), "expired");
+}
+
+// REQ: CLU-008 (ADR-340) — each side learns the other's `[node] name` from its heartbeats, and the
+// primary keeps a lasting member's name in the registry, which a node that is down is called by.
+#[tokio::test(flavor = "multi_thread")]
+async fn clu_008_a_nodes_name_travels_in_heartbeats_and_stays_in_the_registry() {
+    let (pdir, rdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let addr = free_port().await;
+    let url = format!("https://{addr}");
+    let primary = Identity::init(pdir.path(), "home", vec![url.clone()], "default").unwrap();
+    let token = primary
+        .create_token_for(
+            600,
+            Some(vec![url.clone()]),
+            crate::node::TokenGrants {
+                eligible: false,
+                witness: false,
+            },
+        )
+        .unwrap();
+    let primary = Cluster::new(primary, "0.1.0");
+    primary.set_name("attic");
+    let (stop_tx, stop) = watch::channel(false);
+    tokio::spawn(serve(Arc::clone(&primary), addr, stop.clone()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let key = pki::new_node_key().unwrap();
+    let req = JoinRequest {
+        witness: false,
+        ephemeral: false,
+        secret: token.secret.clone(),
+        csr_pem: key.csr_pem.clone(),
+        advertise: vec![],
+        site: "default".into(),
+        eligible: false,
+        version: "0.1.0".into(),
+    };
+    let resp = join(&token, &req).await.unwrap();
+    let replica =
+        Identity::save_joined(rdir.path(), &key.key_pem, &resp, "default", false, vec![]).unwrap();
+    let replica = Cluster::new(replica, "0.1.0");
+    replica.set_name("garage\u{202e}|pi");
+    tokio::spawn(dial(Arc::clone(&replica), stop.clone()));
+
+    let named = |c: &Cluster, id: &str| {
+        c.identity
+            .registry()
+            .into_iter()
+            .find(|n| n.node_id == id)
+            .map(|n| n.name)
+    };
+    let pid = primary.identity.meta.node_id.clone();
+    let rid = replica.identity.meta.node_id.clone();
+    wait_a_heartbeat("the primary learns the replica's name", || {
+        primary
+            .members()
+            .first()
+            .is_some_and(|m| m.name == "garagepi")
+    })
+    .await;
+    wait_a_heartbeat("the replica learns the primary's name", || {
+        replica.members().first().is_some_and(|m| m.name == "attic")
+    })
+    .await;
+    wait_for(|| named(&primary, &rid).as_deref() == Some("garagepi")).await;
+    assert_eq!(named(&primary, &pid).as_deref(), Some("attic"), "its own");
+
+    // A reload renames it without a new stream; no name clears the record.
+    replica.set_name("shed");
+    wait_a_heartbeat("the new name arrives", || {
+        named(&primary, &rid).as_deref() == Some("shed")
+    })
+    .await;
+    replica.set_name("");
+    wait_a_heartbeat("no name clears it", || {
+        named(&primary, &rid).as_deref() == Some("")
+    })
+    .await;
+    let _ = stop_tx.send(true);
 }

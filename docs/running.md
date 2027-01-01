@@ -392,6 +392,9 @@ Moved to [Running a cluster](running/cluster.md#clusters).
 #### Lists after a failover
 Moved to [Running a cluster](running/cluster.md#lists-after-a-failover).
 
+### Node names
+Moved to [Running a cluster](running/cluster.md#node-names).
+
 ### Compare nodes
 Moved to [Running a cluster](running/cluster.md#compare-nodes).
 <!-- stubs:end Clusters -->

@@ -329,6 +329,7 @@ fn record(id: &str) -> NodeRecord {
         joined: 1,
         witness: false,
         ephemeral: false,
+        name: String::new(),
     }
 }
 

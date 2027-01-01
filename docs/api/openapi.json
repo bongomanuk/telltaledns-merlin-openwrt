@@ -8136,7 +8136,7 @@
           {
             "name": "id",
             "in": "path",
-            "description": "`local`, or a node's ID, site, or pod name.",
+            "description": "`local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused.",
             "required": true,
             "schema": {
               "type": "string"
@@ -8177,7 +8177,7 @@
           {
             "name": "id",
             "in": "path",
-            "description": "`local`, or a node's ID, site, or pod name.",
+            "description": "`local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused.",
             "required": true,
             "schema": {
               "type": "string"
@@ -8277,7 +8277,7 @@
           {
             "name": "id",
             "in": "path",
-            "description": "`local`, or a node's ID, site, or pod name.",
+            "description": "`local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused.",
             "required": true,
             "schema": {
               "type": "string"
@@ -8330,7 +8330,7 @@
           {
             "name": "id",
             "in": "path",
-            "description": "`local`, or a node's ID, site, or pod name.",
+            "description": "`local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused.",
             "required": true,
             "schema": {
               "type": "string"
@@ -8381,7 +8381,7 @@
           {
             "name": "id",
             "in": "path",
-            "description": "`local`, or a node's ID, site, or pod name.",
+            "description": "`local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused.",
             "required": true,
             "schema": {
               "type": "string"
@@ -8481,7 +8481,7 @@
           {
             "name": "id",
             "in": "path",
-            "description": "`local`, or a node's ID, site, or pod name.",
+            "description": "`local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused.",
             "required": true,
             "schema": {
               "type": "string"
@@ -8528,13 +8528,13 @@
           "system"
         ],
         "summary": "Start maintenance on a node.",
-        "description": "For `forSecs` (60 to 86,400; agents at most 7,200; default the node's\n`[node] maintenance_default_secs`, 3,600) the node answers `/readyz` with 503 so load\nbalancers and Kubernetes stop sending it new queries, while every DNS listener keeps\nanswering whatever still arrives. Its alerts and health conditions are left out, and it\ndoesn't stand in elections, until the window ends (by itself, or with DELETE). The window\nsurvives a restart. Starting again replaces the window. `id` is `local` (the node answering)\nor a cluster node's ID, site, or pod name: the request goes to that node over the cluster\nchannel. On the primary under automatic failover, `handover` (default true) hands the primary\nrole to another eligible node first (configuration changes pause for about 30 s); otherwise\nthe primary keeps the role and the answer's `note` says to promote another node first. It\nchanges no configuration, so a GitOps-managed cluster takes it too. Needs the operator role\n(agents: the `ops:maintenance` scope); audit-logged as `node.maintenance.start`.",
+        "description": "For `forSecs` (60 to 86,400; agents at most 7,200; default the node's\n`[node] maintenance_default_secs`, 3,600) the node answers `/readyz` with 503 so load\nbalancers and Kubernetes stop sending it new queries, while every DNS listener keeps\nanswering whatever still arrives. Its alerts and health conditions are left out, and it\ndoesn't stand in elections, until the window ends (by itself, or with DELETE). The window\nsurvives a restart. Starting again replaces the window. `id` is `local` (the node answering)\nor a cluster node's ID, label, site, or pod name: the request goes to that node over the cluster\nchannel. On the primary under automatic failover, `handover` (default true) hands the primary\nrole to another eligible node first (configuration changes pause for about 30 s); otherwise\nthe primary keeps the role and the answer's `note` says to promote another node first. It\nchanges no configuration, so a GitOps-managed cluster takes it too. Needs the operator role\n(agents: the `ops:maintenance` scope); audit-logged as `node.maintenance.start`.",
         "operationId": "start",
         "parameters": [
           {
             "name": "id",
             "in": "path",
-            "description": "`local`, or a node's ID, site, or pod name.",
+            "description": "`local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused.",
             "required": true,
             "schema": {
               "type": "string"
@@ -8605,7 +8605,7 @@
           {
             "name": "id",
             "in": "path",
-            "description": "`local`, or a node's ID, site, or pod name.",
+            "description": "`local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused.",
             "required": true,
             "schema": {
               "type": "string"
@@ -8652,13 +8652,13 @@
           "system"
         ],
         "summary": "A node's version and update state.",
-        "description": "The version it runs, how it was installed, the channel it follows, whether its root update\nservice (`telltale-update.path`) is enabled, a request it hasn't picked up yet, and the\nservice's latest run (`installing`, `updated`, `up_to_date`, `rolled_back`, `unavailable`,\n`failed`, or `refused`, with the error and how the new build's health was checked): after a\nrestart the new build must come up healthy, or the previous one is put back (`rolled_back`,\nan incident to look into); an edge build the channel no longer serves is `unavailable`. `id`\nis `local` (the node answering) or a cluster node's ID, site, or pod name: the read goes to\nthat node over the cluster channel.",
+        "description": "The version it runs, how it was installed, the channel it follows, whether its root update\nservice (`telltale-update.path`) is enabled, a request it hasn't picked up yet, and the\nservice's latest run (`installing`, `updated`, `up_to_date`, `rolled_back`, `unavailable`,\n`failed`, or `refused`, with the error and how the new build's health was checked): after a\nrestart the new build must come up healthy, or the previous one is put back (`rolled_back`,\nan incident to look into); an edge build the channel no longer serves is `unavailable`. `id`\nis `local` (the node answering) or a cluster node's ID, label, site, or pod name: the read goes to\nthat node over the cluster channel.",
         "operationId": "node_update_status",
         "parameters": [
           {
             "name": "id",
             "in": "path",
-            "description": "`local`, or a node's ID, site, or pod name.",
+            "description": "`local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused.",
             "required": true,
             "schema": {
               "type": "string"
@@ -8709,7 +8709,7 @@
           {
             "name": "id",
             "in": "path",
-            "description": "`local`, or a node's ID, site, or pod name.",
+            "description": "`local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused.",
             "required": true,
             "schema": {
               "type": "string"
@@ -18229,6 +18229,10 @@
             ],
             "description": "REQ: CLU-008 (T6.14) — the Kubernetes node and pod it runs in (absent elsewhere and\nfrom older nodes)."
           },
+          "label": {
+            "type": "string",
+            "description": "REQ: CLU-008, CLU-002 (ADR-340) — what to call it, and what every other answer calls it:\nits pod, else its `[node] name`, else its site, else its ID, with its short ID after it\nwhen another node would be called the same. Accepted wherever a request names a node."
+          },
           "lastSeenSecondsAgo": {
             "type": "integer",
             "format": "int64",
@@ -18248,6 +18252,13 @@
                 "type": "null"
               }
             ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "REQ: CLU-008 (ADR-340) — its `[node] name`, when one is set on it (absent otherwise, and\nfrom older nodes)."
           },
           "nodeId": {
             "type": "string"
@@ -20474,6 +20485,13 @@
           "node"
         ],
         "properties": {
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "REQ: CLU-008 (ADR-340) — what the node is called, as query rows name it."
+          },
           "node": {
             "type": "string",
             "description": "The node's ID."
@@ -26445,7 +26463,7 @@
           },
           "label": {
             "type": "string",
-            "description": "Its pod name, else its site, else its ID."
+            "description": "Its label, as the Cluster page names it (`ClusterNode.label`)."
           },
           "nodeId": {
             "type": "string"
@@ -26653,7 +26671,7 @@
           },
           "name": {
             "type": "string",
-            "description": "Its pod, else its site, else its ID: as every other page names it. This label is also\nhow an event's `node`, a reason's `node`, `missingNodes[].node`, and `observer` name a\nnode: join on `name`, not on `id`. Two nodes of one site that have no pod name share it."
+            "description": "Its label, as every other page names it (`ClusterNode.label`: pod, else `[node] name`,\nelse site, else ID). This label is also how an event's `node`, a reason's `node`,\n`missingNodes[].node`, and `observer` name a node: join on `name`, not on `id`."
           },
           "observer": {
             "type": [

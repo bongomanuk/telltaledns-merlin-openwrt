@@ -84,13 +84,7 @@ pub(crate) async fn handle(
     if !cluster.is_primary() {
         return crate::forward::encode_answer::<()>(Err(problem(RemoveError::NotPrimary, &w.node)));
     }
-    let via = cluster
-        .members()
-        .into_iter()
-        .find(|m| m.node_id == peer)
-        .map(|m| m.site)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| peer.clone());
+    let via = crate::node_names::label(&cluster, &peer);
     let who = format!("{} via {via}", w.by);
     let (node, dry) = (w.node.clone(), w.dry_run);
     let r = remove(

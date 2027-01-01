@@ -16,7 +16,7 @@ use super::{
 };
 use crate::annotations_api::{KINDS, MAX_TEXT};
 use crate::latency_heatmap::BOUNDS_US;
-use crate::model::{Annotation, ClusterNode, ClusterView, Health, HealthReason};
+use crate::model::{Annotation, ClusterView, Health, HealthReason};
 
 /// OBS-015's own SERVFAIL thresholds, handed in by the server (they are its constants, not this
 /// module's).
@@ -128,15 +128,6 @@ fn add(into: &mut Vec<u64>, h: &[u64]) {
     }
     for (x, n) in into.iter_mut().zip(h) {
         *x += n;
-    }
-}
-
-/// How a cluster node is named everywhere else: its pod, else its site, else its ID.
-fn label_of(n: &ClusterNode) -> String {
-    match n.pod.as_deref().filter(|p| !p.is_empty()) {
-        Some(p) => p.to_owned(),
-        None if !n.site.is_empty() => n.site.clone(),
-        None => n.node_id.clone(),
     }
 }
 
@@ -510,7 +501,7 @@ fn node_rows(i: &Inputs, parts: &[&LabelledPart], full: bool) -> (Vec<NodeRow>, 
             if i.in_scope.as_ref().is_some_and(|s| !s.contains(&n.node_id)) {
                 continue;
             }
-            let label = label_of(n);
+            let label = n.shown_as();
             let p = part_of(&n.node_id);
             let heard = heard_of(&n.node_id, parts);
             // REQ: OBS-042 (ADR-225) — whose observation it is. A member this node
@@ -1249,7 +1240,7 @@ fn checks(i: &Inputs, parts: &[&LabelledPart], reasons: &[HealthReason]) -> Vec<
                 n.host
                     .as_ref()
                     .and_then(|h| h.latest.clock_offset_ms)
-                    .map(|o| (o.unsigned_abs(), label_of(n)))
+                    .map(|o| (o.unsigned_abs(), n.shown_as()))
             })
             .max();
         if let Some((ms, node)) = worst_clock {

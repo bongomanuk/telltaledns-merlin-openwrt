@@ -96,6 +96,30 @@ fn node(id: &str, site: &str, role: &str, version: &str, up: bool, pod: Option<&
                "ready": true, "configLag": 0, "ephemeral": false, "pod": pod})
 }
 
+/// REQ: CLU-008, OPS-014 (ADR-340) — the plan calls a node by the server's label, with its ID
+/// unless the label already tells it, and `--node` takes the label or the `[node] name`.
+#[test]
+fn clu_008_upgrade_plan_calls_nodes_by_label() {
+    let named = |id: &str, name: &str, label: &str| {
+        let mut n = node(id, "default", "replica", "0.7.0", true, None);
+        n["name"] = json!(name);
+        n["label"] = json!(label);
+        n
+    };
+    let view = json!({"enabled": true, "nodes": [
+        named("1a2b3c4d5e6f", "", "default (1a2b3c4d)"),
+        named("9f8e7d6c5b4a", "attic", "attic"),
+    ]});
+    let all = upgrade_plan(&view, "0.8.0", &[]);
+    let mut labels: Vec<&str> = all.steps.iter().map(|s| s.label.as_str()).collect();
+    labels.sort_unstable();
+    assert_eq!(labels, ["attic (9f8e7d6c5b4a)", "default (1a2b3c4d)"]);
+    for only in ["attic", "default (1a2b3c4d)"] {
+        let p = upgrade_plan(&view, "0.8.0", &[only.to_owned()]);
+        assert_eq!(p.steps.len(), 1, "{only}");
+    }
+}
+
 /// REQ: OPS-014, CLU-010 — native replicas first (by site), the primary last; pods,
 /// nodes already on the version, newer ones, and local builds are left alone; nodes that are
 /// down are listed apart; `--node` keeps the ones named.

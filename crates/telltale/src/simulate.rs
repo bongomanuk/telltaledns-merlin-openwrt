@@ -1988,24 +1988,17 @@ pub(crate) async fn simulate_with(
     };
     let mut missing = Vec::new();
     if let Some((cluster, calls)) = peers {
-        let label = |id: &str| {
-            cluster
-                .members()
-                .into_iter()
-                .find(|m| m.node_id == id)
-                .map(|m| if m.pod.is_empty() { m.site } else { m.pod })
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| id.to_owned())
-        };
         // REQ: CLU-002 (ADR-056) — a witness runs no simulation: one that isn't connected isn't
         // missing either. The registry is a small file, read off the async task (on failure,
-        // every member: a witness listed, never a node left out).
-        let serving = {
+        // every member: a witness listed, never a node left out; and node IDs for labels).
+        let (serving, names) = {
             let c = Arc::clone(&cluster);
-            tokio::task::spawn_blocking(move || c.serving_members())
+            tokio::task::spawn_blocking(move || (c.serving_members(), crate::node_names::all(&c)))
                 .await
-                .unwrap_or_else(|_| cluster.members())
+                .unwrap_or_else(|_| (cluster.members(), std::collections::BTreeMap::new()))
         };
+        // REQ: CLU-008 (ADR-340) — each node by its label.
+        let label = |id: &str| names.get(id).cloned().unwrap_or_else(|| id.to_owned());
         for m in serving {
             if !m.connected {
                 missing.push(label(&m.node_id));

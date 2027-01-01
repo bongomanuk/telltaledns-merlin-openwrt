@@ -56,19 +56,12 @@ impl Paused {
         if view.enabled {
             for n in &view.nodes {
                 let Some(m) = &n.maintenance else { continue };
-                let label = n.pod.clone().filter(|x| !x.is_empty()).unwrap_or_else(|| {
-                    if n.site.is_empty() {
-                        n.node_id.clone()
-                    } else {
-                        n.site.clone()
-                    }
-                });
+                // REQ: OPS-010 (ADR-340) — a label names one node: another node at the same
+                // site keeps its alerts.
+                let label = n.shown_as();
                 p.ids.insert(n.node_id.clone());
                 p.labels.insert(label.clone());
                 p.labels.insert(n.node_id.clone());
-                if !n.site.is_empty() {
-                    p.labels.insert(n.site.clone());
-                }
                 p.me |= n.this_node;
                 let mut m = m.clone();
                 m.node = Some(label);
@@ -432,15 +425,6 @@ fn observe(
     m: &Paused,
     health: &std::cell::OnceCell<telltale_api::model::Health>,
 ) -> Observed {
-    let node_label = |n: &telltale_api::model::ClusterNode| {
-        if let Some(pod) = n.pod.as_ref().filter(|p| !p.is_empty()) {
-            pod.clone()
-        } else if n.site.is_empty() {
-            n.node_id.clone()
-        } else {
-            n.site.clone()
-        }
-    };
     match rule.when {
         // REQ: OBS-010 (T9.5) — the new conditions.
         // REQ: OPS-010 — nodes in maintenance are left out of every per-node condition.
@@ -459,12 +443,12 @@ fn observe(
             .map(|n| {
                 let s = format!(
                     "{} is {} configuration version(s) behind the primary{}",
-                    node_label(&n),
+                    n.shown_as(),
                     n.config_lag,
                     n.behind_seconds
                         .map_or(String::new(), |s| format!(" (for {s} s)"))
                 );
-                (node_label(&n), s)
+                (n.shown_as(), s)
             })
             .collect(),
         AlertWhen::NewDevice => {
@@ -499,7 +483,7 @@ fn observe(
                 .nodes
                 .iter()
                 .filter(|n| !Paused::node(n))
-                .filter_map(|n| n.host.clone().map(|h| (node_label(n), h)))
+                .filter_map(|n| n.host.clone().map(|h| (n.shown_as(), h)))
                 .collect();
             if hosts.is_empty()
                 && !c.enabled
@@ -562,11 +546,7 @@ fn observe(
                 .into_iter()
                 .filter(|n| !n.this_node && !n.ephemeral && !n.connected && !Paused::node(n))
                 .map(|n| {
-                    let name = if n.site.is_empty() {
-                        n.node_id.clone()
-                    } else {
-                        n.site.clone()
-                    };
+                    let name = n.shown_as();
                     let s = format!(
                         "cluster node {name} is unreachable (last seen {} s ago)",
                         n.last_seen_seconds_ago

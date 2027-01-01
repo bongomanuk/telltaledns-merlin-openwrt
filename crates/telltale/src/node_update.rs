@@ -645,13 +645,7 @@ pub(crate) fn handle(
 ) -> Result<Vec<u8>, String> {
     let Envelope { call, sent_ms } =
         serde_json::from_slice(body).map_err(|e| format!("bad update request: {e}"))?;
-    let via = cluster
-        .members()
-        .into_iter()
-        .find(|m| m.node_id == peer)
-        .map(|m| if m.pod.is_empty() { m.site } else { m.pod })
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| peer.to_owned());
+    let via = crate::node_names::label(cluster, peer);
     let actor = || telltale_api::auth::Actor {
         name: format!("node {via}"),
         kind: "cluster",

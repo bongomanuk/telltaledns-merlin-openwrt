@@ -432,13 +432,7 @@ pub(crate) async fn handle(
         Call::Status => crate::forward::encode_answer(local.rollout_status().await),
         Call::Versions => crate::forward::encode_answer(local.cluster_versions().await),
         Call::Command(w) => {
-            let via = cluster
-                .members()
-                .into_iter()
-                .find(|m| m.node_id == peer)
-                .map(|m| m.site)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| peer.clone());
+            let via = crate::node_names::label(&cluster, &peer);
             let (action, target) = match &w {
                 RolloutWrite::Promote { .. } => ("rollout.promote", "rollout".to_owned()),
                 RolloutWrite::Abort { .. } => ("rollout.abort", "rollout".to_owned()),

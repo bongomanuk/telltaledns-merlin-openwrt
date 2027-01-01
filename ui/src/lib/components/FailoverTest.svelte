@@ -28,6 +28,7 @@
   // stays until it is dismissed. Everything the server composes (preview, checks, status line, summary, verdict) is shown as it sent it.
   import { tick } from 'svelte';
   import { api, type S } from '../api';
+  import { nodeChoice } from '../nodes';
   import { duration, ms, num } from '../format';
   import { own, tr } from '../i18n';
   import { poll } from '../poll';
@@ -252,7 +253,7 @@
           <label class="field">
             {words.node}
             <select bind:value={node} data-testid="failover-node">
-              {#each offered as n (n.nodeId)}<option value={n.thisNode ? 'local' : n.nodeId} translate="no">{n.pod ?? n.site} ({n.nodeId.slice(0, 8)})</option>{/each}
+              {#each offered as n (n.nodeId)}<option value={n.thisNode ? 'local' : n.nodeId} translate="no">{nodeChoice(n)}</option>{/each}
             </select>
           </label>
         {/if}

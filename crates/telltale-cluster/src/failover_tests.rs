@@ -75,6 +75,7 @@ fn record(node_id: &str, eligible: bool, witness: bool) -> NodeRecord {
         joined: 1,
         witness,
         ephemeral: false,
+        name: String::new(),
     }
 }
 

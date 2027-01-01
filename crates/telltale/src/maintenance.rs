@@ -341,21 +341,11 @@ pub(crate) fn spawn_expiry(
     });
 }
 
-/// How this node is named in answers: its pod, else its site, else its ID; a standalone node
-/// by its name.
+/// How this node is named in answers: in a cluster its label (ADR-340), a standalone node by
+/// its name.
 pub(crate) fn label(src: &crate::http::Sources) -> String {
     match &src.cluster {
-        Some(c) => {
-            let pod = c.local_state().pod;
-            let m = &c.identity.meta;
-            if !pod.is_empty() {
-                pod
-            } else if m.site.is_empty() {
-                m.node_id.clone()
-            } else {
-                m.site.clone()
-            }
-        }
+        Some(c) => crate::node_names::own(c),
         None => crate::http::node_name(&src.config.load()),
     }
 }
@@ -547,13 +537,7 @@ pub(crate) fn handle(
     body: &[u8],
 ) -> Result<Vec<u8>, String> {
     let w = read_request(body, now_ms())?;
-    let via = cluster
-        .members()
-        .into_iter()
-        .find(|m| m.node_id == peer)
-        .map(|m| if m.pod.is_empty() { m.site } else { m.pod })
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| peer.to_owned());
+    let via = crate::node_names::label(cluster, peer);
     let (w, by, action) = match w {
         MaintenanceWrite::Start {
             for_secs,

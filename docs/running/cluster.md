@@ -97,7 +97,7 @@ groups, query log, and live query stream cover every node:
   `telltale_federated_refused_total{reason}` (`waits`, `spent`, `ceiling`, `bytes`).
 - `scope` on a stats or query-log request narrows it: `cluster` (the default, every node),
   `site:<name>` (the nodes of one site, e.g. `site:k8s`), `node:<name or ID>` (one node, by
-  site, pod, or node ID), or `node:local` (the node you're asking). For example
+  node ID, label, `[node] name`, pod, or site; see [Node names](#node-names)), or `node:local` (the node you're asking). For example
   `GET /api/v1/stats/summary?scope=site:home-pi`. An unknown site or node is a 400;
   `missingNodes` lists only nodes inside the scope that didn't answer.
 - The live query stream follows every node too, about half a second behind for other nodes,
@@ -781,6 +781,18 @@ telltale cluster status
 
   The Helm chart's PrometheusRule alerts on a peer down for over a minute, configuration behind
   for over 30 s, failing syncs, and a certificate within 14 days of expiry.
+
+### Node names
+Every page, API answer, alert, and audit entry calls a node the same way: its
+Kubernetes pod name, else the `[node] name` set on it, else its site, else its node ID. Set
+`[node] name` (or `TELLTALE_NODE_NAME`) on a node to name it; it takes effect within seconds of a
+reload, without a restart. The host name isn't used here. When two nodes would be called the same
+(two nodes at the site `default`, say), each carries the first 8 characters of its ID, as in
+`default (1a2b3c4d)`. Wherever a request names a node you can give its ID, label, `[node] name`,
+pod, or site; a name or site that more than one node has is refused with the labels to choose from,
+and never taken to mean the node you're asking. The primary records each node's name, so a node
+that is down keeps it. A node on an earlier version shows the old names (pod, else site, else ID)
+and reports no `[node] name` to the others.
 
 ### Compare nodes
 **Cluster → Compare** puts every node side by side over the same window (1 hour to 30 days), for when "something seems odd with that node":

@@ -134,10 +134,10 @@ pub(crate) fn admin_routes(backend: Shared, auth: Arc<Auth>) -> Router {
 /// `failed`, or `refused`, with the error and how the new build's health was checked): after a
 /// restart the new build must come up healthy, or the previous one is put back (`rolled_back`,
 /// an incident to look into); an edge build the channel no longer serves is `unavailable`. `id`
-/// is `local` (the node answering) or a cluster node's ID, site, or pod name: the read goes to
+/// is `local` (the node answering) or a cluster node's ID, label, site, or pod name: the read goes to
 /// that node over the cluster channel.
 #[utoipa::path(get, path = "/api/v1/nodes/{id}/update", tag = "system",
-    params(("id" = String, Path, description = "`local`, or a node's ID, site, or pod name.")),
+    params(("id" = String, Path, description = "`local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused.")),
     responses(
         (status = 200, body = NodeUpdate, description = "The node's version and update state."),
         (status = 404, body = Problem, description = "No such node (`node_unknown`)."),
@@ -181,7 +181,7 @@ pub struct UpdateQuery {
 /// GitOps-managed cluster takes it too. Needs the admin role (agents: the `cluster:upgrade`
 /// scope); audit-logged as `node.update.request`.
 #[utoipa::path(post, path = "/api/v1/nodes/{id}/update", tag = "system",
-    params(("id" = String, Path, description = "`local`, or a node's ID, site, or pod name."), UpdateQuery),
+    params(("id" = String, Path, description = "`local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused."), UpdateQuery),
     request_body = NodeUpdateRequest,
     responses(
         (status = 200, body = NodeUpdate, description = "`state`: `requested` (handed to the update service) or `up_to_date`; with `dryRun`, `would_request` or `up_to_date`."),

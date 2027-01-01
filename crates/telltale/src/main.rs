@@ -42,6 +42,7 @@ mod managed;
 mod masking;
 mod mcp_stdio;
 mod mdns;
+mod node_names;
 mod node_removal;
 mod node_update;
 mod otlp;

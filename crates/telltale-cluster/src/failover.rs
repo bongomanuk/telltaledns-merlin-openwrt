@@ -688,6 +688,7 @@ mod tests {
             joined: 1,
             witness: false,
             ephemeral: false,
+            name: String::new(),
         });
         id.save_registry(&nodes).unwrap();
         let voter = Cluster::new(id, "0.1.0");
@@ -772,6 +773,7 @@ mod tests {
                 joined: 1,
                 witness: false,
                 ephemeral: false,
+                name: String::new(),
             });
         }
         nodes

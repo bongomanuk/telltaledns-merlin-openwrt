@@ -7,6 +7,7 @@
   // the queries.
   import type { S } from '../api';
   import { rate } from '../format';
+  import { nodeLabel } from '../nodes';
 
   export type Node = S['ClusterNode'];
   export type Health = 'ok' | 'warn' | 'bad';
@@ -173,7 +174,7 @@
   let { nodes, onselect, canaries = [] }: { nodes: Node[]; onselect?: (n: Node) => void; canaries?: string[] } = $props();
 
   const L = $derived(layout(nodes));
-  const label = (n: Node) => n.pod ?? n.nodeId.slice(0, 8);
+  const label = (n: Node) => nodeLabel(n);
   // Long names (Kubernetes pods: telltaledns-756965cdc7-8j9h9) are shortened in the middle to
   // fit: the end tells pods apart. The full name is in the tooltip. Widths are estimates per
   // character for the UI font at that size.
@@ -213,7 +214,7 @@
   const groupName = (g: Group) => (g.kube ? t('node {name}', { name: g.kube }) : t('pods'));
   const describe = (n: Node) =>
     [
-      t('{name} ({site}, {role})', { name: n.pod ?? n.nodeId, site: n.site, role: role(n) }),
+      t('{name} ({site}, {role})', { name: nodeLabel(n), site: n.site, role: role(n) }),
       n.kubeNode ? t('on Kubernetes node {name}', { name: n.kubeNode }) : '',
       n.maintenance ? t('in maintenance ({reason})', { reason: n.maintenance.reason }) : '',
       n.up ? (n.witness ? t('up, votes only') : n.ready ? t('up, serving') : t('up, not ready')) : t('down'),

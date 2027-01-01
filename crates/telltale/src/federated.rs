@@ -70,6 +70,16 @@ mod outbound_tests;
 #[path = "federated_node_name_tests.rs"]
 mod node_name_tests;
 
+/// What a request's `node` names ([`Federated::find_node`]).
+enum Named {
+    /// This node.
+    Here,
+    /// A peer, by node ID.
+    Peer(String),
+    /// A member with no link to this node, by node ID.
+    Away(String),
+}
+
 /// How long a replica waits for the primary's configuration version before using its own.
 const VERSION_DEADLINE: Duration = Duration::from_secs(1);
 
@@ -1203,14 +1213,9 @@ impl Federated {
                 .is_some_and(|c| self.local.searches_by_client_id(c, q.group.as_deref()))
     }
 
+    /// REQ: CLU-008 (ADR-340) — what the node with this ID is called.
     fn label_of(&self, node: &str) -> String {
-        self.cluster
-            .members()
-            .into_iter()
-            .find(|m| m.node_id == node)
-            .map(|m| if m.pod.is_empty() { m.site } else { m.pod })
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| node.to_owned())
+        crate::node_names::label(&self.cluster, node)
     }
 
     /// REQ: CLU-006, API-002 (ADR-317; GitHub issue #249) — on a replica that took the primary's
@@ -1421,12 +1426,13 @@ impl Federated {
             }
         }
         let witnesses = self.cluster.witnesses();
+        let names = crate::node_names::all(&self.cluster);
         missing.extend(
             self.cluster
                 .members()
                 .into_iter()
                 .filter(|m| !m.connected && keeps(&m.node_id) && !witnesses.contains(&m.node_id))
-                .map(|m| if m.site.is_empty() { m.node_id } else { m.site }),
+                .map(|m| names.get(&m.node_id).cloned().unwrap_or(m.node_id)),
         );
         self.record_missing(missing);
     }
@@ -1483,17 +1489,7 @@ impl Federated {
     }
 
     fn own_label(&self) -> String {
-        // T6.14 — Kubernetes pods share a site: their pod name tells them apart.
-        let pod = self.cluster.local_state().pod;
-        if !pod.is_empty() {
-            return pod;
-        }
-        let m = &self.cluster.identity.meta;
-        if m.site.is_empty() {
-            m.node_id.clone()
-        } else {
-            m.site.clone()
-        }
+        crate::node_names::own(&self.cluster)
     }
 
     /// Sends `reads` (one per peer) concurrently and waits at most [`DEADLINE`] and the bridge's
@@ -1622,17 +1618,18 @@ impl Federated {
         })
     }
 
-    /// The in-scope members that aren't connected, by site (or ID). A witness has nothing to
-    /// read, so it's never missing from a read.
+    /// The in-scope members that aren't connected, by label. A witness has nothing to read, so
+    /// it's never missing from a read.
     fn unconnected(&self) -> Vec<String> {
         let witnesses = self.cluster.witnesses();
+        let names = crate::node_names::all(&self.cluster);
         self.cluster
             .members()
             .into_iter()
             .filter(|m| {
                 !m.connected && self.in_scope(&m.node_id) && !witnesses.contains(&m.node_id)
             })
-            .map(|m| if m.site.is_empty() { m.node_id } else { m.site })
+            .map(|m| names.get(&m.node_id).cloned().unwrap_or(m.node_id))
             .collect()
     }
 
@@ -1668,22 +1665,39 @@ impl Federated {
             .collect()
     }
 
-    /// A node named by site or ID: `None` for this node, `Some(peer ID)` for a peer.
+    /// REQ: CLU-002 (ADR-340) — the node a request's `node` names, by ID, label, `[node] name`,
+    /// pod, or site; `None` for no node. A text more than one node goes by is refused: it never
+    /// means whichever is found first, least of all this one.
+    fn find_node(&self, node: &str) -> Result<Option<Named>, Problem> {
+        let known = crate::node_names::known(&self.cluster);
+        let found =
+            crate::node_names::find(&known, &self.cluster.witnesses(), node).map_err(|labels| {
+                Problem::invalid(format!("`node`: more than one node is called `{node}`"))
+                    .hint(format!("Use one of {}, or a node's ID.", labels.join(", ")))
+            })?;
+        Ok(found.map(|id| {
+            if id == self.cluster.identity.meta.node_id {
+                Named::Here
+            } else if self.cluster.members().iter().any(|m| m.node_id == id) {
+                Named::Peer(id)
+            } else {
+                Named::Away(id)
+            }
+        }))
+    }
+
+    /// The node a request's `node` names: `None` for this node, `Some(peer ID)` for a peer.
     fn resolve_node(&self, node: &str) -> Result<Option<String>, Problem> {
-        let me = &self.cluster.identity.meta;
-        if node == me.node_id || node == self.own_label() {
-            return Ok(None);
+        match self.find_node(node)? {
+            Some(Named::Here) => Ok(None),
+            Some(Named::Peer(id)) => Ok(Some(id)),
+            Some(Named::Away(_)) => Err(Problem::invalid(format!(
+                "`node`: cluster node `{node}` isn't reachable over the cluster channel"
+            ))),
+            None => Err(Problem::invalid(format!(
+                "`node`: no cluster node `{node}`"
+            ))),
         }
-        self.cluster
-            .members()
-            .into_iter()
-            .find(|m| {
-                m.node_id == node
-                    || (!m.pod.is_empty() && m.pod == node)
-                    || (!m.site.is_empty() && m.site == node)
-            })
-            .map(|m| Some(m.node_id))
-            .ok_or_else(|| Problem::invalid(format!("`node`: no cluster node `{node}`")))
     }
 
     /// REQ: OPS-010, OPS-014 — where a call about `node`'s own state (maintenance, an update)
@@ -1695,55 +1709,54 @@ impl Federated {
         node: &str,
         unreachable_hint: &'static str,
     ) -> Result<Option<String>, Problem> {
+        self.state_node(
+            node,
+            unreachable_hint,
+            "Use `local`, or a node's ID, label, site, or pod name from the Cluster page (or cluster_status).",
+        )
+    }
+
+    /// [`Self::own_state_node`] with the hint for a node nobody knows.
+    fn state_node(
+        &self,
+        node: &str,
+        unreachable_hint: &'static str,
+        unknown_hint: &'static str,
+    ) -> Result<Option<String>, Problem> {
         use telltale_api::problem::Code;
         if node == "local" {
             return Ok(None);
         }
-        self.resolve_node(node).map_err(|_| {
-            if self
-                .cluster
+        let registered = || {
+            self.cluster
                 .identity
                 .registry()
                 .iter()
                 .any(|n| n.node_id == node)
-            {
-                Problem::new(
-                    Code::NodeUnreachable,
-                    format!("{node} isn't reachable over the cluster channel"),
-                )
-                .hint(unreachable_hint)
-            } else {
+        };
+        match self.find_node(node)? {
+            Some(Named::Here) => Ok(None),
+            Some(Named::Peer(id)) => Ok(Some(id)),
+            found if found.is_some() || registered() => Err(Problem::new(
+                Code::NodeUnreachable,
+                format!("{node} isn't reachable over the cluster channel"),
+            )
+            .hint(unreachable_hint)),
+            _ => Err(
                 Problem::new(Code::NodeUnknown, format!("no cluster node `{node}`"))
-                    .hint("Use `local`, or a node's ID, site, or pod name from the Cluster page (or cluster_status).")
-            }
-        })
+                    .hint(unknown_hint),
+            ),
+        }
     }
 
     /// REQ: CLU-014 — where a drill request for `node` goes: here (`None`), a peer, or a
     /// problem (`node_unknown`, or `node_unreachable` for a registered node not heard from).
     fn drill_node(&self, node: &str) -> Result<Option<String>, Problem> {
-        use telltale_api::problem::Code;
-        if node == "local" {
-            return Ok(None);
-        }
-        self.resolve_node(node).map_err(|_| {
-            if self
-                .cluster
-                .identity
-                .registry()
-                .iter()
-                .any(|n| n.node_id == node)
-            {
-                Problem::new(
-                    Code::NodeUnreachable,
-                    format!("{node} isn't reachable over the cluster channel"),
-                )
-                .hint("A drill is the node's own state, so the node must be up to take it.")
-            } else {
-                Problem::new(Code::NodeUnknown, format!("no cluster node `{node}`"))
-                    .hint("Use `local`, or a node's ID, site, or pod name from the Cluster page.")
-            }
-        })
+        self.state_node(
+            node,
+            "A drill is the node's own state, so the node must be up to take it.",
+            "Use `local`, or a node's ID, label, site, or pod name from the Cluster page.",
+        )
     }
 
     /// T7.1 — runs `local` here and `read` on every reachable peer (or only on `node`), each
@@ -2884,20 +2897,26 @@ impl Backend for Federated {
              reach either"
         };
         let registry = self.cluster.identity.registry();
-        let named = node.map(|n| self.resolve_node(n)).transpose();
-        let named = match named {
-            Ok(n) => n,
-            // A member this node has never heard from is listed, not unknown.
-            Err(unknown) => {
-                let asked = node.unwrap_or_default();
-                let member = registry
-                    .iter()
-                    .find(|n| !n.witness && (n.node_id == asked || n.site == asked));
-                return match member {
-                    Some(_) => Ok(vec![failed(asked.to_owned(), no_link.to_owned())]),
-                    None => Err(unknown),
-                };
-            }
+        let labels = crate::node_names::all(&self.cluster);
+        let named = match node {
+            None => None,
+            Some(asked) => match self.find_node(asked)? {
+                Some(Named::Here) => Some(None),
+                Some(Named::Peer(id)) => Some(Some(id)),
+                // A member this node has never heard from is listed, not unknown.
+                found => {
+                    let id = match &found {
+                        Some(Named::Away(id)) => id.as_str(),
+                        _ => asked,
+                    };
+                    return match registry.iter().find(|n| !n.witness && n.node_id == id) {
+                        Some(_) => Ok(vec![failed(asked.to_owned(), no_link.to_owned())]),
+                        None => Err(Problem::invalid(format!(
+                            "`node`: no cluster node `{asked}`"
+                        ))),
+                    };
+                }
+            },
         };
         match named {
             Some(None) => Ok(label(
@@ -2939,12 +2958,8 @@ impl Backend for Federated {
                 }
                 for n in &registry {
                     if !n.witness && n.node_id != *me && asked.insert(n.node_id.clone()) {
-                        // Pods share a site: their ID tells them apart.
-                        let l = if n.ephemeral || n.site.is_empty() {
-                            &n.node_id
-                        } else {
-                            &n.site
-                        };
+                        // A pod this node has never heard from has no label: its ID.
+                        let l = labels.get(&n.node_id).unwrap_or(&n.node_id);
                         out.push(failed(l.clone(), no_link.to_owned()));
                     }
                 }
@@ -2985,8 +3000,9 @@ impl Backend for Federated {
         let mut reporting = 0;
         if self.with_me() {
             let mut own = self.local.health().reasons;
+            let me = self.own_label();
             for r in &mut own {
-                r.node = Some(self.own_label());
+                r.node = Some(me.clone());
             }
             reasons.extend(own);
             reporting += 1;
@@ -3186,11 +3202,16 @@ impl Backend for Federated {
         Box::pin(async move {
             let mut items = mine.await.map(|p| p.items).unwrap_or_default();
             let (answers, missing) = crate::drill::ask_all(&cluster, &crate::drill::Op::List).await;
-            for (_, body) in answers {
+            for (label, body) in answers {
                 if let Ok(v) =
                     serde_json::from_slice::<Vec<telltale_api::model::DrillSummary>>(&body)
                 {
-                    items.extend(v);
+                    // REQ: CLU-008 (ADR-340) — the drilled node as this node calls it (what it
+                    // calls itself may be another node's name here, or an older build's).
+                    items.extend(v.into_iter().map(|mut d| {
+                        d.node.clone_from(&label);
+                        d
+                    }));
                 }
             }
             Ok(crate::drill::page(items, limit, offset, missing))
@@ -3212,10 +3233,11 @@ impl Backend for Federated {
             }
             let (answers, missing) =
                 crate::drill::ask_all(&cluster, &crate::drill::Op::Report { id: id.clone() }).await;
-            for (_, body) in answers {
-                if let Ok(Some(r)) =
+            for (label, body) in answers {
+                if let Ok(Some(mut r)) =
                     serde_json::from_slice::<Option<telltale_api::model::DrillReport>>(&body)
                 {
+                    r.summary.node = label;
                     return Ok(r);
                 }
             }
@@ -5184,6 +5206,7 @@ mod ephemeral_tests {
             joined: 1,
             witness: false,
             ephemeral,
+            name: String::new(),
         };
         let mut registry = id.registry();
         registry.push(member("replica-1", false));
@@ -5263,6 +5286,7 @@ mod ephemeral_tests {
             joined: 1,
             witness: false,
             ephemeral,
+            name: String::new(),
         };
         let mut registry = id.registry();
         registry.push(member("replica-1", false));
@@ -5524,6 +5548,7 @@ mod ephemeral_tests {
             joined: 1,
             witness: false,
             ephemeral: false,
+            name: String::new(),
         });
         id.save_registry(&registry).unwrap();
         let fed = Federated::new(Arc::new(NoBackend), Cluster::new(id, "0.1.0"));
@@ -6009,15 +6034,9 @@ pub(crate) mod bridge_tests {
                 None,
             )
             .unwrap();
-        let replica_id = Identity::save_joined(
-            b.path(),
-            &key.key_pem,
-            &joined,
-            replica_site,
-            true,
-            vec![],
-        )
-        .unwrap();
+        let replica_id =
+            Identity::save_joined(b.path(), &key.key_pem, &joined, replica_site, true, vec![])
+                .unwrap();
         let (primary, replica) = (
             Cluster::new(primary_id, "0.1.0"),
             Cluster::new(replica_id, "0.1.0"),
@@ -6477,13 +6496,18 @@ pub(crate) mod bridge_tests {
             })
         });
         let n = two_nodes_answering(handler);
+        // REQ: CLU-008 (ADR-340) — the report's node is called what this node calls it, whatever
+        // the report itself says.
+        let primary = n.fed.label_of(&n.primary);
         // A runtime that works: the primary's report, as the alert words it.
         let (idle, _unused) = mpsc::channel::<()>();
         let (seen, _, n) = on_a_thread(n, &idle, move |fed| crate::alerts::drill_reports(fed, now));
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert_eq!(seen[0].0, "d1");
         assert!(
-            seen[0].1.starts_with("scheduled failover drill on pi"),
+            seen[0]
+                .1
+                .starts_with(&format!("scheduled failover drill on {primary}")),
             "{}",
             seen[0].1
         );
@@ -7966,6 +7990,7 @@ pub(crate) mod bridge_tests {
             joined: 1,
             witness: false,
             ephemeral: false,
+            name: String::new(),
         });
         n.primary.identity.save_registry(&members).unwrap();
         n.replica.identity.save_registry(&members).unwrap();

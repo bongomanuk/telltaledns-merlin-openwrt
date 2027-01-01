@@ -905,6 +905,7 @@
     ["ready","prêt"],
     ["running","en cours"],
     ["seen {time} ago","vu il y a {time}"],
+    ["site {site}","site {site}"],
     ["the primary (its file and UI)","le primaire (son fichier et son interface)"],
     ["this node","ce nœud"],
     ["up","disponible"],

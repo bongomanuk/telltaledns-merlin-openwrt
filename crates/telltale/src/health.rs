@@ -617,7 +617,7 @@ pub(crate) fn cluster_reasons(view: &ClusterView) -> Vec<HealthReason> {
         return out;
     }
     for n in view.nodes.iter().filter(|n| !n.this_node && !n.witness) {
-        let name = node_name(n);
+        let name = n.shown_as();
         if !n.ephemeral && !n.connected {
             let mut r = with(
                 reason(
@@ -730,17 +730,6 @@ pub(crate) fn cluster_health(
     h
 }
 
-/// How the cluster page and every other reason name a node: its pod, else its site, else its ID.
-fn node_name(n: &telltale_api::model::ClusterNode) -> String {
-    if let Some(pod) = n.pod.as_ref().filter(|p| !p.is_empty()) {
-        pod.clone()
-    } else if n.site.is_empty() {
-        n.node_id.clone()
-    } else {
-        n.site.clone()
-    }
-}
-
 /// In a cluster, a node that isn't serving leaves DNS to the others: degraded, unless none of
 /// the `reporting` nodes serves.
 pub(crate) fn soften_not_serving(reasons: &mut [HealthReason], reporting: usize) {
@@ -782,8 +771,9 @@ pub(crate) fn summarize(
 }
 
 /// REQ: OPS-010 (ADR-118) — leaves out the conditions of nodes in maintenance (by the label
-/// reasons carry: pod, site, or ID) and lists those nodes instead. `missing` drops them too:
-/// a node stopped during its window is expected to be silent.
+/// reasons carry, or the node ID) and lists those nodes instead. `missing` drops them too: a
+/// node stopped during its window is expected to be silent. A label names one node (ADR-340), so
+/// nothing of another node at the same site is left out.
 pub(crate) fn exclude_maintenance(
     reasons: &mut Vec<HealthReason>,
     missing: &mut Vec<String>,
@@ -793,13 +783,9 @@ pub(crate) fn exclude_maintenance(
     let mut names: HashSet<String> = HashSet::new();
     for n in &view.nodes {
         if let Some(m) = &n.maintenance {
-            let name = node_name(n);
+            let name = n.shown_as();
             names.insert(name.clone());
-            // Probe and federated labels may use the site or the ID where a pod has none.
             names.insert(n.node_id.clone());
-            if !n.site.is_empty() && n.pod.is_none() {
-                names.insert(n.site.clone());
-            }
             let mut m = m.clone();
             m.node = Some(name);
             out.push(m);

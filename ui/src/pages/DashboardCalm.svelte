@@ -23,15 +23,20 @@
   import { href } from '../lib/router.svelte';
   import { ms, num, pct, short } from '../lib/format';
   import T from '../lib/i18n/T.svelte';
+  import { nodeLabel } from '../lib/nodes';
   const { t } = tr('dashboardCalm');
 
   const d = new DashData();
   $effect(() => d.attach());
   $effect(() => remember(d.scope));
   const s = $derived(d.summary);
+  const scopedName = $derived.by(() => {
+    const n = d.nodes.find((x) => `node:${x.nodeId}` === d.scope);
+    return n ? nodeLabel(n) : null;
+  });
   const scopeLabel = $derived(
     d.scope.startsWith('node:')
-      ? (d.nodes.find((n) => `node:${n.nodeId}` === d.scope)?.site ?? t('one node'))
+      ? (scopedName ?? t('one node'))
       : d.scope.startsWith('site:')
         ? t('site {site}', { site: d.scope.slice(5) })
         : t('every node'),

@@ -52,7 +52,10 @@ fn clu_002_an_ambiguous_node_name_is_refused_not_taken_as_this_node() {
         n.fed.resolve_node("default")
     );
     let (mine, theirs) = row_labels(&n);
-    assert_eq!(n.fed.resolve_node(&theirs).unwrap(), Some(n.primary.clone()));
+    assert_eq!(
+        n.fed.resolve_node(&theirs).unwrap(),
+        Some(n.primary.clone())
+    );
     assert_eq!(n.fed.resolve_node(&mine).unwrap(), None);
     // The cache page flushes and reads by that label, the drill panel watches and ends by it.
     assert_eq!(

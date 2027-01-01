@@ -351,7 +351,7 @@
       "additionalProperties": false,
       "properties": {
         "node": {
-          "description": "The node: local (default), or a node's ID, site, or pod name (cluster_status lists them).",
+          "description": "The node: local (default), or a node's ID, label, site, or pod name (cluster_status lists them).",
           "type": "string"
         }
       },
@@ -1391,7 +1391,7 @@
           "type": "string"
         },
         "node": {
-          "description": "The node to drill: local (default), or a node's ID, site, or pod name (cluster_status lists them).",
+          "description": "The node to drill: local (default), or a node's ID, label, site, or pod name (cluster_status lists them).",
           "type": "string"
         },
         "reason": {
@@ -1432,7 +1432,7 @@
           "type": "string"
         },
         "node": {
-          "description": "The node to test: local (default), or a node's ID, site, or pod name (cluster_status lists them).",
+          "description": "The node to test: local (default), or a node's ID, label, site, or pod name (cluster_status lists them).",
           "type": "string"
         },
         "probes": {
@@ -2748,7 +2748,7 @@
           "type": "integer"
         },
         "node": {
-          "description": "The node: its ID, site, or pod name from cluster_status, or local (the node you're connected to).",
+          "description": "The node: its ID, label, site, or pod name from cluster_status, or local (the node you're connected to).",
           "type": "string"
         },
         "reason": {
@@ -2776,7 +2776,7 @@
       "additionalProperties": false,
       "properties": {
         "node": {
-          "description": "The node: its ID, site, or pod name, or local.",
+          "description": "The node: its ID, label, site, or pod name, or local.",
           "type": "string"
         },
         "reason": {

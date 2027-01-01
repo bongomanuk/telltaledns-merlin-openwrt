@@ -1965,6 +1965,54 @@ test('clu_008 cluster topology', async () => {
   await page.unroute('**/api/v1/cluster/versions');
 });
 
+// REQ: CLU-008 (ADR-340, issue #266) — the cluster page calls each node by the server's label (two
+// nodes of one site are told apart), says the site where the label is something else, and builds no
+// label of its own: rows, the primary, the topology, and the removal question.
+test('clu_008 cluster views call a node by its label', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const node = (o: Record<string, unknown>) => ({
+    ephemeral: false, witness: false, protocol: 4, role: 'replica', thisNode: false, eligible: true, version: '0.16.0',
+    up: true, connected: true, link: 'inbound', lastSeenSecondsAgo: 1, rttMs: 3, configSeq: 9, configLag: 0, ready: true,
+    qps: 10, servfailPercent: 0, upstreamP90Ms: 12, uptimeSeconds: 3600, restarts: 0, cacheEntries: 500,
+    cacheHitPercent: 80, querySharePercent: 50, site: 'default', ...o,
+  });
+  const view = {
+    enabled: true, clusterId: 'c1', name: 'home', thisNode: 'aaaa1111-1', newestConfigSeq: 9, healthy: true, checks: [],
+    events: [], conflicts: [], authority: 'primary',
+    nodes: [
+      node({ nodeId: 'aaaa1111-1', role: 'primary', thisNode: true, link: 'self', rttMs: null, name: 'attic', label: 'attic' }),
+      node({ nodeId: 'bbbb2222-2', label: 'default (bbbb2222)', up: false, connected: false, ready: false, link: 'none', lastSeenSecondsAgo: 86_400 }),
+    ],
+  };
+  await page.route('**/api/v1/cluster', (route) => route.fulfill({ json: view }));
+  await page.route('**/api/v1/cluster/rollout', (route) => route.fulfill({ json: { fromPrimary: true, canaries: [], bakeSecs: 300, stable: '1.9', stage: 'none', nodes: [] } }));
+  await page.route('**/api/v1/cluster/versions', (route) => route.fulfill({ json: { items: [], history: 20 } }));
+  // The removal question asks the primary what would happen (a dry run): answered here too.
+  const isRemoval = (url: URL) => url.pathname.startsWith('/api/v1/cluster/nodes/');
+  await page.route(isRemoval, (route) =>
+    route.fulfill({
+      json: { nodeId: 'bbbb2222-2', site: 'default', up: false, eligible: true, witness: false, ephemeral: false, heldClusterKey: false, votersAfter: 1, automaticFailoverAfter: false, removed: false, notes: [] },
+    }),
+  );
+  try {
+    await page.goto('/#/cluster');
+    await expect(page.getByTestId('cluster-node-name')).toHaveText(['attic', 'default (bbbb2222)']);
+    await expect(page.getByTestId('cluster-primary')).toHaveText('attic');
+    const rows = page.getByTestId('cluster-node');
+    await expect(rows.nth(0)).toContainText('site default');
+    await expect(rows.nth(1)).toContainText('site default');
+    await expect(page.getByTestId('cluster-topology').getByTestId('topology-node').first()).toContainText('attic');
+    await rows.nth(1).getByTestId('node-remove-open').click();
+    await expect(page.getByTestId('node-remove-form')).toContainText('Remove default (bbbb2222) from the cluster?');
+    await expect(page.getByTestId('node-remove-preview')).toContainText('1 voter');
+  } finally {
+    await page.unroute(isRemoval);
+    await page.unroute('**/api/v1/cluster');
+    await page.unroute('**/api/v1/cluster/rollout');
+    await page.unroute('**/api/v1/cluster/versions');
+  }
+});
+
 // REQ: CLU-008 (ADR-056) — a witness only votes: up, it isn't drawn as not ready or
 // behind, and its row says so; a replica in the same state, or a witness that's down, still is.
 test('clu_008 a healthy witness is not shown as a fault', async () => {
@@ -1993,7 +2041,8 @@ test('clu_008 a healthy witness is not shown as a fault', async () => {
   await page.goto('/#/');
   await page.goto('/#/cluster');
   const topo = page.getByTestId('cluster-topology');
-  const chip = topo.getByRole('button', { name: /id-attic/ });
+  // REQ: CLU-008 (ADR-340) — the chip is called by the node's label (here its site).
+  const chip = topo.getByRole('button', { name: /^attic \(/ });
   const row = page.locator('#node-id-attic');
   await expect(chip).toHaveAttribute('aria-label', /up, votes only/);
   await expect(chip).not.toHaveAttribute('aria-label', /behind|not ready/);

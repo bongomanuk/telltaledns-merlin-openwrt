@@ -87,6 +87,35 @@ pub struct NodeRecord {
     /// A Kubernetes resolver pod (CLU-009): dropped when no longer heard from.
     #[serde(default)]
     pub ephemeral: bool,
+    /// REQ: CLU-008 (ADR-340) — the `[node] name` it last reported, so that a node that is down
+    /// keeps its name. Written only when there is one: a cluster without names keeps the bytes it
+    /// had, and an older node ignores the field.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+}
+
+/// The longest node name kept and shown, in characters.
+pub const MAX_NAME_CHARS: usize = 64;
+
+/// REQ: CLU-008 (ADR-340) — a node name, its own or a peer's, as it is kept: without control,
+/// invisible, and text-direction characters (two names would look alike) and without `|` (alert
+/// subjects are split at it), trimmed, and at most [`MAX_NAME_CHARS`] long. A peer's name is
+/// untrusted text.
+pub fn clean_name(name: &str) -> String {
+    let kept: String = name
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c,
+                    '|'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{feff}')
+        })
+        .collect();
+    let short: String = kept.trim().chars().take(MAX_NAME_CHARS).collect();
+    short.trim_end().to_owned()
 }
 
 impl NodeRecord {
@@ -561,6 +590,7 @@ impl Identity {
                     joined: 0,
                     witness: self.meta.witness,
                     ephemeral: false,
+                    name: String::new(),
                 },
             );
         }
@@ -1239,6 +1269,7 @@ impl Identity {
             joined: t,
             witness: req.witness && !ephemeral,
             ephemeral,
+            name: String::new(),
         };
         // REQ: CLU-009 — in one step, so joins accepted at the same time all stay in it.
         self.update_registry(|nodes| {
@@ -1323,6 +1354,29 @@ mod durable_tests;
 #[allow(clippy::many_single_char_names)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clu_008_a_peers_name_is_cleaned_and_cut() {
+        assert_eq!(clean_name("  attic pi  "), "attic pi");
+        assert_eq!(clean_name("at\u{202e}tic\u{200b}|x\r\n\u{1b}"), "atticx");
+        assert_eq!(clean_name("|\u{feff} \u{2066}"), "");
+        assert_eq!(clean_name(&"é".repeat(200)).chars().count(), MAX_NAME_CHARS);
+        let cut_at_a_space = format!("{} tail", "a".repeat(MAX_NAME_CHARS - 1));
+        assert_eq!(clean_name(&cut_at_a_space), "a".repeat(MAX_NAME_CHARS - 1));
+    }
+
+    /// An older registry has no names, and a node without one is written as it was before.
+    #[test]
+    fn clu_008_the_registry_keeps_a_name_only_when_there_is_one() {
+        let old = r#"{"node_id":"a1","site":"default","eligible":true,"advertise":[],"joined":1}"#;
+        let mut record: NodeRecord = serde_json::from_str(old).unwrap();
+        assert_eq!(record.name, "");
+        assert!(!serde_json::to_string(&record).unwrap().contains("\"name\""));
+        record.name = "attic".into();
+        let text = serde_json::to_string(&record).unwrap();
+        assert!(text.contains(r#""name":"attic""#), "{text}");
+        assert_eq!(serde_json::from_str::<NodeRecord>(&text).unwrap(), record);
+    }
 
     #[test]
     fn clu_001_init_token_and_join_on_disk() {
