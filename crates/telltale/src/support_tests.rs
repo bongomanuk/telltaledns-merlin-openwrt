@@ -526,7 +526,13 @@ mod identities {
         Seeded {
             backend: ApiBackend { src: Arc::new(src) },
             names,
-            typed: vec![REASON, "Oyelaran", PIN_REASON, "Fernsby change"],
+            typed: vec![
+                REASON,
+                "Oyelaran",
+                PIN_REASON,
+                "Fernsby change",
+                "kept-list",
+            ],
             _dir: dir,
         }
     }
@@ -661,12 +667,11 @@ mod identities {
                 .chain(s.typed.iter().copied()),
         );
         assert!(left.is_empty(), "survived at strict:\n{}", left.join("\n"));
-        // Still useful: the same value has the same pseudonym in the view and the log, and the
-        // lists that are configured keep their names.
+        // Still useful: the same value has the same pseudonym in the view and the log.
         for want in [
             "account-1",
             "list=list-1",
-            "list=kept-list",
+            "list=list-2",
             "for 5 min (<omitted>), by account-",
         ] {
             assert!(all.contains(want), "{want} missing:\n{all}");
@@ -685,8 +690,10 @@ mod identities {
             "survived at standard:\n{}",
             left.join("\n")
         );
-        // Typed text stays at `standard`, as a note in the settings does.
+        // Typed text stays at `standard`, as a note in the settings does, and so does the name of
+        // a list that is configured.
         assert!(all.contains("attic SSD"), "{all}");
+        assert!(all.contains("list=kept-list"), "{all}");
 
         let out = build(&s.backend, &req("none", 0, false), false).unwrap();
         let all = whole_package(&out);
@@ -889,5 +896,223 @@ mod identities {
             let left = survivors(&all, ["person3199", "surname3199", ACCOUNT]);
             assert!(left.is_empty(), "survived:\n{}", left.join("\n"));
         }
+    }
+
+    /// Lists with made-up names, one with an everyday word for a name, and what names them.
+    fn listed(data_dir: &std::path::Path) -> String {
+        format!(
+            r#"
+[node]
+name = "attic-node-272"
+data_dir = "{}"
+[[list]]
+name = "zorblat-deny"
+rules = ["one.example.com"]
+[[list]]
+name = "quuxmere_allow"
+kind = "allow"
+rules = ["two.example.com"]
+[[list]]
+name = "ads"
+rules = ["three.example.com"]
+[[schedule]]
+name = "night"
+action = "enable_lists"
+lists = ["quuxmere_allow"]
+tz = "UTC"
+window = [{{ days = ["weekdays"], start = "21:00", end = "07:00" }}]
+[[group]]
+name = "corner"
+lists = ["zorblat-deny", "ads"]
+schedules = ["night"]
+"#,
+            data_dir.display()
+        )
+    }
+
+    const MADE_UP: [&str; 2] = ["zorblat", "quuxmere"];
+    /// How a line or a field says `ads` is a list.
+    const ADS_AS_A_LIST: [&str; 7] = [
+        "\"ads\"",
+        "list=ads",
+        "list ads",
+        "list `ads`",
+        "lists=zorblat-deny, ads",
+        "subject=ads",
+        "rejected: ads",
+    ];
+
+    fn list_lines() {
+        let t = "2026-11-16T04:56:34.000Z  WARN";
+        for line in [
+            "list refresh failed (keeping the previous copy): HTTP 503 list=zorblat-deny",
+            "list quuxmere_allow fails to update: HTTP 404",
+            "blocked by list ads for group",
+            "the list `ads` is held",
+            "list compile waits lists=zorblat-deny, ads, quuxmere_allow count=3",
+            "it has no current copy of ads, zorblat-deny and 2 more, so changes wait",
+            "alert rule=failing subject=ads firing=true",
+            "alert rule=failing subject=zorblat-deny firing=true",
+            "regex rejected: ads line 3: too large",
+            "a bare mention of zorblat-deny and quuxmere_allow",
+            "ads were counted today",
+        ] {
+            support_log::global().push(format!("{t} {line}"));
+        }
+    }
+
+    fn file(out: &SupportPackageOutput, path: &str) -> String {
+        read_tar_gz(&out.archive)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.path == path)
+            .map(|e| String::from_utf8_lossy(&e.data).into_owned())
+            .unwrap_or_else(|| panic!("no {path}"))
+    }
+
+    fn names_of(json: &str, pointer: &str) -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_str(json).unwrap();
+        v.pointer(pointer)
+            .and_then(serde_json::Value::as_array)
+            .unwrap_or_else(|| panic!("{pointer} in {json}"))
+            .iter()
+            .map(|x| {
+                x.get("name")
+                    .unwrap_or(x)
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    // REQ: OPS-011 (ADR-341) — at `strict` no list is named, in any file; each list is one
+    // `list-N` throughout. `standard` names the configured ones.
+    #[test]
+    #[allow(clippy::too_many_lines)] // One package, searched at both levels.
+    fn ops_011_a_strict_package_names_no_list() {
+        let _s = serial();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("watchdog")).unwrap();
+        std::fs::write(
+            dir.path().join("watchdog/hang-20261116T045632Z.txt"),
+            "check: runtime\nnote: list zorblat-deny was compiling\n== log\n2026-11-16T04:56:32.000Z  WARN refused list=quuxmere_allow\n",
+        )
+        .unwrap();
+        let toml = listed(dir.path());
+        let mut src = crate::http::tests::sources_in(&dir.path().join("data"));
+        let cfg = telltale_config::Loader::new()
+            .toml_str("t.toml", &toml)
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        src.config.store(Arc::new(cfg.clone()));
+        let id = Identity::init(
+            &dir.path().join("cluster-data"),
+            "c",
+            vec!["https://127.0.0.1:1".into()],
+            "s",
+        )
+        .unwrap();
+        let node_id = id.meta.node_id.clone();
+        let cluster = Cluster::new(id, "0.1.0");
+        cluster.event(
+            "superseded",
+            &node_id,
+            "version 1.2 replaced 2 setting(s) saved on this node: list zorblat-deny, list ads"
+                .to_owned(),
+        );
+        src.cluster = Some(cluster);
+        let b = ApiBackend { src: Arc::new(src) };
+        list_lines();
+
+        let out = build(&b, &req("strict", 0, false), false).unwrap();
+        let all = whole_package(&out);
+        let left = survivors(&all, MADE_UP.into_iter().chain(ADS_AS_A_LIST));
+        assert!(left.is_empty(), "survived at strict:\n{}", left.join("\n"));
+        assert!(all.contains("ads were counted today"), "{all}");
+        // One list, one pseudonym: the settings, the lists view, and the log agree.
+        let config = file(&out, "config/effective.json");
+        let named = names_of(&config, "/list");
+        assert!(named.iter().all(|n| n.starts_with("list-")), "{named:?}");
+        assert_eq!(names_of(&file(&out, "lists/lists.json"), ""), named);
+        let [zorblat, quuxmere, ads] = &named[..] else {
+            panic!("{named:?}")
+        };
+        assert_eq!(
+            names_of(&config, "/group/0/lists"),
+            [zorblat.clone(), ads.clone()]
+        );
+        assert_eq!(
+            names_of(&config, "/schedule/0/lists"),
+            std::slice::from_ref(quuxmere)
+        );
+        let log = file(&out, "logs/node.log");
+        for want in [
+            format!("list={zorblat}"),
+            format!("list {quuxmere} fails"),
+            format!("by list {ads} for"),
+            format!("lists={zorblat}, {ads}, {quuxmere} count=3"),
+            format!("copy of {ads}, {zorblat} and 2 more"),
+            format!("subject={ads} "),
+            format!("rejected: {ads} line"),
+        ] {
+            assert!(log.contains(&want), "{want} missing:\n{log}");
+        }
+
+        // A part of a cluster package.
+        let wire = part(
+            &b,
+            &telltale_api::model::SupportCollectRequest {
+                level: Some("strict".to_owned()),
+                reveal: Vec::new(),
+                query_sample: 0,
+                key: "07".repeat(32),
+                max_bytes: MAX_BYTES,
+            },
+        )
+        .unwrap();
+        let p = telltale_support::cluster::Part::from_wire(&wire).unwrap();
+        let files: Vec<String> = p
+            .files
+            .iter()
+            .map(|f| format!("== {}\n{}", f.path, f.text))
+            .collect();
+        let all = format!("{}\n{}\n{}", p.node, p.manifest, files.join("\n"));
+        let left = survivors(&all, MADE_UP.into_iter().chain(ADS_AS_A_LIST));
+        assert!(
+            left.is_empty(),
+            "survived in the part:\n{}",
+            left.join("\n")
+        );
+
+        // And one made without the running node.
+        std::fs::create_dir_all(dir.path().join("logs")).unwrap();
+        std::fs::write(
+            dir.path().join("logs/telltale.log"),
+            "2026-11-16T04:56:32.000Z  WARN list refresh failed list=zorblat-deny\n2026-11-16T04:56:32.000Z  WARN blocked by list ads\n",
+        )
+        .unwrap();
+        let (off, _) = offline(&cfg, &req("strict", 0, false)).unwrap();
+        let left = survivors(
+            &whole_package(&off),
+            MADE_UP.into_iter().chain(ADS_AS_A_LIST),
+        );
+        assert!(left.is_empty(), "survived offline:\n{}", left.join("\n"));
+
+        let out = build(&b, &req("standard", 0, false), false).unwrap();
+        let named = names_of(&file(&out, "lists/lists.json"), "");
+        assert_eq!(named, ["zorblat-deny", "quuxmere_allow", "ads"]);
+        assert_eq!(
+            names_of(&file(&out, "config/effective.json"), "/list"),
+            named
+        );
+        let log = file(&out, "logs/node.log");
+        assert!(log.contains("list=zorblat-deny"), "{log}");
+        assert!(
+            log.contains("lists=zorblat-deny, ads, quuxmere_allow"),
+            "{log}"
+        );
     }
 }

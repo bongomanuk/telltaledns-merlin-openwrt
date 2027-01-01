@@ -314,7 +314,7 @@ fn known_names(cfg_json: &Value, c: &Collected, text: &Texts) -> Known {
             known.add_label(label);
         }
     }
-    // Which lists are configured, before the log names others.
+    // Which lists are configured (named only below `strict`), before the log names others.
     for l in got(&c.lists).as_array().into_iter().flatten() {
         if let Some(n) = l.get("name").and_then(Value::as_str) {
             known.current_list(n);

@@ -19,8 +19,10 @@ use crate::redact::{Known, Redactor};
 /// What a configuration field is, and so what happens to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
-    /// Shown as it is: a fixed word, a time zone, a size, the name of a list or an upstream.
+    /// Shown as it is: a fixed word, a time zone, a size, the name of an upstream.
     Plain,
+    /// A list's name: a pseudonym at `strict`.
+    List,
     /// A name of this kind: a pseudonym.
     Name(Category),
     /// A name, or an address or MAC (a client's `match` entry may be either).
@@ -36,7 +38,7 @@ pub enum Class {
 }
 
 use Category as C;
-use Class::{Free, Name, NameOrAddress, Plain, Scan, Secret, Url};
+use Class::{Free, List, Name, NameOrAddress, Plain, Scan, Secret, Url};
 
 /// Every string-valued field of the configuration, by normalized path (`[]` for a list entry, `{}`
 /// for a map key). Fields that are numbers, flags, or fixed words are plain by type and aren't here.
@@ -113,7 +115,7 @@ const TABLE: &[(&str, Class)] = &[
     ("group[].color", Plain),
     ("group[].dns64_exclude[]", Scan),
     ("group[].dns64_prefix", Scan),
-    ("group[].lists[]", Plain),
+    ("group[].lists[]", List),
     ("group[].name", Name(C::Group)),
     ("group[].networks[]", Scan),
     // REQ: FLT-005 (ADR-220) — `site:<name>` selectors, as the rollout canaries are.
@@ -137,7 +139,7 @@ const TABLE: &[(&str, Class)] = &[
     ("kubernetes.namespaces[]", Name(C::Namespace)),
     ("list[].max_bytes", Plain),
     ("list[].mirrors[]", Url),
-    ("list[].name", Plain),
+    ("list[].name", List),
     ("list[].path", Scan),
     ("list[].rules[]", Free),
     ("list[].url", Url),
@@ -182,7 +184,7 @@ const TABLE: &[(&str, Class)] = &[
     ("rule[].groups[]", Name(C::Group)),
     ("rule[].id", Free),
     ("rule[].note", Free),
-    ("schedule[].lists[]", Plain),
+    ("schedule[].lists[]", List),
     ("schedule[].name", Plain),
     ("schedule[].services[]", Plain),
     ("schedule[].tz", Plain),
@@ -553,6 +555,7 @@ impl Walker<'_> {
         };
         Some(match class {
             Plain => s.to_owned(),
+            List => self.red.list_name(s),
             Name(cat) => self.red.name(cat, s),
             NameOrAddress(cat) => {
                 let (prefix, rest) = s.strip_prefix("id:").map_or(("", s), |r| ("id:", r));
@@ -621,9 +624,9 @@ fn walk_known(v: &Value, path: &str, known: &mut Known) {
             }
         }
         Value::String(s) => match class_of(path) {
-            // REQ: OPS-011 (ADR-341) — the lists a package may name, and the other configured
-            // names it shows.
-            Some(Plain) if path == "list[].name" => known.current_list(s),
+            // REQ: OPS-011 (ADR-341) — the lists there are, and the other configured names a
+            // package shows.
+            Some(List) if path == "list[].name" => known.current_list(s),
             Some(Plain) if path.ends_with("[].name") || path.ends_with("[].id") => known.shown(s),
             Some(Name(cat)) => known.add(cat, s),
             Some(NameOrAddress(cat)) => {

@@ -12,7 +12,8 @@
 //! line or an event must be listed in [`spans`].
 //!
 //! Account and token names that are ordinary words, all digits, or shorter than three characters
-//! are replaced only where a line says they are a name.
+//! are replaced only where a line says they are a name. So are such list names at `strict`, where
+//! no list is named.
 
 use std::ops::Range;
 
@@ -20,7 +21,7 @@ use serde_json::Value;
 
 use crate::Level;
 use crate::pseudo::Category;
-use crate::redact::{Known, Redactor, generic, shaped, split_label};
+use crate::redact::{Known, Redactor, generic, shape_ranges, shaped, split_label};
 
 /// Account and token names that are ordinary words here, the product's own included: replaced only
 /// where a line says it is a name, never everywhere (that would rewrite field names and prose, and
@@ -146,6 +147,179 @@ const COMMON: &[&str] = &[
     "doq",
     "dnssec",
 ];
+
+/// More words a list is often called, and field names a list could share: at `strict`, such a
+/// list's name is replaced only where a line says it is a list, as [`COMMON`] are.
+const LIST_WORDS: &[&str] = &[
+    "ad",
+    "ads",
+    "adblock",
+    "adverts",
+    "advertising",
+    "adult",
+    "analytics",
+    "annoyances",
+    "basic",
+    "big",
+    "blacklist",
+    "blocklist",
+    "allowlist",
+    "whitelist",
+    "denylist",
+    "deny",
+    "bytes",
+    "crypto",
+    "custom",
+    "dating",
+    "drugs",
+    "enabled",
+    "enforce",
+    "entries",
+    "exceptions",
+    "extended",
+    "extra",
+    "failed",
+    "family",
+    "file",
+    "fraud",
+    "full",
+    "gambling",
+    "games",
+    "gaming",
+    "guest",
+    "hits",
+    "inline",
+    "iot",
+    "kids",
+    "light",
+    "lines",
+    "main",
+    "malware",
+    "mine",
+    "mode",
+    "multi",
+    "news",
+    "normal",
+    "path",
+    "pending",
+    "personal",
+    "phishing",
+    "piracy",
+    "porn",
+    "privacy",
+    "pro",
+    "ransomware",
+    "scam",
+    "school",
+    "security",
+    "shadow",
+    "shared",
+    "shopping",
+    "small",
+    "smart",
+    "social",
+    "spam",
+    "standard",
+    "state",
+    "streaming",
+    "strict",
+    "telemetry",
+    "threats",
+    "torrent",
+    "total",
+    "tracker",
+    "trackers",
+    "tracking",
+    "ultimate",
+    "unique",
+    "url",
+    "video",
+    "work",
+];
+
+/// Whether a list's name is too ordinary to replace wherever it appears. One that looks like a
+/// pseudonym (`list-2`) counts too.
+pub(crate) fn everyday_list(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    lower.len() < 3
+        || generic(&lower)
+        || COMMON.contains(&lower.as_str())
+        || LIST_WORDS.contains(&lower.as_str())
+        || digits(&lower)
+        || lower.strip_prefix("list-").is_some_and(digits)
+}
+
+/// What in a line says that list names follow.
+const LIST_CUES: &[&str] = &[
+    "list ",
+    "list=",
+    "list: ",
+    "list name=",
+    "lists ",
+    "lists=",
+    "lists: ",
+    "copy of ",
+    "regex rejected: ",
+];
+
+/// A character of a list's name.
+fn list_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_'
+}
+
+/// Whether a field that holds a list's name holds one: not a rule's description, and not one of
+/// the words for what isn't a list.
+fn list_form(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(list_char)
+        && !matches!(s, "none" | "quick" | "schedule" | "answer_ip" | "unknown")
+}
+
+/// REQ: OPS-011 (ADR-341) — `line` at `strict` with every list's name replaced where something
+/// says it is one (`list ads`, `list="ads"`, `lists=ads, kids and 2 more`).
+fn list_places(red: &mut Redactor, line: &str) -> String {
+    if red.level() != Level::Strict {
+        return line.to_owned();
+    }
+    let lower = line.to_ascii_lowercase();
+    let mut starts: Vec<usize> = LIST_CUES
+        .iter()
+        .flat_map(|cue| lower.match_indices(cue).map(|(i, c)| i + c.len()))
+        .collect();
+    starts.sort_unstable();
+    let mut out = String::with_capacity(line.len());
+    let mut at = 0;
+    for start in starts {
+        if start < at {
+            continue;
+        }
+        let mut from = start;
+        loop {
+            let rest = line[from..].trim_start_matches(['`', '"', '[', '\\', ' ']);
+            from = line.len() - rest.len();
+            let len = rest.find(|c| !list_char(c)).unwrap_or(rest.len());
+            let token = from..from + len;
+            // A name that is a piece of an address or the like goes with the whole of it.
+            if !red.is_list(&rest[..len])
+                || outside_shapes(line, token.clone(), &shape_ranges(line)) != token
+            {
+                break;
+            }
+            out.push_str(&line[at..from]);
+            out.push_str(&red.list_name(&rest[..len]));
+            at = from + len;
+            // More of them: `a, b`, `["a", "b"]`.
+            let tail = line[at..].trim_start_matches(['`', '"', '\\']);
+            let Some(next) = tail.strip_prefix(", ") else {
+                break;
+            };
+            from = line.len() - next.len();
+        }
+    }
+    out.push_str(&line[at..]);
+    out
+}
 
 /// Actors that are the program itself.
 const SYSTEM: &[&str] = &[
@@ -569,6 +743,28 @@ fn set_aside_spans(line: &str, out: &mut Vec<Span>) {
     }
 }
 
+/// `at` without what a wording must not take: a part of a shape it doesn't hold all of (the
+/// shape is redacted whole, later), and the marker of a PEM block that goes on to further lines,
+/// without which the rest of the block isn't recognized.
+fn outside_shapes(line: &str, mut at: Range<usize>, shapes: &[Range<usize>]) -> Range<usize> {
+    for s in shapes {
+        let block = &line[s.clone()];
+        let open = block.starts_with("-----BEGIN ") && !block.contains("-----END ");
+        let apart = s.end <= at.start || s.start >= at.end;
+        if apart || !open && at.start <= s.start && s.end <= at.end {
+            continue;
+        }
+        if at.start < s.start {
+            at.end = s.start;
+        } else if at.end > s.end {
+            at.start = s.end;
+        } else {
+            at.end = at.start;
+        }
+    }
+    at
+}
+
 /// What in one line is a name or typed text, in order and without overlaps (typed text wins: it
 /// may hold anything).
 fn spans(line: &str) -> Vec<Span> {
@@ -579,6 +775,13 @@ fn spans(line: &str) -> Vec<Span> {
     name_spans(line, &mut found);
     set_aside_spans(line, &mut found);
     found.retain(|s| s.at.start < s.at.end && line.get(s.at.clone()).is_some());
+    if !found.is_empty() {
+        let shapes = shape_ranges(line);
+        for s in &mut found {
+            s.at = outside_shapes(line, s.at.clone(), &shapes);
+        }
+        found.retain(|s| s.at.start < s.at.end);
+    }
     found.sort_by_key(|s| (s.what != What::Typed, s.at.start));
     let mut kept: Vec<Span> = Vec::new();
     for s in found {
@@ -660,18 +863,27 @@ fn actor(red: &mut Redactor, s: &str) -> String {
 }
 
 /// Names in one line (or one string of a view), for the first pass.
+/// A list's name a line or a field holds: one that isn't configured is hidden at every level.
+fn learn_list(known: &mut Known, name: &str) {
+    if !known.is_current_list(name) && !generic(name) {
+        known.add(Category::List, name);
+    }
+}
+
 fn learn_line(known: &mut Known, line: &str) {
     for s in spans(line) {
         let text = &line[s.at];
         match s.what {
-            What::Typed => {}
+            What::Typed | What::Subject => {}
             What::Actor => learn_actor(known, text),
             What::Account => learn_account(known, text),
-            // A node ID where a name would be is left to its shape.
-            What::Node if shaped(text) => {}
-            What::Node => known.add_label(text),
+            What::Node => {
+                // A node ID where a name would be is left to its shape.
+                if let Some(label) = (!shaped(text)).then_some(text) {
+                    known.add_label(label);
+                }
+            }
             What::ShortId => known.add(Category::Id, text),
-            What::Subject => {}
             // A record's or a forward's name is ordinary text elsewhere.
             What::Entry(cat) => {
                 if matches!(cat, Category::Device | Category::Group) && !shaped(text) {
@@ -682,9 +894,7 @@ fn learn_line(known: &mut Known, line: &str) {
             What::Device => known.add(Category::Device, text),
             What::Group => known.add(Category::Group, text),
             What::List => {
-                if !known.is_current_list(text) && !generic(text) {
-                    known.add(Category::List, text);
-                }
+                learn_list(known, text);
             }
         }
     }
@@ -703,6 +913,15 @@ pub fn learn_value(known: &mut Known, v: &Value) {
             for (k, child) in m {
                 match child {
                     Value::String(s) if actor_key(k) => learn_actor(known, s),
+                    Value::String(s) if matches!(k.as_str(), "list" | "lists") => {
+                        for name in s.split(", ") {
+                            // A blocked service's list isn't one of the user's.
+                            if list_form(name) && !name.starts_with("svc-") {
+                                learn_list(known, name);
+                            }
+                        }
+                        learn_lines(known, s);
+                    }
                     _ => learn_value(known, child),
                 }
             }
@@ -761,7 +980,9 @@ fn subject(red: &mut Redactor, s: &str) -> String {
     s.split('|')
         .map(|part| {
             let (base, id) = split_label(part).map_or((part, None), |(b, i)| (b, Some(i)));
-            let base = if stays(red, base) {
+            let base = if red.level() == Level::Strict && red.is_list(base) {
+                red.list_name(base)
+            } else if stays(red, base) {
                 base.to_owned()
             } else {
                 red.name(Category::Name, base)
@@ -785,7 +1006,12 @@ fn redact_line(red: &mut Redactor, line: &str) -> String {
             What::Typed => omit(red),
             What::Actor => Some(actor(red, text)),
             What::Account => Some(red.name(Category::Account, text)),
-            What::List if !red.is_current_list(text) => Some(red.name(Category::List, text)),
+            What::List if red.level() == Level::Strict || !red.is_current_list(text) => {
+                Some(red.name(Category::List, text))
+            }
+            What::Entry(Category::List) if red.level() == Level::Strict => {
+                Some(red.list_name(text))
+            }
             What::Entry(cat) => (!stays(red, text)).then(|| red.name(cat, text)),
             What::Subject => Some(subject(red, text)),
             What::List
@@ -796,12 +1022,12 @@ fn redact_line(red: &mut Redactor, line: &str) -> String {
             | What::ShortId => None,
         };
         if let Some(new) = new {
-            out.push_str(&line[at..s.at.start]);
+            out.push_str(&list_places(red, &line[at..s.at.start]));
             out.push_str(&new);
             at = s.at.end;
         }
     }
-    out.push_str(&line[at..]);
+    out.push_str(&list_places(red, &line[at..]));
     out
 }
 
@@ -836,9 +1062,29 @@ fn walk(red: &mut Redactor, v: &mut Value, within: In) {
     match v {
         Value::Object(m) => {
             let pin_reason = m.get("code").and_then(Value::as_str) == Some("cluster_pinned");
+            // A row of the lists view, by a field only it has.
+            let list_row = m.contains_key("regexSkipped");
+            let strict = red.level() == Level::Strict;
             for (k, child) in m.iter_mut() {
                 match (within, k.as_str(), &mut *child) {
                     (_, key, Value::String(s)) if actor_key(key) => *s = actor(red, s),
+                    // REQ: OPS-011 (ADR-341) — the fields that name a list.
+                    (_, "list", Value::String(s)) if strict && list_form(s) => {
+                        *s = red.list_name(s);
+                    }
+                    (_, "name", Value::String(s)) if strict && list_row => *s = red.list_name(s),
+                    (_, "lists", Value::String(s)) if strict => {
+                        let named = list_places(red, &format!("lists: {s}"));
+                        named.trim_start_matches("lists: ").clone_into(s);
+                    }
+                    (_, "lists", Value::Array(a)) if strict => {
+                        for x in a {
+                            match x {
+                                Value::String(s) if list_form(s) => *s = red.list_name(s),
+                                other => walk(red, other, In::Other),
+                            }
+                        }
+                    }
                     (In::Maintenance | In::Pin, "reason", Value::String(s))
                     | (In::Source, "subject" | "gitRef" | "path", Value::String(s)) => {
                         if let Some(o) = omit(red) {

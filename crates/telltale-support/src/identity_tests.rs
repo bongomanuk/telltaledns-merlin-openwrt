@@ -256,6 +256,96 @@ fn ops_011_an_address_that_holds_a_secret_is_removed_whole() {
     );
 }
 
+/// What the random lines are made of, and the names tried on them.
+const PARTS: &[&str] = &[
+    "list ",
+    "list=",
+    "lists=",
+    ", ",
+    "aa",
+    "https://",
+    "http://",
+    "marguerite-ops",
+    "Zq9!pw",
+    "@",
+    ":",
+    "10.1.2.3",
+    ":3128",
+    "/",
+    "files.corp-eta.com",
+    "?k=",
+    "QuerySecretY8",
+    "john",
+    "-smithfamily",
+    ".net",
+    "192.168.77.",
+    "12",
+    ".34.56.78",
+    "aa:bb:cc:dd:ee:",
+    "fd77:3456::",
+    "/home/",
+    " ",
+    " ",
+    " ",
+    "=",
+    ",",
+    "(",
+    ")",
+    "\"",
+    "'",
+    "-----BEGIN KEY-----",
+    "-----END KEY-----",
+    "0123456789abcdef",
+    "abcdefgh0123456789ABCDEFGH",
+    "nas.lan",
+    ".log",
+    "github.com",
+    ".",
+    "-",
+    "_",
+    "[",
+    "]",
+    "Olga Marsh",
+    "kappa",
+    "router-",
+    " by=",
+    " reason=",
+    " user=",
+    "alert rule=r subject=",
+    "|",
+];
+const NAMES: &[&str] = &[
+    "10",
+    "aa",
+    "marguerite-ops",
+    "marguerite",
+    "ops",
+    "john",
+    "12",
+    "nas",
+    "nas.lan",
+    "kappa",
+    "Olga Marsh",
+    "Marsh",
+    "corp-eta",
+    "files",
+    "com",
+    "net",
+    "lan",
+    "smithfamily",
+    "eta.com",
+    "10.1",
+    "168",
+    "bb:cc",
+    "john-smith",
+    "github",
+    "KEY",
+    "0123456789abcdef",
+    "log",
+    "pw@10",
+    "ops:Zq9",
+    "Marsh https",
+];
 /// `out` with every pseudonym (`device-3`) blanked: its letters are the package's, not the
 /// line's.
 fn unnamed(out: &str) -> String {
@@ -281,88 +371,6 @@ fn unnamed(out: &str) -> String {
 // REQ: OPS-011 (ADR-341) — random lines, with and without known names.
 #[test]
 fn ops_011_random_lines_with_and_without_known_names() {
-    const PARTS: &[&str] = &[
-        "https://",
-        "http://",
-        "marguerite-ops",
-        "Zq9!pw",
-        "@",
-        ":",
-        "10.1.2.3",
-        ":3128",
-        "/",
-        "files.corp-eta.com",
-        "?k=",
-        "QuerySecretY8",
-        "john",
-        "-smithfamily",
-        ".net",
-        "192.168.77.",
-        "12",
-        ".34.56.78",
-        "aa:bb:cc:dd:ee:",
-        "fd77:3456::",
-        "/home/",
-        " ",
-        " ",
-        " ",
-        "=",
-        ",",
-        "(",
-        ")",
-        "\"",
-        "'",
-        "-----BEGIN KEY-----",
-        "-----END KEY-----",
-        "0123456789abcdef",
-        "abcdefgh0123456789ABCDEFGH",
-        "nas.lan",
-        ".log",
-        "github.com",
-        ".",
-        "-",
-        "_",
-        "[",
-        "]",
-        "Olga Marsh",
-        "kappa",
-        "router-",
-        " by=",
-        " reason=",
-        " user=",
-        "alert rule=r subject=",
-        "|",
-    ];
-    const NAMES: &[&str] = &[
-        "marguerite-ops",
-        "marguerite",
-        "ops",
-        "john",
-        "12",
-        "nas",
-        "nas.lan",
-        "kappa",
-        "Olga Marsh",
-        "Marsh",
-        "corp-eta",
-        "files",
-        "com",
-        "net",
-        "lan",
-        "smithfamily",
-        "eta.com",
-        "10.1",
-        "168",
-        "bb:cc",
-        "john-smith",
-        "github",
-        "KEY",
-        "0123456789abcdef",
-        "log",
-        "pw@10",
-        "ops:Zq9",
-        "Marsh https",
-    ];
     let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut next = |n: usize| {
         x ^= x << 13;
@@ -378,19 +386,26 @@ fn ops_011_random_lines_with_and_without_known_names() {
     for round in 0..30_000 {
         let n = 2 + next(10);
         let line: String = (0..n).map(|_| PARTS[next(PARTS.len())]).collect();
-        let names: Vec<(&str, Category)> = (0..1 + next(4))
+        let names: Vec<(&str, Category)> = (0..=next(4))
             .map(|_| (NAMES[next(NAMES.len())], KINDS_OF_NAME[next(4)]))
             .collect();
         let level = [Level::Strict, Level::Standard][round % 2];
         let mut known = Known::new();
-        names.iter().for_each(|(n, c)| known.add(*c, n));
+        // Some of them as configured lists, which the list wordings look for.
+        for (n, c) in &names {
+            if next(4) == 0 {
+                known.current_list(n);
+            } else {
+                known.add(*c, n);
+            }
+        }
         let without = unnamed(&red(level, &Known::new()).text(&line));
         let with = unnamed(&red(level, &known).text(&line));
         // And through the wording rules first, as a log line goes.
         learn_lines(&mut known, &line);
         let mut r = red(level, &known);
-        let named = redact_lines(&mut r, &line);
-        let piped = unnamed(&r.text(&named));
+        let lined = redact_lines(&mut r, &line);
+        let piped = unnamed(&r.text(&lined));
         let chars: Vec<char> = line.chars().collect();
         for w in chars.windows(6) {
             let w: String = w.iter().collect();
@@ -453,10 +468,18 @@ fn ops_011_an_alert_subject_and_a_handover_lose_their_names() {
         assert!(out.ends_with(" firing=false"), "{out}");
         assert_eq!(package(Level::Off, &line), line);
     }
-    // A configured list, and the program's own words, stay.
+    // A configured list (below `strict`), and the program's own words, stay.
     let mut known = Known::new();
     known.current_list("kept-list");
-    for subject in ["kept-list", "this node", "cluster", "servfail", "0.16.0"] {
+    let line = format!("{t}kept-list firing=true");
+    let mut r = red(Level::Standard, &known);
+    assert_eq!(redact_lines(&mut r, &line), line);
+    let mut r = red(Level::Strict, &known);
+    assert_eq!(
+        redact_lines(&mut r, &line),
+        format!("{t}list-1 firing=true")
+    );
+    for subject in ["this node", "cluster", "servfail", "0.16.0"] {
         let line = format!("{t}{subject} firing=true");
         learn_lines(&mut known, &line);
         let mut r = red(Level::Strict, &known);
@@ -516,4 +539,93 @@ fn ops_011_an_account_named_like_a_product_word_rewrites_nothing() {
     // Where a line says it is a name, it still goes.
     let out = package(Level::Strict, "WARN denied user=primary");
     assert_eq!(out, "WARN denied user=account-1");
+}
+
+// REQ: OPS-011 (ADR-341) — the fields and wordings that name a list, as health reasons, the lists
+// view, and the metrics have them. `standard` names the configured ones.
+#[test]
+fn ops_011_fields_and_metrics_name_no_list_at_strict() {
+    let mut known = Known::new();
+    for list in ["zorblat-deny", "ads", "doh", "list-7"] {
+        known.current_list(list);
+    }
+    known.shown("doh");
+    let view = serde_json::json!({
+        "rows": [
+            { "name": "zorblat-deny", "regexSkipped": 0, "source": "inline" },
+            { "name": "ads", "regexSkipped": 0, "overlap": [{ "list": "zorblat-deny" }] },
+            { "name": "doh", "regexSkipped": 0 },
+        ],
+        "reasons": [
+            { "code": "list_failing", "summary": "list ads fails to update: gone",
+              "params": { "list": "ads" } },
+            { "code": "filter_waiting_for_lists", "params": { "lists": "ads, doh and 2 more" } },
+        ],
+        "groups": [{ "name": "corner", "lists": ["ads", "list-7"] }],
+        "upstreams": [{ "name": "doh" }],
+    });
+    let metrics = "telltale_list_entries{list=\"ads\"} 1\ntelltale_blocked_total{group=\"g\",list=\"doh\"} 2\ntelltale_blocked_total{group=\"g\",list=\"quick\"} 3\n";
+
+    learn_value(&mut known, &view);
+    let mut r = red(Level::Strict, &known);
+    let mut strict = view.clone();
+    redact_value(&mut r, &mut strict);
+    let text = r.text(&strict.to_string());
+    let lines = redact_lines(&mut r, metrics);
+    let lines = r.text(&lines);
+    let all = format!("{text}\n{lines}");
+    for gone in ["zorblat", "\"ads\"", "ads fails", "list-7\"]"] {
+        assert!(!all.contains(gone), "{gone} survived:\n{all}");
+    }
+    let rows: Value = serde_json::from_str(&text).unwrap();
+    let ads = rows["rows"][1]["name"].as_str().unwrap();
+    assert!(ads.starts_with("list-"), "{all}");
+    assert_eq!(rows["reasons"][0]["params"]["list"], ads);
+    assert_eq!(rows["groups"][0]["lists"][0], ads);
+    assert!(all.contains(&format!("list {ads} fails")), "{all}");
+    assert!(
+        all.contains(&format!("list_entries{{list=\"{ads}\"}}")),
+        "{all}"
+    );
+    // An upstream of the same name as a list is shown as an upstream, and not as the list.
+    assert_eq!(rows["upstreams"][0]["name"], "doh");
+    let doh = rows["rows"][2]["name"].as_str().unwrap();
+    assert!(doh.starts_with("list-"), "{all}");
+    assert!(all.contains(&format!("list=\"{doh}\"}} 2")), "{all}");
+    assert!(all.contains("list=\"quick\"} 3"), "{all}");
+
+    let mut r = red(Level::Standard, &known);
+    let mut standard = view.clone();
+    redact_value(&mut r, &mut standard);
+    assert_eq!(r.text(&standard.to_string()), view.to_string());
+    assert_eq!(redact_lines(&mut r, metrics), metrics);
+}
+
+// REQ: OPS-011 (ADR-341) — a wording takes a whole shape, or leaves it to the shape's own pass.
+#[test]
+fn ops_011_a_wording_takes_no_part_of_a_shape() {
+    for line in [
+        "WARN user=.34.56.78-----BEGIN KEY-----/home/ MIIEbodyrv",
+        "WARN reason=-----BEGIN KEY----- MIIEbodyrv",
+        "WARN user=x-----BEGIN KEY-----\nMIIEbodyrv\n-----END KEY----- done",
+        "WARN maintenance started reason=-----BEGIN KEY-----\nMIIEbodyrv",
+    ] {
+        for level in [Level::Strict, Level::Standard] {
+            let out = package(level, line);
+            assert!(!out.contains("MIIEbodyrv"), "{level:?} {line:?}: {out}");
+        }
+    }
+    // A list named like the start of an address leaves the address whole.
+    let mut known = Known::new();
+    known.current_list("10");
+    known.current_list("aa");
+    let mut r = red(Level::Strict, &known);
+    for (line, gone) in [
+        ("list 10.1.2.3 refused", ".1.2.3"),
+        ("list aa:bb:cc:dd:ee:ff seen", ":dd:ee:ff"),
+    ] {
+        let lined = redact_lines(&mut r, line);
+        let out = r.text(&lined);
+        assert!(!out.contains(gone), "{out}");
+    }
 }

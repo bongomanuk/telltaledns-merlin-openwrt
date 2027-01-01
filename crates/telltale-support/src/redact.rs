@@ -18,6 +18,7 @@ use regex_automata::Input;
 use regex_automata::meta::Regex;
 
 use crate::Level;
+use crate::identity::everyday_list;
 use crate::pseudo::{Category, Pseudonyms, mac_text};
 
 /// What was replaced, by kind: counts only, never values.
@@ -145,10 +146,9 @@ impl Known {
         self.shown.insert(name.to_lowercase());
     }
 
-    /// REQ: OPS-011 (ADR-341) — a list that is configured now. A package shows those names (it
-    /// says which lists there are); any other list's name in a log line becomes `list-N`.
+    /// REQ: OPS-011 (ADR-341) — a list that is configured now. A package shows those names
+    /// below `strict`; any other list's name in a log line becomes `list-N` there too.
     pub fn current_list(&mut self, name: &str) {
-        self.shown(name);
         self.lists.insert(name.to_owned());
     }
 
@@ -195,6 +195,8 @@ pub struct Redactor {
     matcher: Option<Matcher>,
     counts: Counts,
     lists: BTreeSet<String>,
+    /// Every list's name that is known, configured or not, lowercase.
+    list_names: HashSet<String>,
     shown: HashSet<String>,
     /// The names searched for, lowercase.
     names: HashSet<String>,
@@ -550,6 +552,11 @@ fn shapes_in(text: &str) -> Vec<Shape> {
     out
 }
 
+/// Where every shape in `text` is.
+pub(crate) fn shape_ranges(text: &str) -> Vec<Range<usize>> {
+    shapes_in(text).into_iter().map(|s| s.at).collect()
+}
+
 /// The shapes (in order, none overlapping) that `at` overlaps, by index.
 fn reaching(shapes: &[Shape], at: &Range<usize>) -> Range<usize> {
     let from = shapes.partition_point(|x| x.at.end <= at.start);
@@ -634,6 +641,7 @@ impl Redactor {
             matcher: None,
             counts: Counts::default(),
             lists: BTreeSet::new(),
+            list_names: HashSet::new(),
             shown: HashSet::new(),
             names: HashSet::new(),
             short_ids: HashMap::new(),
@@ -678,32 +686,49 @@ impl Redactor {
                     .map_err(|e| format!("too many secrets to search for: {e}"))?,
             )
         };
+        self.list_names = known
+            .names
+            .iter()
+            .filter(|(_, c)| *c == Category::List)
+            .map(|(n, _)| n)
+            .chain(&known.lists)
+            .map(|n| n.to_lowercase())
+            .collect();
         let mut rows: Vec<(&str, Category)> = Vec::new();
         if self.level != Level::Off {
             rows.extend(known.names.iter().map(|(n, c)| (n.as_str(), *c)));
+        }
+        // REQ: OPS-011 (ADR-341) — at `strict` no list is named. A name that is also an everyday
+        // word, or that the package shows for something else, is replaced only where a line says
+        // it is a list.
+        if self.level == Level::Strict {
+            rows.retain(|(n, c)| *c != Category::List || !everyday_list(n));
+            rows.extend(
+                known
+                    .lists
+                    .iter()
+                    .filter(|n| !everyday_list(n) && !known.shown.contains(&n.to_lowercase()))
+                    .map(|n| (n.as_str(), Category::List)),
+            );
         }
         rows.sort_by(|a, b| longest_first(a.0, b.0));
         rows.dedup_by(|a, b| a.0.eq_ignore_ascii_case(b.0));
         self.left_out = known.left_out.len();
         self.matcher = None;
         while !rows.is_empty() {
-            match search_for(rows.iter().map(|(n, _)| *n)) {
-                Ok(re) => {
-                    self.matcher = Some(Matcher {
-                        re,
-                        targets: rows.iter().map(|(_, c)| *c).collect(),
-                    });
-                    break;
-                }
-                Err(_) => {
-                    let before = rows.len();
-                    rows.retain(|(_, c)| !matches!(c, Category::Account | Category::Token));
-                    if rows.len() == before {
-                        rows.truncate(before / 2);
-                    }
-                    self.left_out += before - rows.len();
-                }
+            if let Ok(re) = search_for(rows.iter().map(|(n, _)| *n)) {
+                self.matcher = Some(Matcher {
+                    re,
+                    targets: rows.iter().map(|(_, c)| *c).collect(),
+                });
+                break;
             }
+            let before = rows.len();
+            rows.retain(|(_, c)| !matches!(c, Category::Account | Category::Token));
+            if rows.len() == before {
+                rows.truncate(before / 2);
+            }
+            self.left_out += before - rows.len();
         }
         self.names = rows.iter().map(|(n, _)| n.to_lowercase()).collect();
         Ok(())
@@ -721,6 +746,22 @@ impl Redactor {
 
     pub(crate) fn is_shown(&self, name: &str) -> bool {
         self.shown.contains(&name.to_lowercase())
+            || self.level != Level::Strict && self.lists.contains(name)
+    }
+
+    /// Whether `name` is a list this package knows of.
+    pub(crate) fn is_list(&self, name: &str) -> bool {
+        self.list_names.contains(&name.to_lowercase())
+    }
+
+    /// REQ: OPS-011 (ADR-341) — a list's name where something says it is one: `list-N` at
+    /// `strict`, as it is otherwise.
+    pub fn list_name(&mut self, name: &str) -> String {
+        if self.level == Level::Strict {
+            self.name(Category::List, name)
+        } else {
+            name.to_owned()
+        }
     }
 
     /// Whether the first pass searches for `name` everywhere.
@@ -761,15 +802,12 @@ impl Redactor {
             if cut_next {
                 let Some(c) = cuts.next() else { break };
                 self.shapes(&text[at..c.at.start], &mut out);
-                match c.name {
-                    Some((cat, found)) => {
-                        let shown = self.name(cat, &text[found]);
-                        out.push_str(&shown);
-                    }
-                    None => {
-                        self.counts.bump("secret");
-                        out.push_str("<secret>");
-                    }
+                if let Some((cat, found)) = c.name {
+                    let shown = self.name(cat, &text[found]);
+                    out.push_str(&shown);
+                } else {
+                    self.counts.bump("secret");
+                    out.push_str("<secret>");
                 }
                 at = c.at.end;
             } else {

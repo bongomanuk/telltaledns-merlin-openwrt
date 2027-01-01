@@ -3855,16 +3855,16 @@ export interface paths {
          * Make a support package.
          * @description One `.tar.gz` for an issue report: build and platform facts, the effective configuration
          *     without secrets, the cluster view and timeline, health checks, upstream and listener state,
-         *     list names and counts (no domains), a metrics snapshot, aggregate statistics, and the node's
+         *     lists and their counts (no domains), a metrics snapshot, aggregate statistics, and the node's
          *     recent log lines, with a manifest that lists every file and counts what was removed or
          *     replaced. Secrets (passwords and hashes, tokens, keys, credentials) are removed at every
          *     level. Nothing is uploaded: the response is the archive.
          *
          *     **`level`** decides how much is obfuscated. `strict` (the default): addresses, MAC
-         *     addresses, host, device, group, node and pod names, e-mail addresses, URL hosts, and home
-         *     paths become pseudonyms that are stable inside the package and can't be reversed from it,
-         *     no query names, no free text, warnings and errors only in the log. `standard`: also INFO
-         *     log lines, top lists with pseudonymized names, and (with `querySample`) a query-log sample.
+         *     addresses, host, device, group, node, pod and list names, e-mail addresses, URL hosts, and
+         *     home paths become pseudonyms that are stable inside the package and can't be reversed from it,
+         *     no query names, no free text, warnings and errors only in the log. `standard`: configured
+         *     lists keep their names; also INFO log lines, top lists with pseudonymized names, and (with `querySample`) a query-log sample.
          *     `none`: values as they are (secrets still removed). `reveal` keeps the named values readable.
          *
          *     With `keepMap`, the answer carries `X-Support-Package-Id`, and `GET

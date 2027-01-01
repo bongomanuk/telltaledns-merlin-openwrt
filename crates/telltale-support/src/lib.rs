@@ -67,14 +67,14 @@ impl Level {
             Self::Strict => {
                 "Addresses, MAC addresses, host, device, group, node, pod and namespace names, e-mail addresses, \
                  URL hosts, home paths, account and token names, the cluster's name, cluster and node IDs, and \
-                 the names of lists no longer configured are replaced by pseudonyms (device-1, group-2, ...): \
+                 the names of lists are replaced by pseudonyms (device-1, group-2, ...): \
                  the same value always gets the same pseudonym inside this package, addresses on one subnet stay \
                  on one subnet, and private addresses stay private. No query names, no local zone contents and no \
                  free text (such as a maintenance reason) are included, and the log holds warnings and errors only."
             }
             Self::Standard => {
-                "As strict, and the log also holds INFO lines, top lists are included with pseudonymized names, \
-                 and a sample of the query log is included if it was asked for."
+                "As strict, but configured lists keep their names; the log also holds INFO lines, top lists are \
+                 included with pseudonymized names, and a sample of the query log is included if it was asked for."
             }
             Self::Off => {
                 "Values are shown as they are: real addresses, names, and domains. Secrets (passwords, tokens, \
