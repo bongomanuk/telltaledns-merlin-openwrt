@@ -40,11 +40,14 @@ spec:
         {{- /* REQ: OBS-005, CLU-009 — every node's metrics: the controller's job and, in scaled mode,
         the resolver pods' (`<release>-resolver-metrics`), which answer most of the queries. */}}
         {{- $maint := printf "unless on(instance) (last_over_time(telltale_node_maintenance_until_seconds{job=~\"%s(-resolver)?-metrics\"}[1d]) > time())" (include "telltale.fullname" .) }}
-        {{- /* REQ: OBS-005 (GitHub issue #273) — days before expiry at which both certificate
-        rules fire. `default` covers an upgrade with --reuse-values from a release without the
-        value, which would otherwise render 0 and never warn. */}}
+        {{- /* REQ: OBS-005 (GitHub issue #273) — days before expiry at which the listener and the
+        cluster certificate rules fire, one value each: a short-lived listener certificate says
+        nothing about the cluster's (90 days). `default` covers an upgrade with --reuse-values
+        from a release without the values, which would otherwise render 0 and never warn. */}}
         {{- $certDays := .Values.prometheusRule.certExpiryDays | default 14 | int }}
         {{- $certUnder := printf "under %d %s" $certDays (ternary "day" "days" (eq $certDays 1)) }}
+        {{- $clusterCertDays := .Values.prometheusRule.clusterCertExpiryDays | default 14 | int }}
+        {{- $clusterCertUnder := printf "under %d %s" $clusterCertDays (ternary "day" "days" (eq $clusterCertDays 1)) }}
         - alert: TelltaleDNSDown
           expr: up{job=~"{{ include "telltale.fullname" . }}(-resolver)?-metrics"} == 0 {{ $maint }}
           for: 2m
@@ -165,11 +168,11 @@ spec:
           annotations:
             summary: "The cluster has been pinned to an older version for over an hour, so configuration changes wait. The Cluster page says why and what the pin holds back."
         - alert: TelltaleDNSClusterCertExpiring
-          expr: telltale_cluster_cert_expiry_timestamp_seconds{job=~"{{ include "telltale.fullname" . }}(-resolver)?-metrics"} - time() < {{ $certDays }} * 86400
+          expr: telltale_cluster_cert_expiry_timestamp_seconds{job=~"{{ include "telltale.fullname" . }}(-resolver)?-metrics"} - time() < {{ $clusterCertDays }} * 86400
           for: 1h
           labels: { severity: warning }
           annotations:
-            summary: The cluster certificate on {{ "{{" }} $labels.instance {{ "}}" }} expires in {{ $certUnder }}.
+            summary: The cluster certificate on {{ "{{" }} $labels.instance {{ "}}" }} expires in {{ $clusterCertUnder }}.
         # REQ: OBS-020 (ADR-107) — the nodes' probes of their own listeners.
         - alert: TelltaleDNSListenerNotAnswering
           expr: telltale_probe_success{job=~"{{ include "telltale.fullname" . }}(-resolver)?-metrics"} == 0 {{ $maint }}

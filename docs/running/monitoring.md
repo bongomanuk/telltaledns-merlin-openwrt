@@ -369,7 +369,8 @@ A certificate valid for less than 14 days (Let's Encrypt's 160-hour `shortlived`
 
 | Warning | Setting |
 | --- | --- |
-| The chart's `TelltaleDNSListenerCertExpiring` and `TelltaleDNSClusterCertExpiring` alerts | `prometheusRule.certExpiryDays` (one value for both; 1 to 365, default 14) |
+| The chart's `TelltaleDNSListenerCertExpiring` alert | `prometheusRule.certExpiryDays` (1 to 365, default 14) |
+| The chart's `TelltaleDNSClusterCertExpiring` alert | `prometheusRule.clusterCertExpiryDays` (1 to 365, default 14) |
 | The health level (`cert_expiring`) | `[probe] cert_warn_days` (default 14) |
 | A `cert_expiring` [alert rule](#alerts) | its `threshold` (default 14) |
 | The Cluster page's certificate check, and the highlight under **Settings → System → Listener checks** | fixed at 14 days |
@@ -379,7 +380,7 @@ prometheusRule:
   enabled: true
   certExpiryDays: 2   # a 160-hour certificate renewed two thirds through still has a little over 2 days
 ```
-Set each below the days your certificate has left when it is renewed, so that the warning means a renewal didn't happen. The cluster certificate is different: it lasts 90 days and renews with 30 left ([Certificates renew themselves](cluster.md)), so a low `certExpiryDays` also delays the cluster alert. With 2, a node whose renewal keeps failing alerts in Prometheus only 2 days before its certificate expires; the Cluster page's check still turns red below 14 days. Keep the value under 30: from 30 on, the cluster alert fires before a normal renewal.
+Set each below the days your certificate has left when it is renewed, so that the warning means a renewal didn't happen. The cluster certificate has its own value because it doesn't follow your listener certificate: it lasts 90 days and renews with 30 left ([Certificates renew themselves](cluster.md)), so the default 14 suits it. With `clusterCertExpiryDays` at 30 or more, the cluster alert fires before a normal renewal.
 
 ### Upstream truth checks
 Are your upstreams telling the truth? The **Upstreams** page's **Answer quality** card (and `GET /api/v1/analytics/upstream-checks`, the MCP tool `upstream_checks`) shows, per node and upstream since start:

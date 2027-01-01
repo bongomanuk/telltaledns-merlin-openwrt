@@ -491,8 +491,7 @@ link, which signs only for the node asking. A renewal that fails (for example, w
 down) is retried every 10 minutes, and shows in the Cluster page's events and in
 `telltale_cluster_cert_expiry_timestamp_seconds`. The certificate check on the Cluster page warns
 below 14 days, and so does the Helm chart's `TelltaleDNSClusterCertExpiring` alert unless you set
-`prometheusRule.certExpiryDays`, which it shares with the listener certificate alert
-([short-lived certificates](monitoring.md#short-lived-certificates)).
+`prometheusRule.clusterCertExpiryDays` (30 or more fires before a normal renewal).
 
 **Rotating the cluster CA.** The cluster CA lasts 10 years. To replace it (a suspected leak of
 a node holding the cluster key, or policy), run on the primary while it runs:
@@ -833,8 +832,8 @@ telltale cluster set-aside
     with how many since its last line.
 
   The Helm chart's PrometheusRule alerts on a peer down for over a minute, configuration behind
-  for over 30 s, failing syncs, and a certificate within `prometheusRule.certExpiryDays` (default 14)
-  days of expiry.
+  for over 30 s, failing syncs, and a certificate within `prometheusRule.clusterCertExpiryDays`
+  (default 14) days of expiry.
 
 ### Node names
 Every page, API answer, alert, and audit entry calls a node the same way: its
