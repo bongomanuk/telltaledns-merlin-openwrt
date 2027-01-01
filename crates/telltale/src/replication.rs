@@ -3840,4 +3840,176 @@ mod tests {
             "{said:?}"
         );
     }
+
+    // ---- GitHub issue #271: what a node stored while it was primary before ----
+
+    /// `app.lab.test`'s addresses in `c`.
+    fn app_addresses(c: &Config) -> Vec<String> {
+        c.record
+            .iter()
+            .filter(|r| r.name.as_str() == "app.lab.test")
+            .map(|r| r.value.to_string())
+            .collect()
+    }
+
+    /// Saves `body` in the node's own store, as a change made through the API on a primary is.
+    fn save(dir: &Path, kind: &str, name: &str, body: &str) {
+        telltale_store::state::State::open(&dir.join("state.db"))
+            .unwrap()
+            .put_managed(kind, name, body, None, None, 1, "admin")
+            .unwrap();
+    }
+
+    /// A first primary at `dir` and its own files (written too, for the real `apply` to read).
+    fn first_primary(dir: &Path) -> (Config, Vec<PathBuf>) {
+        node::Identity::init(
+            dir,
+            "home",
+            vec!["https://node.example.test:8443".into()],
+            "home",
+        )
+        .unwrap();
+        // `publish_as_primary` publishes in epoch 2.
+        set_role(dir, Role::Primary, 2);
+        let text = format!("[node]\ndata_dir = '{}'\n", dir.display());
+        let path = dir.join("telltale.toml");
+        std::fs::write(&path, &text).unwrap();
+        (own_config(dir, ""), vec![path])
+    }
+
+    /// Another node took over in `epoch` and published `shared`'s shared sections: the node at
+    /// `dir` steps down and takes that version with the real [`apply`].
+    async fn follow_a_newer_primary(
+        dir: &Path,
+        files: &[PathBuf],
+        shared: &Config,
+        (epoch, seq): (u64, u64),
+    ) {
+        set_role(dir, Role::Replica, epoch);
+        let bytes = serde_json::to_vec(&shared_part(shared)).unwrap();
+        let blob = blob_ref("config.json", &bytes);
+        let store = BlobStore::open(dir).unwrap();
+        store.put(&blob, &bytes).unwrap();
+        let m = ClusterManifest {
+            cluster_id: cluster_id(dir),
+            epoch,
+            seq,
+            primary: "the-other-primary".into(),
+            config: blob,
+            authority: "api".into(),
+            schema: telltale_cluster::sync::SCHEMA,
+            ..ClusterManifest::default()
+        };
+        let src = crate::http::tests::sources_in(dir);
+        let cluster = Cluster::new(node::Identity::load(dir).unwrap().unwrap(), "0.1.0");
+        let publisher = Publisher::new(Arc::clone(&src.pipeline));
+        let (reload, mut reloads) = mpsc::channel::<oneshot::Sender<bool>>(1);
+        tokio::spawn(async move {
+            while let Some(done) = reloads.recv().await {
+                let _ = done.send(true);
+            }
+        });
+        apply(m, &cluster, &store, files, &reload, &publisher, false, &src)
+            .await
+            .unwrap();
+    }
+
+    // REQ: CLU-005, CLU-003 (ADR-051; GitHub issue #271) — a node that is primary again builds on
+    // the version it last applied: a local name deleted on the other primary stays deleted.
+    #[tokio::test]
+    async fn clu_005_a_node_primary_again_does_not_bring_back_a_deleted_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, files) = first_primary(dir.path());
+        // First term: the name is added through the API and published.
+        save(
+            dir.path(),
+            crate::managed::RECORD,
+            "app.lab.test",
+            r#"[{"type":"A","value":"10.0.0.1"}]"#,
+        );
+        let sent = publish_as_primary(dir.path(), &own).await;
+        assert_eq!(sent["record"][0]["value"], "10.0.0.1", "{sent}");
+        // Another node takes over and the name is deleted there.
+        follow_a_newer_primary(dir.path(), &files, &own_config(dir.path(), ""), (3, 50)).await;
+        assert!(app_addresses(&effective(&own)).is_empty(), "as a replica");
+        // This node is primary again.
+        set_role(dir.path(), Role::Primary, 4);
+        let (run, sent) = run_and_publish(dir.path(), &own).await;
+        assert_eq!(app_addresses(&run), Vec::<String>::new(), "what it answers");
+        assert!(sent.get("record").is_none(), "what it publishes: {sent}");
+    }
+
+    // REQ: CLU-005, CLU-003 (ADR-051; GitHub issue #271) — the same for changes: a value and a
+    // section changed on the other primary are not put back to what this node had stored.
+    #[tokio::test]
+    async fn clu_005_a_node_primary_again_does_not_undo_newer_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, files) = first_primary(dir.path());
+        save(
+            dir.path(),
+            crate::managed::RECORD,
+            "app.lab.test",
+            r#"[{"type":"A","value":"10.0.0.1"}]"#,
+        );
+        let limit = telltale_config::RateLimitConfig {
+            queries: 50,
+            ..telltale_config::RateLimitConfig::default()
+        };
+        save(
+            dir.path(),
+            crate::managed::RATELIMIT,
+            "default",
+            &serde_json::to_string(&limit).unwrap(),
+        );
+        publish_as_primary(dir.path(), &own).await;
+        let newer = own_config(
+            dir.path(),
+            "[[record]]\nname = \"app.lab.test\"\ntype = \"A\"\nvalue = \"10.0.0.2\"\n[ratelimit]\nqueries = 5000\n",
+        );
+        follow_a_newer_primary(dir.path(), &files, &newer, (3, 50)).await;
+        set_role(dir.path(), Role::Primary, 4);
+        let (run, _) = run_and_publish(dir.path(), &own).await;
+        assert_eq!(app_addresses(&run), ["10.0.0.2"], "the newer address");
+        assert_eq!(run.ratelimit.queries, 5000, "the newer section");
+    }
+
+    // REQ: CLU-013, CLU-005 (ADR-116; GitHub issue #271) — a pin this node held as primary and
+    // that was removed on a later primary does not come back with it.
+    #[tokio::test]
+    async fn clu_013_a_removed_pin_does_not_come_back_with_a_former_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, files) = first_primary(dir.path());
+        publish_as_primary(dir.path(), &own).await;
+        // This node was pinned while primary: what `rollout.json` and `pinned.json` then hold.
+        let cdir = node::dir_of(dir.path());
+        write_applied_at(
+            dir.path(),
+            &cluster_id(dir.path()),
+            &Config::default(),
+            (2, 1),
+        );
+        let held = last_applied(&own).unwrap();
+        std::fs::write(
+            cdir.join(rollout::PINNED),
+            serde_json::to_vec(&held).unwrap(),
+        )
+        .unwrap();
+        let mut state = rollout::State::load(&cdir);
+        state.pinned = Some(
+            serde_json::from_value(serde_json::json!({
+                "to": [2, 1], "since_ms": 1, "by": "admin", "reason": "test"
+            }))
+            .unwrap(),
+        );
+        state.save(&cdir).unwrap();
+        // The next primary's versions carry no pin.
+        follow_a_newer_primary(dir.path(), &files, &own_config(dir.path(), ""), (3, 50)).await;
+        set_role(dir.path(), Role::Primary, 4);
+        let src = Arc::new(crate::http::tests::sources_in(dir.path()));
+        let p = publisher(dir.path(), &src);
+        assert_eq!(
+            p.ro.pinned, None,
+            "still pinned to a version of its first term"
+        );
+    }
 }
