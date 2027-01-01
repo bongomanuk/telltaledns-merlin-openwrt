@@ -36,16 +36,8 @@ pub(super) struct Followed<'m> {
 pub(super) fn shared_of(file: &Config, m: &ClusterManifest) -> Result<Config, String> {
     let store = BlobStore::open(std::path::Path::new(file.node.data_dir.as_str()))
         .map_err(|e| e.to_string())?;
-    let mut shared: serde_json::Value = serde_json::from_slice(&store.read(&m.config)?)
+    let shared: serde_json::Value = serde_json::from_slice(&store.read(&m.config)?)
         .map_err(|e| format!("shared configuration: {e}"))?;
-    // Of `[telemetry.anomaly]` only these two are shared (ADR-305); a newer primary's other keys
-    // are ignored, as when the version is applied.
-    if let Some(anomaly) = shared
-        .pointer_mut("/telemetry/anomaly")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        anomaly.retain(|k, _| k == "disabled_kinds" || k == "volume_floor");
-    }
     telltale_config::shared::alone(shared).map_err(|e| format!("shared configuration: {e}"))
 }
 

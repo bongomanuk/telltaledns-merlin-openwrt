@@ -4183,6 +4183,33 @@ async fn futures_join_all<F: std::future::Future>(
 
 /// How long a failed fetch or apply waits before trying the same manifest again.
 const SYNC_RETRY: Duration = Duration::from_secs(2);
+/// The longest wait between tries of a version that is in use already.
+const UNFINISHED_RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// REQ: CLU-003 (ADR-338) — how an error from [`follow`]'s `apply` starts when the version is in
+/// use and only something left to do after that failed. It still isn't counted as applied, but
+/// trying it again reloads the configuration, so the tries back off.
+pub const IN_USE_BUT: &str = "the new version is in use, but ";
+
+/// A version that is in use and unfinished: its epoch and sequence, and the last wait.
+type Unfinished = Option<(u64, u64, Duration)>;
+
+/// The wait before the next try of `version` after `error`, and whether this is the first failure
+/// to report: a version in use and unfinished doubles its wait, anything else keeps [`SYNC_RETRY`].
+fn retry_wait(last: &mut Unfinished, version: (u64, u64), error: &str) -> (Duration, bool) {
+    if !error.starts_with(IN_USE_BUT) {
+        *last = None;
+        return (SYNC_RETRY, true);
+    }
+    let (wait, first) = match *last {
+        Some((epoch, seq, wait)) if (epoch, seq) == version => {
+            ((wait * 2).min(UNFINISHED_RETRY_MAX), false)
+        }
+        _ => (SYNC_RETRY, true),
+    };
+    *last = Some((version.0, version.1, wait));
+    (wait, first)
+}
 
 /// REQ: CLU-001, CLU-005 (T5.4c) — checks a manifest's signature against the CAs this node
 /// trusts now (`ca.crt` on disk, which a CA rotation changes while the node runs), not the ones
@@ -4283,6 +4310,7 @@ pub async fn follow<F, Fut>(
     // A manifest that arrived before this follower started counts too: without this, a
     // replica whose stream came up first waited for the primary's next change (CLU-003).
     incoming.mark_changed();
+    let mut unfinished: Unfinished = None;
     loop {
         tokio::select! {
             _ = stop.changed() => return,
@@ -4362,19 +4390,34 @@ pub async fn follow<F, Fut>(
                     store.retain(&m.blobs());
                 }
                 Err(e) => {
-                    warn!(
-                        seq = m.seq,
-                        "cluster configuration not applied (will retry): {e}"
-                    );
-                    cluster.event(
-                        "sync_failed",
-                        &cluster.identity.meta.node_id,
-                        format!("version {}: {e}", m.seq),
-                    );
+                    let (wait, first) = retry_wait(&mut unfinished, (m.epoch, m.seq), &e);
+                    let in_use = e.starts_with(IN_USE_BUT);
+                    if in_use {
+                        warn!(
+                            seq = m.seq,
+                            "cluster: version {}: {e}; trying again in {} s",
+                            m.seq,
+                            wait.as_secs()
+                        );
+                    } else {
+                        warn!(
+                            seq = m.seq,
+                            "cluster configuration not applied (will retry): {e}"
+                        );
+                    }
+                    if first {
+                        cluster.event(
+                            "sync_failed",
+                            &cluster.identity.meta.node_id,
+                            format!("version {}: {e}", m.seq),
+                        );
+                    }
                     cluster.set_sync_status(|s| s.error = Some(e));
                     tokio::select! {
                         _ = stop.changed() => return,
-                        () = tokio::time::sleep(SYNC_RETRY) => {}
+                        () = tokio::time::sleep(wait) => {}
+                        // A newer version doesn't wait for the longer tries.
+                        r = incoming.changed(), if in_use => if r.is_err() { return },
                     }
                     // Retry the newest manifest (this one, unless a newer one arrived).
                     incoming.mark_changed();
@@ -4398,3 +4441,34 @@ mod trust_tests;
 #[cfg(test)]
 #[path = "net_join_tests.rs"]
 mod join_tests;
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    // REQ: CLU-003 (ADR-338) — only a version that is in use and unfinished backs off, each
+    // version from the start, and it is reported once.
+    #[test]
+    fn clu_003_a_version_in_use_and_unfinished_backs_off() {
+        let mut last = None;
+        let e = format!("{IN_USE_BUT}something failed");
+        let secs = |w: (Duration, bool)| (w.0.as_secs(), w.1);
+        assert_eq!(secs(retry_wait(&mut last, (3, 5), &e)), (2, true));
+        assert_eq!(secs(retry_wait(&mut last, (3, 5), &e)), (4, false));
+        assert_eq!(secs(retry_wait(&mut last, (3, 5), &e)), (8, false));
+        for _ in 0..10 {
+            retry_wait(&mut last, (3, 5), &e);
+        }
+        assert_eq!(secs(retry_wait(&mut last, (3, 5), &e)), (300, false));
+        assert_eq!(secs(retry_wait(&mut last, (3, 6), &e)), (2, true));
+        assert_eq!(
+            secs(retry_wait(&mut last, (3, 6), "fetching: x")),
+            (2, true)
+        );
+        assert_eq!(
+            secs(retry_wait(&mut last, (3, 6), "fetching: x")),
+            (2, true)
+        );
+        assert_eq!(secs(retry_wait(&mut last, (3, 6), &e)), (2, true));
+    }
+}
