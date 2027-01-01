@@ -120,6 +120,28 @@ fn clu_008_upgrade_plan_calls_nodes_by_label() {
     }
 }
 
+/// REQ: OPS-014, CLU-014 (ADR-340) — a `--node` text that is a node's site and another's name
+/// means the site, as in `[drill] nodes`.
+#[test]
+fn clu_008_upgrade_node_takes_a_site_over_another_nodes_name() {
+    let mut main = node("a1a1a1a1", "home", "replica", "0.7.0", true, None);
+    main["name"] = json!("main");
+    main["label"] = json!("main");
+    let mut other = node("b2b2b2b2", "attic", "replica", "0.7.0", true, None);
+    other["name"] = json!("home");
+    other["label"] = json!("home (b2b2b2b2)");
+    let view = json!({"enabled": true, "nodes": [main, other]});
+    let ids = |only: &str| -> Vec<String> {
+        upgrade_plan(&view, "0.8.0", &[only.to_owned()])
+            .steps
+            .into_iter()
+            .map(|s| s.id)
+            .collect()
+    };
+    assert_eq!(ids("home"), ["a1a1a1a1"]);
+    assert_eq!(ids("home (b2b2b2b2)"), ["b2b2b2b2"]);
+}
+
 /// REQ: OPS-014, CLU-010 — native replicas first (by site), the primary last; pods,
 /// nodes already on the version, newer ones, and local builds are left alone; nodes that are
 /// down are listed apart; `--node` keeps the ones named.

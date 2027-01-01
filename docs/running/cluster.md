@@ -788,7 +788,8 @@ Kubernetes pod name, else the `[node] name` set on it, else its site, else its n
 `[node] name` (or `TELLTALE_NODE_NAME`) on a node to name it; it takes effect within seconds of a
 reload, without a restart. The host name isn't used here. When two nodes would be called the same
 (two nodes at the site `default`, say), each carries the first 8 characters of its ID, as in
-`default (1a2b3c4d)`. Wherever a request names a node you can give its ID, label, `[node] name`,
+`default (1a2b3c4d)`. So does a node whose name is another node's pod, `[node] name`, or site, so
+that a label always means one node. Wherever a request names a node you can give its ID, label, `[node] name`,
 pod, or site; a name or site that more than one node has is refused with the labels to choose from,
 and never taken to mean the node you're asking. The primary records each node's name, so a node
 that is down keeps it. A node on an earlier version shows the old names (pod, else site, else ID)

@@ -138,4 +138,33 @@ mod tests {
         assert_eq!(find("nowhere"), Ok(None));
         assert_eq!(find(""), Ok(None));
     }
+
+    // REQ: CLU-002 (ADR-340) — a text that is one node's name and another's site, or one node's
+    // site and another's name, is refused; each is still asked for by its label.
+    #[test]
+    fn clu_002_a_name_that_is_another_nodes_site_is_refused() {
+        let known = [
+            node("aaaaaaaa00", "main", "home"),
+            node("bbbbbbbb00", "home", "attic"),
+            node("cccccccc00", "", "shed"),
+            node("dddddddd00", "kitchen", "shed"),
+        ];
+        let find = |t: &str| find(&known, &[], t);
+        assert_eq!(
+            find("home"),
+            Err(vec!["main".to_owned(), "home (bbbbbbbb)".to_owned()])
+        );
+        assert_eq!(
+            find("shed"),
+            Err(vec!["shed (cccccccc)".to_owned(), "kitchen".to_owned()])
+        );
+        for (text, id) in [
+            ("main", "aaaaaaaa00"),
+            ("home (bbbbbbbb)", "bbbbbbbb00"),
+            ("shed (cccccccc)", "cccccccc00"),
+            ("kitchen", "dddddddd00"),
+        ] {
+            assert_eq!(find(text), Ok(Some(id.to_owned())), "{text}");
+        }
+    }
 }

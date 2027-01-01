@@ -5,11 +5,16 @@
 //! scanners catch the shapes: addresses, MACs, e-mail, URLs (credentials and queries), host names,
 //! home paths, PEM blocks, and long token-looking runs. It is best effort, and the package says so.
 //!
+//! An address, a URL or another shape is redacted as a whole. The parts of it that stay readable
+//! are searched for names.
+//!
 //! What a pass produces is never scanned again (a pseudonym `10.4.7.9` is not an address to move).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::ops::Range;
 
+use regex_automata::Input;
 use regex_automata::meta::Regex;
 
 use crate::Level;
@@ -37,6 +42,11 @@ impl Counts {
     }
 }
 
+/// REQ: OPS-011 (ADR-341) — the most account and token names searched for everywhere. The search
+/// grows slow, and then can't be built, with very many names; those past this are still hidden
+/// where a log line or an event says one.
+pub const MAX_ACCOUNT_NAMES: usize = 1_000;
+
 /// The values to replace exactly.
 #[derive(Debug, Default, Clone)]
 pub struct Known {
@@ -44,6 +54,13 @@ pub struct Known {
     secrets: Vec<String>,
     /// REQ: OPS-011 (ADR-341) — the lists configured now: their names are shown.
     lists: BTreeSet<String>,
+    /// Every configured name a package shows (lists, upstreams and the like), lowercase.
+    shown: HashSet<String>,
+    /// Account and token names taken, and those past [`MAX_ACCOUNT_NAMES`], lowercase.
+    accounts: HashSet<String>,
+    left_out: HashSet<String>,
+    /// A node's short ID (lowercase) to its whole ID, so both get one pseudonym.
+    short_ids: HashMap<String, String>,
 }
 
 /// Names too common to hide (they'd turn ordinary words into pseudonyms).
@@ -68,6 +85,20 @@ pub(crate) fn generic(name: &str) -> bool {
         .contains(&name.to_ascii_lowercase().as_str())
 }
 
+/// How many characters of a node ID a node's label carries (ADR-340).
+const SHORT_ID: usize = 8;
+
+fn hex_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// REQ: OPS-011 (ADR-340, ADR-341) — a node label that carries an ID (`attic (1a2b3c4d)`), as the
+/// name and the ID.
+pub(crate) fn split_label(label: &str) -> Option<(&str, &str)> {
+    let (base, id) = label.strip_suffix(')')?.rsplit_once(" (")?;
+    ((id.len() == SHORT_ID || id.len() == 16) && hex_digits(id)).then_some((base, id))
+}
+
 impl Known {
     #[must_use]
     pub fn new() -> Self {
@@ -77,14 +108,47 @@ impl Known {
     /// A name the package must not show as it is.
     pub fn add(&mut self, cat: Category, value: &str) {
         let v = value.trim();
-        if !generic(v) {
-            self.names.push((v.to_owned(), cat));
+        if generic(v) {
+            return;
         }
+        if matches!(cat, Category::Account | Category::Token) {
+            let lower = v.to_lowercase();
+            if !self.accounts.contains(&lower) {
+                if self.accounts.len() >= MAX_ACCOUNT_NAMES {
+                    self.left_out.insert(lower);
+                    return;
+                }
+                self.accounts.insert(lower);
+            }
+        }
+        if cat == Category::Id && v.len() == 16 && hex_digits(v) {
+            let short = &v[..SHORT_ID];
+            self.short_ids.insert(short.to_lowercase(), v.to_owned());
+            self.names.push((short.to_owned(), cat));
+        }
+        self.names.push((v.to_owned(), cat));
+    }
+
+    /// REQ: OPS-011 (ADR-340, ADR-341) — a node's label: its name, and the ID it may carry.
+    pub fn add_label(&mut self, label: &str) {
+        match split_label(label.trim()) {
+            Some((base, id)) => {
+                self.add(Category::Node, base);
+                self.add(Category::Id, id);
+            }
+            None => self.add(Category::Node, label),
+        }
+    }
+
+    /// A configured name the package shows (an upstream, a group of upstreams, a sink).
+    pub fn shown(&mut self, name: &str) {
+        self.shown.insert(name.to_lowercase());
     }
 
     /// REQ: OPS-011 (ADR-341) — a list that is configured now. A package shows those names (it
     /// says which lists there are); any other list's name in a log line becomes `list-N`.
     pub fn current_list(&mut self, name: &str) {
+        self.shown(name);
         self.lists.insert(name.to_owned());
     }
 
@@ -101,16 +165,25 @@ impl Known {
     }
 }
 
-#[derive(Debug, Clone)]
-enum Target {
-    Name(Category),
-    Secret,
-}
-
+/// The names one search is made of.
 #[derive(Debug)]
 struct Matcher {
     re: Regex,
-    targets: Vec<Target>,
+    targets: Vec<Category>,
+}
+
+/// A stretch the first pass replaces.
+struct Cut {
+    at: Range<usize>,
+    /// A name: its kind and the whole name found (`at` may be a part of it). `None`: a secret.
+    name: Option<(Category, Range<usize>)>,
+}
+
+/// A shape in the text, which the second pass gets whole.
+struct Shape {
+    at: Range<usize>,
+    /// A known name is inside it: its readable parts are searched for names.
+    named: bool,
 }
 
 /// The redactor and the pseudonyms it uses, for one package.
@@ -118,14 +191,17 @@ struct Matcher {
 pub struct Redactor {
     level: Level,
     pseudo: Pseudonyms,
+    secrets: Option<Regex>,
     matcher: Option<Matcher>,
     counts: Counts,
     lists: BTreeSet<String>,
-}
-
-enum Seg<'a> {
-    Plain(&'a str),
-    Done(String),
+    shown: HashSet<String>,
+    /// The names searched for, lowercase.
+    names: HashSet<String>,
+    short_ids: HashMap<String, String>,
+    left_out: usize,
+    /// The shape being redacted holds a known name.
+    named: bool,
 }
 
 /// `s` as a pattern that matches it literally.
@@ -151,6 +227,46 @@ fn whole(text: &str, start: usize, end: usize) -> bool {
     let before = text[..start].chars().next_back().is_some_and(word);
     let after = text[end..].chars().next().is_some_and(word);
     !(first && before || last && after)
+}
+
+/// Where `re` finds its patterns, as (start, end, which). With `words`, only whole words count,
+/// and a search goes on inside a match that wasn't one.
+fn find_all(re: &Regex, text: &str, words: bool) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < text.len() {
+        let Some(m) = re.search(&Input::new(text).span(at..text.len())) else {
+            break;
+        };
+        if m.end() > m.start() && (!words || whole(text, m.start(), m.end())) {
+            out.push((m.start(), m.end(), m.pattern().as_usize()));
+            at = m.end();
+        } else {
+            at = m.start() + text[m.start()..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    out
+}
+
+/// One search for any of `values`, whatever their case.
+fn search_for<'a>(values: impl Iterator<Item = &'a str>) -> Result<Regex, String> {
+    let patterns: Vec<String> = values.map(|v| format!("(?i:{})", escape(v))).collect();
+    Regex::builder()
+        .build_many(&patterns)
+        .map_err(|e| e.to_string())
+}
+
+fn contains(a: &Range<usize>, b: &Range<usize>) -> bool {
+    a.start <= b.start && b.end <= a.end
+}
+
+/// Whether `hit` is a host name or an IPv4 address, and `shape` adds only a port to it.
+fn all_but_port(text: &str, hit: &Range<usize>, shape: &Range<usize>) -> bool {
+    let host = &text[hit.clone()];
+    (host_like(host).is_some() || host.parse::<Ipv4Addr>().is_ok())
+        && text[hit.end..shape.end]
+            .strip_prefix(':')
+            .is_some_and(|p| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn is_delim(c: char) -> bool {
@@ -258,7 +374,10 @@ fn credential_key(key: &str) -> bool {
 
 /// `scheme://...` at the start of `s`: how many bytes the URL takes.
 fn url_extent(s: &str) -> Option<usize> {
-    let scheme = s.find("://")?;
+    // A scheme is at most 16 bytes: look no further, so reading a text stays linear.
+    let scheme = s.as_bytes()[..s.len().min(19)]
+        .windows(3)
+        .position(|w| w == b"://")?;
     let head = &s[..scheme];
     let ok = (1..=16).contains(&head.len())
         && head.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -283,15 +402,243 @@ fn split_tail(tok: &str) -> (&str, &str) {
     (&tok[..end], &tok[end..])
 }
 
+/// The separators inside a token: a token-looking run ends at one.
+fn run_sep(c: char) -> bool {
+    matches!(c, '/' | '.' | ':' | '&' | '?' | '=' | '@' | '#')
+}
+
+/// An address with its port or prefix, as a token holds it.
+enum IpShape<'a> {
+    Bracketed(Ipv6Addr, &'a str),
+    Bare(IpAddr, Option<u8>, &'a str),
+}
+
+fn ip_shape(core: &str) -> Option<IpShape<'_>> {
+    if let Some(inner) = core.strip_prefix('[') {
+        let (addr, tail) = inner.split_once(']')?;
+        let ip: Ipv6Addr = addr.split('%').next()?.parse().ok()?;
+        return Some(IpShape::Bracketed(ip, tail));
+    }
+    let (head, prefix) = match core.split_once('/') {
+        Some((h, p)) if p.parse::<u8>().is_ok() => (h, Some(p.parse::<u8>().ok()?)),
+        Some(_) => return None,
+        None => (core, None),
+    };
+    let (addr, port) = match head.rsplit_once(':') {
+        Some((a, p))
+            if a.contains('.') && p.bytes().all(|b| b.is_ascii_digit()) && !p.is_empty() =>
+        {
+            (a, &head[a.len()..])
+        }
+        _ => (head, ""),
+    };
+    let ip: IpAddr = if let Ok(v4) = addr.parse::<Ipv4Addr>() {
+        IpAddr::V4(v4)
+    } else {
+        let bare = addr.split('%').next()?;
+        if !(bare.contains("::") || bare.matches(':').count() == 7) {
+            return None;
+        }
+        IpAddr::V6(bare.parse().ok()?)
+    };
+    Some(IpShape::Bare(ip, prefix, port))
+}
+
+/// `aa:bb:cc:dd:ee:ff` (or with `-`), and its separator.
+fn mac_shape(core: &str) -> Option<([u8; 6], u8)> {
+    let b = core.as_bytes();
+    if b.len() != 17 {
+        return None;
+    }
+    let sep = b[2];
+    if sep != b':' && sep != b'-' {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    for (i, slot) in mac.iter_mut().enumerate() {
+        if i > 0 && b[i * 3 - 1] != sep {
+            return None;
+        }
+        *slot = u8::from_str_radix(core.get(i * 3..i * 3 + 2)?, 16).ok()?;
+    }
+    Some((mac, sep))
+}
+
+fn email_shape(core: &str) -> bool {
+    core.rsplit_once('@').is_some_and(|(local, domain)| {
+        !local.is_empty()
+            && local
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-'))
+            && host_like(domain).is_some()
+    })
+}
+
+/// `/home/<user>/...` as (user, what follows).
+fn home_shape(core: &str) -> Option<(&str, &str)> {
+    let rest = core
+        .strip_prefix("/home/")
+        .or_else(|| core.strip_prefix("/Users/"))?;
+    let (user, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    (!user.is_empty()).then_some((user, tail))
+}
+
+/// Whether the second pass may change `core`: it is then never cut by the first.
+pub(crate) fn shaped(core: &str) -> bool {
+    url_extent(core) == Some(core.len())
+        || email_shape(core)
+        || mac_shape(core).is_some()
+        || ip_shape(core).is_some()
+        || home_shape(core).is_some()
+        || host_like(core).is_some()
+        || core.split(run_sep).any(|r| id_like(r) || token_like(r))
+}
+
+/// How many bytes the token at the start of `rest` takes (0: `rest` starts with a delimiter).
+fn token_extent(rest: &str) -> usize {
+    match rest.chars().next() {
+        Some(c) if !is_delim(c) => url_extent(rest)
+            .unwrap_or_else(|| rest.find(is_delim).unwrap_or(rest.len()))
+            .max(c.len_utf8()),
+        _ => 0,
+    }
+}
+
+/// How many bytes the PEM block at the start of `block` takes (all of a cut one).
+fn pem_extent(block: &str) -> usize {
+    block
+        .find("-----END ")
+        .and_then(|j| block[j + 9..].find("-----").map(|k| j + 9 + k + 5))
+        .unwrap_or(block.len())
+}
+
+/// The shapes among the tokens of `text[within]`.
+fn token_shapes(text: &str, within: Range<usize>, out: &mut Vec<Shape>) {
+    let mut at = within.start;
+    while at < within.end {
+        let rest = &text[at..within.end];
+        let len = token_extent(rest);
+        if len == 0 {
+            at += rest.chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        let (core, _) = split_tail(&rest[..len]);
+        if shaped(core) {
+            out.push(Shape {
+                at: at..at + core.len(),
+                named: false,
+            });
+        }
+        at += len;
+    }
+}
+
+/// Every shape in `text`, in order.
+fn shapes_in(text: &str) -> Vec<Shape> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(i) = text[at..].find("-----BEGIN ") {
+        let start = at + i;
+        token_shapes(text, at..start, &mut out);
+        at = start + pem_extent(&text[start..]);
+        out.push(Shape {
+            at: start..at,
+            named: false,
+        });
+    }
+    token_shapes(text, at..text.len(), &mut out);
+    out
+}
+
+/// The shapes (in order, none overlapping) that `at` overlaps, by index.
+fn reaching(shapes: &[Shape], at: &Range<usize>) -> Range<usize> {
+    let from = shapes.partition_point(|x| x.at.end <= at.start);
+    let to = shapes.partition_point(|x| x.at.start < at.end);
+    from..to.max(from)
+}
+
+/// What the secrets take: each with the whole of any shape it is in.
+fn secret_ranges(secrets: Vec<Range<usize>>, shapes: &[Shape]) -> Vec<Range<usize>> {
+    let mut hidden: Vec<Range<usize>> = Vec::new();
+    for mut s in secrets {
+        for x in &shapes[reaching(shapes, &s)] {
+            s = s.start.min(x.at.start)..s.end.max(x.at.end);
+        }
+        match hidden.last_mut() {
+            Some(last) if s.start < last.end => last.end = last.end.max(s.end),
+            _ => hidden.push(s),
+        }
+    }
+    hidden
+}
+
+/// The parts of the name at `hit` to replace: all of it, unless it reaches into a shape or a
+/// secret that it doesn't hold all of. Those are left to their own pass, and the shapes are
+/// marked as holding a name. `hidden` starts at the first secret that ends after `hit` begins.
+fn outside(
+    text: &str,
+    hit: &Range<usize>,
+    hidden: &[Range<usize>],
+    shapes: &mut [Shape],
+    gone: &[bool],
+) -> Vec<Range<usize>> {
+    let mut blocked: Vec<Range<usize>> = Vec::new();
+    for i in reaching(shapes, hit) {
+        let x = &mut shapes[i];
+        // `nas.lan:53`: a name that is all of it but the port takes the host.
+        let all = contains(hit, &x.at)
+            || x.at.start == hit.start && x.at.end > hit.end && all_but_port(text, hit, &x.at);
+        if !gone[i] && !all {
+            x.named = true;
+            blocked.push(x.at.clone());
+        }
+    }
+    blocked.extend(
+        hidden
+            .iter()
+            .take_while(|x| x.start < hit.end)
+            .filter(|x| !contains(hit, x))
+            .cloned(),
+    );
+    if blocked.is_empty() {
+        return vec![hit.clone()];
+    }
+    blocked.sort_by_key(|r| r.start);
+    let mut gaps = Vec::new();
+    let mut from = hit.start;
+    for b in blocked {
+        gaps.push(from..b.start.max(from));
+        from = from.max(b.end);
+    }
+    gaps.push(from.min(hit.end)..hit.end);
+    // A part of a name goes without its edges, and only if it says something.
+    gaps.into_iter()
+        .filter_map(|gap| {
+            let part = text.get(gap.clone())?;
+            let trimmed = part.trim();
+            trimmed.chars().any(char::is_alphanumeric).then(|| {
+                let start = gap.start + (part.len() - part.trim_start().len());
+                start..start + trimmed.len()
+            })
+        })
+        .collect()
+}
+
 impl Redactor {
     #[must_use]
     pub fn new(level: Level, pseudo: Pseudonyms) -> Self {
         Self {
             level,
             pseudo,
+            secrets: None,
             matcher: None,
             counts: Counts::default(),
             lists: BTreeSet::new(),
+            shown: HashSet::new(),
+            names: HashSet::new(),
+            short_ids: HashMap::new(),
+            left_out: 0,
+            named: false,
         }
     }
 
@@ -311,46 +658,74 @@ impl Redactor {
         self.pseudo.map()
     }
 
-    /// Sets the values the first pass replaces. Fails (with a reason) only if there are too many
-    /// for one search.
+    /// Sets the values the first pass replaces. Fails (with a reason) only if the secrets can't
+    /// be searched for. If there are too many names for one search, some are left out, account and
+    /// token names first ([`Self::left_out`] says how many).
     pub fn set_known(&mut self, known: &Known) -> Result<(), String> {
         self.lists.clone_from(&known.lists);
-        let mut rows: Vec<(String, Target)> = known
-            .secrets
-            .iter()
-            .map(|s| (s.clone(), Target::Secret))
-            .collect();
-        if self.level != Level::Off {
-            rows.extend(
-                known
-                    .names
-                    .iter()
-                    .map(|(n, c)| (n.clone(), Target::Name(*c))),
-            );
-        }
+        self.shown.clone_from(&known.shown);
+        self.short_ids.clone_from(&known.short_ids);
+        let longest_first = |a: &str, b: &str| b.len().cmp(&a.len()).then_with(|| a.cmp(b));
+        let mut secrets: Vec<&str> = known.secrets.iter().map(String::as_str).collect();
         // Longest first: at one position the first pattern that matches wins.
-        rows.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
-        rows.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
-        if rows.is_empty() {
-            self.matcher = None;
-            return Ok(());
+        secrets.sort_by(|a, b| longest_first(a, b));
+        secrets.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        self.secrets = if secrets.is_empty() {
+            None
+        } else {
+            Some(
+                search_for(secrets.into_iter())
+                    .map_err(|e| format!("too many secrets to search for: {e}"))?,
+            )
+        };
+        let mut rows: Vec<(&str, Category)> = Vec::new();
+        if self.level != Level::Off {
+            rows.extend(known.names.iter().map(|(n, c)| (n.as_str(), *c)));
         }
-        let patterns: Vec<String> = rows
-            .iter()
-            .map(|(v, _)| format!("(?i:{})", escape(v)))
-            .collect();
-        let re = Regex::builder()
-            .build_many(&patterns)
-            .map_err(|e| format!("too many names to search for: {e}"))?;
-        self.matcher = Some(Matcher {
-            re,
-            targets: rows.into_iter().map(|(_, t)| t).collect(),
-        });
+        rows.sort_by(|a, b| longest_first(a.0, b.0));
+        rows.dedup_by(|a, b| a.0.eq_ignore_ascii_case(b.0));
+        self.left_out = known.left_out.len();
+        self.matcher = None;
+        while !rows.is_empty() {
+            match search_for(rows.iter().map(|(n, _)| *n)) {
+                Ok(re) => {
+                    self.matcher = Some(Matcher {
+                        re,
+                        targets: rows.iter().map(|(_, c)| *c).collect(),
+                    });
+                    break;
+                }
+                Err(_) => {
+                    let before = rows.len();
+                    rows.retain(|(_, c)| !matches!(c, Category::Account | Category::Token));
+                    if rows.len() == before {
+                        rows.truncate(before / 2);
+                    }
+                    self.left_out += before - rows.len();
+                }
+            }
+        }
+        self.names = rows.iter().map(|(n, _)| n.to_lowercase()).collect();
         Ok(())
+    }
+
+    /// How many names aren't searched for everywhere, because there are too many.
+    #[must_use]
+    pub fn left_out(&self) -> usize {
+        self.left_out
     }
 
     pub(crate) fn is_current_list(&self, name: &str) -> bool {
         self.lists.contains(name)
+    }
+
+    pub(crate) fn is_shown(&self, name: &str) -> bool {
+        self.shown.contains(&name.to_lowercase())
+    }
+
+    /// Whether the first pass searches for `name` everywhere.
+    pub(crate) fn is_known(&self, name: &str) -> bool {
+        self.names.contains(&name.to_lowercase())
     }
 
     /// A counted pseudonym for a name in `cat` (`Off` keeps the name).
@@ -359,65 +734,154 @@ impl Redactor {
             return value.to_owned();
         }
         self.counts.bump(cat.label());
-        self.pseudo.name(cat, value)
+        self.pseudonym(cat, value)
+    }
+
+    fn pseudonym(&mut self, cat: Category, value: &str) -> String {
+        match self.short_ids.get(&value.to_lowercase()) {
+            Some(whole) if cat == Category::Id => self.pseudo.name(cat, whole),
+            _ => self.pseudo.name(cat, value),
+        }
     }
 
     /// `text` redacted at this package's level.
     pub fn text(&mut self, text: &str) -> String {
         let mut out = String::with_capacity(text.len());
-        for seg in self.known_pass(text) {
-            match seg {
-                Seg::Done(s) => out.push_str(&s),
-                Seg::Plain(p) => self.shapes(p, &mut out),
+        let (cuts, shapes) = self.plan(text);
+        let mut cuts = cuts.into_iter().peekable();
+        let mut shapes = shapes.into_iter().peekable();
+        let mut at = 0;
+        loop {
+            let cut_next = match (cuts.peek(), shapes.peek()) {
+                (Some(c), Some(s)) => c.at.start <= s.at.start,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            if cut_next {
+                let Some(c) = cuts.next() else { break };
+                self.shapes(&text[at..c.at.start], &mut out);
+                match c.name {
+                    Some((cat, found)) => {
+                        let shown = self.name(cat, &text[found]);
+                        out.push_str(&shown);
+                    }
+                    None => {
+                        self.counts.bump("secret");
+                        out.push_str("<secret>");
+                    }
+                }
+                at = c.at.end;
+            } else {
+                let Some(shape) = shapes.next() else { break };
+                self.shapes(&text[at..shape.at.start], &mut out);
+                self.named = shape.named;
+                self.shapes(&text[shape.at.clone()], &mut out);
+                self.named = false;
+                at = shape.at.end;
             }
         }
+        self.shapes(&text[at..], &mut out);
         out
     }
 
-    fn known_pass<'a>(&mut self, text: &'a str) -> Vec<Seg<'a>> {
-        let hits: Vec<(usize, usize, usize)> = match &self.matcher {
-            Some(m) => {
-                m.re.find_iter(text)
-                    .map(|h| (h.start(), h.end(), h.pattern().as_usize()))
+    /// What the first pass replaces, and the shapes it must leave whole: both in order, and
+    /// none overlapping another.
+    fn plan(&self, text: &str) -> (Vec<Cut>, Vec<Shape>) {
+        let secrets: Vec<Range<usize>> = self
+            .secrets
+            .as_ref()
+            .map(|re| find_all(re, text, false))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(s, e, _)| s..e)
+            .collect();
+        let names: Vec<(Range<usize>, Category)> = self
+            .matcher
+            .as_ref()
+            .map(|m| {
+                find_all(&m.re, text, true)
+                    .into_iter()
+                    .filter_map(|(s, e, which)| Some((s..e, *m.targets.get(which)?)))
                     .collect()
-            }
-            None => return vec![Seg::Plain(text)],
+            })
+            .unwrap_or_default();
+        if secrets.is_empty() && names.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut shapes = if self.level == Level::Off {
+            Vec::new()
+        } else {
+            shapes_in(text)
         };
-        let mut segs = Vec::new();
+
+        let hidden = secret_ranges(secrets, &shapes);
+        let mut gone = vec![false; shapes.len()];
+        for s in &hidden {
+            for i in reaching(&shapes, s) {
+                gone[i] = true;
+            }
+        }
+
+        let mut cuts: Vec<Cut> = Vec::new();
+        let mut swallowed = vec![false; hidden.len()];
+        for (hit, cat) in names {
+            let h0 = hidden.partition_point(|x| x.end <= hit.start);
+            if hidden.get(h0).is_some_and(|x| contains(x, &hit)) {
+                continue;
+            }
+            for piece in outside(text, &hit, &hidden[h0..], &mut shapes, &gone) {
+                for i in reaching(&shapes, &piece) {
+                    gone[i] = true;
+                }
+                for (i, x) in hidden.iter().enumerate().skip(h0) {
+                    if x.start >= piece.end {
+                        break;
+                    }
+                    swallowed[i] |= contains(&piece, x);
+                }
+                cuts.push(Cut {
+                    at: piece,
+                    name: Some((cat, hit.clone())),
+                });
+            }
+        }
+        cuts.extend(
+            hidden
+                .into_iter()
+                .zip(swallowed)
+                .filter(|(_, s)| !s)
+                .map(|(at, _)| Cut { at, name: None }),
+        );
+        cuts.sort_by_key(|c| c.at.start);
+        let shapes = shapes
+            .into_iter()
+            .zip(gone)
+            .filter(|(_, g)| !g)
+            .map(|(s, _)| s)
+            .collect();
+        (cuts, shapes)
+    }
+
+    /// `s`, a part of a shape that stays readable, with its known names replaced.
+    fn readable(&mut self, s: &str) -> String {
+        let found: Vec<(usize, usize, Category)> = match &self.matcher {
+            Some(m) if self.named => find_all(&m.re, s, true)
+                .into_iter()
+                .filter_map(|(a, b, which)| Some((a, b, *m.targets.get(which)?)))
+                .collect(),
+            _ => return s.to_owned(),
+        };
+        let mut out = String::with_capacity(s.len());
         let mut at = 0;
-        for (start, end, which) in hits {
-            let Some(target) = self
-                .matcher
-                .as_ref()
-                .and_then(|m| m.targets.get(which))
-                .cloned()
-            else {
-                continue;
-            };
-            // A name matches as a whole word; a secret matches wherever it is.
-            if start < at || (matches!(target, Target::Name(_)) && !whole(text, start, end)) {
-                continue;
-            }
-            if start > at {
-                segs.push(Seg::Plain(&text[at..start]));
-            }
-            let original = &text[start..end];
-            segs.push(Seg::Done(match target {
-                Target::Secret => {
-                    self.counts.bump("secret");
-                    "<secret>".to_owned()
-                }
-                Target::Name(cat) => {
-                    self.counts.bump(cat.label());
-                    self.pseudo.name(cat, original)
-                }
-            }));
+        for (start, end, cat) in found {
+            out.push_str(&s[at..start]);
+            let shown = self.name(cat, &s[start..end]);
+            out.push_str(&shown);
             at = end;
         }
-        if at < text.len() {
-            segs.push(Seg::Plain(&text[at..]));
-        }
-        segs
+        out.push_str(&s[at..]);
+        out
     }
 
     /// The second pass over a stretch the first left alone: PEM blocks, then token by token.
@@ -426,13 +890,9 @@ impl Redactor {
         while let Some(i) = rest.find("-----BEGIN ") {
             self.tokens(&rest[..i], out);
             let block = &rest[i..];
-            let end = block
-                .find("-----END ")
-                .and_then(|j| block[j + 9..].find("-----").map(|k| j + 9 + k + 5))
-                .unwrap_or(block.len());
             out.push_str("<pem-removed>");
             self.counts.bump("pem");
-            rest = &block[end..];
+            rest = &block[pem_extent(block)..];
         }
         self.tokens(rest, out);
     }
@@ -442,14 +902,12 @@ impl Redactor {
         while at < text.len() {
             let rest = &text[at..];
             let Some(c) = rest.chars().next() else { break };
-            if is_delim(c) {
+            let len = token_extent(rest);
+            if len == 0 {
                 out.push(c);
                 at += c.len_utf8();
                 continue;
             }
-            let len = url_extent(rest)
-                .unwrap_or_else(|| rest.find(is_delim).unwrap_or(rest.len()))
-                .max(c.len_utf8());
             self.token(&rest[..len], out);
             at += len;
         }
@@ -468,7 +926,10 @@ impl Redactor {
                 .or_else(|| self.try_host(core))
                 .or_else(|| self.try_token(core))
         };
-        out.push_str(done.as_deref().unwrap_or(core));
+        match done {
+            Some(d) => out.push_str(&d),
+            None => out.push_str(&self.readable(core)),
+        }
         out.push_str(tail);
     }
 
@@ -482,66 +943,28 @@ impl Redactor {
     }
 
     fn try_ip(&mut self, core: &str) -> Option<String> {
-        if let Some(inner) = core.strip_prefix('[') {
-            let (addr, tail) = inner.split_once(']')?;
-            let ip: Ipv6Addr = addr.split('%').next()?.parse().ok()?;
-            let moved = self.addr(IpAddr::V6(ip));
-            return Some(format!("[{moved}]{tail}"));
-        }
-        let (head, prefix) = match core.split_once('/') {
-            Some((h, p)) if p.parse::<u8>().is_ok() => (h, Some(p.parse::<u8>().ok()?)),
-            Some(_) => return None,
-            None => (core, None),
-        };
-        let (addr, port) = match head.rsplit_once(':') {
-            Some((a, p))
-                if a.contains('.') && p.bytes().all(|b| b.is_ascii_digit()) && !p.is_empty() =>
-            {
-                (a, &head[a.len()..])
+        match ip_shape(core)? {
+            IpShape::Bracketed(ip, tail) => {
+                let moved = self.addr(IpAddr::V6(ip));
+                let tail = self.readable(tail);
+                Some(format!("[{moved}]{tail}"))
             }
-            _ => (head, ""),
-        };
-        let ip: IpAddr = if let Ok(v4) = addr.parse::<Ipv4Addr>() {
-            IpAddr::V4(v4)
-        } else {
-            let bare = addr.split('%').next()?;
-            if !(bare.contains("::") || bare.matches(':').count() == 7) {
-                return None;
-            }
-            IpAddr::V6(bare.parse().ok()?)
-        };
-        let moved = match prefix {
-            Some(p) => {
+            IpShape::Bare(ip, Some(p), port) => {
                 let n = self.pseudo.network(ip, p);
                 if n != ip {
                     self.counts.bump("address");
                 }
-                n
+                Some(format!("{n}/{p}{port}"))
             }
-            None => self.addr(ip),
-        };
-        Some(match prefix {
-            Some(p) => format!("{moved}/{p}{port}"),
-            None => format!("{moved}{port}"),
-        })
+            IpShape::Bare(ip, None, port) => {
+                let moved = self.addr(ip);
+                Some(format!("{moved}{port}"))
+            }
+        }
     }
 
     fn try_mac(&mut self, core: &str) -> Option<String> {
-        let b = core.as_bytes();
-        if b.len() != 17 {
-            return None;
-        }
-        let sep = b[2];
-        if sep != b':' && sep != b'-' {
-            return None;
-        }
-        let mut mac = [0u8; 6];
-        for (i, slot) in mac.iter_mut().enumerate() {
-            if i > 0 && b[i * 3 - 1] != sep {
-                return None;
-            }
-            *slot = u8::from_str_radix(core.get(i * 3..i * 3 + 2)?, 16).ok()?;
-        }
+        let (mac, sep) = mac_shape(core)?;
         self.counts.bump("mac");
         let text = mac_text(self.pseudo.mac(mac));
         Some(if sep == b'-' {
@@ -552,12 +975,9 @@ impl Redactor {
     }
 
     fn try_email(&mut self, core: &str) -> Option<String> {
-        let (local, domain) = core.rsplit_once('@')?;
-        let local_ok = !local.is_empty()
-            && local.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
-            });
-        host_like(domain).filter(|_| local_ok)?;
+        if !email_shape(core) {
+            return None;
+        }
         self.counts.bump("email");
         Some(self.pseudo.email(core))
     }
@@ -570,14 +990,12 @@ impl Redactor {
 
     /// `/home/alice/...` and `/Users/alice/...`: the person's name goes.
     fn try_path(&mut self, core: &str) -> Option<String> {
-        let rest = core
-            .strip_prefix("/home/")
-            .or_else(|| core.strip_prefix("/Users/"))?;
-        let (user, tail) = rest.split_once('/').unwrap_or((rest, ""));
-        if user.is_empty() {
-            return None;
-        }
-        let root = &core[..core.len() - rest.len()];
+        let (user, tail) = home_shape(core)?;
+        let root = if core.starts_with("/home/") {
+            "/home/"
+        } else {
+            "/Users/"
+        };
         self.counts.bump("path");
         let user = self.pseudo.name(Category::User, user);
         let tail = if tail.is_empty() {
@@ -596,33 +1014,37 @@ impl Redactor {
 
     /// `s` with each long token-looking run between separators replaced.
     fn pieces(&mut self, s: &str) -> String {
-        let sep = |c: char| matches!(c, '/' | '.' | ':' | '&' | '?' | '=' | '@' | '#');
         let mut out = String::with_capacity(s.len());
-        let mut run = String::new();
-        for c in s.chars() {
-            if sep(c) {
-                self.flush_run(&mut run, &mut out);
-                out.push(c);
+        // What stays readable since the last replacement (a name may span several runs).
+        let mut kept = String::new();
+        let mut from = 0;
+        for (i, c) in s.char_indices().chain(std::iter::once((s.len(), '/'))) {
+            if !run_sep(c) {
+                continue;
+            }
+            let run = &s[from..i];
+            let replaced = if self.level != Level::Off && id_like(run) {
+                // REQ: OPS-011 (ADR-341) — a node that has left is in old log lines only.
+                Some(self.name(Category::Id, run))
+            } else if token_like(run) {
+                self.counts.bump("token");
+                Some("<token>".to_owned())
             } else {
-                run.push(c);
+                kept.push_str(run);
+                None
+            };
+            if let Some(r) = replaced {
+                out.push_str(&self.readable(&kept));
+                kept.clear();
+                out.push_str(&r);
+            }
+            if i < s.len() {
+                kept.push(c);
+                from = i + c.len_utf8();
             }
         }
-        self.flush_run(&mut run, &mut out);
+        out.push_str(&self.readable(&kept));
         out
-    }
-
-    fn flush_run(&mut self, run: &mut String, out: &mut String) {
-        if self.level != Level::Off && id_like(run) {
-            // REQ: OPS-011 (ADR-341) — a node that has left is in old log lines only.
-            let shown = self.name(Category::Id, run);
-            out.push_str(&shown);
-        } else if token_like(run) {
-            self.counts.bump("token");
-            out.push_str("<token>");
-        } else {
-            out.push_str(run);
-        }
-        run.clear();
     }
 
     /// A URL for the configuration view: credentials, path and query go (a webhook's or a DNS
@@ -724,7 +1146,7 @@ impl Redactor {
                         .strip_prefix('v')
                         .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
                 if seg.is_empty() || word || version {
-                    seg.to_owned()
+                    self.readable(seg)
                 } else {
                     self.counts.bump("url-path");
                     "<id>".to_owned()
@@ -754,7 +1176,7 @@ impl Redactor {
         }
         let shown = match host.parse::<IpAddr>() {
             Ok(ip) => self.addr(ip).to_string(),
-            Err(_) if keep_domain(host) => host.to_owned(),
+            Err(_) if keep_domain(host) => self.readable(host),
             Err(_) => {
                 self.counts.bump("host");
                 self.pseudo.host(host)

@@ -1341,10 +1341,16 @@ fn upgrade_plan(view: &Value, to: &str, only: &[String]) -> UpgradePlan {
         let (id, site, pod) = (s(n, "nodeId"), s(n, "site"), s(n, "pod"));
         // REQ: CLU-008 (ADR-340) — the server's label and `[node] name` (older nodes: neither).
         let (named, name) = (s(n, "label"), s(n, "name"));
+        // A name that is another node's site or pod means that, as in `[drill] nodes`.
+        let elsewhere = |o: &String| {
+            arr(&view["nodes"])
+                .iter()
+                .any(|m| s(m, "nodeId") != id && (s(m, "site") == *o || s(m, "pod") == *o))
+        };
         if !only.is_empty()
             && !only
                 .iter()
-                .any(|o| [&id, &named, &name, &site, &pod].contains(&o))
+                .any(|o| [&id, &named, &site, &pod].contains(&o) || (*o == name && !elsewhere(o)))
         {
             continue;
         }

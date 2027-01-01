@@ -97,6 +97,31 @@ pub struct NodeRecord {
 /// The longest node name kept and shown, in characters.
 pub const MAX_NAME_CHARS: usize = 64;
 
+/// `|`, and the characters that show as nothing or change the direction of the text: soft
+/// hyphen, joiners and fillers, direction marks, blank letters, variation selectors, and tags.
+fn unseen(c: char) -> bool {
+    matches!(c,
+        '|'
+        | '\u{ad}'
+        | '\u{34f}'
+        | '\u{61c}'
+        | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}'
+        | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}'
+        | '\u{2800}'
+        | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}'
+        | '\u{feff}'
+        | '\u{ffa0}'
+        | '\u{fff0}'..='\u{fffb}'
+        | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e0fff}')
+}
+
 /// REQ: CLU-008 (ADR-340) — a node name, its own or a peer's, as it is kept: without control,
 /// invisible, and text-direction characters (two names would look alike) and without `|` (alert
 /// subjects are split at it), trimmed, and at most [`MAX_NAME_CHARS`] long. A peer's name is
@@ -104,15 +129,7 @@ pub const MAX_NAME_CHARS: usize = 64;
 pub fn clean_name(name: &str) -> String {
     let kept: String = name
         .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(c,
-                    '|'
-                    | '\u{200b}'..='\u{200f}'
-                    | '\u{2028}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2069}'
-                    | '\u{feff}')
-        })
+        .filter(|c| !c.is_control() && !unseen(*c))
         .collect();
     let short: String = kept.trim().chars().take(MAX_NAME_CHARS).collect();
     short.trim_end().to_owned()
@@ -1357,6 +1374,26 @@ mod tests {
 
     #[test]
     fn clu_008_a_peers_name_is_cleaned_and_cut() {
+        for c in [
+            '\u{ad}',
+            '\u{34f}',
+            '\u{61c}',
+            '\u{115f}',
+            '\u{180e}',
+            '\u{206a}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{ffa0}',
+            '\u{e0041}',
+        ] {
+            assert_eq!(
+                clean_name(&format!("p{c}i")),
+                "pi",
+                "U+{:04X}",
+                u32::from(c)
+            );
+        }
         assert_eq!(clean_name("  attic pi  "), "attic pi");
         assert_eq!(clean_name("at\u{202e}tic\u{200b}|x\r\n\u{1b}"), "atticx");
         assert_eq!(clean_name("|\u{feff} \u{2066}"), "");

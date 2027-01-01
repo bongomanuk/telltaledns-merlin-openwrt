@@ -300,17 +300,20 @@ fn known_names(cfg_json: &Value, c: &Collected, text: &Texts) -> Known {
         names_in(v, &["site", "kubeNode"], Category::Node, &mut known);
         names_in(v, &["pod"], Category::Pod, &mut known);
     }
-    let names = got(&c.identities);
-    let list = |key: &str| {
-        names
-            .get(key)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-    };
-    list("accounts").for_each(|n| learn_account(&mut known, n));
-    list("tokens").for_each(|n| learn_token(&mut known, n));
+    // REQ: OPS-011 (ADR-340, ADR-341) — what every node is called, peers' included.
+    for n in view
+        .get("nodes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(name) = n.get("name").and_then(Value::as_str) {
+            known.add(Category::Node, name);
+        }
+        if let Some(label) = n.get("label").and_then(Value::as_str) {
+            known.add_label(label);
+        }
+    }
     // Which lists are configured, before the log names others.
     for l in got(&c.lists).as_array().into_iter().flatten() {
         if let Some(n) = l.get("name").and_then(Value::as_str) {
@@ -324,6 +327,19 @@ fn known_names(cfg_json: &Value, c: &Collected, text: &Texts) -> Known {
         learn_lines(&mut known, metrics);
     }
     text.learn(&mut known);
+    // Last: only so many account and token names are searched for everywhere, and those the
+    // log and the events say come first.
+    let names = got(&c.identities);
+    let list = |key: &str| {
+        names
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+    };
+    list("accounts").for_each(|n| learn_account(&mut known, n));
+    list("tokens").for_each(|n| learn_token(&mut known, n));
     known
 }
 

@@ -10,6 +10,9 @@
 //!
 //! At `none` nothing here changes anything. A place that writes a name or typed text into a log
 //! line or an event must be listed in [`spans`].
+//!
+//! Account and token names that are ordinary words, all digits, or shorter than three characters
+//! are replaced only where a line says they are a name.
 
 use std::ops::Range;
 
@@ -17,10 +20,11 @@ use serde_json::Value;
 
 use crate::Level;
 use crate::pseudo::Category;
-use crate::redact::{Known, Redactor, generic};
+use crate::redact::{Known, Redactor, generic, shaped, split_label};
 
-/// Account and token names that are ordinary words here: replaced only where a line says it is a
-/// name, never everywhere (that would rewrite field names and prose, and `admin` names nobody).
+/// Account and token names that are ordinary words here, the product's own included: replaced only
+/// where a line says it is a name, never everywhere (that would rewrite field names and prose, and
+/// `admin` names nobody).
 const COMMON: &[&str] = &[
     "admin",
     "administrator",
@@ -38,6 +42,109 @@ const COMMON: &[&str] = &[
     "status",
     "name",
     "version",
+    "user",
+    "users",
+    "account",
+    "accounts",
+    "manager",
+    "test",
+    "telltale",
+    "cluster",
+    "node",
+    "nodes",
+    "primary",
+    "replica",
+    "witness",
+    "resolver",
+    "controller",
+    "member",
+    "leader",
+    "peer",
+    "peers",
+    "pod",
+    "namespace",
+    "site",
+    "sites",
+    "sync",
+    "pinned",
+    "rollout",
+    "maintenance",
+    "drill",
+    "failover",
+    "backup",
+    "restore",
+    "git",
+    "source",
+    "dns",
+    "query",
+    "queries",
+    "answer",
+    "answers",
+    "cache",
+    "upstream",
+    "upstreams",
+    "list",
+    "lists",
+    "group",
+    "groups",
+    "client",
+    "clients",
+    "device",
+    "devices",
+    "record",
+    "records",
+    "zone",
+    "rule",
+    "rules",
+    "filter",
+    "schedule",
+    "service",
+    "services",
+    "router",
+    "routers",
+    "server",
+    "listener",
+    "sink",
+    "sinks",
+    "alert",
+    "alerts",
+    "config",
+    "health",
+    "summary",
+    "detail",
+    "message",
+    "code",
+    "level",
+    "kind",
+    "host",
+    "mac",
+    "block",
+    "blocked",
+    "allow",
+    "allowed",
+    "error",
+    "errors",
+    "warn",
+    "info",
+    "ready",
+    "up",
+    "down",
+    "ok",
+    "yes",
+    "no",
+    "self",
+    "this",
+    "id",
+    "ip",
+    "tcp",
+    "udp",
+    "tls",
+    "http",
+    "https",
+    "doh",
+    "dot",
+    "doq",
+    "dnssec",
 ];
 
 /// Actors that are the program itself.
@@ -62,6 +169,12 @@ enum What {
     List,
     Device,
     Group,
+    /// A stored setting's name, of this kind.
+    Entry(Category),
+    /// What an alert is about: a node, a device, a list, and the like.
+    Subject,
+    /// A node's short ID, as its label carries it.
+    ShortId,
 }
 
 #[derive(Debug)]
@@ -82,7 +195,12 @@ pub fn learn_token(known: &mut Known, name: &str) {
 
 fn learn(known: &mut Known, cat: Category, name: &str) {
     let lower = name.trim().to_ascii_lowercase();
-    if !COMMON.contains(&lower.as_str()) && !SYSTEM.contains(&lower.as_str()) {
+    let number = lower.bytes().all(|b| b.is_ascii_digit());
+    if lower.chars().count() > 2
+        && !number
+        && !COMMON.contains(&lower.as_str())
+        && !SYSTEM.contains(&lower.as_str())
+    {
         known.add(cat, name);
     }
 }
@@ -116,22 +234,41 @@ fn after<'a>(line: &'a str, key: &'a str) -> impl Iterator<Item = usize> + 'a {
         .map(move |(i, _)| i + key.len())
 }
 
-/// How far an actor reaches at the start of `s`, when text follows it (`alice: reason`,
-/// `token:x (owner: alice) via pi)`).
-fn actor_len(s: &str) -> usize {
-    let mut at = 0;
-    if (s.starts_with("token:") || s.starts_with("agent:"))
-        && let Some(i) = s.find(" (owner: ")
-    {
-        at = s[i + 9..].find(')').map_or(s.len(), |j| i + 9 + j + 1);
+/// Where the parenthesis already open at the start of `s` closes.
+fn closing(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return Some(i),
+            ')' => depth -= 1,
+            _ => {}
+        }
     }
-    let rest = &s[at..];
-    let end = [": ", ")", "; "]
-        .iter()
-        .filter_map(|d| rest.find(d))
-        .min()
-        .unwrap_or(rest.len());
-    at + end
+    None
+}
+
+/// How far an actor reaches at the start of `s`, when text follows it (`alice: reason`,
+/// `token:x (owner: alice) via pi)`). A name or a node's label may hold parentheses.
+fn actor_len(s: &str) -> usize {
+    let mut depth = 0usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return i,
+            ')' => depth -= 1,
+            _ if depth == 0 && (s[i..].starts_with(": ") || s[i..].starts_with("; ")) => return i,
+            _ => {}
+        }
+    }
+    // One left open: end at the first `: ` that isn't the owner's, so what follows counts as text.
+    if depth > 0 {
+        let from = s.find(" (owner: ").map_or(0, |i| i + 9);
+        if let Some(i) = s[from..].find(": ") {
+            return from + i;
+        }
+    }
+    s.len()
 }
 
 /// `from` to the last `close` after it (the typed text may hold anything, `close` too), or to the
@@ -199,9 +336,9 @@ fn event_spans(line: &str, out: &mut Vec<Span>) {
             at: from..end,
             what: What::Actor,
         });
-        if line[end..].starts_with(": ") {
+        if let Some(colon) = line[end..].find(": ") {
             out.push(Span {
-                at: until(line, end + 2, "; configuration changes wait"),
+                at: until(line, end + colon + 2, "; configuration changes wait"),
                 what: What::Typed,
             });
         }
@@ -299,6 +436,137 @@ fn name_spans(line: &str, out: &mut Vec<Span>) {
             span(i + key.len()..line.len(), what);
         }
     }
+    // The `handover` event's whole detail starts with the node that asked.
+    if let Some(i) = line.find(" (Git-managed) asked this emergency primary")
+        && ![" INFO ", " WARN ", " ERROR "]
+            .iter()
+            .any(|level| line[..i].contains(level))
+    {
+        span(0..i, What::Node);
+    }
+    // `alerts.rs`.
+    if let Some(i) = line.find("alert rule=") {
+        for from in after(&line[i..], "subject=") {
+            span(field_value(line, i + from), What::Subject);
+        }
+    }
+    // A label that tells two nodes apart (ADR-340).
+    for (i, _) in line.match_indices(" (") {
+        let from = i + 2;
+        if line.get(from..from + 8).is_some_and(|id| {
+            id.bytes().all(|b| b.is_ascii_hexdigit()) && id.bytes().any(|b| b.is_ascii_alphabetic())
+        }) && line[from + 8..].starts_with(')')
+        {
+            span(from..from + 8, What::ShortId);
+        }
+    }
+}
+
+/// The kinds of stored settings (`managed.rs`).
+const KINDS: &[&str] = &[
+    "access",
+    "agents",
+    "alert_destination",
+    "alert_rule",
+    "alerts_settings",
+    "anomaly_mute",
+    "anomaly_settings",
+    "client",
+    "clients_settings",
+    "dnssec",
+    "drill",
+    "exclusions",
+    "filter_settings",
+    "forward",
+    "group",
+    "identify",
+    "kubernetes_map",
+    "kubernetes_settings",
+    "list",
+    "listen_interfaces",
+    "local",
+    "outbound_proxy",
+    "probe",
+    "ratelimit",
+    "record",
+    "reverse_dns",
+    "rollout",
+    "router",
+    "rule",
+    "schedule",
+    "service",
+    "simulate",
+    "slo",
+    "special",
+    "telemetry_sink",
+    "updates",
+    "upstream",
+    "upstream_check",
+    "upstream_group",
+    "zone",
+];
+
+fn entry_category(kind: &str) -> Category {
+    match kind {
+        "client" => Category::Device,
+        "group" => Category::Group,
+        "list" => Category::List,
+        _ => Category::Name,
+    }
+}
+
+/// `kind name, kind name, and N more` at `line[from..]`: each name.
+fn entry_list(line: &str, from: usize, out: &mut Vec<Span>) {
+    let mut names: Vec<(Range<usize>, Category)> = Vec::new();
+    let mut at = from;
+    for piece in line[from..].split(", ") {
+        let end = at + piece.len();
+        let more = piece
+            .strip_prefix("and ")
+            .and_then(|p| p.strip_suffix(" more"))
+            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+        match piece.split_once(' ') {
+            _ if more => {}
+            Some((kind, _)) if KINDS.contains(&kind) => {
+                names.push((at + kind.len() + 1..end, entry_category(kind)));
+            }
+            // A name with a comma in it.
+            _ => {
+                if let Some(last) = names.last_mut() {
+                    last.0.end = end;
+                }
+            }
+        }
+        at = end + 2;
+    }
+    out.extend(names.into_iter().map(|(at, cat)| Span {
+        at,
+        what: What::Entry(cat),
+    }));
+}
+
+/// `superseded.rs` (CLU-005): the settings a newer primary's version replaced, as its event, its
+/// log line and `promote` on the command line name them.
+fn set_aside_spans(line: &str, out: &mut Vec<Span>) {
+    if let Some(i) = line.find("setting(s) saved on this node: ") {
+        entry_list(line, i + 31, out);
+    }
+    if line.contains("are set aside")
+        && let Some(i) = line.find(" entries=")
+    {
+        entry_list(line, i + 9, out);
+    }
+    if let Some(rest) = line.strip_prefix("Set aside ")
+        && let Some((kind, named)) = rest.split_once(" `")
+        && KINDS.contains(&kind)
+        && let Some(j) = named.rfind("`, saved on this node")
+    {
+        let from = line.len() - named.len();
+        out.push(Span {
+            at: from..from + j,
+            what: What::Entry(entry_category(kind)),
+        });
+    }
 }
 
 /// What in one line is a name or typed text, in order and without overlaps (typed text wins: it
@@ -309,6 +577,7 @@ fn spans(line: &str) -> Vec<Span> {
     event_spans(line, &mut found);
     actor_spans(line, &mut found);
     name_spans(line, &mut found);
+    set_aside_spans(line, &mut found);
     found.retain(|s| s.at.start < s.at.end && line.get(s.at.clone()).is_some());
     found.sort_by_key(|s| (s.what != What::Typed, s.at.start));
     let mut kept: Vec<Span> = Vec::new();
@@ -342,7 +611,7 @@ fn actor_parts(s: &str) -> ActorParts {
     {
         p.token = Some(6..i);
         let from = i + 9;
-        let end = body[from..].find(')').map_or(body.len(), |j| from + j);
+        let end = closing(&body[from..]).map_or(body.len(), |j| from + j);
         p.account = Some(from..end);
         // An agent's `via` is its software, not a node.
         if body.starts_with("token:") && body[end..].starts_with(") via ") {
@@ -370,7 +639,7 @@ fn learn_actor(known: &mut Known, s: &str) {
         learn_account(known, &s[a]);
     }
     if let Some(v) = p.via {
-        known.add(Category::Node, &s[v]);
+        known.add_label(&s[v]);
     }
 }
 
@@ -398,7 +667,17 @@ fn learn_line(known: &mut Known, line: &str) {
             What::Typed => {}
             What::Actor => learn_actor(known, text),
             What::Account => learn_account(known, text),
-            What::Node => known.add(Category::Node, text),
+            // A node ID where a name would be is left to its shape.
+            What::Node if shaped(text) => {}
+            What::Node => known.add_label(text),
+            What::ShortId => known.add(Category::Id, text),
+            What::Subject => {}
+            // A record's or a forward's name is ordinary text elsewhere.
+            What::Entry(cat) => {
+                if matches!(cat, Category::Device | Category::Group) && !shaped(text) {
+                    known.add(cat, text);
+                }
+            }
             What::Cluster => known.add(Category::Cluster, text),
             What::Device => known.add(Category::Device, text),
             What::Group => known.add(Category::Group, text),
@@ -443,6 +722,59 @@ fn omit(red: &mut Redactor) -> Option<String> {
     (red.level() == Level::Strict).then(|| red.free(""))
 }
 
+/// Words the program uses where a name would be.
+const PROGRAM_WORDS: &[&str] = &[
+    "this node",
+    "servfail",
+    "availability",
+    "latency",
+    "rate_spike",
+    "domain_volume",
+    "drift",
+    "beacon",
+    "nxdomain_storm",
+    "dga",
+    "chatty_loop",
+    "reverse_sweep",
+];
+
+/// Whether a name in a subject or a stored setting stays as it is: a configured name the package
+/// shows, a word of the program's, a number or a version, or what a later pass replaces.
+fn stays(red: &Redactor, name: &str) -> bool {
+    let number = name
+        .trim_start_matches('v')
+        .starts_with(|c: char| c.is_ascii_digit())
+        && name.contains('.');
+    generic(name)
+        || KINDS.contains(&name)
+        || PROGRAM_WORDS.contains(&name)
+        || name.bytes().all(|b| b.is_ascii_digit())
+        || number
+        || red.is_shown(name)
+        || red.is_known(name)
+        || shaped(name)
+}
+
+/// An alert's subject (`list`, `node|upstream`, `kind|device|domain|time`): each part that is a
+/// name the package doesn't know becomes a pseudonym.
+fn subject(red: &mut Redactor, s: &str) -> String {
+    s.split('|')
+        .map(|part| {
+            let (base, id) = split_label(part).map_or((part, None), |(b, i)| (b, Some(i)));
+            let base = if stays(red, base) {
+                base.to_owned()
+            } else {
+                red.name(Category::Name, base)
+            };
+            match id {
+                Some(id) => format!("{base} ({})", red.name(Category::Id, id)),
+                None => base,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
 /// `line` with its actors, accounts, unconfigured lists and (at `strict`) typed text replaced.
 fn redact_line(red: &mut Redactor, line: &str) -> String {
     let mut out = String::with_capacity(line.len());
@@ -454,7 +786,14 @@ fn redact_line(red: &mut Redactor, line: &str) -> String {
             What::Actor => Some(actor(red, text)),
             What::Account => Some(red.name(Category::Account, text)),
             What::List if !red.is_current_list(text) => Some(red.name(Category::List, text)),
-            What::List | What::Node | What::Cluster | What::Device | What::Group => None,
+            What::Entry(cat) => (!stays(red, text)).then(|| red.name(cat, text)),
+            What::Subject => Some(subject(red, text)),
+            What::List
+            | What::Node
+            | What::Cluster
+            | What::Device
+            | What::Group
+            | What::ShortId => None,
         };
         if let Some(new) = new {
             out.push_str(&line[at..s.at.start]);

@@ -73,7 +73,7 @@ pub struct Finished {
 }
 
 impl Package {
-    /// Starts a package. Fails (with a reason) only if there are too many names to search for.
+    /// Starts a package. Fails (with a reason) only if the secrets can't be searched for.
     pub fn new(opts: Options, known: &Known) -> Result<Self, String> {
         let mut pseudo = Pseudonyms::new(opts.key).with_reveal(opts.reveal.clone());
         if opts.keyed_labels {
@@ -81,6 +81,14 @@ impl Package {
         }
         let mut red = Redactor::new(opts.level, pseudo);
         red.set_known(known)?;
+        // REQ: OPS-011 (ADR-341) — with very many names the package is still made, and says so.
+        let mut notes = Vec::new();
+        if red.left_out() > 0 {
+            notes.push(format!(
+                "There are too many names to search the whole package for all of them: {} are hidden only where a log line or an event says one. Look the package over.",
+                red.left_out()
+            ));
+        }
         Ok(Self {
             opts,
             red,
@@ -88,7 +96,7 @@ impl Package {
             missing: Vec::new(),
             removed: Vec::new(),
             unclassified: Vec::new(),
-            notes: Vec::new(),
+            notes,
         })
     }
 

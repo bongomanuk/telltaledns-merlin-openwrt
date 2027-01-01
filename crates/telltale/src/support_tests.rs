@@ -758,4 +758,136 @@ mod identities {
         );
         assert!(left.is_empty(), "survived offline:\n{}", left.join("\n"));
     }
+
+    fn record(id: &str, name: &str, site: &str) -> telltale_cluster::node::NodeRecord {
+        telltale_cluster::node::NodeRecord {
+            node_id: id.into(),
+            site: site.into(),
+            eligible: false,
+            advertise: vec![],
+            joined: 1,
+            witness: false,
+            ephemeral: false,
+            name: name.into(),
+        }
+    }
+
+    // REQ: OPS-011 (ADR-340, ADR-341) — what a peer is called, its label and its short ID: a
+    // named one and two with no name at one site, in the view, the health and what quotes them.
+    #[test]
+    fn ops_011_peers_names_labels_and_short_ids_are_hidden() {
+        let _s = serial();
+        let s = seed();
+        let c = s.backend.src.cluster.as_ref().unwrap();
+        let mut reg = c.identity.registry();
+        reg.push(record("abcdef0123456789", "Johns-Basement-Pi", SITE));
+        reg.push(record("1234abcd5678ef90", "", "shared-site-271"));
+        reg.push(record("fedc4321ba987650", "", "shared-site-271"));
+        c.identity.save_registry(&reg).unwrap();
+        let me = c.identity.meta.node_id.clone();
+        c.event(
+            "handover",
+            &me,
+            "cellar-gone-271 (Git-managed) asked this emergency primary to hand over: it stops renewing its lease so that node is elected",
+        );
+        c.event(
+            "pinned",
+            &me,
+            format!("to version 2.4 by {ACCOUNT} via shared-site-271 (1234abcd): {PIN_REASON}"),
+        );
+        support_log::global().push(
+            "2026-11-16T04:56:32.000Z  WARN alert rule=down subject=Johns-Basement-Pi firing=true; \
+             shared-site-271 (fedc4321) and 1234abcd are behind"
+                .to_owned(),
+        );
+        let peers = [
+            "Johns-Basement",
+            "shared-site-271",
+            "1234abcd",
+            "fedc4321",
+            "cellar-gone-271",
+        ];
+        for level in ["strict", "standard"] {
+            let out = build(&s.backend, &req(level, 5, false), false).unwrap();
+            let all = whole_package(&out);
+            assert!(all.contains("\"label\": \"node-"), "{all}");
+            let left = survivors(&all, peers.into_iter().chain([ACCOUNT]));
+            assert!(left.is_empty(), "survived at {level}:\n{}", left.join("\n"));
+        }
+        let all = whole_package(&build(&s.backend, &req("none", 0, false), false).unwrap());
+        for kept in ["Johns-Basement-Pi", "shared-site-271 (1234abcd)"] {
+            assert!(all.contains(kept), "{kept} is a real value at none:\n{all}");
+        }
+    }
+
+    // REQ: OPS-011 (ADR-341) — a whole package: addresses and URLs whole, and an alert about a
+    // list or a device that is gone.
+    #[test]
+    fn ops_011_a_package_redacts_whole_addresses_and_alert_subjects() {
+        let _s = serial();
+        let s = seed();
+        let t = "2026-11-16T04:56:33.000Z  WARN";
+        for line in [
+            format!("proxy https://{ACCOUNT}:Zq9!pw@10.1.2.3:3128/x refused"),
+            format!("fetch https://{TOKEN}@files.corp-zeta.com/u/PathSecretZ9 failed"),
+            format!(
+                "fetch https://files.corp-eta.com/{ACCOUNT}/PathSecretY8?k=QuerySecretY8 failed"
+            ),
+            format!("mail to john.{ACCOUNT}@corp-theta.com bounced"),
+            "alert rule=stale subject=removed-list-271 firing=false".to_owned(),
+            "alert rule=new-device subject=bobs-old-phone firing=true".to_owned(),
+        ] {
+            support_log::global().push(format!("{t} {line}"));
+        }
+        let all = whole_package(&build(&s.backend, &req("strict", 0, false), false).unwrap());
+        let left = survivors(
+            &all,
+            [
+                "Zq9!pw",
+                "PathSecretZ9",
+                "corp-zeta",
+                "PathSecretY8",
+                "QuerySecretY8",
+                "corp-eta",
+                "corp-theta",
+                "removed-list-271",
+                "bobs-old-phone",
+                ACCOUNT,
+                TOKEN,
+            ],
+        );
+        assert!(left.is_empty(), "survived:\n{}", left.join("\n"));
+    }
+
+    // REQ: OPS-011 (ADR-341) — with thousands of accounts the package is still made, says that
+    // not every name is searched for everywhere, and hides those the log says are names.
+    #[test]
+    fn ops_011_a_package_is_made_with_thousands_of_accounts() {
+        let _s = serial();
+        let s = seed();
+        let st = s.backend.src.auth.get().unwrap().state();
+        for i in 0..3_200 {
+            st.create_oidc_user(
+                &format!("person{i}.surname{i}@corp-{i}.example.net"),
+                "viewer",
+                "corp",
+                &format!("subject-{i:032}"),
+                1,
+            )
+            .unwrap();
+        }
+        support_log::global().push(
+            "2026-11-16T04:56:32.000Z  WARN denied user=person3199.surname3199@corp-3199.example.net"
+                .to_owned(),
+        );
+        for level in ["strict", "standard"] {
+            let started = std::time::Instant::now();
+            let out = build(&s.backend, &req(level, 0, false), false).unwrap();
+            println!("{level}: 3,200 accounts in {:?}", started.elapsed());
+            let all = whole_package(&out);
+            assert!(all.contains("too many names"), "{}", out.manifest);
+            let left = survivors(&all, ["person3199", "surname3199", ACCOUNT]);
+            assert!(left.is_empty(), "survived:\n{}", left.join("\n"));
+        }
+    }
 }

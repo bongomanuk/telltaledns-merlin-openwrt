@@ -2,7 +2,8 @@
 //!
 //! Every view, answer, alert, and lookup names a node the same way: its Kubernetes pod name,
 //! else the `[node] name` set on it, else its site, else its ID. Two nodes that would get the
-//! same name get their short ID after it, so a label names one node.
+//! same name get their short ID after it, and so does one whose name is another node's pod, name,
+//! or site, so a label names one node.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -48,15 +49,28 @@ pub fn labels<'a>(nodes: impl IntoIterator<Item = &'a NodeNames>) -> BTreeMap<St
     }
     let ids: BTreeSet<&str> = by_id.keys().copied().collect();
     let mut count: BTreeMap<&str, usize> = BTreeMap::new();
+    // Every text a node goes by, and how many nodes go by it.
+    let mut used: BTreeMap<&str, usize> = BTreeMap::new();
     for n in by_id.values() {
         *count.entry(n.base()).or_default() += 1;
+        let goes_by: BTreeSet<&str> = [&n.pod, &n.name, &n.site]
+            .into_iter()
+            .map(String::as_str)
+            .filter(|x| !x.is_empty())
+            .collect();
+        for x in goes_by {
+            *used.entry(x).or_default() += 1;
+        }
     }
     let mut out: BTreeMap<String, String> = by_id
         .iter()
         .map(|(id, n)| {
             let base = n.base();
+            // Its own pod, name, or site counts once; any more is another node's.
+            let own = [&n.pod, &n.name, &n.site].into_iter().any(|x| x == base);
             // A name that is another node's ID would be read as that node.
             let shared = count.get(base).is_some_and(|c| *c > 1)
+                || used.get(base).is_some_and(|u| *u > usize::from(own))
                 || RESERVED.contains(&base)
                 || (base != *id && ids.contains(base));
             let label = if shared && base != *id {

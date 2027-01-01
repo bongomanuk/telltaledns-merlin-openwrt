@@ -34,6 +34,8 @@ pub enum Category {
     Id,
     /// REQ: OPS-011 (ADR-341) — a list that is no longer configured.
     List,
+    /// REQ: OPS-011 (ADR-341) — a name a log line holds, of a kind it doesn't say.
+    Name,
 }
 
 impl Category {
@@ -55,6 +57,7 @@ impl Category {
             Self::Token => "token",
             Self::Id => "id",
             Self::List => "list",
+            Self::Name => "name",
         }
     }
 
@@ -77,6 +80,7 @@ impl Category {
             Self::Token => "token-name",
             Self::Id => "id",
             Self::List => "list",
+            Self::Name => "name",
         }
     }
 }
