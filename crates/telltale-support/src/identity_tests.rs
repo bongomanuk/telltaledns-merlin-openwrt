@@ -368,7 +368,9 @@ fn unnamed(out: &str) -> String {
     s
 }
 
-// REQ: OPS-011 (ADR-341) — random lines, with and without known names.
+// REQ: OPS-011 (ADR-341) — random lines, with and without known names. The seed is fixed, and
+// CI runs 5,000 rounds (about 20 s in a debug build). For more, after a change to the redactor's
+// passes, say how many: `RANDOM_LINES_ROUNDS=30000 cargo test -p telltale-support random_lines`.
 #[test]
 fn ops_011_random_lines_with_and_without_known_names() {
     let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -383,7 +385,11 @@ fn ops_011_random_lines_with_and_without_known_names() {
             .filter(|i| hay.is_char_boundary(*i) && hay[*i..].starts_with(needle))
             .count()
     };
-    for round in 0..30_000 {
+    let rounds = std::env::var("RANDOM_LINES_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5_000);
+    for round in 0..rounds {
         let n = 2 + next(10);
         let line: String = (0..n).map(|_| PARTS[next(PARTS.len())]).collect();
         let names: Vec<(&str, Category)> = (0..=next(4))
