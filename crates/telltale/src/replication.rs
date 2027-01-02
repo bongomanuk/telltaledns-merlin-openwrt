@@ -3282,7 +3282,7 @@ pub(crate) mod tests {
         write_applied_at(dir, cluster_id, shared, (1, seq));
     }
 
-    pub(super) fn write_applied_at(
+    pub(crate) fn write_applied_at(
         dir: &Path,
         cluster_id: &str,
         shared: &Config,
@@ -3535,7 +3535,7 @@ pub(crate) mod tests {
         (run, sent)
     }
 
-    pub(super) fn set_role(dir: &Path, role: Role, epoch: u64) {
+    pub(crate) fn set_role(dir: &Path, role: Role, epoch: u64) {
         let mut id = node::Identity::load(dir).unwrap().unwrap();
         id.save_role(role, epoch).unwrap();
     }
@@ -3855,7 +3855,7 @@ pub(crate) mod tests {
         assert_eq!(said(&["disabled_kinds", "volume_floor"]).len(), 1);
     }
 
-    pub(super) fn cluster_id(dir: &Path) -> String {
+    pub(crate) fn cluster_id(dir: &Path) -> String {
         node::Identity::load(dir).unwrap().unwrap().meta.cluster_id
     }
 
@@ -4040,7 +4040,7 @@ pub(crate) mod tests {
     }
 
     /// Saves `body` in the node's own store, as a change made through the API on a primary is.
-    pub(super) fn save(dir: &Path, kind: &str, name: &str, body: &str) {
+    pub(crate) fn save(dir: &Path, kind: &str, name: &str, body: &str) {
         telltale_store::state::State::open(&dir.join("state.db"))
             .unwrap()
             .put_managed(kind, name, body, None, None, 1, "admin")
@@ -4048,7 +4048,7 @@ pub(crate) mod tests {
     }
 
     /// A first primary at `dir` and its own files (written too, for the real `apply` to read).
-    pub(super) fn first_primary(dir: &Path) -> (Config, Vec<PathBuf>) {
+    pub(crate) fn first_primary(dir: &Path) -> (Config, Vec<PathBuf>) {
         node::Identity::init(
             dir,
             "home",
@@ -4078,7 +4078,7 @@ pub(crate) mod tests {
 
     /// [`follow_a_newer_primary`] with the shared configuration as bytes, the manifest as `edit`
     /// leaves it, and what [`apply`] answered.
-    pub(super) async fn follow(
+    pub(crate) async fn follow(
         dir: &Path,
         files: &[PathBuf],
         shared: &[u8],

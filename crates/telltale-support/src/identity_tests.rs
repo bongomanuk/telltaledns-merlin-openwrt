@@ -647,3 +647,127 @@ fn ops_011_a_replaced_name_leaves_the_rest_as_it_was() {
         }
     }
 }
+
+// REQ: OPS-011, CLU-005 (ADR-341) — why something failed: at `strict` what it quotes and the
+// files it names go, the program's words around it and a setting's name stay.
+#[test]
+fn ops_011_a_cause_loses_what_it_quotes_and_the_files_it_names() {
+    for (line, want) in [
+        (
+            r#"WARN cluster: version 7: the new version is in use, but settings saved on this node couldn't be set aside: invalid type: string "zed \" value", expected u32; trying again in 4 s seq=7"#,
+            r#"WARN cluster: version 7: the new version is in use, but settings saved on this node couldn't be set aside: invalid type: string "<omitted>", expected u32; trying again in 4 s seq=7"#,
+        ),
+        (
+            "WARN cluster configuration not applied (will retry): group `zed`: unknown field `newer_key` seq=7",
+            "WARN cluster configuration not applied (will retry): group `<omitted>`: unknown field `newer_key` seq=7",
+        ),
+        (
+            "WARN cluster: removals recorded before joining couldn't be cleared: unable to open database file: /srv/zed/state.db",
+            "WARN cluster: removals recorded before joining couldn't be cleared: unable to open database file: <omitted>",
+        ),
+        (
+            "WARN cluster: couldn't take over from the emergency primary: not promoted: what this node stored couldn't be checked against the version it last applied (/srv/zed: denied). Make sure there is free disk space, then `telltale backup restore`",
+            "WARN cluster: couldn't take over from the emergency primary: not promoted: what this node stored couldn't be checked against the version it last applied (<omitted>: denied). Make sure there is free disk space, then `telltale backup restore`",
+        ),
+        (
+            "version 7: shared configuration: invalid value: \"zed\"",
+            "version 7: shared configuration: invalid value: \"<omitted>\"",
+        ),
+        // A quote a cut line left open.
+        (
+            "Last sync failed: rollout state: path=/srv/zed/x (os error 2) for `zed",
+            "Last sync failed: rollout state: path=<omitted> (os error 2) for `<omitted>",
+        ),
+        // A URL is left to its own pass.
+        (
+            "Last sync failed: error sending request for url (https://192.0.2.1/x)",
+            "Last sync failed: error sending request for url (https://192.0.2.1/x)",
+        ),
+    ] {
+        let known = Known::new();
+        let mut r = red(Level::Strict, &known);
+        assert_eq!(redact_lines(&mut r, line), want);
+        for level in [Level::Standard, Level::Off] {
+            let mut r = red(level, &known);
+            assert_eq!(redact_lines(&mut r, line), line);
+        }
+    }
+}
+
+// REQ: OPS-011, CLU-005, CLU-008 (ADR-341) — the same where a view holds the error alone.
+#[test]
+fn ops_011_a_view_of_a_sync_error_loses_what_it_quotes() {
+    let mut v = json!({
+        "syncError": "invalid type: string \"zed\", expected u32",
+        "sync": {
+            "code": "sync_failing",
+            "summary": "configuration not applied: no such file: /srv/zed/x",
+            "params": { "error": "no such file: /srv/zed/x" }
+        }
+    });
+    let mut r = red(Level::Strict, &Known::new());
+    redact_value(&mut r, &mut v);
+    assert_eq!(
+        v["syncError"],
+        "invalid type: string \"<omitted>\", expected u32"
+    );
+    assert_eq!(v["sync"]["params"]["error"], "no such file: <omitted>");
+    assert_eq!(
+        v["sync"]["summary"],
+        "configuration not applied: no such file: <omitted>"
+    );
+}
+
+// REQ: OPS-011, CLU-005 (ADR-338, ADR-341) — what a stored entry that is no longer in effect
+// names is searched for; ordinary words, and names that are configured and shown, are not.
+#[test]
+fn ops_011_a_stored_entry_names_what_the_configuration_would() {
+    let mut known = Known::new();
+    known.current_list("kept-list");
+    known.shown("kept-upstream");
+    for (kind, name, body) in [
+        (
+            "client",
+            "Vx-Tablet",
+            json!({"match": ["192.0.2.7", "id:vx-pocket"]}),
+        ),
+        ("group", "vx-grandkids", json!({"hidden": true})),
+        ("list", "vx-old-list", json!({"hidden": true})),
+        ("list", "kept-list", json!({"name": "kept-list"})),
+        (
+            "upstream",
+            "vx-old-resolver",
+            json!({"headers": {"x-key": "vx-header-secret"}}),
+        ),
+        (
+            "upstream",
+            "kept-upstream",
+            json!({"name": "kept-upstream"}),
+        ),
+        (
+            "record",
+            "vx-attic-box",
+            json!([{"type": "A", "value": "192.0.2.8"}]),
+        ),
+        ("forward", "lan", json!({"servers": ["192.0.2.9"]})),
+        ("schedule", "status", json!({"name": "status"})),
+        ("rule", "vx-rule-id", json!({"devices": ["vx-phone"]})),
+        (
+            "kubernetes_map",
+            "vx-media/deploy/vx-player",
+            json!({"hidden": true}),
+        ),
+        ("ratelimit", "default", json!({"queries": 5})),
+        ("drill", "default", json!({"clients": ["vx-drill-probe"]})),
+    ] {
+        crate::classify::learn_stored(&mut known, kind, name, &body);
+    }
+    let line = "Vx-Tablet vx-pocket vx-grandkids vx-old-list vx-old-resolver vx-header-secret \
+                vx-attic-box vx-phone vx-media vx-player vx-drill-probe";
+    let stays = "kept-list kept-upstream lan status default vx-rule-id queries";
+    let mut r = red(Level::Standard, &known);
+    let out = r.text(&format!("{line} | {stays}"));
+    let (hidden, shown) = out.split_once(" | ").unwrap();
+    assert!(!hidden.to_lowercase().contains("vx-"), "{hidden}");
+    assert_eq!(shown, stays);
+}

@@ -143,7 +143,7 @@ impl Removed {
 /// The `meta` key the removals are kept under.
 const REMOVED: &str = "identity_removed";
 
-fn removed_of(c: &Connection) -> rusqlite::Result<Removed> {
+pub(super) fn removed_of(c: &Connection) -> rusqlite::Result<Removed> {
     let text: Option<String> = c
         .query_row("SELECT value FROM meta WHERE key = ?1", [REMOVED], |r| {
             r.get(0)

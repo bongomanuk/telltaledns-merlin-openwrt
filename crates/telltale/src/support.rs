@@ -17,8 +17,9 @@ use serde_json::{Value, json};
 use telltale_api::model::{Hour, QueryParams, Step, SupportPackageRequest, TopKind};
 use telltale_api::problem::{Code, Problem};
 use telltale_api::{Backend as _, SupportPackageOutput};
+use telltale_store::state::State;
 use telltale_support::Level;
-use telltale_support::classify::known_from_config;
+use telltale_support::classify::{known_from_config, learn_stored};
 use telltale_support::identity::{learn_account, learn_lines, learn_token, learn_value};
 use telltale_support::package::{Options, Package};
 use telltale_support::pseudo::Category;
@@ -35,6 +36,9 @@ const TOTAL: Duration = Duration::from_secs(30);
 pub(crate) const MAX_BYTES: usize = 20 * 1024 * 1024;
 /// How long the pseudonym map waits for its one download.
 const MAP_TTL: Duration = Duration::from_secs(600);
+/// REQ: OPS-011 (ADR-341) — the most set-aside settings whose names are searched for everywhere,
+/// the newest first: they are kept for good, and the search can't grow with them forever.
+const MAX_SET_ASIDE: usize = 1_000;
 
 /// One package at a time on a node: they read a lot at once.
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -193,6 +197,8 @@ struct Collected {
     sample: Option<Part>,
     /// Account and token names, for the redactor only: never a file.
     identities: Part,
+    /// The settings set aside on this node, for the redactor only: never a file.
+    set_aside: Part,
 }
 
 /// Runs every collector (each on a thread of its own, with a deadline). `detailed`: `standard` and
@@ -248,6 +254,14 @@ fn collect(
                 }
             }
         }),
+        set_aside: gather(me, started, |b| {
+            // REQ: OPS-011, CLU-005 (ADR-338, ADR-341) — what they name is in no file, but a log
+            // line or an event can say it.
+            match b.src.auth.get() {
+                Some(auth) => read_set_aside(auth.state()),
+                None => stored_set_aside(&b.src.config.load()),
+            }
+        }),
         sample: (detailed && sample_rows > 0).then(|| {
             let n = usize::try_from(sample_rows).unwrap_or(0);
             gather(me, started, move |b| {
@@ -261,9 +275,75 @@ fn collect(
     }
 }
 
+/// The newest [`MAX_SET_ASIDE`] set-aside settings of `state`, and how many there are in all;
+/// `false` if they can't be read.
+fn read_set_aside(state: &State) -> Value {
+    match state.set_aside_rows() {
+        Ok(rows) => {
+            let newest: Vec<Value> = rows
+                .iter()
+                .rev()
+                .take(MAX_SET_ASIDE)
+                .map(|r| {
+                    let body = serde_json::from_str(&r.entry.body).unwrap_or(Value::Null);
+                    json!({ "kind": r.entry.kind, "name": r.entry.name, "body": body })
+                })
+                .collect();
+            json!({ "total": rows.len(), "rows": newest })
+        }
+        Err(e) => {
+            tracing::warn!("support package: couldn't read the set-aside settings: {e}");
+            Value::Bool(false)
+        }
+    }
+}
+
+/// [`read_set_aside`] of the state database under the data directory (`null`: there is none).
+fn stored_set_aside(cfg: &telltale_config::Config) -> Value {
+    let path = crate::managed::state_path(cfg);
+    if !path.exists() {
+        return Value::Null;
+    }
+    match State::open(&path) {
+        Ok(state) => read_set_aside(&state),
+        Err(e) => {
+            tracing::warn!("support package: couldn't read the set-aside settings: {e}");
+            Value::Bool(false)
+        }
+    }
+}
+
+/// Gives `known` what the set-aside settings name (`read`: from [`read_set_aside`]). Call it
+/// once the configured lists are known.
+fn learn_set_aside(known: &mut Known, read: &Value) {
+    for r in read
+        .get("rows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let text = |key: &str| r.get(key).and_then(Value::as_str).unwrap_or_default();
+        learn_stored(known, text("kind"), text("name"), &r["body"]);
+    }
+}
+
+/// Says in the manifest when not every set-aside name is searched for.
+fn note_set_aside(pkg: &mut Package, read: Option<&Value>) {
+    match read {
+        Some(Value::Null) => {}
+        Some(v @ Value::Object(_)) => {
+            let total = v.get("total").and_then(Value::as_u64).unwrap_or(0);
+            if total > MAX_SET_ASIDE as u64 {
+                pkg.note(&format!("{total} settings are set aside on this node: the names of the newest {MAX_SET_ASIDE} are searched for everywhere, the others only where a log line or an event says one. Look the package over."));
+            }
+        }
+        _ => pkg.note("The set-aside settings couldn't be read: their names are hidden only where a log line or an event says one. Look the package over."),
+    }
+}
+
 /// The names the redactor replaces everywhere: the configuration's, live state's (devices the
 /// router or mDNS named, groups, nodes, workloads, the cluster and its IDs, accounts and tokens),
-/// and the ones the log and the events name.
+/// those of set-aside settings, and the ones the log and the events name.
 fn known_names(cfg_json: &Value, c: &Collected, text: &Texts) -> Known {
     let mut known = known_from_config(cfg_json);
     let got = |r: &Part| r.as_ref().ok().cloned().unwrap_or(Value::Null);
@@ -320,6 +400,7 @@ fn known_names(cfg_json: &Value, c: &Collected, text: &Texts) -> Known {
             known.current_list(n);
         }
     }
+    learn_set_aside(&mut known, &got(&c.set_aside));
     for part in [&c.cluster, &c.info, &c.health] {
         learn_value(&mut known, &got(part));
     }
@@ -391,6 +472,7 @@ fn add_files(pkg: &mut Package, cfg_json: &Value, c: Collected, texts: &Texts, d
     if !matches!(&c.identities, Ok(v) if *v != Value::Bool(false)) {
         pkg.note("The account and token names couldn't be read: they are hidden only where a log line or an event says one. Look the package over.");
     }
+    note_set_aside(pkg, c.set_aside.as_ref().ok());
     add_logs(pkg, &texts.log, detailed);
 }
 
@@ -653,7 +735,7 @@ fn read_log_files(data_dir: &std::path::Path) -> Vec<String> {
 }
 
 /// A package made without the node running: the configuration files and the log files under the
-/// data directory. Nothing live is in it (no cluster, health, upstreams, metrics, or statistics),
+/// data directory (`state.db` there is read only for the names set-aside settings hold). Nothing live is in it (no cluster, health, upstreams, metrics, or statistics),
 /// and the manifest says so.
 pub(crate) fn offline(
     cfg: &telltale_config::Config,
@@ -681,6 +763,9 @@ pub(crate) fn offline(
     let lines = read_log_files(data_dir);
     let watchdog = read_watchdog(data_dir, detailed);
     let mut known = known_from_config(&cfg_json);
+    // REQ: OPS-011 (ADR-341) — the log of a node that isn't running can name what it set aside.
+    let set_aside = stored_set_aside(cfg);
+    learn_set_aside(&mut known, &set_aside);
     for l in lines.iter().map(String::as_str).chain(watchdog.as_deref()) {
         learn_lines(&mut known, l);
     }
@@ -719,6 +804,7 @@ pub(crate) fn offline(
         add_log_lines(&mut pkg, &lines, detailed);
     }
     add_watchdog(&mut pkg, watchdog.as_deref());
+    note_set_aside(&mut pkg, Some(&set_aside));
     pkg.note("Offline package: made from the configuration files and the log files, without asking a running node. It has no live state.");
     let node_name = cfg.node.name.as_str();
     let who = if level == Level::Off {

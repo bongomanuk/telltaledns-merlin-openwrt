@@ -14,6 +14,9 @@
 //! Account and token names that are ordinary words, all digits, or shorter than three characters
 //! are replaced only where a line says they are a name. So are such list names at `strict`, where
 //! no list is named.
+//!
+//! Why something failed ([`CAUSES`]) isn't the program's own text: at `strict` what it quotes and
+//! the files it names are left out.
 
 use std::ops::Range;
 
@@ -349,6 +352,8 @@ enum What {
     Subject,
     /// A node's short ID, as its label carries it.
     ShortId,
+    /// Why something failed: an error's own text.
+    Cause,
 }
 
 #[derive(Debug)]
@@ -743,6 +748,121 @@ fn set_aside_spans(line: &str, out: &mut Vec<Span>) {
     }
 }
 
+/// REQ: OPS-011, CLU-005 (ADR-341) — where an error's text follows, as (what is before it, what
+/// may be after it; empty: the rest of the line). The text may quote a configuration value or name
+/// a file: `replication.rs` and `net.rs` (a version not taken in or not finished), `cluster.rs` (a
+/// promotion refused, a join), `health.rs` and `rollout.rs` (the same, quoted).
+const CAUSES: &[(&str, &str)] = &[
+    (
+        "settings saved on this node couldn't be set aside: ",
+        "; trying again in ",
+    ),
+    (
+        "couldn't be checked against the version it follows (will retry): ",
+        "",
+    ),
+    ("it last applied (", "). Make sure there is"),
+    ("cluster configuration not applied (will retry): ", " seq="),
+    ("removals recorded before joining couldn't be cleared: ", ""),
+    ("can't record the term this node leads: ", ""),
+    ("can't record orphaned versions: ", ""),
+    ("couldn't apply the version: ", ""),
+    ("configuration not applied: ", ""),
+    ("Last sync failed: ", ""),
+];
+
+fn cause_spans(line: &str, out: &mut Vec<Span>) {
+    let mut cause = |at: Range<usize>| {
+        out.push(Span {
+            at,
+            what: What::Cause,
+        });
+    };
+    for (before, after) in CAUSES {
+        if let Some(i) = line.find(before) {
+            let from = i + before.len();
+            cause(if after.is_empty() {
+                from..line.len()
+            } else {
+                until(line, from, after)
+            });
+        }
+    }
+    // The `sync_failed` event's whole detail: `version <seq>: <cause>`.
+    if let Some((seq, rest)) = line
+        .strip_prefix("version ")
+        .and_then(|r| r.split_once(": "))
+        && !seq.is_empty()
+        && seq.bytes().all(|b| b.is_ascii_digit())
+    {
+        cause(line.len() - rest.len()..line.len());
+    }
+}
+
+/// Where a quote opened before `s` closes (`\"` doesn't close a `"`).
+fn quote_end(s: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if c == quote && !escaped {
+            return Some(i);
+        }
+        escaped = quote == '"' && c == '\\' && !escaped;
+    }
+    None
+}
+
+/// Whether the quoted text after `before` is a setting's name, which says what is wrong without
+/// holding anything of the configuration's.
+fn field_name(before: &str) -> bool {
+    ["unknown field ", "missing field ", "duplicate field "]
+        .iter()
+        .any(|w| before.ends_with(w))
+}
+
+/// REQ: OPS-011 (ADR-341) — `s`, why something failed, without what it quotes and the files it
+/// names. A quote that a cut line left open takes the rest.
+fn without_quotes_and_paths(red: &mut Redactor, s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut at = 0;
+    while let Some(c) = s[at..].chars().next() {
+        let rest = &s[at + c.len_utf8()..];
+        if c == '"' || c == '`' {
+            let end = quote_end(rest, c);
+            let inner = &rest[..end.unwrap_or(rest.len())];
+            out.push(c);
+            if end.is_some() && field_name(&s[..at]) {
+                out.push_str(inner);
+            } else if !inner.is_empty() {
+                out.push_str(&red.free(inner));
+            }
+            let Some(end) = end else { break };
+            out.push(c);
+            at += c.len_utf8() + end + c.len_utf8();
+            continue;
+        }
+        let starts = s[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|p| p.is_whitespace() || matches!(p, '(' | '[' | '=' | ':' | ',' | '\''));
+        if c == '/'
+            && starts
+            && rest.starts_with(|n: char| n.is_alphanumeric() || n == '.' || n == '_')
+        {
+            let len = s[at..]
+                .find(|n: char| {
+                    n.is_whitespace() || matches!(n, ':' | ';' | ',' | '(' | ')' | '"' | '\'' | '`')
+                })
+                .unwrap_or(s.len() - at);
+            out.push_str(&red.free(&s[at..at + len]));
+            at += len;
+            continue;
+        }
+        out.push(c);
+        at += c.len_utf8();
+    }
+    out
+}
+
 /// `at` without what a wording must not take: a part of a shape it doesn't hold all of (the
 /// shape is redacted whole, later), and the marker of a PEM block that goes on to further lines,
 /// without which the rest of the block isn't recognized.
@@ -774,6 +894,7 @@ fn spans(line: &str) -> Vec<Span> {
     actor_spans(line, &mut found);
     name_spans(line, &mut found);
     set_aside_spans(line, &mut found);
+    cause_spans(line, &mut found);
     found.retain(|s| s.at.start < s.at.end && line.get(s.at.clone()).is_some());
     if !found.is_empty() {
         let shapes = shape_ranges(line);
@@ -862,19 +983,19 @@ fn actor(red: &mut Redactor, s: &str) -> String {
     out
 }
 
-/// Names in one line (or one string of a view), for the first pass.
 /// A list's name a line or a field holds: one that isn't configured is hidden at every level.
-fn learn_list(known: &mut Known, name: &str) {
+pub(crate) fn learn_list(known: &mut Known, name: &str) {
     if !known.is_current_list(name) && !generic(name) {
         known.add(Category::List, name);
     }
 }
 
+/// Names in one line (or one string of a view), for the first pass.
 fn learn_line(known: &mut Known, line: &str) {
     for s in spans(line) {
         let text = &line[s.at];
         match s.what {
-            What::Typed | What::Subject => {}
+            What::Typed | What::Subject | What::Cause => {}
             What::Actor => learn_actor(known, text),
             What::Account => learn_account(known, text),
             What::Node => {
@@ -1014,6 +1135,10 @@ fn redact_line(red: &mut Redactor, line: &str) -> String {
             }
             What::Entry(cat) => (!stays(red, text)).then(|| red.name(cat, text)),
             What::Subject => Some(subject(red, text)),
+            // At `standard` it stays, redacted with the rest of the file.
+            What::Cause => {
+                (red.level() == Level::Strict).then(|| without_quotes_and_paths(red, text))
+            }
             What::List
             | What::Node
             | What::Cluster
@@ -1056,12 +1181,16 @@ enum In {
     Pin,
     /// The Git source of the configuration.
     Source,
+    /// The parameters of the health reason that quotes why a version wasn't taken in.
+    SyncFailing,
 }
 
 fn walk(red: &mut Redactor, v: &mut Value, within: In) {
     match v {
         Value::Object(m) => {
-            let pin_reason = m.get("code").and_then(Value::as_str) == Some("cluster_pinned");
+            let code = m.get("code").and_then(Value::as_str);
+            let pin_reason = code == Some("cluster_pinned");
+            let sync_reason = code == Some("sync_failing");
             // A row of the lists view, by a field only it has.
             let list_row = m.contains_key("regexSkipped");
             let strict = red.level() == Level::Strict;
@@ -1085,6 +1214,14 @@ fn walk(red: &mut Redactor, v: &mut Value, within: In) {
                             }
                         }
                     }
+                    // REQ: OPS-011, CLU-005 — an error's own text, without the words around it.
+                    (_, "syncError", Value::String(s))
+                    | (In::SyncFailing, "error", Value::String(s)) => {
+                        if strict {
+                            *s = without_quotes_and_paths(red, s);
+                        }
+                        *s = redact_line(red, s);
+                    }
                     (In::Maintenance | In::Pin, "reason", Value::String(s))
                     | (In::Source, "subject" | "gitRef" | "path", Value::String(s)) => {
                         if let Some(o) = omit(red) {
@@ -1102,6 +1239,7 @@ fn walk(red: &mut Redactor, v: &mut Value, within: In) {
                             "maintenance" => In::Maintenance,
                             "pinned" => In::Pin,
                             "params" if pin_reason => In::Pin,
+                            "params" if sync_reason => In::SyncFailing,
                             "source" => In::Source,
                             _ => In::Other,
                         };

@@ -156,6 +156,11 @@ impl Known {
         self.lists.contains(name)
     }
 
+    /// Whether `name` is configured now and shown as it is below `strict`.
+    pub(crate) fn shows(&self, name: &str) -> bool {
+        self.shown.contains(&name.to_lowercase()) || self.lists.contains(name)
+    }
+
     /// A secret held inline (a client secret, a header value): removed wherever it appears.
     pub fn add_secret(&mut self, value: &str) {
         let v = value.trim();

@@ -504,20 +504,24 @@ impl State {
         })
     }
 
-    /// REQ: OPS-011 (ADR-341) — the account names (with sign-in providers' subjects) and the
-    /// token names, and nothing else about them: what a support package hides.
+    /// REQ: OPS-011 (ADR-341) — the account names (with sign-in providers' subjects), those of
+    /// removed accounts too, and the token names, and nothing else about them: what a support
+    /// package hides.
     pub fn identity_names(&self) -> Result<(Vec<String>, Vec<String>)> {
         self.with(|c| {
             let texts = |sql: &str| -> rusqlite::Result<Vec<String>> {
                 c.prepare(sql)?.query_map([], |r| r.get(0))?.collect()
             };
-            Ok((
-                texts(
-                    "SELECT username FROM users UNION
-                     SELECT oidc_subject FROM users WHERE oidc_subject IS NOT NULL",
-                )?,
-                texts("SELECT name FROM tokens")?,
-            ))
+            let mut accounts = texts(
+                "SELECT username FROM users UNION
+                 SELECT oidc_subject FROM users WHERE oidc_subject IS NOT NULL",
+            )?;
+            // A record that can't be read costs only these.
+            for r in identity::removed_of(c).unwrap_or_default().users {
+                accounts.push(r.name);
+                accounts.extend(r.oidc_subject);
+            }
+            Ok((accounts, texts("SELECT name FROM tokens")?))
         })
     }
 

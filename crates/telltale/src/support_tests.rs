@@ -1117,4 +1117,338 @@ schedules = ["night"]
             "{log}"
         );
     }
+
+    // REQ: OPS-011, CLU-005, CLU-003 (ADR-338, ADR-339, ADR-341) — what a node says when it sets
+    // stored settings aside, keeps its admins, or can't finish: the lines and events are made by
+    // the code that makes them on a node, and every file of every package is searched.
+    mod set_aside {
+        use super::*;
+        use crate::replication::tests::{
+            cluster_id, first_primary, follow, save, set_role, write_applied_at,
+        };
+        use telltale_cluster::node::Role;
+        use telltale_cluster::sync::{BlobStore, ClusterManifest, blob_ref};
+        use telltale_store::state::{Identities, RemovedUser};
+        use tracing_subscriber::Layer as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        const ADMIN: &str = "vera-keeper-338";
+        const GONE: &str = "olivia-former-338";
+        /// Names only the stored settings hold: `(kind, name, body)`.
+        const STORED: &[(&str, &str, &str)] = &[
+            (
+                "client",
+                "wren-tablet-338",
+                r#"{"name":"wren-tablet-338","match":["192.0.2.77","id:wren-pocket-338"]}"#,
+            ),
+            ("group", "grandkids-338", r#"{"name":"grandkids-338"}"#),
+            (
+                "list",
+                "zorblat-338",
+                r#"{"name":"zorblat-338","rules":["ads.example.com"]}"#,
+            ),
+            (
+                "list",
+                "quillfeather-338",
+                r#"{"name":"quillfeather-338","rules":["two.example.com"]}"#,
+            ),
+            (
+                "record",
+                "larder-nas-338",
+                r#"[{"type":"A","value":"192.0.2.8"}]"#,
+            ),
+            ("forward", "pantrynet-338", r#"{"servers":["192.0.2.9"]}"#),
+            (
+                "upstream",
+                "loft-resolver-338",
+                r#"{"name":"loft-resolver-338","url":"https://192.0.2.10/q","headers":{"x-api-key":"plum-secret-338"}}"#,
+            ),
+            (
+                "schedule",
+                "owlhours-338",
+                r#"{"name":"owlhours-338","action":"block_all"}"#,
+            ),
+            (
+                "kubernetes_map",
+                "orchard-338/deploy/medlar-338",
+                r#"{"namespace":"orchard-338","kind":"deploy","name":"medlar-338","group":"grandkids-338"}"#,
+            ),
+        ];
+        /// A value and a directory an error quotes: gone at `strict`.
+        const QUOTED: &str = "quoted-value-338";
+        const DIR: &str = "fernsbyvault-338";
+        const LISTS: &str = "[node]\nname = \"attic-node-338\"\n[[list]]\nname = \"quillfeather-338\"\nrules = [\"ads.example.com\"]\n";
+
+        /// What none of the packages below `none` may hold.
+        const NAMES: &[&str] = &[
+            "wren-tablet",
+            "wren-pocket",
+            "grandkids-338",
+            "zorblat",
+            "quillfeather",
+            "larder-nas",
+            "pantrynet",
+            "loft-resolver",
+            "plum-secret",
+            "owlhours",
+            "orchard-338",
+            "medlar",
+            ADMIN,
+        ];
+
+        /// A manifest the node at `dir` has applied, as `edit` leaves it.
+        fn applied(dir: &std::path::Path, edit: impl FnOnce(&mut ClusterManifest)) {
+            write_applied_at(
+                dir,
+                &cluster_id(dir),
+                &telltale_config::Config::default(),
+                (3, 50),
+            );
+            let path = telltale_cluster::node::dir_of(dir).join("applied.json");
+            let mut m: ClusterManifest =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            edit(&mut m);
+            std::fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+        }
+
+        fn blob(
+            dir: &std::path::Path,
+            name: &str,
+            bytes: &[u8],
+        ) -> telltale_cluster::sync::BlobRef {
+            let b = blob_ref(name, bytes);
+            BlobStore::open(dir).unwrap().put(&b, bytes).unwrap();
+            b
+        }
+
+        struct Node {
+            backend: ApiBackend,
+            cluster: Arc<Cluster>,
+            dir: tempfile::TempDir,
+        }
+
+        /// A former primary, now a replica, with stored settings and accounts, that has gone
+        /// through every way of saying something about them.
+        #[allow(clippy::too_many_lines)] // one node's history, in order
+        async fn node() -> Node {
+            let dir = tempfile::Builder::new().prefix(DIR).tempdir().unwrap();
+            let path = dir.path();
+            let (_, files) = first_primary(path);
+            for (kind, name, body) in STORED {
+                save(path, kind, name, body);
+            }
+            let state = Arc::new(State::open(&path.join("state.db")).unwrap());
+            let admin = state.create_user(ADMIN, "x", "admin", false, 1).unwrap();
+            let gone = state.create_user(GONE, "x", "viewer", false, 1).unwrap();
+            assert!(state.delete_user(gone.id, 2).unwrap());
+            set_role(path, Role::Replica, 3);
+
+            let mut src = crate::http::tests::sources_in(&path.join("data"));
+            src.config_files.clone_from(&files);
+            let cfg = telltale_config::Loader::new()
+                .toml_str("t.toml", LISTS)
+                .env(Vec::<(String, String)>::new())
+                .load()
+                .unwrap()
+                .config;
+            src.config.store(Arc::new(cfg));
+            let cluster = Cluster::new(Identity::load(path).unwrap().unwrap(), "0.1.0");
+            src.cluster = Some(Arc::clone(&cluster));
+            let _ = src
+                .auth
+                .set(Arc::new(Auth::new(state, Settings::default())));
+            let file = crate::server::load_files_quiet(&files).unwrap();
+
+            let _log = crate::test_log::set_default(tracing_subscriber::registry().with(
+                crate::support_log::layer().with_filter(crate::support_log::filter(
+                    tracing::level_filters::LevelFilter::OFF,
+                )),
+            ));
+            // A version whose shared settings can't be read: the start of a follower, and a
+            // promotion (the takeover logs the refusal).
+            let bad = format!(r#"{{"ratelimit":{{"queries":"{QUOTED}"}}}}"#);
+            let bad = blob(path, "config.json", bad.as_bytes());
+            applied(path, |m| m.config = bad);
+            let e = crate::superseded::catch_up(&file, Some(&src), false).unwrap_err();
+            assert!(e.contains(QUOTED), "{e}");
+            tracing::warn!(
+                "cluster: settings saved on this node couldn't be checked against the version it follows (will retry): {e}"
+            );
+            // On a thread of its own, as the server runs it: a promotion waits for its turn.
+            let e = std::thread::scope(|s| {
+                s.spawn(|| crate::cluster::promote(&cluster, &src, false, false))
+                    .join()
+                    .unwrap()
+            })
+            .unwrap_err();
+            assert!(e.starts_with("not promoted:") && e.contains(QUOTED), "{e}");
+            tracing::warn!("cluster: couldn't take over from the emergency primary: {e}");
+
+            // A state database that can't be opened: a version in use and unfinished (the follow
+            // loop's line, event, and status), and a join.
+            let (db, real) = (path.join("state.db"), path.join("state.real"));
+            std::fs::rename(&db, &real).unwrap();
+            std::fs::create_dir(&db).unwrap();
+            let e = follow(path, &files, b"{}", (3, 50), |_| {})
+                .await
+                .unwrap_err();
+            assert!(e.starts_with(telltale_cluster::net::IN_USE_BUT), "{e}");
+            assert!(e.contains(DIR), "{e}");
+            tracing::warn!(seq = 50, "cluster: version 50: {e}; trying again in 4 s");
+            cluster.event(
+                "sync_failed",
+                &cluster.identity.meta.node_id,
+                format!("version 50: {e}"),
+            );
+            cluster.set_sync_status(|s| s.error = Some(e));
+            let e = crate::cluster::forget_removals(path).unwrap_err();
+            tracing::warn!("cluster: {e}");
+            std::fs::remove_dir(&db).unwrap();
+            std::fs::rename(&real, &db).unwrap();
+
+            // A version that drops all of it, and would leave the node without an admin.
+            let doc = Identities {
+                removed: telltale_store::state::Removed {
+                    users: [RemovedUser {
+                        name: ADMIN.to_owned(),
+                        created: admin.created,
+                        at: 40,
+                        oidc_provider: None,
+                        oidc_subject: None,
+                    }]
+                    .into(),
+                    ..Default::default()
+                },
+                ..Identities::default()
+            };
+            let doc = blob(path, "identities.json", &serde_json::to_vec(&doc).unwrap());
+            set_role(path, Role::Replica, 3);
+            applied(path, |m| m.identities = Some(doc));
+            let (done, admins_kept) =
+                crate::superseded::catch_up(&file, Some(&src), false).unwrap();
+            assert_eq!(done.rows.len(), STORED.len(), "{done:?}");
+            assert!(admins_kept);
+            crate::superseded::report(&done, &cluster);
+
+            // Said in no wording the redactor knows: only the database can tell.
+            tracing::warn!(
+                "bare mention of wren-tablet-338, wren-pocket-338, grandkids-338, zorblat-338, \
+                 quillfeather-338, larder-nas-338, pantrynet-338, loft-resolver-338, \
+                 plum-secret-338, owlhours-338, orchard-338 and medlar-338"
+            );
+            tracing::warn!("and of {GONE}, whose account is gone");
+
+            Node {
+                backend: ApiBackend { src: Arc::new(src) },
+                cluster,
+                dir,
+            }
+        }
+
+        fn lines_with<'a>(all: &'a str, what: &str) -> Vec<&'a str> {
+            all.lines().filter(|l| l.contains(what)).collect()
+        }
+
+        #[test]
+        fn ops_011_set_aside_names_and_causes_are_in_no_package_file() {
+            let _s = serial();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let n = rt.block_on(node());
+            // What the node wrote itself, before redaction.
+            let written = support_log::global().snapshot().lines.join("\n");
+            for want in [
+                "are set aside",
+                "entries=",
+                "these admin accounts are left as they are here",
+                "couldn't be set aside",
+                "couldn't take over from the emergency primary: not promoted",
+                "removals recorded before joining",
+            ] {
+                assert!(written.contains(want), "{want} not logged");
+            }
+            assert!(
+                n.cluster
+                    .events()
+                    .iter()
+                    .any(|e| e.kind == "settings_set_aside")
+            );
+
+            for level in ["strict", "standard"] {
+                let out = build(&n.backend, &req(level, 5, false), false).unwrap();
+                let all = whole_package(&out);
+                let left = survivors(&all, NAMES.iter().copied().chain([GONE]));
+                // The list that is still configured is named below `strict`.
+                let left: Vec<String> = left
+                    .into_iter()
+                    .filter(|l| level == "strict" || !l.starts_with("quillfeather"))
+                    .collect();
+                assert!(left.is_empty(), "survived at {level}:\n{}", left.join("\n"));
+                // Still useful.
+                assert!(all.contains("are set aside"), "{all}");
+                assert!(all.contains("settings_set_aside"), "{all}");
+                assert!(all.contains("invalid type: string"), "{all}");
+                if level == "strict" {
+                    let left = survivors(&all, [QUOTED, DIR]);
+                    assert!(left.is_empty(), "survived:\n{}", left.join("\n"));
+                    let line = lines_with(&all, "entries=");
+                    assert!(line[0].contains("list list-"), "{line:?}");
+                } else {
+                    assert!(all.contains(QUOTED), "a cause stays at standard:\n{all}");
+                }
+            }
+
+            // This node's part of a cluster package.
+            let wire = part(
+                &n.backend,
+                &telltale_api::model::SupportCollectRequest {
+                    level: Some("strict".to_owned()),
+                    reveal: Vec::new(),
+                    query_sample: 0,
+                    key: "07".repeat(32),
+                    max_bytes: MAX_BYTES,
+                },
+            )
+            .unwrap();
+            let p = telltale_support::cluster::Part::from_wire(&wire).unwrap();
+            let files: Vec<String> = p
+                .files
+                .iter()
+                .map(|f| format!("== {}\n{}", f.path, f.text))
+                .collect();
+            let all = format!("{}\n{}\n{}", p.node, p.manifest, files.join("\n"));
+            let left = survivors(&all, NAMES.iter().copied().chain([GONE, QUOTED, DIR]));
+            assert!(
+                left.is_empty(),
+                "survived in the part:\n{}",
+                left.join("\n")
+            );
+
+            // Without the running node: the log files, and `state.db` for what was set aside
+            // (not for accounts: a line that only mentions one is left).
+            let data = n.dir.path();
+            std::fs::create_dir_all(data.join("logs")).unwrap();
+            let lines: Vec<&str> = written.lines().filter(|l| !l.contains(GONE)).collect();
+            std::fs::write(data.join("logs/telltale.log"), lines.join("\n")).unwrap();
+            let mut cfg = telltale_config::Config::default();
+            cfg.node.data_dir = telltale_config::SafeString::new(data.to_str().unwrap()).unwrap();
+            let (out, _) = offline(&cfg, &req("strict", 0, false)).unwrap();
+            // The data directory is in the settings, which show paths; the log is searched for it.
+            let all = whole_package(&out);
+            let left = survivors(&all, NAMES.iter().copied().chain([QUOTED]));
+            assert!(left.is_empty(), "survived offline:\n{}", left.join("\n"));
+            let log = file(&out, "logs/node.log");
+            let left = survivors(&log, [DIR]);
+            assert!(left.is_empty(), "survived offline:\n{}", left.join("\n"));
+
+            // `none` keeps real values, and no secret.
+            let all = whole_package(&build(&n.backend, &req("none", 0, false), false).unwrap());
+            for kept in ["wren-tablet-338", "zorblat-338", ADMIN, QUOTED] {
+                assert!(all.contains(kept), "{kept} is a real value at none:\n{all}");
+            }
+            assert!(!all.contains("plum-secret"), "a secret at none:\n{all}");
+        }
+    }
 }

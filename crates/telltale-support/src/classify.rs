@@ -13,8 +13,9 @@ use std::sync::OnceLock;
 use serde_json::{Map, Value};
 use telltale_config::alert_fields::{ALERT_FIELDS, Support as AlertSupport};
 
+use crate::identity::{everyday_list, learn_list};
 use crate::pseudo::Category;
-use crate::redact::{Known, Redactor};
+use crate::redact::{Known, Redactor, shaped};
 
 /// What a configuration field is, and so what happens to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -599,11 +600,93 @@ pub fn config_view(cfg: &Value, red: &mut Redactor) -> ConfigView {
 #[must_use]
 pub fn known_from_config(cfg: &Value) -> Known {
     let mut known = Known::new();
-    walk_known(cfg, "", &mut known);
+    walk_known(cfg, "", false, &mut known);
     known
 }
 
-fn walk_known(v: &Value, path: &str, known: &mut Known) {
+/// The kinds of stored settings that hold one entry per name, and the configuration section each
+/// is an entry of.
+const STORED_ENTRIES: &[(&str, &str)] = &[
+    ("alert_destination", "alerts.destination[]"),
+    ("alert_rule", "alerts.rule[]"),
+    ("anomaly_mute", "anomaly_mute[]"),
+    ("client", "client[]"),
+    ("forward", "forward[]"),
+    ("group", "group[]"),
+    ("kubernetes_map", "kubernetes.map[]"),
+    ("list", "list[]"),
+    ("record", "record[]"),
+    ("router", "router[]"),
+    ("rule", "rule[]"),
+    ("schedule", "schedule[]"),
+    ("service", "service[]"),
+    ("telemetry_sink", "telemetry.sink[]"),
+    ("upstream", "upstream[]"),
+    ("upstream_group", "upstream_group[]"),
+    ("zone", "zone[]"),
+];
+
+/// The stored kinds that replace a whole section and aren't called what the section is.
+const STORED_SECTIONS: &[(&str, &str)] = &[
+    ("alerts_settings", "alerts"),
+    ("anomaly_settings", "telemetry.anomaly"),
+    ("clients_settings", "clients"),
+    ("filter_settings", "filter"),
+    ("kubernetes_settings", "kubernetes"),
+    ("outbound_proxy", "outbound"),
+    ("rollout", "cluster.rollout"),
+];
+
+/// Names of stored entries that are too much of an ordinary word to replace everywhere, besides
+/// those no list of that name is replaced for.
+const EVERYDAY: &[&str] = &["arpa", "corp", "internal", "intranet", "lan"];
+
+/// REQ: OPS-011, CLU-005 (ADR-338, ADR-341) — what an entry that is stored, but no longer in
+/// effect, names: its own name, and the names and secrets its fields hold, classed as the same
+/// fields of the configuration are. The entry is in no file of a package; a log line or an event
+/// can still say its name. Call it after [`known_from_config`] and once the configured lists are
+/// known ([`Known::current_list`]): what is configured now keeps being shown.
+pub fn learn_stored(known: &mut Known, kind: &str, name: &str, body: &Value) {
+    let section = |table: &'static [(&str, &str)]| {
+        table
+            .iter()
+            .find_map(|(k, section)| (*k == kind).then_some(*section))
+    };
+    let Some(entry) = section(STORED_ENTRIES) else {
+        // A whole section: it has no name of its own.
+        walk_known(body, section(STORED_SECTIONS).unwrap_or(kind), true, known);
+        return;
+    };
+    walk_known(body, entry, true, known);
+    match kind {
+        "client" => known.add(Category::Device, name),
+        "group" => known.add(Category::Group, name),
+        "list" => learn_list(known, name),
+        // An ID the program gave it.
+        "rule" => {}
+        // `namespace/kind/name`, with `*` for what it leaves open.
+        "kubernetes_map" => {
+            let mut parts = name.split('/');
+            let namespace = parts.next().unwrap_or_default();
+            let workload = parts.nth(1).unwrap_or_default();
+            known.add(Category::Namespace, namespace);
+            known.add(Category::Pod, workload);
+        }
+        _ => {
+            let lower = name.to_ascii_lowercase();
+            if !known.shows(name)
+                && !everyday_list(name)
+                && !EVERYDAY.contains(&lower.as_str())
+                && !shaped(name)
+            {
+                known.add(Category::Name, name);
+            }
+        }
+    }
+}
+
+/// `stored`: `v` is an entry no longer in effect, so its name isn't one the package shows.
+fn walk_known(v: &Value, path: &str, stored: bool, known: &mut Known) {
     match v {
         Value::Object(m) => {
             for (k, child) in m {
@@ -613,21 +696,23 @@ fn walk_known(v: &Value, path: &str, known: &mut Known) {
                 {
                     secrets_in(child, known);
                 } else {
-                    walk_known(child, &p, known);
+                    walk_known(child, &p, stored, known);
                 }
             }
         }
         Value::Array(a) => {
             let p = format!("{path}[]");
             for x in a {
-                walk_known(x, &p, known);
+                walk_known(x, &p, stored, known);
             }
         }
         Value::String(s) => match class_of(path) {
             // REQ: OPS-011 (ADR-341) — the lists there are, and the other configured names a
             // package shows.
-            Some(List) if path == "list[].name" => known.current_list(s),
-            Some(Plain) if path.ends_with("[].name") || path.ends_with("[].id") => known.shown(s),
+            Some(List) if path == "list[].name" && !stored => known.current_list(s),
+            Some(Plain) if !stored && (path.ends_with("[].name") || path.ends_with("[].id")) => {
+                known.shown(s);
+            }
             Some(Name(cat)) => known.add(cat, s),
             Some(NameOrAddress(cat)) => {
                 let rest = s.strip_prefix("id:").unwrap_or(s);
