@@ -152,13 +152,7 @@ pub(crate) async fn handle(
 ) -> Result<Vec<u8>, String> {
     let write: Write = serde_json::from_slice(&body).map_err(|e| format!("bad write: {e}"))?;
     let answer = if cluster.is_primary() {
-        let via = cluster
-            .members()
-            .into_iter()
-            .find(|m| m.node_id == peer)
-            .map(|m| m.site)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| peer.clone());
+        let via = crate::node_names::label(&cluster, &peer);
         apply(&src, &local, &peer, &via, write).await
     } else {
         Answer::Err(

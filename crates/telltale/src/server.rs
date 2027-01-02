@@ -1742,6 +1742,11 @@ async fn start_http(
         auth.agents()
             .set_require_approval(cfg.agents.require_approval);
         let _ = sources.auth.set(Arc::clone(&auth));
+        // REQ: CLU-003 (ADR-339) — a follower's users and tokens are the primary's from the first
+        // request.
+        if let Some(c) = &sources.cluster {
+            crate::replication::mark_identity_primary(sources, c);
+        }
         // REQ: OBS-010 (T59.2, ADR-292) — ship persisted audit log entries to subscribed sinks.
         if let Some(s) = &sources.sinks {
             let sinks = Arc::clone(s);

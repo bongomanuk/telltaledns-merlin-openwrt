@@ -4,6 +4,7 @@
   // version baking (canaries and what each runs, time left, the guard's readings; Promote,
   // Abort), and the kept versions (Pin to any). Changes need an admin.
   import { api, type S } from '../api';
+  import { nodeLabel } from '../nodes';
   import { can } from '../session.svelte';
   import { poll } from '../poll';
   import { duration, logDate, logTime, num, pct } from '../format';
@@ -39,7 +40,7 @@
 
   const label = (id: string) => {
     const n = nodes.find((x) => x.nodeId === id);
-    return n ? (n.pod ?? n.site) : id.slice(0, 8);
+    return n ? nodeLabel(n) : id.slice(0, 8);
   };
   // REQ: API-012 — the waiting sentence with a start time reads "come online(since …)", with no space
   // before the parenthesis: the page always showed it so (Svelte trims the space at the start of an

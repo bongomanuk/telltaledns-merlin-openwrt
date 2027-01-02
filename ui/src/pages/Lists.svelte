@@ -149,6 +149,14 @@
   // REQ: FLT-020 — lists whose own address didn't give the copy in use.
   const onFallback = $derived(lists.filter((l) => l.enabled && l.servedFrom?.fallback).length);
   const servedText = (s: S['ListServedFrom']) => (s.role === 'mirror' ? t('Mirror: {host}', { host: s.host }) : t('Primary: {host}', { host: s.host }));
+  // REQ: FLT-020 — which of the row's mirrors gave the copy in use, or -1. The API names that address by its host
+  // only: with two mirrors on one host, neither is marked.
+  function mirrorInUse(l: S['ListInfo']): number {
+    const from = l.servedFrom;
+    if (!l.enabled || !from?.fallback) return -1;
+    const on = (l.mirrors ?? []).flatMap((m, i) => (m.split('/')[2] === from.host ? [i] : []));
+    return on.length === 1 ? on[0] : -1;
+  }
   const presetOptions = $derived<PresetOption[]>(
     presets.map((p) => ({
       name: p.name,
@@ -310,6 +318,21 @@
                   {#if l.error}<div class="small err" translate="no">{l.error}</div>{/if}
                   <!-- REQ: FLT-003 (review 02-08) — regex rules the snapshot leaves out. -->
                   {#if l.regexSkipped > 0}<div class="small warn-text" data-testid="list-regex-skipped">{#if l.regexSkipped === 1}<T ctx="lists" msg={'{n} regex rule left out (over the limit of <maxregexes/>, or too large to compile)'} params={{ n: num(l.regexSkipped) }} {maxregexes} />{:else}<T ctx="lists" msg={'{n} regex rules left out (over the limit of <maxregexes/>, or too large to compile)'} params={{ n: num(l.regexSkipped) }} {maxregexes} />{/if}</div>{/if}
+                  <!-- REQ: FLT-020 — the other addresses, for everyone who sees the page. The rows are keyed by name, so a
+                       refresh keeps it open. -->
+                  {#if l.mirrors?.length}
+                    {@const n = l.mirrors.length}
+                    {@const used = mirrorInUse(l)}
+                    <details class="mirrors small" data-testid="list-mirrors">
+                      <summary>{l.mirrorsFrom === 'known' ? tn('{n} mirror (built-in)', '{n} mirrors (built-in)', n, { n: num(n) }) : tn('{n} mirror (from your config)', '{n} mirrors (from your config)', n, { n: num(n) })}</summary>
+                      <p class="muted">{t("Tried in this order when the list's own address fails:")}</p>
+                      <ol>
+                        {#each l.mirrors as m, i (i)}
+                          <li><span class="mono" translate="no">{m}</span>{#if i === used}{' '}<span class="badge info" data-testid="list-mirror-in-use">{t('in use')}</span>{/if}</li>
+                        {/each}
+                      </ol>
+                    </details>
+                  {/if}
                   <!-- REQ: FLT-004 (ADR-206) — Check now and Refresh now, for operators. -->
                   {#if writable}
                     <div class="now-actions">
@@ -508,6 +531,22 @@
   .src {
     word-break: break-all;
     max-width: 420px;
+  }
+  /* REQ: FLT-020 — long addresses wrap inside the cell: opening the list never widens the table. */
+  .mirrors {
+    max-width: 420px;
+    overflow-wrap: anywhere;
+  }
+  .mirrors summary {
+    cursor: pointer;
+    padding-block: 4px;
+  }
+  .mirrors p {
+    margin-block: 2px;
+  }
+  .mirrors ol {
+    margin-block: 2px;
+    padding-inline-start: 18px;
   }
   .err {
     color: var(--bad);

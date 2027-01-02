@@ -1339,12 +1339,29 @@ fn upgrade_plan(view: &Value, to: &str, only: &[String]) -> UpgradePlan {
     let mut steps = Vec::new();
     for n in arr(&view["nodes"]) {
         let (id, site, pod) = (s(n, "nodeId"), s(n, "site"), s(n, "pod"));
-        if !only.is_empty() && !only.iter().any(|o| *o == id || *o == site || *o == pod) {
+        // REQ: CLU-008 (ADR-340) — the server's label and `[node] name` (older nodes: neither).
+        let (named, name) = (s(n, "label"), s(n, "name"));
+        // A name that is another node's site or pod means that, as in `[drill] nodes`.
+        let elsewhere = |o: &String| {
+            arr(&view["nodes"])
+                .iter()
+                .any(|m| s(m, "nodeId") != id && (s(m, "site") == *o || s(m, "pod") == *o))
+        };
+        if !only.is_empty()
+            && !only
+                .iter()
+                .any(|o| [&id, &named, &site, &pod].contains(&o) || (*o == name && !elsewhere(o)))
+        {
             continue;
         }
-        let label = match (pod.is_empty(), site.is_empty()) {
+        let shown = if named.is_empty() { &site } else { &named };
+        let label = match (pod.is_empty(), shown.is_empty()) {
             (false, _) => pod.clone(),
-            (true, false) => format!("{site} ({id})"),
+            // A label that tells two nodes apart carries the short ID already.
+            (true, false) if named.contains(&format!("({})", id.get(..8).unwrap_or(&id))) => {
+                named.clone()
+            }
+            (true, false) => format!("{shown} ({id})"),
             (true, true) => id.clone(),
         };
         let version = s(n, "version");

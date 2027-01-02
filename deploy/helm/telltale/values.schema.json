@@ -699,6 +699,23 @@
           }
         }
       }
+    },
+    "prometheusRule": {
+      "type": "object",
+      "properties": {
+        "certExpiryDays": {
+          "type": "integer",
+          "description": "REQ: OBS-005 — the listener certificate alert fires when a certificate expires in under this many days.",
+          "minimum": 1,
+          "maximum": 365
+        },
+        "clusterCertExpiryDays": {
+          "type": "integer",
+          "description": "REQ: OBS-005 — the cluster certificate alert fires when the certificate expires in under this many days.",
+          "minimum": 1,
+          "maximum": 365
+        }
+      }
     }
   }
 }

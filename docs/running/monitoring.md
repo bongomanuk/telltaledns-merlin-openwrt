@@ -360,9 +360,27 @@ targets = ["udp://192.168.5.112:53"]     # extra: by IP, e.g. a load balancer's 
 - **Certificates:** each DoT/DoH/DoH3/DoQ listener's certificate file is read for its expiry, its SHA-256 fingerprint, and the names it covers.
 - **The web UI:** with `[api] tls`, the web UI and API are checked too (`proto="api"`): a `GET /livez` over HTTPS, and their certificate like a listener's. A self-signed one shows as such (it doesn't expire); compare its fingerprint on this page with the one your browser shows before trusting it. Your own certificate's expiry warns and alerts like a DNS listener's.
 - **Health:** a probe that fails twice in a row degrades the level (`probe_failing`); when every DNS listener of a node fails, the node isn't serving DNS (`not_serving`, severe unless other nodes serve; the web UI's check doesn't count toward it). A certificate within `cert_warn_days` degrades (`cert_expiring`); an expired one is severe (`cert_expired`), since encrypted clients can't connect.
-- **Alerts:** `probe_failing` and `cert_expiring` rules (below); with `prometheusRule.enabled`, the Helm chart adds `TelltaleDNSListenerNotAnswering` (2 minutes) and `TelltaleDNSListenerCertExpiring` (under 14 days).
+- **Alerts:** `probe_failing` and `cert_expiring` rules (below); with `prometheusRule.enabled`, the Helm chart adds `TelltaleDNSListenerNotAnswering` (2 minutes) and `TelltaleDNSListenerCertExpiring` (under `prometheusRule.certExpiryDays` days, default 14; see [short-lived certificates](#short-lived-certificates)).
 - **Where:** **Settings → System → Listener checks**, `GET /api/v1/system/probes` (every node), the MCP tool `probe_status`, and `/metrics`: `telltale_probe_success{target,proto}`, `telltale_probe_duration_seconds`, `telltale_probe_failures_total`, and `telltale_listener_cert_expiry_timestamp_seconds{target}`.
 - **Cost:** a handful of queries a minute, from a background task. They count in `telltale_queries_total` like any query, but stay out of the query log, the dashboard's top lists, device analytics, and event sinks. dnstap still sees them as client queries from loopback.
+
+#### Short-lived certificates
+A certificate valid for less than 14 days (Let's Encrypt's 160-hour `shortlived` profile, say) is always "expiring" at the default. Each warning has its own threshold:
+
+| Warning | Setting |
+| --- | --- |
+| The chart's `TelltaleDNSListenerCertExpiring` alert | `prometheusRule.certExpiryDays` (1 to 365, default 14) |
+| The chart's `TelltaleDNSClusterCertExpiring` alert | `prometheusRule.clusterCertExpiryDays` (1 to 365, default 14) |
+| The health level (`cert_expiring`) | `[probe] cert_warn_days` (default 14) |
+| A `cert_expiring` [alert rule](#alerts) | its `threshold` (default 14) |
+| The Cluster page's certificate check, and the highlight under **Settings → System → Listener checks** | fixed at 14 days |
+
+```yaml
+prometheusRule:
+  enabled: true
+  certExpiryDays: 2   # a 160-hour certificate renewed two thirds through still has a little over 2 days
+```
+Set each below the days your certificate has left when it is renewed, so that the warning means a renewal didn't happen. The cluster certificate has its own value because it doesn't follow your listener certificate: it lasts 90 days and renews with 30 left ([Certificates renew themselves](cluster.md)), so the default 14 suits it. With `clusterCertExpiryDays` at 30 or more, the cluster alert fires before a normal renewal.
 
 ### Upstream truth checks
 Are your upstreams telling the truth? The **Upstreams** page's **Answer quality** card (and `GET /api/v1/analytics/upstream-checks`, the MCP tool `upstream_checks`) shows, per node and upstream since start:

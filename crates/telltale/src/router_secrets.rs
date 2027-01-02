@@ -793,7 +793,8 @@ fn remove_records(data_dir: &str, files: &[PathBuf]) -> std::io::Result<()> {
 /// through the API (`state.db`, read as JSON so a row that no longer decodes still keeps its
 /// files). The last two cover a configuration in effect that leaves the API's entries out for a
 /// while (a reload that fell back to the config files, a pinned version) and a primary that was
-/// demoted and may be promoted again (its stored entries apply again then). `None` when the
+/// demoted and may be promoted again (its stored entries apply again then). Entries set aside by
+/// a newer primary's version (ADR-338) keep theirs too: they are kept to be read. `None` when the
 /// stored entries can't be read: nothing is removed then.
 fn named_files(src: &Sources) -> Option<HashSet<PathBuf>> {
     let mut named = HashSet::new();
@@ -803,7 +804,17 @@ fn named_files(src: &Sources) -> Option<HashSet<PathBuf>> {
         named.extend(files_of(r).map(|(_, _, f)| PathBuf::from(f)));
     }
     let state = src.auth.get()?.state();
-    for m in state.managed(crate::managed::ROUTER).ok()? {
+    let aside = state.set_aside_rows().ok()?;
+    let aside = aside
+        .into_iter()
+        .map(|s| s.entry)
+        .filter(|e| e.kind == crate::managed::ROUTER);
+    for m in state
+        .managed(crate::managed::ROUTER)
+        .ok()?
+        .into_iter()
+        .chain(aside)
+    {
         // Review round 4 (final review M3): a stored row that isn't a router's object can't be
         // read for the files it names, so nothing can be said to be unnamed: no sweep.
         let v = serde_json::from_str::<serde_json::Value>(&m.body)

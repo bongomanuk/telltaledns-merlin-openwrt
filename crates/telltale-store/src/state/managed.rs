@@ -46,6 +46,33 @@ pub struct Replay {
 
 const DAY: u64 = 86_400;
 
+/// REQ: CLU-005, CLU-003 (ADR-338; GitHub issue #271) — how the kind of a set-aside row starts:
+/// `set_aside:<epoch>.<seq>:<kind>`, with `.<n>` after `<seq>` when that version already set aside
+/// an entry of the same kind and name. No reader of a kind sees such a row.
+const SET_ASIDE: &str = "set_aside:";
+
+/// The `meta` key that records the latest primary term this node led: `<epoch> <cluster ID>`.
+const CLUSTER_TERM: &str = "cluster_term";
+
+/// A stored entry that a newer primary's version replaced: kept, and in effect nowhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetAside {
+    /// The version that replaced it.
+    pub epoch: u64,
+    pub seq: u64,
+    /// The entry as it was stored (`kind` is the kind it had).
+    pub entry: Managed,
+}
+
+/// `set_aside:<epoch>.<seq>[.<n>]:<kind>` taken apart.
+fn set_aside_kind(stored: &str) -> Option<(u64, u64, &str)> {
+    let (version, kind) = stored.strip_prefix(SET_ASIDE)?.split_once(':')?;
+    let mut parts = version.split('.');
+    let epoch = parts.next()?.parse().ok()?;
+    let seq = parts.next()?.parse().ok()?;
+    Some((epoch, seq, kind))
+}
+
 fn version(c: &rusqlite::Connection) -> rusqlite::Result<u64> {
     c.query_row(
         "SELECT value FROM meta WHERE key = 'config_version'",
@@ -54,6 +81,16 @@ fn version(c: &rusqlite::Connection) -> rusqlite::Result<u64> {
     )
     .optional()
     .map(|v| v.and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Managed> {
+    Ok(Managed {
+        kind: r.get(0)?,
+        name: r.get(1)?,
+        body: r.get(2)?,
+        updated: u(r.get(3)?),
+        updated_by: r.get(4)?,
+    })
 }
 
 impl State {
@@ -78,6 +115,129 @@ impl State {
                 })
             })?
             .collect()
+        })
+    }
+
+    /// Every entry in effect on this node, whatever its kind (the set-aside ones are not).
+    pub fn managed_all(&self) -> Result<Vec<Managed>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT kind, name, body, updated, updated_by FROM managed ORDER BY kind, name",
+            )?;
+            let rows = st
+                .query_map([], row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows
+                .into_iter()
+                .filter(|m| !m.kind.starts_with(SET_ASIDE))
+                .collect())
+        })
+    }
+
+    /// REQ: CLU-005, CLU-003 (ADR-338) — sets the `(kind, name)` entries aside as replaced by
+    /// version `at` (epoch, seq): they are renamed in one transaction, never deleted, and the
+    /// config version moves on, so an older `If-Match` fails. Returns how many were set aside.
+    pub fn set_aside(&self, rows: &[(&str, &str)], at: (u64, u64)) -> Result<usize> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.lock();
+        let tx = conn.unchecked_transaction()?;
+        let mut done = 0;
+        for (kind, name) in rows {
+            let mut to = format!("{SET_ASIDE}{}.{}:{kind}", at.0, at.1);
+            let mut n = 1;
+            // An earlier copy set aside by this version stays: the new one is numbered.
+            while tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM managed WHERE kind = ?1 AND name = ?2)",
+                params![to, name],
+                |r| r.get::<_, bool>(0),
+            )? {
+                n += 1;
+                to = format!("{SET_ASIDE}{}.{}.{n}:{kind}", at.0, at.1);
+            }
+            done += tx.execute(
+                "UPDATE managed SET kind = ?3 WHERE kind = ?1 AND name = ?2",
+                params![kind, name, to],
+            )?;
+        }
+        if done > 0 {
+            let next = version(&tx)? + 1;
+            tx.execute(
+                "UPDATE meta SET value = ?1 WHERE key = 'config_version'",
+                [next.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(done)
+    }
+
+    /// REQ: CLU-005, API-002 (ADR-338) — every set-aside entry, the oldest version first.
+    pub fn set_aside_rows(&self) -> Result<Vec<SetAside>> {
+        let mut rows: Vec<SetAside> = self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT kind, name, body, updated, updated_by FROM managed ORDER BY kind, name",
+            )?;
+            let rows = st
+                .query_map([], row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|mut m| {
+                    let (epoch, seq, kind) = set_aside_kind(&m.kind)?;
+                    m.kind = kind.to_owned();
+                    Some(SetAside {
+                        epoch,
+                        seq,
+                        entry: m,
+                    })
+                })
+                .collect())
+        })?;
+        rows.sort_by(|a, b| {
+            (a.epoch, a.seq, &a.entry.kind, &a.entry.name).cmp(&(
+                b.epoch,
+                b.seq,
+                &b.entry.kind,
+                &b.entry.name,
+            ))
+        });
+        Ok(rows)
+    }
+
+    /// REQ: CLU-005 (ADR-338) — the latest primary term this node recorded for the cluster
+    /// `cluster_id` (0 when it recorded none, or one of another cluster).
+    pub fn cluster_term(&self, cluster_id: &str) -> Result<u64> {
+        self.with(|c| {
+            let value = c
+                .query_row(
+                    "SELECT value FROM meta WHERE key = ?1",
+                    [CLUSTER_TERM],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            Ok(value
+                .as_deref()
+                .and_then(|v| v.split_once(' '))
+                .filter(|(_, id)| *id == cluster_id)
+                .and_then(|(epoch, _)| epoch.parse().ok())
+                .unwrap_or(0))
+        })
+    }
+
+    /// REQ: CLU-005 (ADR-338) — records that this node led `cluster_id` in `epoch`. A later term
+    /// already recorded for the same cluster stays.
+    pub fn record_cluster_term(&self, cluster_id: &str, epoch: u64) -> Result<()> {
+        if epoch <= self.cluster_term(cluster_id)? {
+            return Ok(());
+        }
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![CLUSTER_TERM, format!("{epoch} {cluster_id}")],
+            )
+            .map(|_| ())
         })
     }
 
@@ -445,6 +605,62 @@ mod tests {
         assert_eq!(
             s.idempotent("k", 1_002).unwrap().map(|x| x.status),
             Some(200)
+        );
+    }
+
+    fn put(s: &State, kind: &str, name: &str, body: &str) {
+        s.put_managed(kind, name, body, None, None, 1, "admin")
+            .unwrap();
+    }
+
+    // REQ: CLU-005, CLU-003 (ADR-338) — a set-aside entry is renamed, not deleted: no kind lists
+    // it, it is read back with its body, the config version moves on, and a second one of the
+    // same name and version is kept beside the first.
+    #[test]
+    fn clu_005_set_aside_entries_are_kept_and_not_listed() {
+        let s = State::in_memory().unwrap();
+        put(&s, "record", "app.lab.test", "[1]");
+        put(&s, "client", "tv", "{}");
+        let before = s.config_version().unwrap();
+        assert_eq!(
+            s.set_aside(&[("record", "app.lab.test")], (3, 50)).unwrap(),
+            1
+        );
+        assert_eq!(s.managed("record").unwrap(), Vec::new());
+        assert_eq!(s.managed_all().unwrap().len(), 1);
+        assert_eq!(s.config_version().unwrap(), before + 1);
+        put(&s, "record", "app.lab.test", "[2]");
+        assert_eq!(
+            s.set_aside(&[("record", "app.lab.test")], (3, 50)).unwrap(),
+            1
+        );
+        let kept = s.set_aside_rows().unwrap();
+        let mut bodies: Vec<&str> = kept.iter().map(|k| k.entry.body.as_str()).collect();
+        bodies.sort_unstable();
+        assert_eq!(bodies, ["[1]", "[2]"]);
+        assert!(kept.iter().all(|k| (k.epoch, k.seq) == (3, 50)
+            && k.entry.kind == "record"
+            && k.entry.name == "app.lab.test"
+            && k.entry.updated_by == "admin"));
+        // Nothing to set aside: nothing changes.
+        let v = s.config_version().unwrap();
+        assert_eq!(s.set_aside(&[("record", "gone")], (4, 1)).unwrap(), 0);
+        assert_eq!(s.config_version().unwrap(), v);
+    }
+
+    // REQ: CLU-005 (ADR-338) — the recorded term only grows, and belongs to one cluster.
+    #[test]
+    fn clu_005_the_recorded_term_belongs_to_its_cluster() {
+        let s = State::in_memory().unwrap();
+        assert_eq!(s.cluster_term("a").unwrap(), 0);
+        s.record_cluster_term("a", 5).unwrap();
+        s.record_cluster_term("a", 3).unwrap();
+        assert_eq!(s.cluster_term("a").unwrap(), 5);
+        assert_eq!(s.cluster_term("b").unwrap(), 0);
+        s.record_cluster_term("b", 2).unwrap();
+        assert_eq!(
+            (s.cluster_term("b").unwrap(), s.cluster_term("a").unwrap()),
+            (2, 0)
         );
     }
 }

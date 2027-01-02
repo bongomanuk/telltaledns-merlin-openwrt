@@ -29,12 +29,12 @@
     {
       id: 'strict',
       title: t('Strict (recommended)'),
-      text: t('Addresses, device, group, node and pod names, e-mail addresses and home paths become pseudonyms (device-1, 10.4.7.9). No query names, no free text, and only warnings and errors from the log.'),
+      text: t('Addresses, device, group, node, pod and list names, e-mail addresses and home paths become pseudonyms (device-1, 10.4.7.9). No query names, no free text, and only warnings and errors from the log.'),
     },
     {
       id: 'standard',
       title: t('Standard'),
-      text: t("As strict, plus the log's INFO lines, top lists with pseudonymized names, and, if you choose, a sample of recent queries."),
+      text: t("As strict, but your lists keep their names, plus the log's INFO lines, top lists with pseudonymized names, and, if you choose, a sample of recent queries."),
     },
     {
       id: 'none',
@@ -113,7 +113,7 @@
 <section class="card" data-testid="support-package">
   <h2>{t('Support package')}<HelpButton id="support-package" /></h2>
   <p class="lead">
-    {t('One file to attach to a bug report: build and platform facts, your settings (without secrets), cluster and health, upstreams, list names and counts, a metrics snapshot, and this node\'s recent log. Nothing is uploaded.')}
+    {t('One file to attach to a bug report: build and platform facts, your settings (without secrets), cluster and health, upstreams, lists and their counts, a metrics snapshot, and this node\'s recent log. Nothing is uploaded.')}
   </p>
   <fieldset class="levels">
     <legend class="small">{t('How much to hide')}</legend>

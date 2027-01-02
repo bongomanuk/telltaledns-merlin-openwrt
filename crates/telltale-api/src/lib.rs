@@ -35,6 +35,7 @@ pub mod lists_api;
 pub mod maintenance_api;
 pub mod mcp;
 pub mod model;
+pub mod node_label;
 pub mod plans;
 pub mod problem;
 pub mod rhythm_api;
@@ -94,7 +95,7 @@ pub trait Backend: Send + Sync + 'static {
         Vec::new()
     }
     /// REQ: AGT-011, CLU-002 (T7.3) — the same reads over the nodes `scope` names
-    /// (`site:<name>`, `node:<id, site, or pod>`). A standalone node has no other nodes.
+    /// (`site:<name>`, `node:<id, label, site, or pod>`). A standalone node has no other nodes.
     fn scoped(&self, scope: &str) -> Result<Shared, Problem> {
         Err(Problem::new(
             problem::Code::UnsupportedScope,
@@ -1007,7 +1008,7 @@ pub trait Backend: Send + Sync + 'static {
         })
     }
     /// REQ: OPS-010 (ADR-118) — starts or ends maintenance on `node` (`local`, or a cluster
-    /// node's ID, site, or pod name). It's the node's own state, so a cluster sends it to that
+    /// node's ID, label, site, or pod name). It's the node's own state, so a cluster sends it to that
     /// node, not to the primary; an unreachable node is `node_unreachable`.
     fn maintenance(
         &self,
@@ -1021,7 +1022,7 @@ pub trait Backend: Send + Sync + 'static {
             ))
         })
     }
-    /// REQ: OPS-014 (ADR-182) — asks `node` (`local`, or a cluster node's ID, site, or pod name)
+    /// REQ: OPS-014 (ADR-182) — asks `node` (`local`, or a cluster node's ID, label, site, or pod name)
     /// to install a version, or reads its update state. A native node hands the request to its
     /// root update service; it's the node's own business, so a cluster sends it to that node.
     fn node_update(
@@ -1037,7 +1038,7 @@ pub trait Backend: Send + Sync + 'static {
         })
     }
     /// REQ: CLU-014 (ADR-151) — starts (or dry-runs) or ends a failover drill on `node`
-    /// (`local`, or a cluster node's ID, site, or pod name), sent to that node like maintenance.
+    /// (`local`, or a cluster node's ID, label, site, or pod name), sent to that node like maintenance.
     fn drill(&self, node: &str, w: DrillWrite) -> BoxFuture<Result<model::DrillStart, Problem>> {
         let _ = (node, w);
         Box::pin(async { Err(drill_api::no_drills()) })
@@ -1064,7 +1065,7 @@ pub trait Backend: Send + Sync + 'static {
         Box::pin(async { Err(drill_api::no_drills()) })
     }
     /// REQ: UPS-014 (ADR-277) — starts (or dry-runs) a failover test of an upstream group on
-    /// `node` (`local`, or a cluster node's ID, site, or pod name): for a time the group asks its
+    /// `node` (`local`, or a cluster node's ID, label, site, or pod name): for a time the group asks its
     /// backups first. The node's own state, so a cluster sends the call to that node, as for a
     /// drill.
     fn failover_test_start(
@@ -2124,7 +2125,7 @@ fn not_found(uri: &axum::http::Uri) -> Problem {
 
 /// The backend a read's `scope` selects (`spec/12` §6, CLU-002, AGT-011): the whole cluster by
 /// default (federated when this node is in one), `node:local` for this node alone, or
-/// `site:<name>` / `node:<id, site, or pod>` for some of the nodes.
+/// `site:<name>` / `node:<id, label, site, or pod>` for some of the nodes.
 pub(crate) fn pick(b: &Shared, scope: Option<&str>) -> Result<Shared, Problem> {
     check_scope(scope)?;
     Ok(match (scope, b.local()) {

@@ -578,9 +578,9 @@ pub struct CauseSeries {
 pub struct NodeRow {
     /// Its node ID (`local` for a standalone node).
     pub id: String,
-    /// Its pod, else its site, else its ID: as every other page names it. This label is also
-    /// how an event's `node`, a reason's `node`, `missingNodes[].node`, and `observer` name a
-    /// node: join on `name`, not on `id`. Two nodes of one site that have no pod name share it.
+    /// Its label, as every other page names it (`ClusterNode.label`: pod, else `[node] name`,
+    /// else site, else ID). This label is also how an event's `node`, a reason's `node`,
+    /// `missingNodes[].node`, and `observer` name a node: join on `name`, not on `id`.
     pub name: String,
     /// `primary`, `replica`, `resolver` (a Kubernetes resolver pod), `witness` (votes only), or
     /// `standalone`.

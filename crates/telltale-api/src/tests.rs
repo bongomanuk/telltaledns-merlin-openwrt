@@ -10895,6 +10895,7 @@ fn obs_048_the_new_explain_fields_are_additive() {
     let node = serde_json::to_value(ExplainNode {
         node: "n1".into(),
         site: None,
+        label: None,
     })
     .unwrap();
     assert_eq!(node, serde_json::json!({"node": "n1"}));

@@ -113,7 +113,7 @@
     const options = [...fixed.map((n) => n.nodeId), ...sites.map((s) => `site:${s}`), 'ephemeral'];
     const optionLabels: Record<string, string> = {
       ephemeral: t('resolver pods (Kubernetes)'),
-      ...Object.fromEntries(fixed.map((n) => [n.nodeId, `${n.site} (${n.nodeId.slice(0, 8)})`])),
+      ...Object.fromEntries(fixed.map((n) => [n.nodeId, nodeChoice(n)])),
       ...Object.fromEntries(sites.map((s) => [`site:${s}`, t('every node at site {site}', { site: s })])),
     };
     return [

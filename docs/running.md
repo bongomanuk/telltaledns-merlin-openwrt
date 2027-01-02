@@ -389,8 +389,14 @@ Moved to [Encrypted DNS, upstreams and DNSSEC](running/encrypted-dns-and-upstrea
 ## Clusters
 Moved to [Running a cluster](running/cluster.md#clusters).
 
+#### Settings set aside
+Moved to [Running a cluster](running/cluster.md#settings-set-aside).
+
 #### Lists after a failover
 Moved to [Running a cluster](running/cluster.md#lists-after-a-failover).
+
+### Node names
+Moved to [Running a cluster](running/cluster.md#node-names).
 
 ### Compare nodes
 Moved to [Running a cluster](running/cluster.md#compare-nodes).
@@ -466,6 +472,9 @@ Moved to [Monitoring and alerts](running/monitoring.md#who-spent-it).
 
 ### Listener checks
 Moved to [Monitoring and alerts](running/monitoring.md#listener-checks).
+
+#### Short-lived certificates
+Moved to [Monitoring and alerts](running/monitoring.md#short-lived-certificates).
 
 ### Upstream truth checks
 Moved to [Monitoring and alerts](running/monitoring.md#upstream-truth-checks).

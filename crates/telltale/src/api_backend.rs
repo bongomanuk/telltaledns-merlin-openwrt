@@ -1044,9 +1044,19 @@ thread_local! {
 /// REQ: CLU-007 (ADR-303) — node ID to site, as the cluster knows it now: built once for a read.
 pub(crate) type Sites = std::collections::HashMap<String, String>;
 
-/// A cluster node's site (else its ID), for labelling shipped rows.
+/// A cluster node's site (else its ID): what a node it no longer knows is called.
 fn site_of(sites: &Sites, id: &str) -> String {
     sites.get(id).cloned().unwrap_or_else(|| id.to_owned())
+}
+
+/// REQ: CLU-007, CLU-008 (ADR-340) — what the rows node `id` shipped here are labelled: its
+/// label, else (a pod that left) the site noted for it.
+fn shipped_label(
+    names: &std::collections::BTreeMap<String, String>,
+    sites: &Sites,
+    id: &str,
+) -> String {
+    names.get(id).cloned().unwrap_or_else(|| site_of(sites, id))
 }
 
 /// REQ: CLU-007 (ADR-303) — whether the logs node `id` delivered here (to `dir`) belong to `site`: the
@@ -1702,6 +1712,7 @@ impl ApiBackend {
     ) -> Result<QueryPage, Problem> {
         let started = std::time::Instant::now();
         let mut folded = QueryPage::default();
+        let names = self.node_labels();
         for (i, (id, dir)) in dirs.into_iter().enumerate() {
             if i > 0 && started.elapsed() > budget {
                 return Err(
@@ -1709,7 +1720,7 @@ impl ApiBackend {
                         .hint("Give a shorter time range."),
                 );
             }
-            let label = site_of(sites, &id);
+            let label = shipped_label(&names, sites, &id);
             let page = self.search_dir(&dir, filter, limit, None, Some(label.as_str()), None)?;
             folded.items.extend(page.items);
             folded
@@ -2032,11 +2043,18 @@ impl ApiBackend {
             Some(c) => federation::decode_cursor(Some(c)).ok_or_else(bad_cursor)?,
         };
         let mut sources = vec![("self".to_owned(), own, None)];
+        let names = self.node_labels();
         for (id, dir) in shipped {
-            let label = site_of(sites, &id);
+            let label = shipped_label(&names, sites, &id);
             sources.push((format!("shipped:{id}"), dir, Some(label)));
         }
         let mut pages = Vec::new();
+        // REQ: CLU-008 (ADR-340) — this node's own rows by its label.
+        let own_label = self
+            .src
+            .cluster
+            .as_ref()
+            .map_or_else(|| self.own_site(), |c| crate::node_names::own(c));
         for (key, dir, label) in sources {
             let Some(to) = federation::until(&prev, &key, filter.to_us) else {
                 continue;
@@ -2048,12 +2066,21 @@ impl ApiBackend {
             let page = self.search_dir(&dir, &f, limit, None, label.as_deref(), rows.as_ref())?;
             pages.push(NodePage {
                 node: key,
-                label: self.own_site(),
+                label: own_label.clone(),
                 page,
                 asked: limit,
             });
         }
         Ok(federation::merge_queries(pages, limit, &prev, filter.to_us))
+    }
+
+    /// REQ: CLU-008 (ADR-340) — every cluster node's label (none outside a cluster).
+    fn node_labels(&self) -> std::collections::BTreeMap<String, String> {
+        self.src
+            .cluster
+            .as_ref()
+            .map(|c| crate::node_names::all(c))
+            .unwrap_or_default()
     }
 
     /// REQ: CLU-007 (ADR-303) — every cluster node's site as the cluster knows it now: its member
@@ -2119,7 +2146,11 @@ impl ApiBackend {
     fn evaluated_on(&self) -> Option<telltale_api::model::ExplainNode> {
         let c = self.src.cluster.as_ref()?;
         let m = &c.identity.meta;
-        Some(explain_node(&m.node_id, &m.site))
+        Some(explain_node(
+            &m.node_id,
+            &m.site,
+            &crate::node_names::own(c),
+        ))
     }
 
     /// This node's own site (else its ID; empty outside a cluster).
@@ -2135,11 +2166,13 @@ impl ApiBackend {
     }
 }
 
-/// REQ: OBS-048 (ADR-308) — the node and site an explanation names (`site` empty: none).
-fn explain_node(node: &str, site: &str) -> telltale_api::model::ExplainNode {
+/// REQ: OBS-048 (ADR-308, ADR-340) — the node, site, and label an explanation names (`site`
+/// empty: none).
+fn explain_node(node: &str, site: &str, label: &str) -> telltale_api::model::ExplainNode {
     telltale_api::model::ExplainNode {
         node: node.to_owned(),
         site: (!site.is_empty()).then(|| site.to_owned()),
+        label: Some(label.to_owned()),
     }
 }
 
@@ -2801,7 +2834,7 @@ impl Backend for ApiBackend {
             .ok_or_else(|| Problem::unavailable("this node isn't in a cluster"))?;
         let cfg = self.src.config.load_full();
         let gitops_source = crate::replication::gitops_capable(&cfg);
-        crate::cluster::promote(c, gitops_source, req.emergency)
+        crate::cluster::promote(c, &self.src, gitops_source, req.emergency)
             .map_err(|e| Problem::new(telltale_api::problem::Code::Conflict, e))?;
         tracing::info!(by = %by, "promoted to cluster primary through the API");
         Ok(self.cluster())

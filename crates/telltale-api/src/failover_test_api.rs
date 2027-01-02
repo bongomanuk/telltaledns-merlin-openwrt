@@ -94,7 +94,7 @@ pub(crate) struct DryRun {
 /// configuration change. Needs the admin role (agent tools: the permission `ops:failover_test`,
 /// which no API token has by default); audit-logged as `failover_test.start`.
 #[utoipa::path(post, path = "/api/v1/nodes/{id}/failover-test", tag = "system", operation_id = "failover_test_start",
-    params(("id" = String, Path, description = "`local`, or a node's ID, site, or pod name."), DryRun),
+    params(("id" = String, Path, description = "`local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused."), DryRun),
     request_body = FailoverTestRequest,
     responses(
         (status = 201, body = FailoverTestStart, description = "The test started."),
@@ -234,7 +234,7 @@ pub fn end_entry(r: &FailoverTestResult, requested: Option<&str>) -> serde_json:
 /// kept with the last five on the node). 404 when no test runs there. Needs the admin role (agent
 /// tools: the permission `ops:failover_test`); audit-logged as `failover_test.end`.
 #[utoipa::path(delete, path = "/api/v1/nodes/{id}/failover-test", tag = "system", operation_id = "failover_test_end",
-    params(("id" = String, Path, description = "`local`, or a node's ID, site, or pod name.")),
+    params(("id" = String, Path, description = "`local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused.")),
     responses(
         (status = 200, body = FailoverTestResult, description = "The result of the test that ended."),
         (status = 404, body = Problem, description = "No such node, or no test running there."),
@@ -272,7 +272,7 @@ async fn end(
 /// what they come to), and the last five results the node kept in memory, newest first (a restart
 /// clears them). Any signed-in user can read it (agent tools: `analytics:read`).
 #[utoipa::path(get, path = "/api/v1/nodes/{id}/failover-test", tag = "system", operation_id = "failover_test_status",
-    params(("id" = String, Path, description = "`local`, or a node's ID, site, or pod name.")),
+    params(("id" = String, Path, description = "`local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused.")),
     responses(
         (status = 200, body = FailoverTestState, description = "The running test (if any) and the last results."),
         (status = 404, body = Problem, description = "No such node."),

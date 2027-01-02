@@ -373,6 +373,15 @@ serviceMonitor:
 prometheusRule:
   enabled: false
   labels: {}
+  # REQ: OBS-005 — TelltaleDNSListenerCertExpiring fires when a listener's certificate has under
+  # this many days left (1 to 365). For a short-lived certificate, set it below the days left when
+  # the certificate is renewed (a 160-hour certificate renewed two thirds through has a little over
+  # 2 days left: 2). The nodes' own [probe] cert_warn_days (health) is a separate setting.
+  certExpiryDays: 14
+  # REQ: OBS-005 — TelltaleDNSClusterCertExpiring, the same for the cluster certificate (1 to 365).
+  # Cluster certificates last 90 days and renew with 30 left, whatever the listeners use: 30 or
+  # more fires before a normal renewal.
+  clusterCertExpiryDays: 14
   # REQ: OBS-016 (ADR-105) — SLO recording rules (telltale:slo_*_errors:ratio_rate<window>)
   # and multi-window burn-rate alerts over every node. Keep these equal to the nodes' [slo]
   # settings, which the web UI and the API use; latencyMs must be a bucket bound of

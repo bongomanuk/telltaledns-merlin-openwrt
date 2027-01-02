@@ -56,19 +56,12 @@ impl Paused {
         if view.enabled {
             for n in &view.nodes {
                 let Some(m) = &n.maintenance else { continue };
-                let label = n.pod.clone().filter(|x| !x.is_empty()).unwrap_or_else(|| {
-                    if n.site.is_empty() {
-                        n.node_id.clone()
-                    } else {
-                        n.site.clone()
-                    }
-                });
+                // REQ: OPS-010 (ADR-340) — a label names one node: another node at the same
+                // site keeps its alerts.
+                let label = n.shown_as();
                 p.ids.insert(n.node_id.clone());
                 p.labels.insert(label.clone());
                 p.labels.insert(n.node_id.clone());
-                if !n.site.is_empty() {
-                    p.labels.insert(n.site.clone());
-                }
                 p.me |= n.this_node;
                 let mut m = m.clone();
                 m.node = Some(label);
@@ -432,15 +425,6 @@ fn observe(
     m: &Paused,
     health: &std::cell::OnceCell<telltale_api::model::Health>,
 ) -> Observed {
-    let node_label = |n: &telltale_api::model::ClusterNode| {
-        if let Some(pod) = n.pod.as_ref().filter(|p| !p.is_empty()) {
-            pod.clone()
-        } else if n.site.is_empty() {
-            n.node_id.clone()
-        } else {
-            n.site.clone()
-        }
-    };
     match rule.when {
         // REQ: OBS-010 (T9.5) — the new conditions.
         // REQ: OPS-010 — nodes in maintenance are left out of every per-node condition.
@@ -459,12 +443,12 @@ fn observe(
             .map(|n| {
                 let s = format!(
                     "{} is {} configuration version(s) behind the primary{}",
-                    node_label(&n),
+                    n.shown_as(),
                     n.config_lag,
                     n.behind_seconds
                         .map_or(String::new(), |s| format!(" (for {s} s)"))
                 );
-                (node_label(&n), s)
+                (n.shown_as(), s)
             })
             .collect(),
         AlertWhen::NewDevice => {
@@ -499,7 +483,7 @@ fn observe(
                 .nodes
                 .iter()
                 .filter(|n| !Paused::node(n))
-                .filter_map(|n| n.host.clone().map(|h| (node_label(n), h)))
+                .filter_map(|n| n.host.clone().map(|h| (n.shown_as(), h)))
                 .collect();
             if hosts.is_empty()
                 && !c.enabled
@@ -562,11 +546,7 @@ fn observe(
                 .into_iter()
                 .filter(|n| !n.this_node && !n.ephemeral && !n.connected && !Paused::node(n))
                 .map(|n| {
-                    let name = if n.site.is_empty() {
-                        n.node_id.clone()
-                    } else {
-                        n.site.clone()
-                    };
+                    let name = n.shown_as();
                     let s = format!(
                         "cluster node {name} is unreachable (last seen {} s ago)",
                         n.last_seen_seconds_ago
@@ -1919,6 +1899,40 @@ mod tests {
         let away = stub(vec![me, replica, witness]);
         assert_eq!(subjects(&o(&away, AlertWhen::SyncLag)), ["hall"]);
         assert_eq!(subjects(&o(&away, AlertWhen::NodeDown)), ["attic"]);
+    }
+
+    /// REQ: OBS-010, OPS-010 (ADR-340, GitHub issue #266) — two nodes at one site with no name of
+    /// their own keep their own alert states, and one in maintenance doesn't silence the other's.
+    #[test]
+    fn obs_010_two_nodes_at_one_site_alert_apart() {
+        use telltale_api::model::NodeMaintenance;
+        let n = crate::federated::bridge_tests::two_nodes_at_one_site();
+        let _in = n.rt.enter();
+        let seen = |paused: &Paused| {
+            observe(
+                n.fed.as_ref(),
+                &rule(AlertWhen::ProbeFailing, 0),
+                1000,
+                &[],
+                paused,
+                &std::cell::OnceCell::default(),
+            )
+        };
+        let found = seen(&Paused::default());
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_ne!(found[0].0, found[1].0, "one alert state per node");
+
+        let mut view = crate::cluster::view(&n.replica, &crate::host::HostMonitor::default());
+        for node in &mut view.nodes {
+            if node.this_node {
+                node.maintenance = Some(NodeMaintenance {
+                    until: "2099-01-01T00:00:00Z".into(),
+                    ..NodeMaintenance::default()
+                });
+            }
+        }
+        let found = seen(&Paused::new(&view, None, "unused"));
+        assert_eq!(found.len(), 1, "only this node is paused: {found:?}");
     }
 
     /// REQ: OPS-010 (ADR-118) — a node in maintenance raises no `node_down` or probe alert;

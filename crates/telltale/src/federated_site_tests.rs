@@ -491,6 +491,9 @@ fn clu_007_a_shipped_site_read_returns_only_directories_of_the_site() {
     write_log(&at(2), "xx", 2, 2);
     // A directory of a node the cluster does not know is in no site.
     write_log(&dir.path().join("qlog-nodes").join("0f0f"), "gone", 2, 0);
+    // REQ: CLU-008 (ADR-340) — each row by its node's label: two nodes of the site are told apart.
+    let labels = [0, 1].map(|i| crate::node_names::label(&cluster, &ids[i]));
+    assert_ne!(labels[0], labels[1]);
     let b = keeper_backend(dir.path(), cluster);
     let q = QueryParams::default();
     let page = b.shipped_site_queries("r", &q, 0, 0, 100).unwrap();
@@ -506,7 +509,10 @@ fn clu_007_a_shipped_site_read_returns_only_directories_of_the_site() {
         ]
     );
     assert!(
-        page.items.iter().all(|r| r.node.as_deref() == Some("r")),
+        page.items.iter().all(|r| {
+            let of = usize::from(r.name.starts_with("rb"));
+            r.node.as_deref() == Some(labels[of].as_str())
+        }),
         "{:?}",
         page.items
     );

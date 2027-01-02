@@ -419,7 +419,7 @@
   "cluster": {
     "title": ["Several nodes, one configuration", ""],
     "term": ["Cluster", ""],
-    "summary": ["A cluster keeps TelltaleDNS nodes on the same configuration. The primary's settings and blocklists reach every node within seconds, and each node keeps answering from its last copy if the others are down. This page shows every node's link, configuration version, and whether it's serving DNS.", ""],
+    "summary": ["A cluster keeps TelltaleDNS nodes on the same configuration. The primary's settings and blocklists reach every node within seconds, and each node keeps answering from its last copy if the others are down. This page shows every node's link, configuration version, and whether it's serving DNS. A node is called by its Kubernetes pod name, else its [node] name, else its site.", ""],
     "when": ["You run TelltaleDNS on more than one machine (a Pi and Kubernetes, say) and hand out both as DNS servers.", ""],
     "example": ["Two nodes: the k8s pod is the primary (config from GitOps), the Pi follows it; both show version 12, in sync, ready.", ""],
     "caution": ["Change configuration on the primary. Each node keeps its own listeners, sign-in, query-log retention, and cache size.", ""]

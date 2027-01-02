@@ -26,6 +26,16 @@ pub enum Category {
     /// A person's name in a home path.
     User,
     Cluster,
+    /// REQ: OPS-011 (ADR-341) — an account name (or a sign-in provider's subject).
+    Account,
+    /// REQ: OPS-011 (ADR-341) — an API or agent token's name.
+    Token,
+    /// REQ: OPS-011 (ADR-341) — a cluster or node ID.
+    Id,
+    /// REQ: OPS-011 (ADR-341) — a list that is no longer configured.
+    List,
+    /// REQ: OPS-011 (ADR-341) — a name a log line holds, of a kind it doesn't say.
+    Name,
 }
 
 impl Category {
@@ -43,6 +53,11 @@ impl Category {
             Self::Zone => "zone",
             Self::Email | Self::User => "user",
             Self::Cluster => "cluster",
+            Self::Account => "account",
+            Self::Token => "token",
+            Self::Id => "id",
+            Self::List => "list",
+            Self::Name => "name",
         }
     }
 
@@ -60,6 +75,12 @@ impl Category {
             Self::Email => "email",
             Self::User => "path",
             Self::Cluster => "cluster",
+            Self::Account => "account",
+            // `token` is the count of token-looking runs.
+            Self::Token => "token-name",
+            Self::Id => "id",
+            Self::List => "list",
+            Self::Name => "name",
         }
     }
 }

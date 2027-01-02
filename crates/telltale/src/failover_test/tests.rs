@@ -815,6 +815,7 @@ fn cluster_with_a_replica() -> (Arc<Cluster>, tempfile::TempDir) {
         joined: 1,
         witness: false,
         ephemeral: false,
+        name: String::new(),
     });
     id.save_registry(&registry).unwrap();
     (Cluster::new(id, "0.1.0"), dir)

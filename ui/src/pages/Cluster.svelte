@@ -23,6 +23,7 @@
   import { tick } from 'svelte';
   import { tr, own } from '../lib/i18n';
   import T from '../lib/i18n/T.svelte';
+  import { nodeLabel } from '../lib/nodes';
   const { t, tn } = tr('cluster');
 
   // The words of the node rows are read once, here: the language is fixed for the life of the page.
@@ -118,9 +119,13 @@
   // primary): the confirmation form in its row, then the result's notes above the page.
   let removeFor = $state<string | null>(null);
   let removeNote = $state<S['NodeRemoval'] | null>(null);
+  // What the removed node was called (ADR-340): the answer gives its site only.
+  let removedName = $state('');
   const canRemove = (n: Node) => can('admin') && !n.thisNode && !n.role.includes('primary');
   async function removed(r: S['NodeRemoval']) {
     removeFor = null;
+    const gone = view?.nodes.find((n) => n.nodeId === r.nodeId);
+    removedName = gone ? nodeLabel(gone) : r.site;
     removeNote = r;
     await load();
   }
@@ -222,7 +227,10 @@
   const shortId = (id: string) => id.slice(0, 8);
   const failing = $derived(view?.checks.filter((c) => !c.ok) ?? []);
   const me = $derived(view?.nodes.find((n) => n.thisNode));
-  const siteOf = (id: string) => view?.nodes.find((n) => n.nodeId === id)?.site ?? id;
+  const nameOf = (id: string) => {
+    const n = view?.nodes.find((x) => x.nodeId === id);
+    return n ? nodeLabel(n) : id;
+  };
   // REQ: CLU-009 — Kubernetes resolver pods come and go: shown per site, collapsed.
   const fixed = $derived(view?.nodes.filter((n) => !n.ephemeral) ?? []);
   const podSites = $derived.by(() => {
@@ -233,6 +241,10 @@
   let openSites = $state<string[]>([]);
   const toggleSite = (s: string) =>
     (openSites = openSites.includes(s) ? openSites.filter((x) => x !== s) : [...openSites, s]);
+  const primaryName = $derived.by(() => {
+    const p = view?.nodes.find((n) => n.role.includes('primary'));
+    return p ? nodeLabel(p) : null;
+  });
   const upPrimaries = $derived(view?.nodes.filter((n) => n.role.includes('primary') && n.up && !n.thisNode) ?? []);
   // REQ: CLU-005 (ADR-048) — a Git-managed node may take over from an emergency primary while it runs.
   const takeover = $derived(
@@ -321,7 +333,7 @@
   {#if maintNote}<p class="notice small" data-testid="maintenance-note" translate="no">{maintNote}</p>{/if}
   {#if removeNote}
     <div class="notice small" role="status" data-testid="node-remove-note">
-      <strong>{t('{site} ({id}) was removed from the cluster.', { site: removeNote.site, id: shortId(removeNote.nodeId) })}</strong>
+      <strong>{t('{site} ({id}) was removed from the cluster.', { site: removedName, id: shortId(removeNote.nodeId) })}</strong>
       {#each removeNote.notes as note, i (i)}<div translate="no">{note}</div>{/each}
     </div>
   {/if}
@@ -364,7 +376,7 @@ telltale cluster join tt_join_…</pre>
         <dt>{t('Cluster')}</dt><dd translate="no">{view.name} <span class="muted mono small">{view.clusterId}</span></dd>
         <dt>{t('Nodes')}</dt><dd>{t('{n} ({up} up)', { n: view.nodes.length, up: view.nodes.filter((n) => n.up).length })}</dd>
         <dt>{t('Configuration')}</dt><dd>{t('version {n}', { n: num(view.newestConfigSeq) })}</dd>
-        <dt>{t('Primary')}</dt><dd>{view.nodes.find((n) => n.role.includes('primary'))?.site ?? t('none')}</dd>
+        <dt>{t('Primary')}</dt><dd data-testid="cluster-primary">{primaryName ?? t('none')}</dd>
         <dt>{t('Configuration from')}</dt>
         <dd>
           {#if view.source}
@@ -398,7 +410,7 @@ telltale cluster join tt_join_…</pre>
             {#if view.failover.active}
               {t('automatic: {reachable} of {voters} voters reachable', { reachable: view.failover.reachableVoters, voters: view.failover.voters })}
               {#if view.failover.leaseHeld}<span class="muted small">{t("· this primary's lease: {n} s left", { n: Math.round(view.failover.leaseSecondsLeft ?? 0) })}</span>{/if}
-              {#if view.failover.votedFor}<div class="muted small">{t('voted for {site} in epoch {epoch}', { site: siteOf(view.failover.votedFor), epoch: view.failover.votedEpoch })}</div>{/if}
+              {#if view.failover.votedFor}<div class="muted small">{t('voted for {site} in epoch {epoch}', { site: nameOf(view.failover.votedFor), epoch: view.failover.votedEpoch })}</div>{/if}
             {:else if view.failover.mode === 'auto'}
               {t('automatic, but waiting for 3 or more voters ({voters} now)', { voters: view.failover.voters })}
             {:else}
@@ -418,11 +430,11 @@ telltale cluster join tt_join_…</pre>
             <div class="notice" role="alertdialog" aria-label={t('Promote this node')}>
               {#if takeover}
                 <p>
-                  <T ctx="cluster" msg={'<strong>Make {site} the primary again?</strong> The emergency primary ({sites}) steps down by itself, and this node publishes from Git again, continuing from version {n}.'} params={{ site: me.site, sites: upPrimaries.map((n) => n.site).join(', '), n: num(me.configSeq) }} {strong} />
+                  <T ctx="cluster" msg={'<strong>Make {site} the primary again?</strong> The emergency primary ({sites}) steps down by itself, and this node publishes from Git again, continuing from version {n}.'} params={{ site: nodeLabel(me), sites: upPrimaries.map(nodeLabel).join(', '), n: num(me.configSeq) }} {strong} />
                 </p>
               {:else}
                 <p>
-                  <T ctx="cluster" msg={'<strong>Make {site} the primary?</strong> Use this only when the primary is gone. This node continues from version {n}; if the old primary comes back, it steps down, and anything it changed in the meantime is listed under Conflicts.'} params={{ site: me.site, n: num(me.configSeq) }} {strong} />
+                  <T ctx="cluster" msg={'<strong>Make {site} the primary?</strong> Use this only when the primary is gone. This node continues from version {n}; if the old primary comes back, it steps down, and anything it changed in the meantime is listed under Conflicts.'} params={{ site: nodeLabel(me), n: num(me.configSeq) }} {strong} />
                 </p>
               {/if}
               {#if view.authority === 'gitops' && me.configSource !== 'gitops'}
@@ -484,12 +496,12 @@ telltale cluster join tt_join_…</pre>
               {#snippet row(n: NonNullable<typeof view>['nodes'][number])}
                 <tr data-testid="cluster-node" id={`node-${n.nodeId}`} class:selected={selected === n.nodeId}>
                   <td>
-                    <strong translate="no">{n.site}</strong>
+                    <strong translate="no" data-testid="cluster-node-name">{nodeLabel(n)}</strong>
                     <span class="badge {n.role === 'primary' ? 'ok' : n.role.includes('emergency') ? 'warn' : ''}" translate={n.witness ? undefined : 'no'}>{n.witness ? words.witness : n.role}</span>
                     {#if n.ephemeral}<span class="muted small">{words.pod}</span>{/if}
                     {#if n.thisNode}<span class="muted small">{words.thisNode}</span>{/if}
                     <div class="mono muted small" title={n.nodeId}>
-                      {shortId(n.nodeId)}{#if n.configSource}{' · '}{n.configSource === 'gitops' ? words.gitManaged : words.localFile}{/if}
+                      {shortId(n.nodeId)}{#if n.site && n.site !== nodeLabel(n)}{' · '}{t('site {site}', { site: n.site })}{/if}{#if n.configSource}{' · '}{n.configSource === 'gitops' ? words.gitManaged : words.localFile}{/if}
                     </div>
                     {#if n.pod}<div class="muted small" data-testid="cluster-node-pod">{#if n.kubeNode}<T ctx="cluster" msg={'pod <mono>{pod}</mono> on <mono>{node}</mono>'} params={{ pod: n.pod, node: n.kubeNode }} {mono} />{:else}{words.pod} <span class="mono" translate="no">{n.pod}</span>{/if}</div>{/if}
                     <!-- REQ: OPS-010 — the window, and the actions for operators. -->
@@ -562,7 +574,7 @@ telltale cluster join tt_join_…</pre>
                     <td colspan="6">
                       <MaintenanceForm
                         node={apiNode(n)}
-                        label={n.thisNode ? words.thisNode : (n.pod ?? n.site)}
+                        label={n.thisNode ? words.thisNode : nodeLabel(n)}
                         primary={n.role === 'primary'}
                         canHandover={canHandover(n)}
                         onclose={() => (maintFor = null)}
@@ -576,7 +588,7 @@ telltale cluster join tt_join_…</pre>
                     <td colspan="6">
                       <NodeRemoveForm
                         nodeId={n.nodeId}
-                        site={n.site}
+                        site={nodeLabel(n)}
                         up={n.up}
                         failoverActive={!!view?.failover?.active}
                         onclose={() => (removeFor = null)}
@@ -590,7 +602,7 @@ telltale cluster join tt_join_…</pre>
                     <td colspan="6">
                       <DrillForm
                         node={apiNode(n)}
-                        label={n.thisNode ? words.thisNode : (n.pod ?? n.site)}
+                        label={n.thisNode ? words.thisNode : nodeLabel(n)}
                         onclose={() => (drillFor = null)}
                         ondone={drillStarted}
                       />
@@ -660,7 +672,7 @@ telltale cluster join tt_join_…</pre>
           <h2>{t('Machines')}<HelpButton id="host-resources" /></h2>
           <div class="host-grid">
             {#each machines as n (n.nodeId)}
-              {#if n.host}<div class="host-slot" class:selected={selected === n.nodeId}><HostCard title={n.site} sub={`${n.thisNode ? words.thisNode : n.role} · ${n.pod ?? shortId(n.nodeId)}`} host={n.host} /></div>{/if}
+              {#if n.host}<div class="host-slot" class:selected={selected === n.nodeId}><HostCard title={nodeLabel(n)} sub={`${n.thisNode ? words.thisNode : n.role} · ${shortId(n.nodeId)}`} host={n.host} /></div>{/if}
             {/each}
           </div>
         </section>
@@ -689,7 +701,7 @@ telltale cluster join tt_join_…</pre>
               <li>
                 <span class="mono small muted">{logDate(e.at)} {logTime(e.at)}</span>
                 <span class="badge {kindClass(e.kind)}" translate={kindWord ? undefined : 'no'}>{kindWord ?? e.kind}</span>
-                <span class="mono small" translate="no">{view.nodes.find((n) => n.nodeId === e.nodeId)?.site ?? shortId(e.nodeId)}</span>
+                <span class="mono small" translate="no">{view.nodes.some((n) => n.nodeId === e.nodeId) ? nameOf(e.nodeId) : shortId(e.nodeId)}</span>
                 <span class="small" translate="no">{e.detail}</span>
               </li>
             {/each}

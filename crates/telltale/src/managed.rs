@@ -421,19 +421,28 @@ fn decode<T: for<'de> Deserialize<'de>>(state: &State, kind: &str) -> Vec<(Strin
 fn decode_ovr<T: for<'de> Deserialize<'de>>(state: &State, kind: &str) -> Vec<(String, Ovr<T>)> {
     decode::<serde_json::Value>(state, kind)
         .into_iter()
-        .filter_map(|(name, v)| {
-            if v.get("hidden").and_then(serde_json::Value::as_bool) == Some(true) {
-                return Some((name, Ovr::Hidden));
-            }
-            match serde_json::from_value::<T>(v) {
-                Ok(t) => Some((name, Ovr::Set(t))),
-                Err(e) => {
-                    warn!(kind, %name, "skipping a stored entry: {e}");
-                    None
-                }
+        .filter_map(|(name, v)| match ovr_of::<T>(v) {
+            Ok(o) => Some((name, o)),
+            Err(e) => {
+                warn!(kind, %name, "skipping a stored entry: {e}");
+                None
             }
         })
         .collect()
+}
+
+fn ovr_of<T: for<'de> Deserialize<'de>>(v: serde_json::Value) -> Result<Ovr<T>, serde_json::Error> {
+    if v.get("hidden").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Ok(Ovr::Hidden);
+    }
+    serde_json::from_value::<T>(v).map(Ovr::Set)
+}
+
+/// One stored body, decoded as the merge decodes it.
+pub(crate) fn decode_row<T: for<'de> Deserialize<'de>>(
+    body: &str,
+) -> Result<Ovr<T>, serde_json::Error> {
+    ovr_of(serde_json::from_str(body)?)
 }
 
 /// Applies `over` to `items` by name: an override replaces the files' entry, a new name is
@@ -1333,26 +1342,12 @@ pub(crate) fn merge_unvalidated(file: &Config, e: &Entries, override_base: bool)
         let Ovr::Set(f) = o else { continue };
         let group = forward_group(domain);
         let members = forward_upstreams(&mut cfg, domain, &group, f, &mut errs);
-        match (safe(&group), safe(domain)) {
-            (Ok(g), Ok(d)) => {
-                cfg.upstream_group.push(UpstreamGroup {
-                    name: g.clone(),
-                    members,
-                    strategy: telltale_config::Strategy::Failover,
-                    parallel_fanout: 2,
-                    backup: Vec::new(),
-                    node_only: false,
-                });
-                cfg.route.push(Route {
-                    match_suffix: vec![d],
-                    match_group: Vec::new(),
-                    match_qtype: Vec::new(),
-                    upstream_group: g,
-                    dnssec_nta: true,
-                    node_only: false,
-                });
+        match forward_route(domain, &group, members) {
+            Some((g, route)) => {
+                cfg.upstream_group.push(g);
+                cfg.route.push(route);
             }
-            _ => errs.push(format!("forward `{domain}`: invalid name")),
+            None => errs.push(format!("forward `{domain}`: invalid name")),
         }
     }
     let used = routers.map(|(r, _)| r).or_else(|| kept.map(|k| k.entries));
@@ -1494,6 +1489,58 @@ fn forward_upstreams(
         }
     }
     members
+}
+
+/// The upstream group and the route a forwarded domain becomes (`None`: its name can't be used).
+fn forward_route(
+    domain: &str,
+    group: &str,
+    members: Vec<SafeString>,
+) -> Option<(UpstreamGroup, Route)> {
+    let (g, d) = (safe(group).ok()?, safe(domain).ok()?);
+    let upstream_group = UpstreamGroup {
+        name: g.clone(),
+        members,
+        strategy: telltale_config::Strategy::Failover,
+        parallel_fanout: 2,
+        backup: Vec::new(),
+        node_only: false,
+    };
+    let route = Route {
+        match_suffix: vec![d],
+        match_group: Vec::new(),
+        match_qtype: Vec::new(),
+        upstream_group: g,
+        dnssec_nta: true,
+        node_only: false,
+    };
+    Some((upstream_group, route))
+}
+
+/// What a forwarded domain becomes in a configuration.
+pub(crate) struct ForwardParts {
+    pub(crate) upstreams: Vec<Upstream>,
+    pub(crate) group: UpstreamGroup,
+    pub(crate) route: Route,
+}
+
+/// REQ: API-011 — what the merge makes of the forwarded `domain`; `None` when it can't make all
+/// of it (a server it leaves out or refuses, a name it can't use).
+pub(crate) fn forward_parts(domain: &str, f: &Forward) -> Option<ForwardParts> {
+    let mut cfg = Config::default();
+    cfg.upstream.clear();
+    let group = forward_group(domain);
+    let mut errs = Vec::new();
+    let members = forward_upstreams(&mut cfg, domain, &group, f, &mut errs);
+    if !errs.is_empty() || (!f.stub && members.len() != f.servers.len()) {
+        return None;
+    }
+    let (group, route) = forward_route(domain, &group, members)?;
+    Some(ForwardParts {
+        upstreams: cfg.upstream,
+        group,
+        route,
+    })
 }
 
 /// An upstream with every optional field at its default.

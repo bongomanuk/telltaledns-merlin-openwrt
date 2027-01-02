@@ -201,7 +201,7 @@ telltale ctl maintenance end --node pi
 
 Or on the Cluster page: a node's **Maintenance…** (how long, why) and **End maintenance**.
 Over the API it's `POST /api/v1/nodes/{id}/maintenance` with `{"forSecs": 1800, "reason": "…"}`
-and `DELETE` to end it (`id` is `local`, or a node's ID, site, or pod name). Maintenance is the
+and `DELETE` to end it (`id` is `local`, or a node's ID, [label](cluster.md#node-names), name, pod, or site). Maintenance is the
 node's own state, not configuration: any node passes the request to the node it's for (a node
 that's down answers 503 `node_unreachable`), it works in a GitOps-managed cluster, and it's
 audit-logged as `node.maintenance.start` and `.end` on that node. AI agents use

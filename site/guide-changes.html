@@ -216,7 +216,7 @@ telltale ctl unpin</code></pre>
 telltale ctl maintenance start --for 2h --reason "kernel upgrade" --node pi   # another node
 telltale ctl maintenance status
 telltale ctl maintenance end --node pi</code></pre>
-      <p>Over the API: <code>POST /api/v1/nodes/{id}/maintenance</code> with <code>{"forSecs": 1800, "reason": "…"}</code>, and <code>DELETE</code> to end it. <code>id</code> is <code>local</code>, or a node's ID, site, or pod name. Any node passes the request on to the node it's for.</p>
+      <p>Over the API: <code>POST /api/v1/nodes/{id}/maintenance</code> with <code>{"forSecs": 1800, "reason": "…"}</code>, and <code>DELETE</code> to end it. <code>id</code> is <code>local</code>, or a node's ID, label, <code>[node] name</code>, pod, or site. Any node passes the request on to the node it's for.</p>
     </div>
   </div>
   <div class="callout">

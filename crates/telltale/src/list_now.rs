@@ -485,13 +485,7 @@ pub(crate) async fn handle(
         )
         .hint("Retry: the entry node asks the current primary.")));
     }
-    let via = cluster
-        .members()
-        .into_iter()
-        .find(|m| m.node_id == peer)
-        .map(|m| m.site)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| peer.clone());
+    let via = crate::node_names::label(&cluster, &peer);
     let by = format!("{} via {via}", w.by);
     let (name, refresh) = (w.name.clone(), w.refresh);
     let r = run(

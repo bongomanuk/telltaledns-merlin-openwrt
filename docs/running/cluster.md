@@ -97,7 +97,7 @@ groups, query log, and live query stream cover every node:
   `telltale_federated_refused_total{reason}` (`waits`, `spent`, `ceiling`, `bytes`).
 - `scope` on a stats or query-log request narrows it: `cluster` (the default, every node),
   `site:<name>` (the nodes of one site, e.g. `site:k8s`), `node:<name or ID>` (one node, by
-  site, pod, or node ID), or `node:local` (the node you're asking). For example
+  node ID, label, `[node] name`, pod, or site; see [Node names](#node-names)), or `node:local` (the node you're asking). For example
   `GET /api/v1/stats/summary?scope=site:home-pi`. An unknown site or node is a 400;
   `missingNodes` lists only nodes inside the scope that didn't answer.
 - The live query stream follows every node too, about half a second behind for other nodes,
@@ -223,13 +223,30 @@ what was added in its UI or API. Each node keeps its own `[node]`, `[[listen]]`,
     a pointer to the primary.
   - Sessions stay per node: signing in to a second node is a second sign-in (with SSO, a silent
     redirect).
+  - **Removals are carried to every node.** Deleting a user, or revoking a token, applies on all
+    of them. Make the account or token again if you want it back. A node is never left without an
+    enabled admin: if that would happen, its admin accounts are left as they are and its log says
+    so; make an admin on the primary.
+  - **A later primary's tokens count for the cluster's accounts.** A node that follows a newer
+    primary removes tokens of those accounts that the primary doesn't have, such as one made just
+    before a failover that no other node received, or one made on a node before it joined for an
+    account of the same name. Make them again on the primary.
+  - An emergency primary takes changes to users and tokens, but they aren't sent to other nodes,
+    and the next Git-managed primary's users and tokens replace them. Make changes you want
+    everywhere once a Git-managed node is back.
+  - A removal made on a node that doesn't publish it (an emergency primary, or a primary that
+    stopped before another node received it) stays on that node, and is carried to every node if
+    that node becomes the primary. To have it everywhere now, make the removal on the current
+    primary too. To keep the account instead, delete it and create it again on the current
+    primary: the new account is a separate one.
+  - Users that exist only on a replica (an admin made before it joined) keep working there. If
+    the primary has a user of the same name, the primary's account (and password) takes over on
+    every node. If that node becomes the primary, its accounts are shared with every node like
+    any others, so delete the ones you don't want shared before you promote it.
+  - A promoted replica becomes the place to manage users, with everything it had synced.
 - **Acknowledged anomalies are the primary's, everywhere** too ([Acknowledging findings](../running/monitoring.md#acknowledging-findings)):
   any node takes an acknowledgement and passes it to the primary, and every node gets the set
   with the next version.
-  - Users that exist only on a replica (an admin made before it joined) keep working there. If
-    the primary has a user of the same name, the primary's account (and password) takes over on
-    every node.
-  - A promoted replica becomes the place to manage users, with everything it had synced.
 - **Records for one node only:** `node_only = true` on a `[[record]]` keeps it on the node whose
   file has it. The primary doesn't share it, and a replica keeps it next to the cluster's records.
   An example is a name that should only resolve on the Pi:
@@ -343,6 +360,38 @@ what was added in its UI or API. Each node keeps its own `[node]`, `[[listen]]`,
 - **Changes the old primary made in the meantime aren't applied anywhere.** They're listed under
   **Conflicts** on that node's Cluster page, with the settings they touched, so you can make them
   again on the current primary.
+- **Settings a node saved while it was primary are set aside** once it follows a newer primary,
+  where they differ from that primary's version: something changed or deleted since then doesn't
+  come back when the node is primary again. [Settings set aside](#settings-set-aside).
+
+#### Settings set aside
+
+What you add, change, or delete in the web UI or the API is stored on the node that is primary.
+When that node later follows a newer primary's version, it compares what it stored with it:
+
+- **Entries that say the same as the version stay,** and you can edit them again if the node is
+  primary later.
+- **Entries that differ are set aside:** kept on the node, not in use. The log and the Cluster
+  page's events name them (kind and name, no values). List them on that node with
+  `telltale cluster set-aside`; `--json` adds their contents, which can include passwords and
+  keys. To bring one back, make it again on the current primary.
+- **A node's own settings stay:** its listening interfaces, `node_only` upstreams, groups and
+  event sinks, and a proxy saved under `[outbound] node_only`.
+- **A pin the node made** is removed too, unless the newer primary carries the same pin.
+- The same applies to a standalone node that joins a cluster: what was saved in its web UI and
+  differs from the cluster's settings is set aside.
+- An emergency primary's version counts only if the version it keeps is newer than what this
+  node published, so a node doesn't lose changes to a copy of its own.
+
+A node also does this just before it is promoted. If what it stored can't be checked then (the
+disk is full, or `state.db` can't be read or written), it isn't promoted, and the message says
+what to do. While a follower can't finish it, the version is in use but doesn't count as applied:
+the log and the node's sync error say why, and it tries again after 2 seconds, doubling to 5
+minutes.
+
+After an upgrade, a node that is a replica does this when it starts. Upgrade every node that can
+become primary, replicas first, and check the current primary once for entries that had already
+come back.
 
 #### Lists after a failover
 
@@ -440,8 +489,9 @@ renews it when fewer than 30 days remain (checked every 6 hours). It keeps its k
 ID. Nodes holding the cluster key issue their own; others ask the primary over the cluster
 link, which signs only for the node asking. A renewal that fails (for example, with the primary
 down) is retried every 10 minutes, and shows in the Cluster page's events and in
-`telltale_cluster_cert_expiry_timestamp_seconds`. The certificate check on the Cluster page and the
-Helm chart's alert warn below 14 days.
+`telltale_cluster_cert_expiry_timestamp_seconds`. The certificate check on the Cluster page warns
+below 14 days, and so does the Helm chart's `TelltaleDNSClusterCertExpiring` alert unless you set
+`prometheusRule.clusterCertExpiryDays` (30 or more fires before a normal renewal).
 
 **Rotating the cluster CA.** The cluster CA lasts 10 years. To replace it (a suspected leak of
 a node holding the cluster key, or policy), run on the primary while it runs:
@@ -684,6 +734,8 @@ telltale cluster join tt_join_... --site k8s
 
 # On any node: this node's identity.
 telltale cluster status
+# Settings this node saved as primary that a newer primary replaced (--json for their contents).
+telltale cluster set-aside
 ```
 
 - **The cluster port** is `[cluster] listen` (default `0.0.0.0:8443`). It opens only once the node
@@ -780,7 +832,21 @@ telltale cluster status
     with how many since its last line.
 
   The Helm chart's PrometheusRule alerts on a peer down for over a minute, configuration behind
-  for over 30 s, failing syncs, and a certificate within 14 days of expiry.
+  for over 30 s, failing syncs, and a certificate within `prometheusRule.clusterCertExpiryDays`
+  (default 14) days of expiry.
+
+### Node names
+Every page, API answer, alert, and audit entry calls a node the same way: its
+Kubernetes pod name, else the `[node] name` set on it, else its site, else its node ID. Set
+`[node] name` (or `TELLTALE_NODE_NAME`) on a node to name it; it takes effect within seconds of a
+reload, without a restart. The host name isn't used here. When two nodes would be called the same
+(two nodes at the site `default`, say), each carries the first 8 characters of its ID, as in
+`default (1a2b3c4d)`. So does a node whose name is another node's pod, `[node] name`, or site, so
+that a label always means one node. Wherever a request names a node you can give its ID, label, `[node] name`,
+pod, or site; a name or site that more than one node has is refused with the labels to choose from,
+and never taken to mean the node you're asking. The primary records each node's name, so a node
+that is down keeps it. A node on an earlier version shows the old names (pod, else site, else ID)
+and reports no `[node] name` to the others.
 
 ### Compare nodes
 **Cluster → Compare** puts every node side by side over the same window (1 hour to 30 days), for when "something seems odd with that node":

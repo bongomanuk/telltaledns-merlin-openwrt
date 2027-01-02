@@ -75,7 +75,7 @@ During a staged rollout, a node still on the older version answers no part: it i
 What it can't see: answers a client rejects while the server reports success; a standalone node's own absence (ask it from elsewhere, or watch `up` in Prometheus); whether your devices fall back to a second resolver (run a [failover drill](safe-changes.md#failover-drills)).
 
 **Reading the answer.** For a page, a script, or an agent that binds to it:
-- **Nodes are named by a label** (its pod, else its site, else its ID) wherever an answer names one: `nodes[].name`, an event's `node`, a reason's `node`, `missingNodes[].node`, and `nodes[].observer`. Join on `nodes[].name`, not on `id`; two nodes of one site with no pod name share a label.
+- **Nodes are named by a label** (its pod, else its `[node] name`, else its site, else its ID; see [Node names](cluster.md#node-names)) wherever an answer names one: `nodes[].name`, an event's `node`, a reason's `node`, `missingNodes[].node`, and `nodes[].observer`. Join on `nodes[].name`, not on `id`.
 - **`nodes[].seenAgoSeconds`** is the age of the freshest heartbeat any node had from the node. It is 0 for the node you ask, and for a node whose part of the read arrived: the part shows it answered just now, whatever its last heartbeat's age.
 - **`signals.nodes.level`** comes from the health reasons about nodes (`node_down`, `not_serving`, `probe_failing`), not from the rows, so the two can differ: `node_down` also fires for a member that only the registry knows and that another node hears, whose row says `answering`. Show both.
 - **`missingNodes[].reason` is `error`** also when the node refused the request because its clock differs from yours by more than a minute, and when its part couldn't be read.

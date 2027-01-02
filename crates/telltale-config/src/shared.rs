@@ -243,6 +243,29 @@ pub fn replaced_local_anomaly(local: &Config, shared: &Value) -> Vec<&'static st
     out
 }
 
+/// REQ: CLU-005, CLU-010 (ADR-338) — `shared`, a version's shared sections, on their own over the
+/// defaults: nothing of this node's files. What [`with_shared`] leaves out is left out here too
+/// (this node's own sections, and keys of `telemetry` and `cluster` a newer primary added), so a
+/// version that can be applied can be read. Here, not at the caller, so the release binary holds
+/// one copy of the configuration's decoder (generics aren't shared between crates).
+pub fn alone(mut shared: Value) -> Result<Config, serde_json::Error> {
+    if let Value::Object(m) = &mut shared {
+        m.retain(|k, _| {
+            matches!(k.as_str(), "telemetry" | "cluster") || !NODE_LOCAL.contains(&k.as_str())
+        });
+        if let Some(t) = m.get_mut("telemetry").and_then(Value::as_object_mut) {
+            t.retain(|k, _| k == "sink" || k == "anomaly");
+            if let Some(a) = t.get_mut("anomaly").and_then(Value::as_object_mut) {
+                a.retain(|k, _| k == "disabled_kinds" || k == "volume_floor");
+            }
+        }
+        if let Some(c) = m.get_mut("cluster").and_then(Value::as_object_mut) {
+            c.retain(|k, _| k == "rollout");
+        }
+    }
+    serde_json::from_value(shared)
+}
+
 /// `local` with every shared section replaced by the primary's `shared`, validated as a
 /// whole. Unknown sections in `shared` (a newer primary) are an error, so a replica never
 /// silently drops settings it doesn't understand.

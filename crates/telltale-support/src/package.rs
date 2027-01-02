@@ -7,6 +7,7 @@ use crate::Level;
 use crate::archive::{Tar, gzip};
 use crate::classify::config_view;
 use crate::cluster::{Part, PartFile};
+use crate::identity;
 use crate::manifest::{FileEntry, Manifest, Status};
 use crate::pseudo::Pseudonyms;
 use crate::redact::{Known, Redactor};
@@ -72,7 +73,7 @@ pub struct Finished {
 }
 
 impl Package {
-    /// Starts a package. Fails (with a reason) only if there are too many names to search for.
+    /// Starts a package. Fails (with a reason) only if the secrets can't be searched for.
     pub fn new(opts: Options, known: &Known) -> Result<Self, String> {
         let mut pseudo = Pseudonyms::new(opts.key).with_reveal(opts.reveal.clone());
         if opts.keyed_labels {
@@ -80,6 +81,14 @@ impl Package {
         }
         let mut red = Redactor::new(opts.level, pseudo);
         red.set_known(known)?;
+        // REQ: OPS-011 (ADR-341) — with very many names the package is still made, and says so.
+        let mut notes = Vec::new();
+        if red.left_out() > 0 {
+            notes.push(format!(
+                "There are too many names to search the whole package for all of them: {} are hidden only where a log line or an event says one. Look the package over.",
+                red.left_out()
+            ));
+        }
         Ok(Self {
             opts,
             red,
@@ -87,7 +96,7 @@ impl Package {
             missing: Vec::new(),
             removed: Vec::new(),
             unclassified: Vec::new(),
-            notes: Vec::new(),
+            notes,
         })
     }
 
@@ -131,6 +140,28 @@ impl Package {
         let out = self.red.text(text);
         let counts = self.red.counts().since(&before);
         self.push(path, collector, out.into_bytes(), counts, keep_tail);
+    }
+
+    /// REQ: OPS-011 (ADR-341) — [`Self::add_text`] for lines the program wrote (a log, metrics,
+    /// a dump): who did something and what a person typed are taken out where the line says so.
+    pub fn add_lines(&mut self, path: &str, collector: &str, text: &str, keep_tail: bool) {
+        let before = self.red.counts().clone();
+        let named = identity::redact_lines(&mut self.red, text);
+        let out = self.red.text(&named);
+        let counts = self.red.counts().since(&before);
+        self.push(path, collector, out.into_bytes(), counts, keep_tail);
+    }
+
+    /// REQ: OPS-011 (ADR-341) — adds what a collector read from the node: the fields that hold
+    /// who did something or what a person typed first, then the whole through the redactor.
+    pub fn add_view(&mut self, path: &str, collector: &str, value: &Value) {
+        let before = self.red.counts().clone();
+        let mut value = value.clone();
+        identity::redact_value(&mut self.red, &mut value);
+        let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "null".to_owned());
+        let out = self.red.text(&text);
+        let counts = self.red.counts().since(&before);
+        self.push(path, collector, out.into_bytes(), counts, false);
     }
 
     /// Adds text the package made itself, with nothing in it to redact (build facts, counts).

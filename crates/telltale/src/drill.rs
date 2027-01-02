@@ -560,6 +560,7 @@ fn checks(src: &Arc<Sources>, now: u64) -> Vec<DrillCheck> {
         .cluster
         .as_ref()
         .map(|c| {
+            let names = crate::node_names::all(c);
             c.members()
                 .into_iter()
                 .filter(|m| {
@@ -568,7 +569,7 @@ fn checks(src: &Arc<Sources>, now: u64) -> Vec<DrillCheck> {
                         && m.in_maintenance(now).is_none()
                         && m.queries_last_minute > 0
                 })
-                .map(|m| member_label(&m))
+                .map(|m| names.get(&m.node_id).cloned().unwrap_or(m.node_id))
                 .collect()
         })
         .unwrap_or_default();
@@ -595,7 +596,7 @@ fn checks(src: &Arc<Sources>, now: u64) -> Vec<DrillCheck> {
         c.members()
             .into_iter()
             .find(|m| m.drill.as_ref().is_some_and(|d| d.until_ms > now))
-            .map(|m| member_label(&m))
+            .map(|m| crate::node_names::label(c, &m.node_id))
     });
     let recent = last > 0 && now < last + gap_ms();
     check(
@@ -648,17 +649,6 @@ fn checks(src: &Arc<Sources>, now: u64) -> Vec<DrillCheck> {
         },
     );
     v
-}
-
-/// A cluster member as people know it: its pod, site, or ID.
-pub(crate) fn member_label(m: &telltale_cluster::net::Member) -> String {
-    if !m.pod.is_empty() {
-        m.pod.clone()
-    } else if !m.site.is_empty() {
-        m.site.clone()
-    } else {
-        m.node_id.clone()
-    }
 }
 
 /// What a drill will do, in plain words.
@@ -971,16 +961,15 @@ async fn relay(
         return Relayed::default();
     };
     let mut calls = tokio::task::JoinSet::new();
+    let names = crate::node_names::all(cluster);
     for m in serving(cluster)
         .await
         .into_iter()
         .filter(|m| relays_to(&m.node_id, caller, skip))
     {
         let (c, body) = (Arc::clone(cluster), body.clone());
-        calls.spawn(async move {
-            let label = member_label(&m);
-            (label, c.call(&m.node_id, KIND, body, deadline).await)
-        });
+        let label = names.get(&m.node_id).cloned().unwrap_or(m.node_id.clone());
+        calls.spawn(async move { (label, c.call(&m.node_id, KIND, body, deadline).await) });
     }
     let mut out = Relayed::default();
     while let Some(r) = calls.join_next().await {
@@ -1158,11 +1147,7 @@ pub(crate) async fn handle(
             if now_ms() > sent_ms.saturating_add(STALE_MS) {
                 return Err("the request is too old; the node that sent it gave up on it".into());
             }
-            let via = cluster
-                .members()
-                .into_iter()
-                .find(|m| m.node_id == peer)
-                .map_or_else(|| peer.clone(), |m| member_label(&m));
+            let via = crate::node_names::label(&cluster, &peer);
             let r = apply(Arc::clone(&src), write, Some(&via)).await;
             if let (Ok(res), Some(auth)) = (&r, src.auth.get())
                 && !res.dry_run
@@ -1324,12 +1309,11 @@ pub(crate) async fn ask_all(
         return (Vec::new(), Vec::new());
     };
     let mut calls = tokio::task::JoinSet::new();
+    let names = crate::node_names::all(cluster);
     for m in serving(cluster).await {
         let (c, body) = (Arc::clone(cluster), body.clone());
-        calls.spawn(async move {
-            let label = member_label(&m);
-            (label, c.call(&m.node_id, KIND, body, READ_DEADLINE).await)
-        });
+        let label = names.get(&m.node_id).cloned().unwrap_or(m.node_id.clone());
+        calls.spawn(async move { (label, c.call(&m.node_id, KIND, body, READ_DEADLINE).await) });
     }
     let direct = async {
         let mut ok = Vec::new();
@@ -1687,7 +1671,8 @@ async fn tick(src: &Arc<Sources>) {
     scheduled(src).await;
 }
 
-/// The names `[drill] nodes` may use for this node: its label, site, pod, and ID.
+/// The names `[drill] nodes` may use for this node: its label, site, pod, ID, and (REQ: CLU-014,
+/// ADR-340) its `[node] name` while no other node has the same one.
 fn own_names(src: &Sources) -> Vec<String> {
     let mut v = vec![label(src)];
     if let Some(c) = &src.cluster {
@@ -1695,6 +1680,13 @@ fn own_names(src: &Sources) -> Vec<String> {
         v.push(m.node_id.clone());
         v.push(m.site.clone());
         v.push(c.local_state().pod);
+        let name = c.local_state().name;
+        let shared = crate::node_names::known(c)
+            .iter()
+            .any(|n| n.id != m.node_id && [&n.name, &n.pod, &n.site].contains(&&name));
+        if !shared {
+            v.push(name);
+        }
     }
     v.retain(|n| !n.is_empty());
     v
@@ -1793,10 +1785,14 @@ async fn collect(src: &Arc<Sources>, mut s: Stored) {
     if let Some(c) = &src.cluster {
         let (answers, unreachable) = ask_all(c, &Op::Part { id: id.clone() }).await;
         missing.extend(unreachable);
+        let names = crate::node_names::all(c);
         let drills_ok: HashMap<String, bool> = c
             .members()
             .into_iter()
-            .map(|m| (member_label(&m), m.drills))
+            .map(|m| {
+                let label = names.get(&m.node_id).cloned().unwrap_or(m.node_id);
+                (label, m.drills)
+            })
             .collect();
         for (label, body) in answers {
             match serde_json::from_slice::<PartAnswer>(&body) {

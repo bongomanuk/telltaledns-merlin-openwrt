@@ -542,6 +542,9 @@ pub struct Member {
     /// often we've seen it restart, and its cache, from its heartbeats.
     pub kube_node: String,
     pub pod: String,
+    /// REQ: CLU-008 (ADR-340) — the `[node] name` it reports (cleaned); until its first
+    /// heartbeat, the one the registry holds.
+    pub name: String,
     pub started_ms: u64,
     pub restarts: u32,
     pub cache_entries: Option<u64>,
@@ -636,6 +639,8 @@ pub struct LocalState {
     /// T6.14 — Kubernetes node and pod names, process start (Unix ms), and the cache.
     pub kube_node: String,
     pub pod: String,
+    /// REQ: CLU-008 (ADR-340) — `[node] name` when set ([`Cluster::set_name`]).
+    pub name: String,
     pub started_ms: u64,
     pub cache_entries: Option<u64>,
     pub cache_hit_permille: Option<u32>,
@@ -1398,6 +1403,8 @@ impl Cluster {
         // meanwhile stays in it).
         let stored = self.identity.update_registry(|nodes| {
             let known = nodes.iter().find(|n| n.node_id == node_id);
+            // REQ: CLU-001, CLU-009 — a member this registry doesn't know is ephemeral.
+            let ephemeral = known.is_none_or(|n| n.ephemeral);
             let rec = crate::node::NodeRecord {
                 node_id: m.node_id.clone(),
                 site: m.site.clone(),
@@ -1411,7 +1418,13 @@ impl Cluster {
                 joined: known.map_or_else(|| now_ms() / 1000, |n| n.joined),
                 // Set at join (ADR-056, CLU-009); Hello doesn't carry them.
                 witness: known.is_some_and(|n| n.witness),
-                ephemeral: known.is_none_or(|n| n.ephemeral),
+                ephemeral,
+                // REQ: CLU-008 (ADR-340) — as [`Self::record_name`] keeps it.
+                name: if ephemeral {
+                    String::new()
+                } else {
+                    m.name.clone()
+                },
             };
             if nodes.contains(&rec) {
                 return false;
@@ -1422,6 +1435,42 @@ impl Cluster {
         });
         if let Err(e) = stored {
             warn!("cluster: can't record {node_id} in the registry: {e}");
+        }
+    }
+
+    /// REQ: CLU-008 (ADR-340) — the `[node] name` this node reports in its heartbeats (empty:
+    /// none is set). The primary also keeps it in its own registry record.
+    pub fn set_name(&self, name: &str) {
+        let name = crate::node::clean_name(name);
+        self.local
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .name
+            .clone_from(&name);
+        if self.is_primary() {
+            self.record_name(&self.identity.meta.node_id, &name);
+        }
+    }
+
+    /// REQ: CLU-008 (ADR-340) — puts a member's name in its registry record (the primary's job),
+    /// so the name outlives the member being down. Only an existing record of a lasting member is
+    /// changed: a node that was removed isn't added again, and a resolver pod's name isn't kept
+    /// (its pod name names it, and it leaves the registry with it).
+    fn record_name(&self, node_id: &str, name: &str) {
+        let stored = self.identity.update_registry(|nodes| {
+            match nodes
+                .iter_mut()
+                .find(|n| n.node_id == node_id && !n.ephemeral && n.name != name)
+            {
+                Some(n) => {
+                    name.clone_into(&mut n.name);
+                    true
+                }
+                None => false,
+            }
+        });
+        if let Err(e) = stored {
+            warn!("cluster: can't record the name of {node_id} in the registry: {e}");
         }
     }
 
@@ -2820,6 +2869,7 @@ impl Cluster {
                 host: l.host.clone().map(Box::new),
                 kube_node: l.kube_node.clone(),
                 pod: l.pod.clone(),
+                node_name: l.name.clone(),
                 started_ms: l.started_ms,
                 cache_entries: l.cache_entries,
                 cache_hit_permille: l.cache_hit_permille,
@@ -2871,6 +2921,18 @@ impl Cluster {
         // locked (the registry is a file).
         let leads =
             matches!(&f.body, Some(Body::Hello(h)) if h.primary && self.may_lead(&h.node_id));
+        // REQ: CLU-008 (ADR-340) — the name the registry holds for a Hello's sender (a file, read
+        // before the lock too): what it is called until its first heartbeat.
+        let recorded_name = match &f.body {
+            Some(Body::Hello(h)) => self
+                .identity
+                .registry()
+                .into_iter()
+                .find(|n| n.node_id == h.node_id)
+                .map(|n| crate::node::clean_name(&n.name))
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
         let mut members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
         match f.body {
             Some(Body::Hello(h)) => {
@@ -2951,6 +3013,7 @@ impl Cluster {
                             .map(|p| p.kube_node.clone())
                             .unwrap_or_default(),
                         pod: prev.as_ref().map(|p| p.pod.clone()).unwrap_or_default(),
+                        name: prev.as_ref().map_or(recorded_name, |p| p.name.clone()),
                         started_ms: prev.as_ref().map_or(0, |p| p.started_ms),
                         restarts: prev.as_ref().map_or(0, |p| p.restarts),
                         cache_entries: prev.as_ref().and_then(|p| p.cache_entries),
@@ -3009,6 +3072,7 @@ impl Cluster {
                     .max(stable_seq(hb.applied_seq, hb.canary_of));
                 let mut restarted = false;
                 let mut maintenance_changed = None;
+                let mut renamed = None;
                 if let Some(m) = members.get_mut(id) {
                     // REQ: OPS-010 — its maintenance window (an older node sends none).
                     let window = (hb.maintenance_until_ms > 0).then(|| MaintenanceWindow {
@@ -3071,6 +3135,12 @@ impl Cluster {
                     }
                     m.kube_node = hb.kube_node;
                     m.pod = hb.pod;
+                    // REQ: CLU-008 (ADR-340) — untrusted text; an older node sends none.
+                    let name = crate::node::clean_name(&hb.node_name);
+                    if name != m.name {
+                        m.name.clone_from(&name);
+                        renamed = Some(name);
+                    }
                     m.cache_entries = hb.cache_entries;
                     m.cache_hit_permille = hb.cache_hit_permille;
                     if hb.echo_ms > 0 {
@@ -3094,6 +3164,11 @@ impl Cluster {
                 }
                 let id = id.clone();
                 drop(members);
+                if let Some(name) = renamed
+                    && self.is_primary()
+                {
+                    self.record_name(&id, &name);
+                }
                 if restarted {
                     self.event("restarted", &id, "its process started again");
                 }
@@ -4108,6 +4183,33 @@ async fn futures_join_all<F: std::future::Future>(
 
 /// How long a failed fetch or apply waits before trying the same manifest again.
 const SYNC_RETRY: Duration = Duration::from_secs(2);
+/// The longest wait between tries of a version that is in use already.
+const UNFINISHED_RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// REQ: CLU-003 (ADR-338) — how an error from [`follow`]'s `apply` starts when the version is in
+/// use and only something left to do after that failed. It still isn't counted as applied, but
+/// trying it again reloads the configuration, so the tries back off.
+pub const IN_USE_BUT: &str = "the new version is in use, but ";
+
+/// A version that is in use and unfinished: its epoch and sequence, and the last wait.
+type Unfinished = Option<(u64, u64, Duration)>;
+
+/// The wait before the next try of `version` after `error`, and whether this is the first failure
+/// to report: a version in use and unfinished doubles its wait, anything else keeps [`SYNC_RETRY`].
+fn retry_wait(last: &mut Unfinished, version: (u64, u64), error: &str) -> (Duration, bool) {
+    if !error.starts_with(IN_USE_BUT) {
+        *last = None;
+        return (SYNC_RETRY, true);
+    }
+    let (wait, first) = match *last {
+        Some((epoch, seq, wait)) if (epoch, seq) == version => {
+            ((wait * 2).min(UNFINISHED_RETRY_MAX), false)
+        }
+        _ => (SYNC_RETRY, true),
+    };
+    *last = Some((version.0, version.1, wait));
+    (wait, first)
+}
 
 /// REQ: CLU-001, CLU-005 (T5.4c) — checks a manifest's signature against the CAs this node
 /// trusts now (`ca.crt` on disk, which a CA rotation changes while the node runs), not the ones
@@ -4208,6 +4310,7 @@ pub async fn follow<F, Fut>(
     // A manifest that arrived before this follower started counts too: without this, a
     // replica whose stream came up first waited for the primary's next change (CLU-003).
     incoming.mark_changed();
+    let mut unfinished: Unfinished = None;
     loop {
         tokio::select! {
             _ = stop.changed() => return,
@@ -4287,19 +4390,34 @@ pub async fn follow<F, Fut>(
                     store.retain(&m.blobs());
                 }
                 Err(e) => {
-                    warn!(
-                        seq = m.seq,
-                        "cluster configuration not applied (will retry): {e}"
-                    );
-                    cluster.event(
-                        "sync_failed",
-                        &cluster.identity.meta.node_id,
-                        format!("version {}: {e}", m.seq),
-                    );
+                    let (wait, first) = retry_wait(&mut unfinished, (m.epoch, m.seq), &e);
+                    let in_use = e.starts_with(IN_USE_BUT);
+                    if in_use {
+                        warn!(
+                            seq = m.seq,
+                            "cluster: version {}: {e}; trying again in {} s",
+                            m.seq,
+                            wait.as_secs()
+                        );
+                    } else {
+                        warn!(
+                            seq = m.seq,
+                            "cluster configuration not applied (will retry): {e}"
+                        );
+                    }
+                    if first {
+                        cluster.event(
+                            "sync_failed",
+                            &cluster.identity.meta.node_id,
+                            format!("version {}: {e}", m.seq),
+                        );
+                    }
                     cluster.set_sync_status(|s| s.error = Some(e));
                     tokio::select! {
                         _ = stop.changed() => return,
-                        () = tokio::time::sleep(SYNC_RETRY) => {}
+                        () = tokio::time::sleep(wait) => {}
+                        // A newer version doesn't wait for the longer tries.
+                        r = incoming.changed(), if in_use => if r.is_err() { return },
                     }
                     // Retry the newest manifest (this one, unless a newer one arrived).
                     incoming.mark_changed();
@@ -4323,3 +4441,34 @@ mod trust_tests;
 #[cfg(test)]
 #[path = "net_join_tests.rs"]
 mod join_tests;
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    // REQ: CLU-003 (ADR-338) — only a version that is in use and unfinished backs off, each
+    // version from the start, and it is reported once.
+    #[test]
+    fn clu_003_a_version_in_use_and_unfinished_backs_off() {
+        let mut last = None;
+        let e = format!("{IN_USE_BUT}something failed");
+        let secs = |w: (Duration, bool)| (w.0.as_secs(), w.1);
+        assert_eq!(secs(retry_wait(&mut last, (3, 5), &e)), (2, true));
+        assert_eq!(secs(retry_wait(&mut last, (3, 5), &e)), (4, false));
+        assert_eq!(secs(retry_wait(&mut last, (3, 5), &e)), (8, false));
+        for _ in 0..10 {
+            retry_wait(&mut last, (3, 5), &e);
+        }
+        assert_eq!(secs(retry_wait(&mut last, (3, 5), &e)), (300, false));
+        assert_eq!(secs(retry_wait(&mut last, (3, 6), &e)), (2, true));
+        assert_eq!(
+            secs(retry_wait(&mut last, (3, 6), "fetching: x")),
+            (2, true)
+        );
+        assert_eq!(
+            secs(retry_wait(&mut last, (3, 6), "fetching: x")),
+            (2, true)
+        );
+        assert_eq!(secs(retry_wait(&mut last, (3, 6), &e)), (2, true));
+    }
+}

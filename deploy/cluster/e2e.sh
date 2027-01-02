@@ -501,13 +501,20 @@ for _ in $(seq 50); do [ "$(q 25302 fwd.e2e.test)" = 10.0.0.1 ] && break; sleep 
 get '/api/v1/audit' | grep -q 'admin via r' || fail "the primary's audit log doesn't name the user and entry node"
 echo "ok"
 
+# REQ: CLU-008 (ADR-340) — each node is called by its [node] name, on both nodes' views.
+for jar_api in "$E/jar $API" "$E/rjar $RAPI"; do
+  read -r jar api <<<"$jar_api"
+  got=$(curl -sf -b "$jar" "$api/api/v1/cluster" | field '" ".join(sorted(n["label"] for n in d["nodes"]))')
+  [ "$got" = "p r" ] || fail "the cluster view on $api calls the nodes '$got', not by their names"
+done
+
 # REQ: FLT-004, CLU-002 (ADR-206) — lists are downloaded on the primary, so Check now and Refresh now
 # made on the replica run there: the answer names the primary, its limit (one check and one refresh of
 # a list every 10 s) answers the replica with Retry-After, a list the cluster doesn't have (the
 # replica's own, replaced) is 404, and the primary's audit log names the user and the entry node.
 echo "== Check now and Refresh now on the replica run on the primary (FLT-004)"
 plabel=$(curl -sf -b "$E/rjar" "$RAPI/api/v1/cluster" \
-  | field 'next((n.get("pod") or n.get("site") or n["nodeId"]) for n in d["nodes"] if n.get("role") == "primary")') \
+  | field 'next(n["label"] for n in d["nodes"] if n.get("role") == "primary")') \
   || fail "the replica's cluster view names no primary"
 lnow() { # op list -> HTTP status; the body in lnow.json, the headers in lnow.h
   curl -s -D "$E/lnow.h" -o "$E/lnow.json" -w '%{http_code}' -b "$E/rjar" -X POST -H "x-csrf-token: $CSRF" \

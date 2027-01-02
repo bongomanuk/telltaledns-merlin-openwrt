@@ -229,14 +229,14 @@ async fn flt_018_explain_on_a_replica_before_apply_has_no_deciding_rule() {
 /// REQ: OBS-048 — `evaluatedOn` names the node, and the site only when it has one.
 #[test]
 fn obs_048_evaluated_on_is_set_in_a_cluster_only() {
-    let with_site = super::explain_node("n1", "home1");
+    let with_site = super::explain_node("n1", "home1", "n1");
     assert_eq!(
         serde_json::to_value(&with_site).unwrap(),
-        serde_json::json!({"node": "n1", "site": "home1"})
+        serde_json::json!({"node": "n1", "site": "home1", "label": "n1"})
     );
-    let no_site = super::explain_node("n1", "");
+    let no_site = super::explain_node("n1", "", "n1");
     assert_eq!(
         serde_json::to_value(&no_site).unwrap(),
-        serde_json::json!({"node": "n1"})
+        serde_json::json!({"node": "n1", "label": "n1"})
     );
 }

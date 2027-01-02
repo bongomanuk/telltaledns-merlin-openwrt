@@ -1006,6 +1006,7 @@ mod tests {
             joined: 0,
             witness: false,
             ephemeral,
+            name: String::new(),
         }
     }
 

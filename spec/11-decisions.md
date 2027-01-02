@@ -5099,6 +5099,8 @@ REQ: DNS-013, DNS-005, DNS-006, DNS-007.
 
 REQ: API-002, API-010, API-011, FLT-005, CLU-003.
 
+**Amended by ADR-338:** what a promoted primary stores on top of an inherited version is set aside, where it differs, once the node follows a newer primary's version.
+
 ## ADR-244 — Query log display timezone, day separators, and winning upstream attribution (Proposed)
 
 **Context:** GitHub issue #161 (Parts 1 & 2). The Query log shows `HH:MM:SS.mmm` in the browser's local timezone with a date-only tooltip and no day boundaries, making multi-day windows ("Since: 7 days", "All") hard to read and offering no way to view timestamps in UTC or a chosen IANA timezone (such as `Europe/Amsterdam`). In addition, `QueryRow` omitted the winning upstream that answered a forwarded query even though `QueryEvent.upstream` and the query-log segment already record the 16-bit upstream ID, and `telltale_upstream_requests_total` counts every attempt (including lost hedged or parallel-raced attempts) rather than which upstream won.
@@ -7777,3 +7779,102 @@ REQ: DNS-011, NFR-004.
 
 REQ: FLT-020, FLT-004, API-002, OBS-010, CLU-002, CLU-010, NFR-001, OPS-001.
 
+## ADR-338 — Settings a node saved as primary are set aside once a newer primary's version replaces them (Proposed)
+
+**Status:** Proposed.
+
+**Context:** GitHub issue #271; CLU-005, CLU-003, CLU-013. A change made through the API or UI is a row in the primary's `state.db`, and followers don't apply rows (listening interfaces aside). A node that gave up the role kept its rows and merged them over the inherited version when it was primary again (ADR-051, ADR-243), so what had been changed or deleted in between came back, and could not be told from a change made today. A pin of its own came back the same way.
+
+**Decision:**
+1. **When.** A node that is not primary, following a version of another node whose content is from a term at least as late as the latest it led: `epoch >= own`, or for an emergency primary's version `base.epoch > own`. `own` is the term kept in `state.db` (with the cluster's ID, written while it publishes as a non-emergency primary) or the one in `published.json`, whichever is later. A version that carries the node's own pin changes nothing. It runs for each version applied, before that version is written to `applied.json` (a node that has become primary meanwhile leaves the version), when a follower starts (an upgrade, a stop in between), and before a promotion by command, API, or takeover changes the role. Never on a node that is primary.
+2. **What.** Rows that differ from the version's shared configuration on its own, without the node's files: what a file adds is what a row may be holding back. A row that says the same changes nothing when merged, and stays editable. Kept whatever they say: listening interfaces, `node_only` entries, the proxy of a node with `[outbound] node_only`, and kinds this build doesn't know. A `node_only` row that would have the merge refused with that version is set aside too. Any doubt (an entry that doesn't decode) sets the row aside.
+3. **Kept, not deleted.** The row is renamed in `state.db` to `set_aside:<epoch>.<seq>:<kind>` in one transaction and the configuration version is bumped. The log and a cluster event name kinds and names, never values. `telltale cluster set-aside [--json]` reads them, offline. Router key files that a set-aside router names are kept. Earlier versions ignore the renamed kinds.
+4. **Pin.** The node's own pin (`pinned.json`, and the pin in `rollout.json`) is removed by the same test, also when the newer primary is pinned to something else.
+5. **Failure.** The version takes effect regardless, but doesn't count as applied until the step completes; it is retried after 2 s, doubling to 5 min. A promotion by command or API is refused while it fails, with what to do. DNS answering never waits on it.
+
+**Alternatives considered:**
+- *Set aside every row:* simpler, but a handover and back with no change would leave nothing editable.
+- *Delete the rows:* a change no other node received would be lost.
+- *Merge by time of change:* rows carry no record of what they replaced, and node clocks differ.
+
+**Consequences:**
+- A node that is primary again carries on from the cluster's version. What it had stored and no longer agrees has to be made again.
+- A standalone node that joins a cluster sets aside the stored entries that differ from the cluster's.
+- Entries that already came back before the upgrade are now the cluster's settings; check the current primary once. Every node that can become primary needs the upgrade.
+- Supersedes in part ADR-243 (Proposed): rows it stores are no longer merged after the node has followed a newer version. No query-path change.
+
+**Verification:** `superseded_tests.rs` (`clu_005_*`, `clu_006_*`, `clu_013_*`), `clu_005_the_key_file_of_a_set_aside_router_is_kept`, and the three former-primary tests in `replication.rs`.
+
+REQ: CLU-005, CLU-003, CLU-006, CLU-013.
+
+## ADR-339 — Removals of users and tokens are carried to every node (Proposed)
+
+**Status:** Proposed.
+
+**Context:** CLU-003, API-003, ADR-045. Users and tokens are managed on the primary and travel as one document. Nodes keep accounts made on them before they joined, so a document not listing an account can't by itself mean it was removed.
+
+**Decision:**
+1. **Removals are records.** Deleting a user (with its tokens) or revoking a token records it in `state.db` (`meta`, no schema change) in the same transaction. A user is known by lower-case name and creation time; a single sign-on account also by provider, subject, and the time of removal, which covers older rows of that identity. An account made again is another one.
+2. **They travel** as `removed` in the users and tokens document, left out when empty. A node adds what it receives to its own, removes matching rows however they got there, and doesn't take them in again. An emergency primary passes the inherited document on.
+3. **Tokens of the cluster's accounts:** under a later primary's document (the test of ADR-338 item 1, without the pin), a token made on the node for such an account that the document doesn't have is removed. A follower applies this to the version it already has when it starts, and so does a node before a promotion. From its start, a follower leaves changes to users and tokens to the primary.
+4. **An admin always remains:** if taking a document in would leave the node without an enabled admin, its admins are left as they are, with a warning.
+5. **Accounts made before joining** are never removed because a document lacks them (ADR-045). Once their node is primary they are published like any other.
+6. **Emergency primary:** changes to users and tokens are accepted as before and not published (documented; refusing them is not done).
+
+**Alternatives considered:**
+- *Treat every published row as the cluster's and remove by absence:* a primary with few accounts would remove others, admins included, with no way to get their passwords back.
+
+**Consequences:**
+- Records of removals are small and kept for good. A node that joins a cluster starts with none.
+- Removals made on earlier versions are not recorded.
+- A node on an earlier version ignores `removed`.
+
+**Verification:** `clu_003_*` in `identity.rs` and `removals_tests.rs`.
+
+REQ: CLU-003, API-003.
+
+## ADR-340 — A cluster node is called by one label: pod, `[node] name`, site, ID (Proposed)
+
+**Context:** CLU-008, CLU-002; GitHub issue #266. No cluster view used `[node] name`: a node was its pod name, else its site, else its ID, written out in many places. `cluster init` and `join` without `--site` put a node at the site `default`, so a two-node cluster had two nodes called `default`. That label was also how a node was asked for and how its conditions were matched: asking for the other node acted on the one answering, one node's maintenance hid the other's health reasons and probe alerts, and their alerts shared one state.
+
+**Decision:**
+1. **The rule.** A node's label is its pod name, else its `[node] name` when one is set, else its site, else its ID. The host name is never a node's name in a cluster (in a container it is a random ID, and it would replace the site labels of every node that sets nothing). The pod comes first: pods can share one configuration, and one name.
+2. **Told apart.** When two nodes this one knows would get the same label, each carries the first 8 characters of its ID (`default (1a2b3c4d)`); so does a node whose label would be another node's pod, `[node] name`, site, or ID, or is `local` or `this node`. Nodes known are itself, its peers, and the lasting members only its registry lists.
+3. **One function, sent to the UI.** The server computes it (`ClusterNode.label`, with `ClusterNode.name`); every answer, alert subject, audit "via", and page uses it. The web UI builds no label of its own.
+4. **Asking for a node.** By ID, else by label, else by `[node] name`, pod, or site. A text that more than one node goes by is an error that lists their labels; it never means one of them, least of all the node asked. A witness doesn't make a site ambiguous. `[drill] nodes` takes a name while no other node has it (a site there still means every node at it, as before); `telltale ctl upgrade --node` takes a name while it is no other node's site or pod.
+5. **Between nodes.** The name goes in `Heartbeat` (tag 33), so a reloaded name shows within seconds and an older node ignores it (the protocol stays 1). It is untrusted text: control, invisible, and text-direction characters and `|` (the separator in alert subjects) are removed, and it is cut at 64 characters. The primary keeps it in the registry (`NodeRecord.name`, written only when set), so a node that is down keeps its name; resolver pods' names aren't recorded.
+
+**Alternatives considered:**
+- *Only add the ID where two labels match:* fixes the wrong-node defects, not the report: the set name still shows nowhere.
+- *The host name as the fallback, as a standalone node has:* see 1.
+- *The name in `Hello`:* a changed name would show only after a reconnect.
+- *Site before name:* every node has a site (`default` at least), so the name would never show.
+
+**Consequences:**
+- A node with a `[node] name` set long ago is called that in the cluster from now on, in alert subjects too: an alert that is firing over the upgrade can resolve and fire once more under the new subject. The same happens when a second node with the same label joins or leaves.
+- A request that named a node by a site or name that more than one node has used to act on one of them; it is now refused.
+- In a cluster of mixed versions, each node labels by what it knows: an older node shows the old labels, and a newer one has no name for an older one.
+- Metric labels (`node` is the node ID, `site` the site) and log lines are unchanged. The query path is unchanged.
+
+REQ: CLU-008, CLU-002, CLU-010, CLU-014, OPS-010, OBS-010.
+
+## ADR-341 — Support package: accounts, cluster identifiers, removed lists and typed reasons; it amends ADR-156 (Proposed)
+**Context:** OPS-011; a user's comment on GitHub issue #271. ADR-156 promises pseudonyms for names that identify and no free text. Its first pass is fed by the configuration and live views, and shape scanners can't know an account name, a reason or a 16-digit ID. Account and token names, maintenance reasons, the cluster's name and IDs, removed list names, Kubernetes node and pod names in the cluster view, and a Git commit's author and message need sources and rules of their own.
+**Decision (below `none`):**
+- **Accounts and tokens.** The collector reads account names, sign-in providers' subjects and token names from the settings database, through one call that selects those columns only, and gives them to the redactor. No file is written from them. Removed accounts' names come from their removal records (ADR-339) the same way. This is the one exception to ADR-156's "no collector can reach the user or token stores".
+- **Set-aside settings** (ADR-338). The collector reads up to 1,000 of them, newest first, from the settings database (an offline package too) and gives the redactor the names in them; no file is written from them. The manifest says when there are more, or when they couldn't be read.
+- **Causes.** An error of saving, applying or syncing the cluster's settings can quote a value or name a file. At `strict`, what it quotes and the files it names are `<omitted>` in the log, events and the cluster view.
+- **Names in configuration errors, and list addresses.** A list, group or device that a configuration error quotes is hidden like one a field names, whether or not the node has it. At `strict` the lists view writes a list's addresses as the configuration view does, without their paths.
+- **Where the program writes them.** Who did something, removed list names, sites of nodes that left and typed text are also found by the program's own wording (log fields such as `by=`, `users=`, `list=`; event details; the pin's health reason; the view's `maintenance`, `pinned` and `source` objects). That covers deleted accounts, departed nodes and offline packages. The list is in `telltale-support/src/identity.rs`: a new line or event that names a person or holds typed text is added there.
+- **Pseudonyms:** `account-N`, `token-N`, `id-N` (cluster and node IDs; 16 hex digits with a letter are one by shape), `list-N`, `cluster-N`.
+- **Typed text** (maintenance, drill and pin reasons, a Git commit's subject, ref and path, what a pin holds back) is `<omitted>` at `strict` and kept, redacted, at `standard`, as the configuration's free-text fields are.
+- **Lists** (owner decision 2027-01-01). At `strict` no list is named, block or allow, configured or not: `list-N`, one per list in one package (and on every node of a cluster package), so a failing list can still be followed. A name that is an everyday word (`ads`, `kids`, ...), shorter than three characters, or also a name the package shows for something else is replaced only where the configuration, a field or a line says it is a list. `standard` keeps the names of configured lists; a list no longer configured is a pseudonym there too. Blocked services' IDs aren't lists and stay.
+- **Shown:** the names of upstreams, groups of upstreams, routers, schedules, sinks and sign-in providers, as before.
+- **Common words** (`admin`, `root`, `read`, ..., and the product's own: `cluster`, `queries`, `primary`, `replica`, ...), numbers, and names shorter than three characters, as account or token names, are replaced only where a line says they are a name: everywhere would rewrite field names and prose.
+- **Whole shapes.** A URL, e-mail address, host name, IP or MAC address, home path, PEM block or long token is redacted as a whole; names are replaced in the parts that stay readable. One that holds a configured secret is removed whole. The wording rules take a whole shape or none of it, and leave the opening line of a PEM block that goes on.
+- **Nodes.** Every node's `[node] name` and label (ADR-340) are names; the short ID a label carries gets the pseudonym of the node's whole ID.
+- **Subjects and stored settings.** An alert's subject and the names of settings a newer primary set aside (CLU-005) that aren't configured names or known ones become `name-N` (`device-N`, `group-N`, `list-N` where the kind is said).
+- **Very many names.** At most 1,000 account and token names are searched for everywhere, those the log and events mention first; if one search still can't be built, fewer. The rest are hidden where a line says they are names, and the manifest says how many. The package is made either way.
+**Alternatives rejected:** dropping event details and log lines at `strict` (loses the timeline triage needs); marking values where they are logged (log files written by earlier versions are in the package too); naming configured lists at `strict` (a list's name can identify its owner; `list-N` still follows a failure, and `--reveal` keeps a chosen one).
+**Consequences:** a name mentioned only in a message whose wording isn't listed, and no longer in the database, can survive; the package still says to look it over. `standard` hides the same names except configured lists'; `none` is unchanged.
+**Verification:** `ops_011_*` tests seed each kind of value into a cluster node and search every file, path and manifest of `strict`, `standard`, cluster-part and offline packages; one redacts random lines with and without known names and compares them.

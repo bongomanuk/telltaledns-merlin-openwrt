@@ -2603,7 +2603,7 @@ export interface paths {
          *     answering whatever still arrives. Its alerts and health conditions are left out, and it
          *     doesn't stand in elections, until the window ends (by itself, or with DELETE). The window
          *     survives a restart. Starting again replaces the window. `id` is `local` (the node answering)
-         *     or a cluster node's ID, site, or pod name: the request goes to that node over the cluster
+         *     or a cluster node's ID, label, site, or pod name: the request goes to that node over the cluster
          *     channel. On the primary under automatic failover, `handover` (default true) hands the primary
          *     role to another eligible node first (configuration changes pause for about 30 s); otherwise
          *     the primary keeps the role and the answer's `note` says to promote another node first. It
@@ -2639,7 +2639,7 @@ export interface paths {
          *     `failed`, or `refused`, with the error and how the new build's health was checked): after a
          *     restart the new build must come up healthy, or the previous one is put back (`rolled_back`,
          *     an incident to look into); an edge build the channel no longer serves is `unavailable`. `id`
-         *     is `local` (the node answering) or a cluster node's ID, site, or pod name: the read goes to
+         *     is `local` (the node answering) or a cluster node's ID, label, site, or pod name: the read goes to
          *     that node over the cluster channel.
          */
         get: operations["node_update_status"];
@@ -3855,16 +3855,16 @@ export interface paths {
          * Make a support package.
          * @description One `.tar.gz` for an issue report: build and platform facts, the effective configuration
          *     without secrets, the cluster view and timeline, health checks, upstream and listener state,
-         *     list names and counts (no domains), a metrics snapshot, aggregate statistics, and the node's
+         *     lists and their counts (no domains), a metrics snapshot, aggregate statistics, and the node's
          *     recent log lines, with a manifest that lists every file and counts what was removed or
          *     replaced. Secrets (passwords and hashes, tokens, keys, credentials) are removed at every
          *     level. Nothing is uploaded: the response is the archive.
          *
          *     **`level`** decides how much is obfuscated. `strict` (the default): addresses, MAC
-         *     addresses, host, device, group, node and pod names, e-mail addresses, URL hosts, and home
-         *     paths become pseudonyms that are stable inside the package and can't be reversed from it,
-         *     no query names, no free text, warnings and errors only in the log. `standard`: also INFO
-         *     log lines, top lists with pseudonymized names, and (with `querySample`) a query-log sample.
+         *     addresses, host, device, group, node, pod and list names, e-mail addresses, URL hosts, and
+         *     home paths become pseudonyms that are stable inside the package and can't be reversed from it,
+         *     no query names, no free text, warnings and errors only in the log. `standard`: configured
+         *     lists keep their names; also INFO log lines, top lists with pseudonymized names, and (with `querySample`) a query-log sample.
          *     `none`: values as they are (secrets still removed). `reveal` keeps the named values readable.
          *
          *     With `keepMap`, the answer carries `X-Support-Package-Id`, and `GET
@@ -5801,11 +5801,22 @@ export interface components {
              *     from older nodes).
              */
             kubeNode?: string | null;
+            /**
+             * @description REQ: CLU-008, CLU-002 (ADR-340) — what to call it, and what every other answer calls it:
+             *     its pod, else its `[node] name`, else its site, else its ID, with its short ID after it
+             *     when another node would be called the same. Accepted wherever a request names a node.
+             */
+            label?: string;
             /** Format: int64 */
             lastSeenSecondsAgo: number;
             /** @description `self`, `inbound` (it connected to this node), or `outbound`. */
             link: string;
             maintenance?: components["schemas"]["NodeMaintenance"] | null;
+            /**
+             * @description REQ: CLU-008 (ADR-340) — its `[node] name`, when one is set on it (absent otherwise, and
+             *     from older nodes).
+             */
+            name?: string | null;
             nodeId: string;
             pod?: string | null;
             /**
@@ -6762,6 +6773,8 @@ export interface components {
         };
         /** @description REQ: OBS-048 (ADR-308) — where an explanation was worked out. */
         ExplainNode: {
+            /** @description REQ: CLU-008 (ADR-340) — what the node is called, as query rows name it. */
+            label?: string | null;
             /** @description The node's ID. */
             node: string;
             /** @description The node's site, when it has one. */
@@ -9368,7 +9381,7 @@ export interface components {
             intervals: {
                 [key: string]: number[];
             };
-            /** @description Its pod name, else its site, else its ID. */
+            /** @description Its label, as the Cluster page names it (`ClusterNode.label`). */
             label: string;
             nodeId: string;
             /**
@@ -9475,9 +9488,9 @@ export interface components {
             /** @description Where its main cluster link goes: not available yet (always null). */
             link?: string | null;
             /**
-             * @description Its pod, else its site, else its ID: as every other page names it. This label is also
-             *     how an event's `node`, a reason's `node`, `missingNodes[].node`, and `observer` name a
-             *     node: join on `name`, not on `id`. Two nodes of one site that have no pod name share it.
+             * @description Its label, as every other page names it (`ClusterNode.label`: pod, else `[node] name`,
+             *     else site, else ID). This label is also how an event's `node`, a reason's `node`,
+             *     `missingNodes[].node`, and `observer` name a node: join on `name`, not on `id`.
              */
             name: string;
             /**
@@ -18123,7 +18136,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description `local`, or a node's ID, site, or pod name. */
+                /** @description `local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused. */
                 id: string;
             };
             cookie?: never;
@@ -18158,7 +18171,7 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description `local`, or a node's ID, site, or pod name. */
+                /** @description `local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused. */
                 id: string;
             };
             cookie?: never;
@@ -18230,7 +18243,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description `local`, or a node's ID, site, or pod name. */
+                /** @description `local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused. */
                 id: string;
             };
             cookie?: never;
@@ -18271,7 +18284,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description `local`, or a node's ID, site, or pod name. */
+                /** @description `local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused. */
                 id: string;
             };
             cookie?: never;
@@ -18315,7 +18328,7 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description `local`, or a node's ID, site, or pod name. */
+                /** @description `local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused. */
                 id: string;
             };
             cookie?: never;
@@ -18387,7 +18400,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description `local`, or a node's ID, site, or pod name. */
+                /** @description `local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused. */
                 id: string;
             };
             cookie?: never;
@@ -18428,7 +18441,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description `local`, or a node's ID, site, or pod name. */
+                /** @description `local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused. */
                 id: string;
             };
             cookie?: never;
@@ -18482,7 +18495,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description `local`, or a node's ID, site, or pod name. */
+                /** @description `local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused. */
                 id: string;
             };
             cookie?: never;
@@ -18523,7 +18536,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description `local`, or a node's ID, site, or pod name. */
+                /** @description `local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused. */
                 id: string;
             };
             cookie?: never;
@@ -18570,7 +18583,7 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description `local`, or a node's ID, site, or pod name. */
+                /** @description `local`, or a node's ID, label, site, pod, or `[node] name`. A name more than one node has is refused. */
                 id: string;
             };
             cookie?: never;

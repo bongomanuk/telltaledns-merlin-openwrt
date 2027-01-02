@@ -5,12 +5,13 @@
   import type { S } from '../api';
   import ChangesControls from '../components/ChangesControls.svelte';
   import { tk, tr } from '../i18n';
+  import { nodeLabel as labelOf } from '../nodes';
   const { t } = tr('dashControls');
 
   let { d, part = 'all' }: { d: DashData; part?: 'all' | 'range' | 'filters' } = $props();
 
   const nodeLabel = (n: S['ClusterView']['nodes'][number]) =>
-    (n.ephemeral ? t('{site} pod {pod}', { site: n.site, pod: n.pod ?? n.nodeId.slice(0, 8) }) : n.site) +
+    (n.ephemeral ? t('{site} pod {pod}', { site: n.site, pod: n.pod ?? n.nodeId.slice(0, 8) }) : labelOf(n)) +
     (n.role.includes('primary') ? ` ${t('(primary)')}` : '') +
     (n.thisNode ? ` ${t('· this node')}` : '');
   const podSites = $derived([...new Set(d.nodes.filter((n) => n.ephemeral).map((n) => n.site))]);

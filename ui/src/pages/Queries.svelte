@@ -5,6 +5,7 @@
   // write nothing: who and for how long are chosen there.
   import { onDestroy } from 'svelte';
   import { api, type S } from '../lib/api';
+  import { nodeLabel } from '../lib/nodes';
   import { route, navigate } from '../lib/router.svelte';
   import { logDate, logDateTimeTz, logDayKey, logDayLabel, logTime, ms, num } from '../lib/format';
   import { browserTz, displayTz, ianaTimeZones, setDisplayTz } from '../lib/tz.svelte';
@@ -125,7 +126,7 @@
     if (nodesFailed) return id ? { id, label: id } : null;
     if (nodes === null) return undefined;
     const n = nodes.find((x) => x.nodeId === id);
-    return n ? { id: n.nodeId, label: n.pod || n.site || n.nodeId } : null;
+    return n ? { id: n.nodeId, label: nodeLabel(n) } : null;
   });
   // A scope in the address that isn't taken (no node of this cluster, or not a node's scope).
   const scopeNotTaken = $derived(route.params.has('scope') && scopeNode === null ? (route.params.get('scope') ?? '') : null);
@@ -782,8 +783,8 @@
       <p class="muted small">{t('The same question asked now, with today’s lists, rules and settings; the log row above is what was recorded.')}</p>
       {#if explained.evaluatedOn}
         <p class="muted small" data-testid="explain-evaluated-on">
-          {t('Worked out on {node}.', { node: explained.evaluatedOn.node })}
-          {#if why.node && why.node !== explained.evaluatedOn.node && why.node !== explained.evaluatedOn.site}{t('This row comes from {node}: its lists may differ.', { node: why.node })}{/if}
+          {t('Worked out on {node}.', { node: explained.evaluatedOn.label ?? explained.evaluatedOn.node })}
+          {#if why.node && why.node !== explained.evaluatedOn.node && why.node !== (explained.evaluatedOn.label ?? explained.evaluatedOn.site)}{t('This row comes from {node}: its lists may differ.', { node: why.node })}{/if}
         </p>
       {/if}
       {#if lag}<p class="muted small" role="status" data-testid="explain-lag">{lag === 'checking' ? t('Saved. This node has not applied it yet; checking again.') : t('Saved on the primary. Other nodes can take longer.')}</p>{/if}

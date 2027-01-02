@@ -33,6 +33,8 @@ use crate::rollout;
 
 /// How often the primary looks for a changed configuration or snapshot.
 const PUBLISH_EVERY: Duration = Duration::from_millis(500);
+/// How long a follower waits to check its stored settings again after a failure (ADR-338).
+const CLEAN_UP_RETRY: Duration = Duration::from_secs(5);
 const APPLIED: &str = "applied.json";
 const PUBLISHED: &str = "published.json";
 
@@ -554,7 +556,7 @@ fn note_carried_on_once(dir: &Path, version: (u64, u64), ignored: &[String]) {
 
 /// REQ: CLU-003 — `m`'s shared configuration merged with this node's own, as received (the plugin
 /// upstreams in it included: what a node runs of it is [`withhold`]).
-fn merged(file: &Config, m: &ClusterManifest) -> Result<Config, String> {
+pub(crate) fn merged(file: &Config, m: &ClusterManifest) -> Result<Config, String> {
     let store = BlobStore::open(data_dir(file)).map_err(|e| e.to_string())?;
     let shared: serde_json::Value = serde_json::from_slice(&store.read(&m.config)?)
         .map_err(|e| format!("shared configuration: {e}"))?;
@@ -843,6 +845,14 @@ pub(crate) fn start(
         Arc::clone(sources),
         stop.clone(),
     ));
+    // REQ: CLU-005 (ADR-048, review 05 q2) — a Git-managed node takes over from an emergency
+    // primary by itself once it's back.
+    tokio::spawn(crate::cluster::takeover(
+        Arc::clone(cluster),
+        Arc::clone(sources),
+        gitops_capable(&sources.config.load()),
+        stop.clone(),
+    ));
     tokio::spawn(supervise(
         Arc::clone(cluster),
         files,
@@ -870,6 +880,12 @@ async fn supervise(
                 if let Some(a) = sources.auth.get() {
                     a.set_identity_primary(None);
                 }
+                // What is taken in next is taken in whole, whatever was before.
+                sources
+                    .identities_applied
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
                 info!(
                     epoch,
                     emergency = role == Role::Emergency,
@@ -932,6 +948,25 @@ fn start_follower(
             publisher.publish(dir);
         }
     }
+    // REQ: CLU-005, CLU-003 (ADR-338; GitHub issue #271) — settings saved here while this node was
+    // primary, that the version it last applied replaced: an upgrade, or a stop in between.
+    {
+        let (cluster, files, sources) = (Arc::clone(cluster), files.clone(), Arc::clone(sources));
+        let mut stop = stop.clone();
+        tokio::spawn(async move {
+            while let Err(e) =
+                crate::superseded::at_follower_start(&cluster, &files, &sources).await
+            {
+                warn!(
+                    "cluster: settings saved on this node couldn't be checked against the version it follows (will retry): {e}"
+                );
+                tokio::select! {
+                    _ = stop.changed() => return,
+                    () = tokio::time::sleep(CLEAN_UP_RETRY) => {}
+                }
+            }
+        });
+    }
     let at = last.as_ref().map_or((0, 0), |m| (m.epoch, m.seq));
     let last_filter = Arc::new(std::sync::Mutex::new(
         last.and_then(|m| m.filter).map(|f| f.blobs),
@@ -974,7 +1009,7 @@ fn start_follower(
 }
 
 /// Applies one replicated manifest on a replica.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn apply(
     m: ClusterManifest,
     cluster: &Cluster,
@@ -1017,9 +1052,18 @@ async fn apply(
         crate::privacy::adopt(data_dir(&file), k);
     }
     let cdir = node::dir_of(data_dir(&file));
+    // REQ: CLU-005 (ADR-338) — the term this node led, read and recorded before `record_orphans`
+    // deletes `published.json`.
+    let own_term = {
+        let _one_at_a_time = sources.config_writes.lock().await;
+        crate::superseded::own_term(data_dir(&file), &cluster.identity.meta.cluster_id)
+    };
     // ADR-051 — versions this node published as primary after the new primary's base are
-    // orphaned: keep them for the Conflicts list, never apply them.
-    if let Err(e) = record_orphans(&cdir, store, &m) {
+    // orphaned: keep them for the Conflicts list, never apply them. (Not while the term can't be
+    // recorded: the next try does both.)
+    if own_term.is_ok()
+        && let Err(e) = record_orphans(&cdir, store, &m)
+    {
         warn!("cluster: can't record orphaned versions: {e}");
     }
     // The registry and the cluster's authority travel in the manifest.
@@ -1046,12 +1090,19 @@ async fn apply(
         .map(|s| s.commit.clone())
         .unwrap_or_default();
     cluster.set_local(|l| l.source_commit = commit);
+    // REQ: CLU-005 (ADR-338) — from here to `applied.json`, one change to the stored settings at a
+    // time: a promotion through the API waits, and one by election is looked for before writing.
+    let writes = sources.config_writes.lock().await;
+    stop_if_primary(cluster, sources)?;
     // REQ: CLU-003 (T9.1, ADR-045) — the primary's users and tokens; not on a resolver pod,
     // which serves no API and isn't sent them (T10.7, ADR-143).
     if cluster.is_ephemeral() {
         drop_identities(sources).await?;
     } else if let Some(b) = &m.identities {
-        import_identities(sources, store, b, &primary_label(&m)).await?;
+        let later_term = own_term.as_ref().is_ok_and(|term| {
+            crate::superseded::from_later_term(&m, &cluster.identity.meta.node_id, *term)
+        });
+        import_identities(sources, store, b, &primary_label(&m), later_term).await?;
     }
     // REQ: OBS-014 (ADR-103) — the primary's acknowledged anomalies. Best effort: a failure
     // costs only the badge's accuracy, never the version.
@@ -1060,8 +1111,25 @@ async fn apply(
     {
         warn!("cluster: acknowledged anomalies not taken in: {e}");
     }
+    // REQ: CLU-005, CLU-003, CLU-013 (ADR-338; GitHub issue #271) — what this node stored while it
+    // was primary, and this version replaces, is set aside **before** the version counts as the
+    // one to carry on from. A failure is returned after the reload, so the version takes effect
+    // and the follow loop tries again.
+    let cleared = match own_term {
+        Ok(term) => {
+            let (cfg, version) = (file.clone(), m.clone());
+            tokio::task::spawn_blocking(move || crate::superseded::clean_up(&cfg, &version, term))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|done| done)
+        }
+        Err(e) => Err(e),
+    }
+    .map(|done| crate::superseded::report(&done, cluster));
+    stop_if_primary(cluster, sources)?;
     let json = serde_json::to_vec_pretty(&m).map_err(|e| e.to_string())?;
     write_atomic(&cdir.join(APPLIED), &json).map_err(|e| e.to_string())?;
+    drop(writes);
     // REQ: OBS-033 — the marker: a replica knows the version and whether Git made it, not who.
     if let Some(a) = crate::annotations::get() {
         a.set_provenance(crate::annotations::Provenance {
@@ -1088,7 +1156,46 @@ async fn apply(
     if filter_changed && let Some(dir) = dir {
         publisher.publish(dir);
     }
-    Ok(())
+    cleared.map_err(|e| {
+        format!(
+            "{}settings saved on this node couldn't be set aside: {e}",
+            telltale_cluster::net::IN_USE_BUT
+        )
+    })
+}
+
+/// REQ: CLU-005 (ADR-338) — a node that has become primary while a version was being taken in
+/// leaves it: the version isn't written as the one to carry on from.
+fn stop_if_primary(cluster: &Cluster, sources: &Sources) -> Result<(), String> {
+    if !cluster.is_primary() {
+        return Ok(());
+    }
+    if let Some(auth) = sources.auth.get() {
+        auth.set_identity_primary(None);
+    }
+    Err("this node became the primary while taking it in: left as it is".into())
+}
+
+/// REQ: CLU-003 (T9.1, ADR-339) — a follower that already has another primary's users and tokens
+/// refuses changes to them from the start, not only once the next version arrives.
+pub(crate) fn mark_identity_primary(sources: &Sources, cluster: &Cluster) {
+    let Some(auth) = sources.auth.get() else {
+        return;
+    };
+    if cluster.is_primary() {
+        return;
+    }
+    let Some(m) = last_applied(&sources.config.load()) else {
+        return;
+    };
+    if m.identities.is_none() || m.primary == cluster.identity.meta.node_id {
+        return;
+    }
+    auth.set_identity_primary(Some(primary_label(&m)));
+    // Promoted meanwhile.
+    if cluster.is_primary() {
+        auth.set_identity_primary(None);
+    }
 }
 
 /// The primary's identities as published (T9.1), or `None` before the API opened `state.db`.
@@ -1189,15 +1296,13 @@ async fn drop_identities(sources: &Sources) -> Result<(), String> {
         return Ok(());
     }
     let state = Arc::clone(auth.state());
-    let rep = tokio::task::spawn_blocking(move || {
-        state.import_identities(&telltale_store::state::Identities::default())
-    })
-    .await
-    .map_err(|e| format!("identities: {e}"))?
-    .map_err(|e| format!("identities: {e}"))?;
-    if rep.users_removed > 0 {
+    let dropped = tokio::task::spawn_blocking(move || state.drop_cluster_identities())
+        .await
+        .map_err(|e| format!("identities: {e}"))?
+        .map_err(|e| format!("identities: {e}"))?;
+    if dropped > 0 {
         info!(
-            removed = rep.users_removed,
+            removed = dropped,
             "cluster: dropped the users and tokens synced to this resolver pod"
         );
     }
@@ -1210,12 +1315,70 @@ async fn drop_identities(sources: &Sources) -> Result<(), String> {
     Ok(())
 }
 
+/// REQ: CLU-003, API-003 (ADR-339) — takes in the users and tokens of `m`, the version this
+/// node last applied, from a later term: at a follower's start (that version may have arrived
+/// while this node ran an earlier build) and before a promotion. Without `sources` (no server
+/// running) `state.db` is opened by path. Nothing once this process has taken in a document.
+/// `true`: admin accounts were left as they are. Blocking.
+pub(crate) fn import_applied_identities(
+    sources: Option<&Sources>,
+    file: &Config,
+    m: &ClusterManifest,
+) -> Result<bool, String> {
+    let Some(b) = &m.identities else {
+        return Ok(false);
+    };
+    if sources.is_some_and(|s| {
+        !s.identities_applied
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }) {
+        return Ok(false);
+    }
+    let auth = sources.and_then(|s| s.auth.get());
+    let opened;
+    let state: &telltale_store::state::State = if let Some(a) = auth {
+        a.state()
+    } else {
+        let path = crate::managed::state_path(file);
+        if !path.exists() {
+            return Ok(false);
+        }
+        opened = telltale_store::state::State::open(&path).map_err(|e| e.to_string())?;
+        &opened
+    };
+    let bytes = BlobStore::open(data_dir(file))
+        .map_err(|e| e.to_string())?
+        .read(b)?;
+    let doc: telltale_store::state::Identities =
+        serde_json::from_slice(&bytes).map_err(|e| format!("identities: {e}"))?;
+    let rep = state
+        .import_identities_from(&doc, true)
+        .map_err(|e| format!("identities: {e}"))?;
+    if let Some(a) = auth {
+        for id in &rep.signed_out {
+            a.forget_basic(*id);
+        }
+    }
+    say_admins_kept(&rep.admins_kept);
+    Ok(!rep.admins_kept.is_empty())
+}
+
+/// REQ: CLU-003, API-003 (ADR-339) — says that admin accounts were left as they are.
+fn say_admins_kept(admins: &[String]) {
+    if !admins.is_empty() {
+        warn!(users = ?admins, "cluster: these admin accounts are left as they are here: the primary's users would have left this node without an admin. Make an admin on the primary");
+    }
+}
+
 /// Takes in the primary's identities on a replica (T9.1), skipping an unchanged document.
 async fn import_identities(
     sources: &Sources,
     store: &BlobStore,
     b: &BlobRef,
     primary: &str,
+    later_term: bool,
 ) -> Result<(), String> {
     let Some(auth) = sources.auth.get().cloned() else {
         return Ok(()); // the API isn't up yet: the next version brings them again
@@ -1228,14 +1391,16 @@ async fn import_identities(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     };
-    if applied() == b.hash {
+    // The same document counts for more once it is a later term's.
+    let key = format!("{}{}", b.hash, if later_term { "+" } else { "" });
+    if applied() == key {
         return Ok(());
     }
     let bytes = store.read(b)?;
     let doc: telltale_store::state::Identities =
         serde_json::from_slice(&bytes).map_err(|e| format!("identities: {e}"))?;
     let state = Arc::clone(auth.state());
-    let rep = tokio::task::spawn_blocking(move || state.import_identities(&doc))
+    let rep = tokio::task::spawn_blocking(move || state.import_identities_from(&doc, later_term))
         .await
         .map_err(|e| format!("identities: {e}"))?
         .map_err(|e| format!("identities: {e}"))?;
@@ -1251,13 +1416,14 @@ async fn import_identities(
     for id in &rep.signed_out {
         auth.forget_basic(*id);
     }
+    say_admins_kept(&rep.admins_kept);
     if !rep.replaced_local.is_empty() {
         warn!(users = ?rep.replaced_local, "cluster: users made on this node now use the primary's account of the same name");
     }
     if !rep.local_kept.is_empty() {
         info!(users = ?rep.local_kept, "cluster: users only on this node are kept (manage them on the primary to share them)");
     }
-    b.hash.clone_into(
+    key.clone_into(
         &mut sources
             .identities_applied
             .lock()
@@ -1508,6 +1674,8 @@ struct Primary {
     last_failure: Option<rollout::Failure>,
     counts: std::collections::BTreeMap<String, u64>,
     canaries_offline_since: Option<u64>,
+    /// REQ: CLU-005 (ADR-338) — the epoch last recorded in `state.db` as a term this node led.
+    term_recorded: u64,
 }
 
 impl Primary {
@@ -1582,6 +1750,7 @@ impl Primary {
             last_failure: None,
             counts: std::collections::BTreeMap::new(),
             canaries_offline_since: None,
+            term_recorded: 0,
         })
     }
 
@@ -1901,6 +2070,19 @@ impl Primary {
             && let Err(e) = write_atomic(&self.state_path, &b)
         {
             warn!("cluster: can't record the published version: {e}");
+        }
+        // REQ: CLU-005 (ADR-338) — the term also in `state.db`, beside the settings it is about.
+        if !self.emergency && self.term_recorded < self.last.epoch {
+            let cfg = self.sources.config.load();
+            match crate::superseded::record_term(
+                data_dir(&cfg),
+                &self.cluster.identity.meta.cluster_id,
+                self.last.epoch,
+            ) {
+                Ok(true) => self.term_recorded = self.last.epoch,
+                Ok(false) => {}
+                Err(e) => warn!("cluster: can't record the term this node leads: {e}"),
+            }
         }
         let keep =
             usize::try_from(self.sources.config.load().cluster.rollout.history).unwrap_or(20);
@@ -2777,6 +2959,8 @@ async fn serving_loop(
         let host = sources.host.latest();
         let cache_hit_permille = hit_permille(cache.hits, cache.misses);
         let cache_entries = u64::try_from(sources.cache.stats().entries).ok();
+        // REQ: CLU-008 (ADR-340) — `[node] name` as it is now.
+        cluster.set_name(&sources.config.load().node.name);
         cluster.set_local(|l| {
             l.qps = total / 60;
             l.queries_last_minute = total;
@@ -2842,7 +3026,7 @@ fn hit_permille(hits: u64, misses: u64) -> Option<u32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// REQ: CLU-008 (T6.14) — node and pod names from the chart's variables, the pod name from
@@ -3065,7 +3249,7 @@ mod tests {
     }
 
     /// This node's own configuration, with its data directory at `dir`.
-    fn own_config(dir: &Path, toml: &str) -> Config {
+    pub(super) fn own_config(dir: &Path, toml: &str) -> Config {
         let mut c = telltale_config::Loader::new()
             .toml_str("t.toml", toml)
             .env(Vec::<(String, String)>::new())
@@ -3098,7 +3282,12 @@ mod tests {
         write_applied_at(dir, cluster_id, shared, (1, seq));
     }
 
-    fn write_applied_at(dir: &Path, cluster_id: &str, shared: &Config, (epoch, seq): (u64, u64)) {
+    pub(crate) fn write_applied_at(
+        dir: &Path,
+        cluster_id: &str,
+        shared: &Config,
+        (epoch, seq): (u64, u64),
+    ) {
         let bytes = serde_json::to_vec(&shared_part(shared)).unwrap();
         let blob = blob_ref("config.json", &bytes);
         BlobStore::open(dir).unwrap().put(&blob, &bytes).unwrap();
@@ -3210,14 +3399,14 @@ mod tests {
 
     /// The publisher of the node at `dir` (a member that is primary), on `src`, as the primary's
     /// loop opens it.
-    fn publisher(dir: &Path, src: &Arc<Sources>) -> Primary {
+    pub(super) fn publisher(dir: &Path, src: &Arc<Sources>) -> Primary {
         let id = node::Identity::load(dir).unwrap().unwrap();
         Primary::open(Cluster::new(id, "0.1.0"), Arc::clone(src), false).unwrap()
     }
 
     /// What `p` publishes now: the shared configuration of its next version, from the real
     /// `gather`.
-    async fn gathered_shared(p: &mut Primary) -> Vec<u8> {
+    pub(super) async fn gathered_shared(p: &mut Primary) -> Vec<u8> {
         match p.gather().await {
             Gather::Ready(g) => g.shared,
             _ => panic!("nothing to publish"),
@@ -3337,7 +3526,7 @@ mod tests {
 
     /// What the node at `dir` with the files `own` runs and publishes as primary, loaded as a
     /// start loads it (a new state from the same data directory), by the real `gather`.
-    async fn run_and_publish(dir: &Path, own: &Config) -> (Config, serde_json::Value) {
+    pub(super) async fn run_and_publish(dir: &Path, own: &Config) -> (Config, serde_json::Value) {
         let (run, received) = effective_and_received(own);
         let src = Arc::new(crate::http::tests::sources_in(dir));
         src.set_running(Arc::new(run.clone()), received);
@@ -3346,7 +3535,7 @@ mod tests {
         (run, sent)
     }
 
-    fn set_role(dir: &Path, role: Role, epoch: u64) {
+    pub(crate) fn set_role(dir: &Path, role: Role, epoch: u64) {
         let mut id = node::Identity::load(dir).unwrap().unwrap();
         id.save_role(role, epoch).unwrap();
     }
@@ -3666,13 +3855,13 @@ mod tests {
         assert_eq!(said(&["disabled_kinds", "volume_floor"]).len(), 1);
     }
 
-    fn cluster_id(dir: &Path) -> String {
+    pub(crate) fn cluster_id(dir: &Path) -> String {
         node::Identity::load(dir).unwrap().unwrap().meta.cluster_id
     }
 
     /// Loads the node at `dir` with the files `own` and publishes it as the primary of epoch 2,
     /// by the real `gather` and `publish`. Returns what it sent.
-    async fn publish_as_primary(dir: &Path, own: &Config) -> serde_json::Value {
+    pub(super) async fn publish_as_primary(dir: &Path, own: &Config) -> serde_json::Value {
         let (run, received) = effective_and_received(own);
         let src = Arc::new(crate::http::tests::sources_in(dir));
         src.set_running(Arc::new(run), received);
@@ -3838,4 +4027,222 @@ mod tests {
             "{said:?}"
         );
     }
+
+    // ---- GitHub issue #271: what a node stored while it was primary before ----
+
+    /// `app.lab.test`'s addresses in `c`.
+    pub(super) fn app_addresses(c: &Config) -> Vec<String> {
+        c.record
+            .iter()
+            .filter(|r| r.name.as_str() == "app.lab.test")
+            .map(|r| r.value.to_string())
+            .collect()
+    }
+
+    /// Saves `body` in the node's own store, as a change made through the API on a primary is.
+    pub(crate) fn save(dir: &Path, kind: &str, name: &str, body: &str) {
+        telltale_store::state::State::open(&dir.join("state.db"))
+            .unwrap()
+            .put_managed(kind, name, body, None, None, 1, "admin")
+            .unwrap();
+    }
+
+    /// A first primary at `dir` and its own files (written too, for the real `apply` to read).
+    pub(crate) fn first_primary(dir: &Path) -> (Config, Vec<PathBuf>) {
+        node::Identity::init(
+            dir,
+            "home",
+            vec!["https://node.example.test:8443".into()],
+            "home",
+        )
+        .unwrap();
+        // `publish_as_primary` publishes in epoch 2.
+        set_role(dir, Role::Primary, 2);
+        let text = format!("[node]\ndata_dir = '{}'\n", dir.display());
+        let path = dir.join("telltale.toml");
+        std::fs::write(&path, &text).unwrap();
+        (own_config(dir, ""), vec![path])
+    }
+
+    /// Another node took over in `epoch` and published `shared`'s shared sections: the node at
+    /// `dir` steps down and takes that version with the real [`apply`].
+    pub(super) async fn follow_a_newer_primary(
+        dir: &Path,
+        files: &[PathBuf],
+        shared: &Config,
+        version: (u64, u64),
+    ) {
+        let bytes = serde_json::to_vec(&shared_part(shared)).unwrap();
+        follow(dir, files, &bytes, version, |_| {}).await.unwrap();
+    }
+
+    /// [`follow_a_newer_primary`] with the shared configuration as bytes, the manifest as `edit`
+    /// leaves it, and what [`apply`] answered.
+    pub(crate) async fn follow(
+        dir: &Path,
+        files: &[PathBuf],
+        shared: &[u8],
+        version: (u64, u64),
+        edit: impl FnOnce(&mut ClusterManifest),
+    ) -> Result<(), String> {
+        let src = crate::http::tests::sources_in(dir);
+        follow_as(dir, files, &src, shared, version, edit).await
+    }
+
+    /// [`follow`] on a node with the sources `src`.
+    pub(super) async fn follow_as(
+        dir: &Path,
+        files: &[PathBuf],
+        src: &Sources,
+        shared: &[u8],
+        (epoch, seq): (u64, u64),
+        edit: impl FnOnce(&mut ClusterManifest),
+    ) -> Result<(), String> {
+        set_role(dir, Role::Replica, epoch);
+        let blob = blob_ref("config.json", shared);
+        let store = BlobStore::open(dir).unwrap();
+        store.put(&blob, shared).unwrap();
+        let mut m = ClusterManifest {
+            cluster_id: cluster_id(dir),
+            epoch,
+            seq,
+            primary: "the-other-primary".into(),
+            config: blob,
+            authority: "api".into(),
+            schema: telltale_cluster::sync::SCHEMA,
+            ..ClusterManifest::default()
+        };
+        edit(&mut m);
+        let cluster = Cluster::new(node::Identity::load(dir).unwrap().unwrap(), "0.1.0");
+        let publisher = Publisher::new(Arc::clone(&src.pipeline));
+        let (reload, mut reloads) = mpsc::channel::<oneshot::Sender<bool>>(1);
+        let reloaded = tokio::spawn(async move {
+            let mut n = 0;
+            while let Some(done) = reloads.recv().await {
+                n += 1;
+                let _ = done.send(true);
+            }
+            n
+        });
+        let applied = apply(m, &cluster, &store, files, &reload, &publisher, false, src).await;
+        drop(reload);
+        // The version takes effect whatever the clean-up finds (DNS never waits on it), unless
+        // the node became primary meanwhile.
+        let left = applied
+            .as_ref()
+            .is_err_and(|e| e.contains("became the primary"));
+        assert_eq!(
+            reloaded.await.unwrap(),
+            i32::from(!left),
+            "reloads: {applied:?}"
+        );
+        applied
+    }
+
+    // REQ: CLU-005, CLU-003 (ADR-051; GitHub issue #271) — a node that is primary again builds on
+    // the version it last applied: a local name deleted on the other primary stays deleted.
+    #[tokio::test]
+    async fn clu_005_a_node_primary_again_does_not_bring_back_a_deleted_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, files) = first_primary(dir.path());
+        // First term: the name is added through the API and published.
+        save(
+            dir.path(),
+            crate::managed::RECORD,
+            "app.lab.test",
+            r#"[{"type":"A","value":"10.0.0.1"}]"#,
+        );
+        let sent = publish_as_primary(dir.path(), &own).await;
+        assert_eq!(sent["record"][0]["value"], "10.0.0.1", "{sent}");
+        // Another node takes over and the name is deleted there.
+        follow_a_newer_primary(dir.path(), &files, &own_config(dir.path(), ""), (3, 50)).await;
+        assert!(app_addresses(&effective(&own)).is_empty(), "as a replica");
+        // This node is primary again.
+        set_role(dir.path(), Role::Primary, 4);
+        let (run, sent) = run_and_publish(dir.path(), &own).await;
+        assert_eq!(app_addresses(&run), Vec::<String>::new(), "what it answers");
+        assert!(sent.get("record").is_none(), "what it publishes: {sent}");
+    }
+
+    // REQ: CLU-005, CLU-003 (ADR-051; GitHub issue #271) — the same for changes: a value and a
+    // section changed on the other primary are not put back to what this node had stored.
+    #[tokio::test]
+    async fn clu_005_a_node_primary_again_does_not_undo_newer_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, files) = first_primary(dir.path());
+        save(
+            dir.path(),
+            crate::managed::RECORD,
+            "app.lab.test",
+            r#"[{"type":"A","value":"10.0.0.1"}]"#,
+        );
+        let limit = telltale_config::RateLimitConfig {
+            queries: 50,
+            ..telltale_config::RateLimitConfig::default()
+        };
+        save(
+            dir.path(),
+            crate::managed::RATELIMIT,
+            "default",
+            &serde_json::to_string(&limit).unwrap(),
+        );
+        publish_as_primary(dir.path(), &own).await;
+        let newer = own_config(
+            dir.path(),
+            "[[record]]\nname = \"app.lab.test\"\ntype = \"A\"\nvalue = \"10.0.0.2\"\n[ratelimit]\nqueries = 5000\n",
+        );
+        follow_a_newer_primary(dir.path(), &files, &newer, (3, 50)).await;
+        set_role(dir.path(), Role::Primary, 4);
+        let (run, _) = run_and_publish(dir.path(), &own).await;
+        assert_eq!(app_addresses(&run), ["10.0.0.2"], "the newer address");
+        assert_eq!(run.ratelimit.queries, 5000, "the newer section");
+    }
+
+    // REQ: CLU-013, CLU-005 (ADR-116; GitHub issue #271) — a pin this node held as primary and
+    // that was removed on a later primary does not come back with it.
+    #[tokio::test]
+    async fn clu_013_a_removed_pin_does_not_come_back_with_a_former_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, files) = first_primary(dir.path());
+        publish_as_primary(dir.path(), &own).await;
+        // This node was pinned while primary: what `rollout.json` and `pinned.json` then hold.
+        let cdir = node::dir_of(dir.path());
+        write_applied_at(
+            dir.path(),
+            &cluster_id(dir.path()),
+            &Config::default(),
+            (2, 1),
+        );
+        let held = last_applied(&own).unwrap();
+        std::fs::write(
+            cdir.join(rollout::PINNED),
+            serde_json::to_vec(&held).unwrap(),
+        )
+        .unwrap();
+        let mut state = rollout::State::load(&cdir);
+        state.pinned = Some(
+            serde_json::from_value(serde_json::json!({
+                "to": [2, 1], "since_ms": 1, "by": "admin", "reason": "test"
+            }))
+            .unwrap(),
+        );
+        state.save(&cdir).unwrap();
+        // The next primary's versions carry no pin.
+        follow_a_newer_primary(dir.path(), &files, &own_config(dir.path(), ""), (3, 50)).await;
+        set_role(dir.path(), Role::Primary, 4);
+        let src = Arc::new(crate::http::tests::sources_in(dir.path()));
+        let p = publisher(dir.path(), &src);
+        assert_eq!(
+            p.ro.pinned, None,
+            "still pinned to a version of its first term"
+        );
+    }
 }
+
+#[cfg(test)]
+#[path = "superseded_tests.rs"]
+mod superseded_tests;
+
+#[cfg(test)]
+#[path = "removals_tests.rs"]
+mod removals_tests;
