@@ -1077,6 +1077,33 @@ impl Redactor {
         format!("{scheme}://{creds}{host}{tail}")
     }
 
+    /// REQ: OPS-011 (ADR-341) — `s` with the path and query of every address in it left out, as
+    /// [`Self::url`] writes them. The credentials, the host, and the rest stay for the later
+    /// passes.
+    pub(crate) fn without_url_paths(&mut self, s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(i) = rest.find("://") {
+            let from = i + 3;
+            let len = rest[from..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>'))
+                .unwrap_or(rest.len() - from);
+            // Punctuation after an address isn't part of it.
+            let url = rest[from..from + len].trim_end_matches([':', ',', ';', '.', ')']);
+            let cut = url.find(['/', '?', '#']).unwrap_or(url.len());
+            out.push_str(&rest[..from + cut]);
+            if cut < url.len() && &url[cut..] != "/" {
+                self.counts.bump("url-path");
+                out.push_str("/<path>");
+            } else {
+                out.push_str(&url[cut..]);
+            }
+            rest = &rest[from + url.len()..];
+        }
+        out.push_str(rest);
+        out
+    }
+
     /// Free text (a note, a domain list): omitted at `strict`, redacted like a log line otherwise.
     pub fn free(&mut self, s: &str) -> String {
         if self.level == Level::Strict {

@@ -777,3 +777,199 @@ fn ops_011_a_stored_entry_names_what_the_configuration_would() {
     assert!(!hidden.to_lowercase().contains("vx-"), "{hidden}");
     assert_eq!(shown, stays);
 }
+
+/// What a configuration that doesn't load says, as the program logs it.
+fn config_errors(toml: &str) -> Vec<String> {
+    telltale_config::Loader::new()
+        .toml_str("t.toml", toml)
+        .env(Vec::<(String, String)>::new())
+        .load()
+        .expect_err("the configuration is refused")
+        .iter()
+        .map(|e| format!("ERROR config: {e}"))
+        .collect()
+}
+
+// REQ: OPS-011 (ADR-341) — a configuration error names what the node may not have: a list, a
+// group, a device, a network rule. The real messages, at `strict`.
+#[test]
+fn ops_011_the_names_a_configuration_error_quotes_are_hidden() {
+    let errors = config_errors(
+        r#"
+[[list]]
+name = "vx-twice-list"
+rules = ["a.example.com"]
+[[list]]
+name = "vx-twice-list"
+rules = ["b.example.com"]
+[[group]]
+name = "default"
+lists = ["vx-gone-list"]
+[[group]]
+name = "vx-twice-group"
+[[group]]
+name = "vx-twice-group"
+[[schedule]]
+name = "bedtime"
+action = "enable_lists"
+lists = ["vx-night-list"]
+[[schedule.window]]
+days = ["mon"]
+start = "21:00"
+end = "07:00"
+[[client]]
+name = "vx-twice-device"
+match = ["192.0.2.7", "vx-not-an-address", "id:vx_bad_id"]
+groups = ["vx-gone-group"]
+[[client]]
+name = "vx-twice-device"
+match = ["192.0.2.8"]
+[[rule]]
+id = "r1"
+action = "block"
+domain = "a.example.com"
+devices = ["vx-gone-device"]
+"#,
+    );
+    let all = errors.join("\n");
+    let names = [
+        "vx-twice-list",
+        "vx-gone-list",
+        "vx-night-list",
+        "vx-twice-group",
+        "vx-gone-group",
+        "vx-twice-device",
+        "vx-not-an-address",
+        "vx_bad_id",
+        "vx-gone-device",
+    ];
+    for name in names {
+        assert!(all.contains(name), "{name} is in no error:\n{all}");
+    }
+    let mut known = Known::new();
+    learn_lines(&mut known, &all);
+    let mut r = red(Level::Strict, &known);
+    let lines = redact_lines(&mut r, &all);
+    let out = r.text(&lines);
+    for name in names {
+        assert!(!out.contains(name), "{name} is shown:\n{out}");
+    }
+    assert!(out.contains("unknown list `list-"), "{out}");
+    assert!(out.contains("no list `list-"), "{out}");
+    assert!(out.contains("unknown group `group-"), "{out}");
+}
+
+// REQ: OPS-011 (ADR-341) — the wordings those messages don't come out of above.
+#[test]
+fn ops_011_each_wording_that_quotes_a_name_hides_it() {
+    for (line, name) in [
+        ("ERROR config: x: no group `vx-one` is configured", "vx-one"),
+        (
+            "ERROR config: group[1].networks[0]: 192.0.2.0/24 is already a network of group `vx-two`",
+            "vx-two",
+        ),
+        (
+            "ERROR config: site `vx-attic` is already the default of group `vx-three`",
+            "vx-attic",
+        ),
+        (
+            "ERROR config: group[1]: `vx-four` is a site default, a `[[client]]` is named",
+            "vx-four",
+        ),
+        (
+            "ERROR config: x: `tablet` is claimed by group `vx-five` too",
+            "vx-five",
+        ),
+        (
+            "ERROR config: client[1].match[0]: `id:vx-six` already identifies client[0]",
+            "vx-six",
+        ),
+        (
+            "ERROR config: group[1].nodes[0]: `site:vx-seven` isn't a selector: use `site:<name>`",
+            "vx-seven",
+        ),
+        (
+            "ERROR config: kubernetes.map[1]: a second rule for `vx-media/deploy/vx-player`",
+            "vx-media",
+        ),
+        (
+            "WARN config: add a [[route]] with match_group = [\"vx eight\"], match_qtype = [\"PTR\"]",
+            "vx eight",
+        ),
+    ] {
+        let mut known = Known::new();
+        learn_lines(&mut known, line);
+        let mut r = red(Level::Strict, &known);
+        let lines = redact_lines(&mut r, line);
+        let out = r.text(&lines);
+        assert!(!out.contains(name), "{name} is shown: {out}");
+        assert!(!out.contains("vx-player"), "{out}");
+    }
+}
+
+// REQ: OPS-011 (ADR-341) — the same where a rollout or a sync says why it failed, and a list
+// named there is hidden wherever else it is written, at `standard` too.
+#[test]
+fn ops_011_a_list_a_failure_names_is_hidden_everywhere() {
+    let view = json!({
+        "lastFailure": { "reason": "canary couldn't apply the version: group[0].lists[1]: unknown list `vx-gone-list`" },
+        "note": "vx-gone-list again",
+    });
+    for level in [Level::Strict, Level::Standard] {
+        let mut known = Known::new();
+        learn_value(&mut known, &view);
+        let mut r = red(level, &known);
+        let mut v = view.clone();
+        redact_value(&mut r, &mut v);
+        let out = r.text(&v.to_string());
+        assert!(!out.contains("vx-gone-list"), "{out}");
+        assert!(out.contains("unknown list `"), "{out}");
+    }
+}
+
+// REQ: OPS-011 (ADR-341) — a list's addresses in the lists view, as in the configuration view.
+#[test]
+fn ops_011_the_lists_view_writes_no_path_of_an_address() {
+    let view = json!([{
+        "name": "vx-list", "regexSkipped": 0,
+        "source": "https://lists.invalid/users/smithfamily/kids.txt",
+        "mirrors": ["https://mirror.invalid/smithfamily/dns/kids.txt", "http://192.0.2.9:8080/smithfamily"],
+        "error": "error sending request for url (https://lists.invalid/users/smithfamily/kids.txt): timed out",
+        "servedFrom": { "addressError": "GET https://lists.invalid/smithfamily/kids.txt?key=smithfamily: 404" },
+    }]);
+    let mut known = Known::new();
+    known.current_list("vx-list");
+    let mut r = red(Level::Strict, &known);
+    let mut strict = view.clone();
+    redact_value(&mut r, &mut strict);
+    let out = r.text(&strict.to_string());
+    for gone in ["smithfamily", "kids", "lists.invalid", "mirror.invalid"] {
+        assert!(!out.contains(gone), "{gone} is shown: {out}");
+    }
+    assert!(out.contains("/<path>"), "{out}");
+    assert!(out.contains("timed out") && out.contains(": 404"), "{out}");
+    // At `standard` the words of a path stay, as elsewhere.
+    let mut r = red(Level::Standard, &known);
+    let mut standard = view.clone();
+    redact_value(&mut r, &mut standard);
+    assert!(r.text(&standard.to_string()).contains("smithfamily"));
+}
+
+// REQ: OPS-011 (ADR-341) — a blocked service's list, and the label for past the pair cap, are
+// not the user's lists.
+#[test]
+fn ops_011_a_service_id_and_the_overflow_label_are_not_lists() {
+    let metrics = "telltale_blocked_total{group=\"g\",list=\"svc-youtube\"} 3\ntelltale_blocked_total{group=\"other\",list=\"other\"} 1\n";
+    let view = json!({ "rows": [{ "list": "svc-youtube" }], "params": { "lists": "other" } });
+    let mut known = Known::new();
+    learn_lines(&mut known, metrics);
+    learn_value(&mut known, &view);
+    let mut r = red(Level::Strict, &known);
+    let lines = redact_lines(&mut r, metrics);
+    assert_eq!(r.text(&lines), metrics);
+    let mut v = view.clone();
+    redact_value(&mut r, &mut v);
+    assert_eq!(v["rows"][0]["list"], "svc-youtube");
+    let text = "svc-youtube and other things";
+    assert_eq!(r.text(text), text);
+}

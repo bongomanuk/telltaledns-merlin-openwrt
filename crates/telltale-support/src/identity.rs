@@ -203,6 +203,7 @@ const LIST_WORDS: &[&str] = &[
     "multi",
     "news",
     "normal",
+    "other",
     "path",
     "pending",
     "personal",
@@ -271,12 +272,19 @@ fn list_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '-' || c == '_'
 }
 
+/// The words `telltale_telemetry::export::blocked_label` has where a list would be named, and
+/// the lists of blocked services (`svc-<id>`), which aren't the user's and stay.
+fn not_a_list(name: &str) -> bool {
+    matches!(
+        name,
+        "" | "none" | "quick" | "schedule" | "answer_ip" | "unknown" | "other"
+    ) || name.starts_with("svc-")
+}
+
 /// Whether a field that holds a list's name holds one: not a rule's description, and not one of
 /// the words for what isn't a list.
 fn list_form(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars().all(list_char)
-        && !matches!(s, "none" | "quick" | "schedule" | "answer_ip" | "unknown")
+    !not_a_list(s) && s.chars().all(list_char)
 }
 
 /// REQ: OPS-011 (ADR-341) — `line` at `strict` with every list's name replaced where something
@@ -597,12 +605,7 @@ fn name_spans(line: &str, out: &mut Vec<Span>) {
         let id = line[at.clone()]
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
-        // `telltale_telemetry::export::blocked_label`'s words for what isn't a list.
-        let word = matches!(
-            &line[at.clone()],
-            "" | "none" | "quick" | "schedule" | "answer_ip" | "unknown"
-        );
-        if id && !word {
+        if id && !not_a_list(&line[at.clone()]) {
             span(at, What::List);
         }
     }
@@ -637,6 +640,82 @@ fn name_spans(line: &str, out: &mut Vec<Span>) {
         }) && line[from + 8..].starts_with(')')
         {
             span(from..from + 8, What::ShortId);
+        }
+    }
+}
+
+/// REQ: OPS-011 (ADR-341) — a configuration error (`validate.rs`) quotes names, some of which
+/// the node doesn't have: what is before such a name, and what it names.
+const NAMED_BEFORE: &[(&str, What)] = &[
+    ("unknown list `", What::List),
+    ("no list `", What::List),
+    ("list name `", What::List),
+    ("unknown group `", What::Entry(Category::Group)),
+    ("no group `", What::Entry(Category::Group)),
+    ("duplicate group `", What::Entry(Category::Group)),
+    ("of group `", What::Entry(Category::Group)),
+    ("by group `", What::Entry(Category::Group)),
+    ("match_group = [\"", What::Entry(Category::Group)),
+    ("duplicate client `", What::Entry(Category::Device)),
+    ("client ID `", What::Entry(Category::Device)),
+];
+
+/// The same, where the words after the name say what it is.
+const NAMED_AFTER: &[(&str, What)] = &[
+    ("` isn't a named device", What::Entry(Category::Device)),
+    ("` is not an IP, CIDR, MAC", What::Entry(Category::Device)),
+    (
+        "` already identifies client[",
+        What::Entry(Category::Device),
+    ),
+    ("` is a site default", What::Entry(Category::Group)),
+    ("` is already the default of group", What::Node),
+    ("` isn't a selector", What::Node),
+];
+
+fn quoted_name_spans(line: &str, out: &mut Vec<Span>) {
+    let mut name = |mut at: Range<usize>, what: What| {
+        // `id:<client-id>` and `site:<name>` hold the name after the colon.
+        for prefix in ["id:", "site:"] {
+            if line[at.clone()].starts_with(prefix) {
+                at.start += prefix.len();
+            }
+        }
+        // An address where a name would be is left to its shape.
+        if what != What::Entry(Category::Device) || !shaped(&line[at.clone()]) {
+            out.push(Span { at, what });
+        }
+    };
+    for (before, what) in NAMED_BEFORE {
+        for (i, _) in line.match_indices(before) {
+            let from = i + before.len();
+            let close = if before.ends_with('"') { "\"]" } else { "`" };
+            let end = line[from..].find(close).map_or(line.len(), |j| from + j);
+            name(from..end, *what);
+        }
+    }
+    for (after, what) in NAMED_AFTER {
+        for (i, _) in line.match_indices(after) {
+            if let Some(open) = line[..i].rfind('`') {
+                name(open + 1..i, *what);
+            }
+        }
+    }
+    // A Kubernetes rule is named `namespace/kind/name`, `*` for what it leaves open.
+    for (i, _) in line.match_indices("a second rule for `") {
+        let from = i + 19;
+        let end = line[from..].find('`').map_or(line.len(), |j| from + j);
+        let mut at = from;
+        for (n, part) in line[from..end].split('/').enumerate() {
+            let cat = match n {
+                0 => Some(Category::Namespace),
+                2 => Some(Category::Pod),
+                _ => None,
+            };
+            if let Some(cat) = cat.filter(|_| part != "*") {
+                name(at..at + part.len(), What::Entry(cat));
+            }
+            at += part.len() + 1;
         }
     }
 }
@@ -832,7 +911,7 @@ fn without_quotes_and_paths(red: &mut Redactor, s: &str) -> String {
             out.push(c);
             if end.is_some() && field_name(&s[..at]) {
                 out.push_str(inner);
-            } else if !inner.is_empty() {
+            } else if !inner.is_empty() && inner != "<omitted>" {
                 out.push_str(&red.free(inner));
             }
             let Some(end) = end else { break };
@@ -893,6 +972,7 @@ fn spans(line: &str) -> Vec<Span> {
     event_spans(line, &mut found);
     actor_spans(line, &mut found);
     name_spans(line, &mut found);
+    quoted_name_spans(line, &mut found);
     set_aside_spans(line, &mut found);
     cause_spans(line, &mut found);
     found.retain(|s| s.at.start < s.at.end && line.get(s.at.clone()).is_some());
@@ -985,7 +1065,7 @@ fn actor(red: &mut Redactor, s: &str) -> String {
 
 /// A list's name a line or a field holds: one that isn't configured is hidden at every level.
 pub(crate) fn learn_list(known: &mut Known, name: &str) {
-    if !known.is_current_list(name) && !generic(name) {
+    if !known.is_current_list(name) && !generic(name) && !not_a_list(name) {
         known.add(Category::List, name);
     }
 }
@@ -995,7 +1075,9 @@ fn learn_line(known: &mut Known, line: &str) {
     for s in spans(line) {
         let text = &line[s.at];
         match s.what {
-            What::Typed | What::Subject | What::Cause => {}
+            What::Typed | What::Subject => {}
+            // An error names things too.
+            What::Cause => learn_line(known, text),
             What::Actor => learn_actor(known, text),
             What::Account => learn_account(known, text),
             What::Node => {
@@ -1007,7 +1089,11 @@ fn learn_line(known: &mut Known, line: &str) {
             What::ShortId => known.add(Category::Id, text),
             // A record's or a forward's name is ordinary text elsewhere.
             What::Entry(cat) => {
-                if matches!(cat, Category::Device | Category::Group) && !shaped(text) {
+                if matches!(
+                    cat,
+                    Category::Device | Category::Group | Category::Namespace | Category::Pod
+                ) && !shaped(text)
+                {
                     known.add(cat, text);
                 }
             }
@@ -1036,8 +1122,7 @@ pub fn learn_value(known: &mut Known, v: &Value) {
                     Value::String(s) if actor_key(k) => learn_actor(known, s),
                     Value::String(s) if matches!(k.as_str(), "list" | "lists") => {
                         for name in s.split(", ") {
-                            // A blocked service's list isn't one of the user's.
-                            if list_form(name) && !name.starts_with("svc-") {
+                            if list_form(name) {
                                 learn_list(known, name);
                             }
                         }
@@ -1135,9 +1220,15 @@ fn redact_line(red: &mut Redactor, line: &str) -> String {
             }
             What::Entry(cat) => (!stays(red, text)).then(|| red.name(cat, text)),
             What::Subject => Some(subject(red, text)),
-            // At `standard` it stays, redacted with the rest of the file.
+            // Its names go like any others. At `strict` so does what else it quotes; at
+            // `standard` that stays, redacted with the rest of the file.
             What::Cause => {
-                (red.level() == Level::Strict).then(|| without_quotes_and_paths(red, text))
+                let named = redact_line(red, text);
+                Some(if red.level() == Level::Strict {
+                    without_quotes_and_paths(red, &named)
+                } else {
+                    named
+                })
             }
             What::List
             | What::Node
@@ -1202,6 +1293,22 @@ fn walk(red: &mut Redactor, v: &mut Value, within: In) {
                         *s = red.list_name(s);
                     }
                     (_, "name", Value::String(s)) if strict && list_row => *s = red.list_name(s),
+                    // A list's addresses, as the configuration view writes them.
+                    (_, "source" | "error", Value::String(s)) if strict && list_row => {
+                        *s = red.without_url_paths(s);
+                        *s = redact_line(red, s);
+                    }
+                    (_, "addressError", Value::String(s)) if strict => {
+                        *s = red.without_url_paths(s);
+                        *s = redact_line(red, s);
+                    }
+                    (_, "mirrors", Value::Array(a)) if strict && list_row => {
+                        for x in a {
+                            if let Value::String(s) = x {
+                                *s = red.without_url_paths(s);
+                            }
+                        }
+                    }
                     (_, "lists", Value::String(s)) if strict => {
                         let named = list_places(red, &format!("lists: {s}"));
                         named.trim_start_matches("lists: ").clone_into(s);
